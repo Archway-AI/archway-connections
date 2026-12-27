@@ -1,3 +1,4 @@
+import type { HttpBatchProfile } from "./http-batch.ts";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
 import type {
@@ -26,6 +27,8 @@ export type PgReadinessPool = {
 /** Everything the service needs from outside, in one place, so tests and the end-to-end run replace it. */
 export type Deps = {
   db: Db;
+  /** Dedicated HTTP source IDs eligible for larger SDK batches with header authentication. */
+  httpBatchProfiles?: ReadonlyMap<string, HttpBatchProfile>;
   /** Optional PG pool handle used by bounded single-flight `/readyz` checks (`BEGIN READ ONLY` + `statement_timeout`). */
   pool?: PgReadinessPool;
   /** Optional custom readiness probe overriding the default database check on `GET /readyz`. */
@@ -74,6 +77,10 @@ export type Deps = {
   attributionAfterRefusals?: (tx: Deps) => Promise<void>;
   /** Where alerts go (dead letters, lag, breaker open). Absent: no alerts. */
   notifier?: Notifier;
+  /** Opt into read-only workspace MCP over HTTP with the caller's Console OIDC grant. */
+  workspaceMcpEnabled?: boolean;
+  /** Which Console operators can approve or reject another person's warehouse sync draft. */
+  retlDraftReviewers?: "operators" | "owners";
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
   /**
@@ -92,6 +99,8 @@ export type Deps = {
   linksSharedHost?: string;
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
   warehouseLoopbackOrigin?: string;
+  /** Only the isolated test harness binds a subscription receiver. */
+  klaviyoSubscriptionTest?: { readonly workspaceId: string; readonly origin: string };
   cohortLoopbackOrigin?: string;
   linksLoopbackOrigin?: string;
   /** Write a `delivery_log` row when routing records a `skipped` delivery. Default true. `blocked_consent` rows are always logged. */
@@ -116,6 +125,11 @@ export type ErasureSink = {
   /** Removes every row of a workspace. A sink without it blocks a workspace erasure. */
   eraseWorkspace?(workspaceId: string): Promise<void>;
 };
+
+export function parseDraftReviewers(value = "operators"): NonNullable<Deps["retlDraftReviewers"]> {
+  if (value === "operators" || value === "owners") return value;
+  throw new Error("CONNECTIONS_RETL_DRAFT_REVIEWERS must be operators or owners");
+}
 
 export const nowOf = (deps: Pick<Deps, "now">): Date => deps.now?.() ?? new Date();
 

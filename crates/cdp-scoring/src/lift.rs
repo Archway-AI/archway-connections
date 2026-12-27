@@ -213,7 +213,8 @@ fn regularized_beta(a: f64, b: f64, x: f64) -> f64 {
     if x >= 1. {
         return 1.;
     }
-    let front = (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (-x).ln_1p()).exp();
+    let front =
+        (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (-x).ln_1p()).exp();
     if x < (a + 1.) / (a + b + 2.) {
         (front * beta_fraction(a, b, x) / a).clamp(0., 1.)
     } else {
@@ -250,7 +251,9 @@ fn student_critical_95(df: f64) -> f64 {
 }
 
 fn relative_pct(lift: f64, base: f64) -> Option<f64> {
-    (base > 0.).then(|| 100. * lift / base).filter(|v| v.is_finite())
+    (base > 0.)
+        .then(|| 100. * lift / base)
+        .filter(|v| v.is_finite())
 }
 
 fn welch_se_and_df(vt: f64, nt: f64, vh: f64, nh: f64) -> (f64, f64) {
@@ -350,7 +353,12 @@ pub fn compute_holdout_lift(
         )
     } else {
         // Both arms are constant: the difference is exact.
-        (0., t.profiles + h.profiles - 2., if difference == 0. { 1. } else { 0. }, 0.)
+        (
+            0.,
+            t.profiles + h.profiles - 2.,
+            if difference == 0. { 1. } else { 0. },
+            0.,
+        )
     };
     lift.revenue_per_user_ci95 = Some((difference - half_width, difference + half_width));
     lift.revenue_per_user_t = (se > 0.).then_some(statistic);
@@ -396,8 +404,8 @@ pub fn compute_srm(
     }
     let expected_h = total * expected_holdout_share;
     let expected_t = total - expected_h;
-    let chi_squared = (n_t - expected_t).powi(2) / expected_t
-        + (n_h - expected_h).powi(2) / expected_h;
+    let chi_squared =
+        (n_t - expected_t).powi(2) / expected_t + (n_h - expected_h).powi(2) / expected_h;
     let p_value = gamma_q(0.5, chi_squared / 2.);
     if !chi_squared.is_finite() || !p_value.is_finite() {
         return None;
@@ -445,8 +453,8 @@ fn compute_msprt(
     } else {
         (-log_lambda).exp().clamp(0., 1.)
     };
-    let half_width = variance_v.sqrt()
-        * ((1. + inv_r) * (2. * (1. / alpha).ln() + ln_ratio)).sqrt();
+    let half_width =
+        variance_v.sqrt() * ((1. + inv_r) * (2. * (1. / alpha).ln() + ln_ratio)).sqrt();
     let low = diff - half_width;
     let high = diff + half_width;
     if !always_valid_p_value.is_finite()
@@ -475,7 +483,7 @@ pub fn compute_advanced_holdout_lift(
     let (t, h) = (treatment.normalized(), holdout.normalized());
     let minimum = bounded_positive(options.min_profiles_per_arm, 1e12).max(2.);
     let alpha = match options.sequential_alpha {
-        Some(a) if a.is_finite() && a >= 0.001 && a <= 0.25 => a,
+        Some(a) if (0.001..=0.25).contains(&a) => a,
         _ => ALPHA,
     };
 

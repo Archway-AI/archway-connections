@@ -63,13 +63,13 @@ export class Metrics {
   }
 }
 
-type GaugeRow = { destination_id: string; destination: string; type: string; enabled: boolean; pending: number; in_flight: number; due: number; oldest_pending_s: number | null; lag_s: number | null; dead: number; breaker: string | null; paused: boolean };
+type GaugeRow = { workspace_id: string; destination_id: string; destination: string; type: string; enabled: boolean; pending: number; in_flight: number; due: number; oldest_pending_s: number | null; lag_s: number | null; dead: number; breaker: string | null; paused: boolean };
 
 /** One query for the queue gauges of every destination. Only unfinished rows and the partial dead-letter index are read, so the cost does not grow with delivered history. */
 export async function queueGauges(db: Db, now: Date): Promise<GaugeRow[]> {
   const res = await runWithSystemScope(() =>
     db.execute<GaugeRow>(sql`
-      select d.id as destination_id, d.name as destination, d.type, d.enabled,
+      select d.workspace_id, d.id as destination_id, d.name as destination, d.type, d.enabled,
         coalesce(q.pending, 0)::int as pending, coalesce(q.in_flight, 0)::int as in_flight, coalesce(q.due, 0)::int as due,
         extract(epoch from (${now}::timestamptz - q.oldest_created))::float8 as oldest_pending_s,
         greatest(0, extract(epoch from (${now}::timestamptz - q.oldest_due)))::float8 as lag_s,

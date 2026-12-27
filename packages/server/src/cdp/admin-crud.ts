@@ -35,13 +35,14 @@ import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
-import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend } from "./frequency-cap-runtime.ts";
+import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend, reserveFrequencyCapSend } from "./frequency-cap-runtime.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { liveJourneysStartingOn } from "./journey-enroll.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
+import { subscriptionTestReceiver } from "./klaviyo-subscriptions.ts";
 import { mountProfileRoutesExt } from "./profile-routes-ext.ts";
 import { CONSENT_CHANNELS, ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
 import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
@@ -195,6 +196,7 @@ export function mountAdminCdpCrudRoutes(
       return result.rows[0]!.version;
     });
     if (version === undefined) return c.json({ error: "invalid_data_graph_storage" }, 400);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ graph, version, isDefault });
   });
 
@@ -302,6 +304,7 @@ export function mountAdminCdpCrudRoutes(
       collection: string;
       attributes: Record<string, unknown> | null;
       traits_cache: Record<string, unknown> | null;
+      trait_computed_at: Record<string, string>;
       audiences_cache: Record<string, unknown> | null;
       suppressed_at: string | null;
       created_at: string;
@@ -324,6 +327,12 @@ export function mountAdminCdpCrudRoutes(
               ) AS tombstoned,
               (SELECT row_to_json(pr) FROM (
                 SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+                       coalesce((
+                         SELECT jsonb_object_agg(t.trait_key, t.computed_at)
+                         FROM cdp_profile_computed_traits t
+                         WHERE t.workspace_id = p.workspace_id AND t.profile_id = p.profile_id
+                           AND t.value_json = (p.traits_cache -> t.trait_key)
+                       ), '{}'::jsonb) AS trait_computed_at,
                        CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
                        p.suppressed_at, p.created_at, p.updated_at,
                        coalesce((SELECT jsonb_agg(r) FROM (
@@ -383,13 +392,19 @@ export function mountAdminCdpCrudRoutes(
     }));
 
     const { graph, isDefault } = graphSnapshot;
+    const traits = isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization");
+    const computed = Object.entries(prof.trait_computed_at)
+      .filter(([key]) => Object.hasOwn(traits, key))
+      .map(([key, timestamp]) => [key, new Date(timestamp).toISOString()]);
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
+      ...(deps.klaviyoSubscriptionTest && await subscriptionTestReceiver(deps, w.id) && { klaviyo_subscription_test: true }),
       as_of: nowIso,
       suppressed: prof.suppressed_at !== null,
       attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
-      traits: isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization"),
+      traits,
+      trait_computed_at: Object.fromEntries(computed),
       audiences: prof.audiences_cache ?? {},
       identities: prof.identities,
       endpoints: prof.endpoints,
@@ -924,6 +939,7 @@ export function mountAdminCdpCrudRoutes(
       if (pgCode === "22P02") return c.json({ error: "invalid_audience_input" }, 400);
       throw err;
     }
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ audience_id: audienceId, name: body.data.name.trim(), portability_tier: tier, ir: irWithWs }, 201);
   });
 
@@ -1081,6 +1097,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (!deleted) return c.json({ error: "not_found" }, 404);
     if (deleted === "in_use") return c.json({ error: "audience_in_use" }, 409);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ deleted: true, audience_id: deleted });
   });
 
@@ -1591,11 +1608,11 @@ export function mountAdminCdpCrudRoutes(
     const runId = canonicalUuid(rawRid);
     const body = z
       .object({
-        action: z.enum(["approve", "reject"]).default("approve"),
+        action: z.enum(["approve", "reject"]),
         review: ReviewBinding.optional(),
         reason: z.string().max(200).optional(),
       })
-      .safeParse(await c.req.json().catch(() => ({})));
+      .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const nowIso = nowOf(deps).toISOString();
@@ -1685,15 +1702,28 @@ export function mountAdminCdpCrudRoutes(
       const curNode = parsedGraph.data.nodes.find((n) => n.id === run.current_node_id);
       const nextNodeId = curNode && "next" in curNode ? curNode.next : null;
 
-      const releasedRes = await tx.db.execute<{ message_id: string }>(
-        sql`UPDATE in_app_messages
-            SET delivery_status = 'delivered'
-            WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL
-            RETURNING message_id`,
-      );
-      if ((review || releasedRes.rows.length > 0) && curNode?.type === "send_message") {
+      const queued = sql`workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid
+          AND delivery_status = 'queued' AND retracted_at IS NULL`;
+      if (curNode?.type === "send_message") {
         const capChannel = mapJourneyChannelToCapChannel(curNode.channel);
-        if (capChannel) {
+        if (capChannel === "in_app") {
+          const pending = await tx.db.execute(sql`SELECT message_id FROM in_app_messages WHERE ${queued} FOR UPDATE`);
+          const policy = pending.rows.length > 0 ? await loadWorkspaceFrequencyCapPolicy(tx.db, w.id) : null;
+          if (policy) {
+            const { verdict } = await reserveFrequencyCapSend(tx.db, {
+              workspaceId: w.id,
+              profileId,
+              channel: "in_app",
+              transactional: Boolean(curNode.transactional),
+              journeyRunId: runId,
+              nodeId: run.current_node_id,
+              idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
+              at: new Date(nowIso),
+              policy,
+            });
+            if (!verdict.allowed) return { kind: "frequency_cap" as const, verdict };
+          }
+        } else if (review && capChannel) {
           const capPolicy = await loadWorkspaceFrequencyCapPolicy(tx.db, w.id);
           if (capPolicy) {
             const freqLockKey = `freqcap:${w.id.toLowerCase()}:${profileId.toLowerCase()}`;
@@ -1711,6 +1741,9 @@ export function mountAdminCdpCrudRoutes(
           }
         }
       }
+      const releasedRes = await tx.db.execute<{ message_id: string }>(
+        sql`UPDATE in_app_messages SET delivery_status = 'delivered' WHERE ${queued} RETURNING message_id`,
+      );
       const nextStatus = nextNodeId ? "waiting_time" : "completed";
       await tx.db.execute(
         sql`UPDATE journey_runs
@@ -1740,6 +1773,9 @@ export function mountAdminCdpCrudRoutes(
     });
 
     if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
+    if (outcome.kind === "frequency_cap") {
+      return c.json({ error: "frequency_cap", reason: outcome.verdict.reason, retry_after_sec: outcome.verdict.retryAfterSec }, 409);
+    }
     if (outcome.kind === "review_mismatch") return c.json({ error: "review_not_pending" }, 409);
     if (outcome.kind === "not_awaiting_review") return c.json({ error: "run_not_awaiting_review", status: outcome.status }, 409);
     if (outcome.kind === "erased") return c.json({ error: "profile_erased" }, 409);

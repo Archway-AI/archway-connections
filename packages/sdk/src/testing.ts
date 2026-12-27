@@ -9,6 +9,7 @@ import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spe
 import type { DestinationAdapter, ErrorClass, MappedItem } from "./types.ts";
 
 export * from "./config-adapter-conformance.ts";
+export * from "./destination-contract.ts";
 
 export type FixtureSource = { url: string; retrievedOn: string; note?: string };
 export type ExpectedRequest = { method: string; url: string; headers?: Record<string, string>; body?: unknown; bodyText?: string };

@@ -11,7 +11,7 @@ import {
   type ConsoleOidcVerifierOptions,
 } from "./console-oidc.ts";
 import { createDb, runCdpMigrations, runMigrations } from "./db/client.ts";
-import type { Deps, ErasureSink } from "./deps.ts";
+import { parseDraftReviewers, type Deps, type ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
 import { ingressGuardFromEnv } from "./ingress-guard.ts";
 import { key32 } from "./secrets.ts";
@@ -118,6 +118,7 @@ export async function depsFromEnv(
   if (shopifyShellSecret !== undefined && (/\s/.test(shopifyShellSecret) || Buffer.byteLength(shopifyShellSecret) < 32)) {
     throw new Error("CONNECTIONS_SHOPIFY_SHELL_SECRET must be at least 32 bytes without whitespace");
   }
+  const retlDraftReviewers = parseDraftReviewers(env.CONNECTIONS_RETL_DRAFT_REVIEWERS);
   const databaseUrl = need(env, "DATABASE_URL");
   const dbPoolMax = num(env, "DB_POOL_MAX") ?? 10;
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
@@ -146,6 +147,7 @@ export async function depsFromEnv(
   }
   const deps: Deps = {
     db, pool, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
+    retlDraftReviewers,
     ...(linksSharedHost ? { linksSharedHost } : {}),
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
     ...(adminKey !== undefined ? { adminKey } : {}),
@@ -154,6 +156,7 @@ export async function depsFromEnv(
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
+    ...(consoleOidc && flag(env.CONNECTIONS_WORKSPACE_MCP_ENABLED) ? { workspaceMcpEnabled: true } : {}),
     ...(cdpRealtime ? { cdpRealtime } : {}),
     ...(shopifyAppProfiles ? { shopifyAppProfiles: true } : {}),
     cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, shadowFence, logSkippedDeliveries,

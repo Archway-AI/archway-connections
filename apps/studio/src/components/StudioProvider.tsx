@@ -20,7 +20,10 @@ import {
   isStandaloneOidcContext,
   markAutoStartConsoleLaunch,
   markOidcSignedOut,
+  normalizeWorkspaceUuid,
   planConsoleLaunch,
+  readSelectedWorkspace,
+  saveSelectedWorkspace,
   stripConsoleAuthParams,
   type ClientOidcConfig,
   type ConsoleLaunchReason,
@@ -51,7 +54,8 @@ export interface StudioContextValue {
   readonly launchStoreId: string | null;
   readonly consoleSession: ConsoleSessionView | null;
   readonly activeWorkspaceId: string | null;
-  readonly selectWorkspaceId: (workspaceId: string) => void;
+  readonly selectWorkspaceId: (workspaceId: string | null) => void;
+  readonly canUseDefaultWorkspace: boolean;
   readonly overview: StudioOverviewResponse | null;
   readonly overviewLoading: boolean;
   readonly overviewError: string | null;
@@ -115,10 +119,13 @@ export function StudioProvider({
   const [authError, setAuthError] = useState<string | null>(null);
   const [launchStoreId, setLaunchStoreId] = useState<string | null>(null);
   const [consoleSession, setConsoleSession] = useState<ConsoleSessionView | null>(null);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [overview, setOverview] = useState<StudioOverviewResponse | null>(null);
+  const activeWorkspaceId = overview?.session_context?.workspace_id ?? null;
+  const requestedWorkspace = useRef<string | null>(null);
+  const pendingOverview = useRef<AbortController | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [canUseDefaultWorkspace, setCanUseDefaultWorkspace] = useState(false);
   const autoLaunchRef = useRef<string | null>(null);
 
   const signInWithConsole = useCallback(
@@ -145,7 +152,8 @@ export function StudioProvider({
     markOidcSignedOut();
     setConsoleSession(null);
     setOverview(null);
-    setActiveWorkspaceId(null);
+    pendingOverview.current?.abort();
+    requestedWorkspace.current = null;
     setAuthReason("signed_out");
     setAuthError(null);
     setAuthStatus("sign_in_required");
@@ -234,6 +242,8 @@ export function StudioProvider({
 
   const handleUnauthorizedError = useCallback((err: unknown) => {
     if (err instanceof StudioApiError && err.status === 401) {
+      pendingOverview.current?.abort();
+      requestedWorkspace.current = null;
       clearOidcSession();
       setConsoleSession(null);
       setOverview(null);
@@ -283,32 +293,75 @@ export function StudioProvider({
   );
 
   const canWrite = overview?.session_context?.local_role === "operator";
+  const orgSession = consoleSession?.storeId === null;
 
   const refreshOverview = useCallback(async () => {
     if (authStatus !== "authenticated") return;
+    pendingOverview.current?.abort();
+    const controller = new AbortController();
+    pendingOverview.current = controller;
     setOverviewLoading(true);
     setOverviewError(null);
+    setCanUseDefaultWorkspace(false);
     try {
-      const data = await fetchJson<StudioOverviewResponse>("/api/studio/overview");
-      setOverview(data);
-      if (data.session_context?.workspace_id && !activeWorkspaceId) {
-        setActiveWorkspaceId(data.session_context.workspace_id);
+      if (orgSession && !requestedWorkspace.current) {
+        try {
+          requestedWorkspace.current = readSelectedWorkspace();
+        } catch {
+          setCanUseDefaultWorkspace(true);
+          setOverviewError("Could not read the saved workspace selection.");
+          return;
+        }
       }
+      const workspaceId = requestedWorkspace.current;
+      const data = await studioFetch<StudioOverviewResponse>("/api/studio/overview", {
+        workspaceId, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const bound = data?.session_context?.workspace_id;
+      if (!bound || data.workspace?.id !== bound || (workspaceId && workspaceId !== bound)) {
+        setOverview(null);
+        setCanUseDefaultWorkspace(orgSession && !!workspaceId);
+        setOverviewError("Could not verify the selected workspace.");
+        return;
+      }
+      requestedWorkspace.current = bound;
+      setOverview(data);
     } catch (err) {
-      setOverviewError(err instanceof Error ? err.message : "Failed to load workspace overview.");
+      if (controller.signal.aborted) return;
+      handleUnauthorizedError(err);
+      if (err instanceof StudioApiError && (err.status === 403 || err.status === 404)) {
+        setOverview(null);
+        setCanUseDefaultWorkspace(orgSession && !!requestedWorkspace.current);
+        setOverviewError(err.status === 403
+          ? "You no longer have access to this workspace."
+          : "This workspace is no longer available.");
+      } else {
+        setOverviewError("Could not load the workspace overview.");
+      }
     } finally {
-      setOverviewLoading(false);
+      if (!controller.signal.aborted) setOverviewLoading(false);
     }
-  }, [authStatus, fetchJson, activeWorkspaceId]);
+  }, [authStatus, handleUnauthorizedError, orgSession]);
 
   useEffect(() => {
     if (authStatus !== "authenticated") return;
     void refreshOverview();
-  }, [authStatus, activeWorkspaceId, refreshOverview]);
+    return () => pendingOverview.current?.abort();
+  }, [authStatus, refreshOverview]);
 
-  const selectWorkspaceId = useCallback((workspaceId: string) => {
-    setActiveWorkspaceId(workspaceId);
-  }, []);
+  const selectWorkspaceId = useCallback((workspaceId: string | null) => {
+    if (!orgSession) return;
+    const target = workspaceId === null ? null : normalizeWorkspaceUuid(workspaceId);
+    if (workspaceId !== null && (!target || target === requestedWorkspace.current)) return;
+    if (!saveSelectedWorkspace(target)) {
+      setOverviewError("Could not save the workspace selection. The active workspace has not changed.");
+      return;
+    }
+    requestedWorkspace.current = target;
+    setOverview(null);
+    void refreshOverview();
+  }, [orgSession, refreshOverview]);
 
   const value = useMemo<StudioContextValue>(
     () => ({
@@ -319,6 +372,7 @@ export function StudioProvider({
       consoleSession,
       activeWorkspaceId,
       selectWorkspaceId,
+      canUseDefaultWorkspace,
       overview,
       overviewLoading,
       overviewError,
@@ -337,6 +391,7 @@ export function StudioProvider({
       consoleSession,
       activeWorkspaceId,
       selectWorkspaceId,
+      canUseDefaultWorkspace,
       overview,
       overviewLoading,
       overviewError,

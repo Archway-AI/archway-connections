@@ -18,6 +18,11 @@ export class WarehouseSafeError extends Error {
   }
 }
 
+export type WarehouseReadControl = {
+  readonly signal: AbortSignal;
+  readonly report: (result: "stopped" | "finished") => void;
+};
+
 export type WarehouseDriverRuntime = {
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
@@ -208,15 +213,17 @@ export class WarehouseRequest {
     this.#signal = AbortSignal.timeout(timeoutMs);
   }
 
-  async pause(): Promise<void> {
+  async pause(stop?: AbortSignal): Promise<void> {
     try {
-      await pause(100, undefined, { signal: this.#signal });
+      await pause(100, undefined, { signal: stop ? AbortSignal.any([this.#signal, stop]) : this.#signal });
     } catch {
       throw new WarehouseSafeError(`${this.#kind} warehouse query timed out`, "upstream");
     }
   }
 
-  async json(origin: string, path: string, input: { json?: object; form?: URLSearchParams; token?: unknown; tokenType?: string } = {}) {
+  async json(origin: string, path: string, input: {
+    json?: object; form?: URLSearchParams; token?: unknown; tokenType?: string; emptyPost?: boolean; signal?: AbortSignal;
+  } = {}) {
     if (--this.#remainingRequests < 0) throw new WarehouseSafeError("warehouse response exceeded the request limit", "limit");
     const headers = new Headers({ accept: "application/json" });
     if (input.token !== undefined) headers.set("authorization", parseBearer(input.token));
@@ -225,7 +232,8 @@ export class WarehouseRequest {
     if (input.form) headers.set("content-type", "application/x-www-form-urlencoded");
     try {
       const response = await this.#fetch((this.#loopback ?? origin) + path, {
-        method: input.json || input.form ? "POST" : "GET", headers, redirect: "manual", credentials: "omit", signal: this.#signal,
+        method: input.json || input.form || input.emptyPost ? "POST" : "GET", headers, redirect: "manual", credentials: "omit",
+        signal: input.signal ? AbortSignal.any([this.#signal, input.signal]) : this.#signal,
         body: input.form ?? (input.json ? JSON.stringify(input.json) : undefined),
       });
       if (!response.ok) {

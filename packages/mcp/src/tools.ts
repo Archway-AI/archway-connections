@@ -8,13 +8,17 @@ import {
 import {
   CdpListSchema, computeShadowParityReport, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
   ConnectionsConfigOverlayError, diffDualRunEvents, evaluateFilter, FilterInputSchema, formatFilterExpression,
-  getConnectionsConfigJsonSchema, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
+  getConnectionsConfigJsonSchema, isConnectionsConfigV1, isLegacyConnectionsConfig, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
   synthesizeCutoverPlan, validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
-import type { ConnectionsAdminClient } from "./admin-client.ts";
+import {
+  AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
+  RetlDecision, RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlMappingChange, RetlPromotion,
+  RetlPromotionSubmission, RetlQueryProposal, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange, queryDigest,
+} from "./admin-client.ts";
+import type { ConnectionsAdminClient, DraftDecision } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 import { createMigrationTools } from "./migration-tools.ts";
@@ -69,6 +73,62 @@ const WorkspaceRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid workspace refere
 const UuidRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid resource ID").describe("Resource UUID");
 const TraitKey = z.string().refine(isCdpTraitKey, "Invalid trait key");
 const RetlDriver = z.enum(["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]);
+const RetlSyncRef = z.strictObject({ workspace: WorkspaceRef, sync_id: z.uuid() });
+const RetlRunRef = RetlSyncRef.extend({ run_id: z.uuid() });
+const RetlRunPage = RetlSyncRef.extend({ limit: z.int().min(1).max(100).optional(), cursor: RetlCursor.optional() });
+const RetlCancel = RetlRunRef.extend({ confirm: z.boolean().default(false) });
+const RetlDraftList = RetlDraftFilters.extend({ workspace: WorkspaceRef, sync_id: z.uuid().optional() });
+const RetlDraftRef = RetlSyncRef.extend({ draft_id: z.uuid() });
+const RetlPreviewPromotion = RetlPromotion.safeExtend(RetlSyncRef.shape);
+const RetlSubmitPromotion = RetlPromotionSubmission.safeExtend({ ...RetlSyncRef.shape, confirm: z.boolean().default(false) });
+const RetlDraftSubmit = RetlSyncRef.extend({ ...RetlDraftProposal.shape, confirm: z.boolean().default(false) });
+const RetlMappingSubmit = RetlSyncRef.extend({
+  ...RetlMappingChange.shape, revision: RetlDraftProposal.shape.revision, confirm: z.boolean().default(false),
+});
+const RetlQuerySubmit = RetlQueryProposal.extend({ ...RetlSyncRef.shape, confirm: z.boolean().default(false) });
+const RetlDraftDecision = RetlDecision.safeExtend({ ...RetlDraftRef.shape, confirm: z.boolean().default(false) });
+
+function draftDecision(decision: DraftDecision): ToolDefinition<z.infer<typeof RetlDraftDecision>> {
+  const approve = decision === "approve";
+  const verb = { approve: "Approve", reject: "Reject", withdraw: "Withdraw" }[decision];
+  const permission = decision === "withdraw"
+    ? "Only the author can withdraw a pending draft. Check can_withdraw."
+    : "A different operator must review it. When review_policy is owners, the reviewer must be a Console owner.";
+  return {
+    name: `connections_${decision}_retl_draft`,
+    description: `${verb} a test sync draft. ${permission} Supply both reviewed versions. For SQL, supply query_sha256 from query_change.after_sha256. For mappings, repeat mapping_change.field and set mapping_change.column to the reviewed after value, including null. Requires confirmation and mutation permission.`,
+    inputSchema: RetlDraftDecision,
+    annotations: { ...WRITE_API, idempotentHint: true },
+    async execute({ workspace, sync_id, draft_id, confirm, ...versions }, ctx) {
+      const change = versions.mapping_change;
+      const query = versions.query_sha256;
+      const subject = query ? "model SQL" : change ? change.field + " mapping" : "test sync schedule";
+      let summary = "Close the draft without changing the test sync.";
+      if (approve && query) summary = "Apply the reviewed SQL. The next run may send updated profiles.";
+      if (approve && !change && !query) summary = "Apply the reviewed schedule. An enabled test sync may become due on the next poll.";
+      if (approve && change) {
+        summary = change.column === null
+          ? "Stop sending this field in future runs. Existing Klaviyo values remain."
+          : `Map ${change.column} to ${change.field}. The next run may send updated profiles.`;
+      }
+      const card = buildDecisionCard({
+        action: `${decision}_retl_draft`,
+        title: `${verb} the ${subject} change`,
+        summary,
+        risk: "medium",
+        workspace,
+        impact: { sync_id, draft_id, test_only: true, changes_schedule: approve && !change && !query,
+          ...(query && { changes_query: approve, query_sha256: query }),
+          ...(change && { changes_mapping: approve, mapping_change: change }) },
+        payload: { sync_id, draft_id, ...versions },
+      });
+      const blocked = gateMutation(confirm, ctx.allowMutations, card);
+      if (blocked) return blocked;
+      const draft = await requireClient(ctx).decideRetlDraft(workspace, sync_id, draft_id, decision, versions);
+      return { status: "executed", decision_id: card.id, draft };
+    },
+  };
+}
 
 function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
   return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
@@ -115,6 +175,20 @@ export function isToolResultFailure(res: unknown): boolean {
 }
 
 const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
+const RetlDelete = RetlSyncRef.extend({
+  revision: RetlDeletionRevision.describe("Use revision from connections_review_retl_deletion, distinct from sync_revision."),
+  ...v11Confirmation,
+});
+const TriggerRef = RetlTriggerSelector.safeExtend({ workspace: WorkspaceRef });
+const TriggerOrder = RetlTriggerOrder.safeExtend({ workspace: WorkspaceRef, ...v11Confirmation });
+const triggerEffects = {
+  incremental: "Queue changes since the last checkpoint.",
+  full_resync: "Queue all eligible profiles, including previously synced rows.",
+  reset_cdc: "Advance the checkpoint without sending profiles. Later incremental runs will skip these changes.",
+};
+const SubscriptionRef = z.strictObject({ workspace: WorkspaceRef, profile_id: z.uuid() });
+const CohortSyncRef = z.strictObject({ workspace: WorkspaceRef, sync_id: z.uuid() });
+const SubscriptionInput = SubscriptionRef.extend({ ...SubscriptionChange.shape, ...v11Confirmation });
 const v11Record = z.record(z.string(), z.unknown());
 const SummaryCount = z.number().int().nonnegative().optional().catch(undefined);
 const SyncSummary = z.object({ sync_id: z.uuid().optional().catch(undefined) });
@@ -200,7 +274,85 @@ function listWrite<I extends {
   };
 }
 
+const ConfigApply = z.strictObject({
+  workspace: WorkspaceRef,
+  config: z.record(z.string(), z.unknown()).describe("Desired config document"),
+  overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
+  dry_run: z.boolean().optional().default(true),
+  prune: z.boolean().optional().default(false),
+  authorize_destructive: z.boolean().default(false).describe("Propose a v1 prune with deletions for review in the CLI."),
+  ...v11Confirmation,
+  plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN, "plan_hash must match sha256:<64-hex>").optional(),
+  expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN, "expected_revision must match sha256:<64-hex>").optional(),
+  idempotency_key: z.string().min(1).max(256).optional(),
+});
+
+const PrunePlan = z.object({
+  ok: z.literal(true),
+  prune: z.literal(true),
+  current_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  summary: z.object({
+    create: z.int().nonnegative(), update: z.int().nonnegative(), delete: z.int().nonnegative(), unchanged: z.int().nonnegative(),
+  }),
+  changes: z.array(z.object({
+    resource: z.string().min(1),
+    action: z.enum(["create", "update", "delete", "unchanged"]),
+  })),
+});
+
+async function reviewedConfigPrune(input: z.output<typeof ConfigApply>, ctx: ToolContext, surface: "cli" | "mcp") {
+  const client = requireClient(ctx);
+  const { workspace, config, overlay, idempotency_key, plan_hash, expected_revision } = input;
+  const action = "connections_config_apply";
+  const request = { workspace, config, overlay, prune: true, authorize_destructive: true, idempotency_key };
+  if (input.dry_run || !input.confirm) {
+    const result = PrunePlan.safeParse(await client.diffWorkspaceConfigV1(workspace, config, { overlay, prune: true }));
+    if (!result.success) return { status: "invalid", message: "Could not verify the prune plan." };
+    const plan = result.data;
+    const deletions = plan.changes.filter(change => change.action === "delete").map(change => change.resource);
+    if (deletions.length !== plan.summary.delete) return { status: "invalid", message: "Incomplete deletion list." };
+    if (!deletions.length) return { status: "invalid", message: "No resources to delete. Omit destructive authorization." };
+    if ((plan_hash && plan_hash !== plan.plan_hash) || (expected_revision && expected_revision !== plan.current_revision)) {
+      return { status: "approval_mismatch", message: "The workspace plan or revision changed. Review a fresh diff." };
+    }
+    const review = { plan_hash: plan.plan_hash, expected_revision: plan.current_revision };
+    const card = buildDecisionCard({
+      action, title: "Review config deletions", risk: "high", workspace,
+      summary: `Apply the reviewed config and delete ${deletions.length} resources in ${workspace}.`,
+      impact: { summary: plan.summary, deletions },
+      payload: {
+        ...review, prune: true, authorize_destructive: true,
+        ...(surface === "cli" ? { digest: client.approvalDigest(action, { ...request, ...review }) } : {}),
+      },
+    });
+    card.how_to_approve = surface === "cli"
+      ? "Review every deletion. Repeat with the same inputs, --plan-hash, --expected-revision and --approval-digest from the payload, --confirm and CONNECTIONS_MCP_ALLOW_MUTATIONS=1. Omit --dry-run."
+      : "Ask an operator to review the diff in the CLI using config apply with --prune --authorize-destructive. MCP cannot authorize deletions.";
+    return { status: "proposal_required", decision_card: card };
+  }
+
+  // Never accept a digest or a caller-supplied identity as operator authority in MCP.
+  if (surface !== "cli") return { status: "mutations_disabled", message: "Only the operator CLI can authorize config deletions." };
+  if (!ctx.allowMutations) return { status: "mutations_disabled", message: "Live mutations are disabled." };
+  if (!plan_hash || !expected_revision || input.approval_digest !== client.approvalDigest(action, { ...request, plan_hash, expected_revision })) {
+    return { status: "approval_mismatch", message: "Supply the reviewed plan hash, revision and approval digest for this prune." };
+  }
+  return client.applyWorkspaceConfigV1(workspace, config, {
+    overlay, prune: true, authorizeDestructive: true, dryRun: false,
+    expectedRevision: expected_revision, expectedPlanHash: plan_hash, idempotencyKey: idempotency_key,
+  });
+}
+
 export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
+  return createTools("mcp");
+}
+
+export function createCliTools(): Map<string, ToolDefinition<unknown>> {
+  return createTools("cli");
+}
+
+function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const list: ToolDefinition<any>[] = [
     // ---- Offline / Local Tools (zero network, zero secrets required) ----
@@ -466,6 +618,138 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_list_retl_drafts",
+      description: "List schedule, mapping and model SQL drafts in this workspace, optionally for one sync. Filter by status or updated_since and use next_cursor for older drafts.",
+      inputSchema: RetlDraftList,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, ...filters }: z.infer<typeof RetlDraftList>, ctx) {
+        return requireClient(ctx).listRetlDrafts(workspace, sync_id, filters);
+      },
+    },
+    {
+      name: "connections_get_retl_draft",
+      description: "Inspect a test schedule, mapping or model SQL summary. Review whether a decision is allowed and keep draft_version and resource_version together.",
+      inputSchema: RetlDraftRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
+        return requireClient(ctx).getRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_get_retl_draft_query",
+      description: "Read both SQL statements for a specific draft as a Console operator after checking their hashes. Only request this in a trusted context where SQL may be displayed.",
+      inputSchema: RetlDraftRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
+        return requireClient(ctx).getRetlDraftQuery(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_export_retl_draft",
+      description: "Export an approved change still effective on a test Klaviyo sync. The portable JSON omits local bindings and grants no authority.",
+      inputSchema: RetlDraftRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
+        return requireClient(ctx).exportRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_preview_retl_promotion",
+      description: "Compare portable sync change JSON with a target test sync. Supply column only for a set operation. Review the local diff and preview_version before submitting.",
+      inputSchema: RetlPreviewPromotion,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, ...request }: z.infer<typeof RetlPreviewPromotion>, ctx) {
+        return requireClient(ctx).previewRetlPromotion(workspace, sync_id, request);
+      },
+    },
+    {
+      name: "connections_review_retl_deletion",
+      description: "Review blockers, record counts and the exact deletion revision for one Klaviyo test sync.",
+      inputSchema: RetlSyncRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id }: z.infer<typeof RetlSyncRef>, ctx) {
+        return requireClient(ctx).reviewRetlDeletion(workspace, sync_id);
+      },
+    },
+    {
+      name: "connections_delete_retl_sync",
+      description: "Delete a paused Klaviyo test sync after connections_review_retl_deletion reports can_delete. Requires approval of the exact deletion revision.",
+      inputSchema: RetlDelete,
+      annotations: { ...DELETE_API, idempotentHint: true },
+      async execute({ workspace, sync_id, revision, confirm, approval_digest }: z.infer<typeof RetlDelete>, ctx) {
+        const client = requireClient(ctx);
+        const action = "connections_delete_retl_sync";
+        const digest = client.approvalDigest(action, { workspace, sync_id, revision });
+        const card = buildDecisionCard({
+          action, workspace, title: "Delete the paused warehouse sync", risk: "high",
+          summary: "Permanently remove this test sync, its checkpoint, runs, drafts and trigger history. The source is disabled and the route stays disabled. Events and Klaviyo profiles remain.",
+          impact: { test_only: true, sync_id, revision }, payload: { digest },
+        });
+        const blocked = gateComposableMutation({ confirm, approval_digest }, ctx, card);
+        if (blocked) return blocked;
+        const result = await client.deleteRetlSync(workspace, sync_id, revision);
+        return { status: "executed", decision_id: card.id, result };
+      },
+    },
+    {
+      name: "connections_get_retl_trigger",
+      description: "Read the latest custom run request and configuration revision for one enabled Klaviyo test sync. Choose its ID or unique slug.",
+      inputSchema: TriggerRef,
+      annotations: READ_API,
+      async execute({ workspace, ...selector }: z.infer<typeof TriggerRef>, ctx) {
+        return (await requireClient(ctx).retlTrigger(workspace, selector)).view;
+      },
+    },
+    {
+      name: "connections_trigger_retl_sync",
+      description: "Queue a reviewed Klaviyo test sync by ID or slug. Use a new request UUID per intent and reuse it on retry. A queued request has not completed.",
+      inputSchema: TriggerOrder,
+      annotations: { ...WRITE_API, idempotentHint: true },
+      async execute(input: z.infer<typeof TriggerOrder>, ctx) {
+        const client = requireClient(ctx);
+        const { workspace, confirm, approval_digest, ...order } = input;
+        const action = "connections_trigger_retl_sync";
+        const digest = client.approvalDigest(action, { workspace, ...order });
+        const card = buildDecisionCard({
+          action, title: "Review a custom warehouse run", workspace,
+          summary: triggerEffects[order.mode], risk: "medium",
+          impact: { test_only: true, ...order }, payload: { digest },
+        });
+        const blocked = gateComposableMutation({ confirm, approval_digest }, ctx, card);
+        if (blocked) return blocked;
+        const { view: result, accepted } = await client.retlTrigger(workspace, order);
+        if (!result.request) throw new Error("Missing custom run receipt.");
+        return { status: result.request.status, accepted, decision_id: card.id, result };
+      },
+    },
+    {
+      name: "connections_list_retl_runs",
+      description: "List Reverse ETL attempts, newest first. Pass next_cursor as cursor to read older attempts. Completed counts do not prove delivery.",
+      inputSchema: RetlRunPage,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, limit, cursor }: z.infer<typeof RetlRunPage>, ctx) {
+        return requireClient(ctx).listRetlRuns(workspace, sync_id, { limit, cursor });
+      },
+    },
+    {
+      name: "connections_get_retl_run",
+      description: "Inspect one Reverse ETL attempt, cancellation eligibility and completed counts. Only warehouse_stop=stopped confirms a stopped query. With warehouse_stop=finished the results were discarded. A missing or unconfirmed value means the query may still be running.",
+      inputSchema: RetlRunRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, run_id }: z.infer<typeof RetlRunRef>, ctx) {
+        return requireClient(ctx).getRetlRun(workspace, sync_id, run_id);
+      },
+    },
+    {
+      name: "connections_explain_retl_sync",
+      description: "Compare recorded sync attempts and completed row, consent and event counts. Cite the source and as-of times. A mapping_draft proposes removing optional profile fields for operator review only. Null is unknown. Event acceptance does not prove delivery. Never infer causality or approve a send.",
+      inputSchema: z.strictObject({ workspace: WorkspaceRef, sync_id: UuidRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).diagnoseRetlSync(input.workspace, input.sync_id);
+      },
+    },
+    {
       name: "connections_preview_retl_sync",
       description: "Run a read-only dry-run diff preview (`dry_run: true`) on a Reverse ETL sync to inspect exact added/updated/removed/unchanged counts without mutating state or emitting events.",
       inputSchema: z.object({
@@ -654,6 +938,118 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_propose_retl_draft",
+      description: "Submit a schedule change for an enabled test Klaviyo warehouse sync. Requires confirmation and mutation permission. Another operator reviews the draft.",
+      inputSchema: RetlDraftSubmit,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, confirm, ...proposal }: z.infer<typeof RetlDraftSubmit>, ctx) {
+        const card = buildDecisionCard({
+          action: "propose_retl_draft",
+          title: "Submit a test sync schedule for review",
+          summary: "Save a draft for another operator. The current schedule stays in effect.",
+          risk: "low",
+          workspace,
+          impact: { sync_id, test_only: true, schedule_minutes: proposal.schedule_minutes, changes_schedule: false },
+          payload: { sync_id, ...proposal },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    {
+      name: "connections_propose_retl_query",
+      description: "Submit a read-only model SQL change for an enabled test Klaviyo sync. Requires confirmation, mutation permission and independent review. Do not include secrets or customer data.",
+      inputSchema: RetlQuerySubmit,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, confirm, ...proposal }: z.infer<typeof RetlQuerySubmit>, ctx) {
+        const query_sha256 = queryDigest(proposal.query_sql);
+        const card = buildDecisionCard({
+          action: "propose_retl_query",
+          title: "Submit model SQL for review",
+          summary: "Check the proposed query against the test warehouse. A different operator must approve it before it takes effect.",
+          risk: "medium",
+          workspace,
+          impact: { sync_id, test_only: true, changes_query: false, query_sha256 },
+          payload: { sync_id, revision: proposal.revision, query_sha256 },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    {
+      name: "connections_propose_retl_mapping",
+      description: "Submit one optional Klaviyo profile field mapping for review on an enabled test sync. A null column removes the mapping. Requires confirmation and mutation permission.",
+      inputSchema: RetlMappingSubmit,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, revision, confirm, ...mapping_change }: z.infer<typeof RetlMappingSubmit>, ctx) {
+        const proposal = { revision, mapping_change };
+        const card = buildDecisionCard({
+          action: "propose_retl_mapping",
+          title: `Submit a ${mapping_change.field} mapping change for review`,
+          summary: mapping_change.column === null
+            ? "Propose omitting this field from future runs. Existing Klaviyo values remain."
+            : `Check ${mapping_change.column} against the saved warehouse query. A second operator must approve the change.`,
+          risk: "medium",
+          workspace,
+          impact: { sync_id, test_only: true, mapping_change, changes_mapping: false },
+          payload: { sync_id, ...proposal },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    {
+      name: "connections_submit_retl_promotion",
+      description: "Submit the previewed change for independent approval on the target test sync. Repeat the promotion, local column if applicable and preview_version. Requires confirmation and mutation permission.",
+      inputSchema: RetlSubmitPromotion,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, confirm, ...request }: z.infer<typeof RetlSubmitPromotion>, ctx) {
+        const card = buildDecisionCard({
+          action: "submit_retl_promotion",
+          title: "Submit a change for review on the target sync",
+          summary: "Create a pending draft using the target's local configuration. A second operator must approve it before it takes effect.",
+          risk: "medium",
+          workspace,
+          impact: { sync_id, test_only: true, changes_schedule: false, changes_mapping: false },
+          payload: { sync_id, ...request },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, request);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    draftDecision("approve"),
+    draftDecision("reject"),
+    draftDecision("withdraw"),
+    {
+      name: "connections_cancel_retl_run",
+      description: "Propose cancelling one test sync run during its warehouse read. Execution requires confirmation and mutation permission. Check warehouse_stop with connections_get_retl_run to verify the query stopped.",
+      inputSchema: RetlCancel,
+      annotations: { ...WRITE_API, idempotentHint: true },
+      async execute({ workspace, sync_id, run_id, confirm }: z.infer<typeof RetlCancel>, ctx) {
+        const card = buildDecisionCard({
+          action: "cancel_retl_run",
+          title: "Cancel this test warehouse run",
+          summary: "Discard this read before changes apply and try to stop the warehouse query. The query may finish. The schedule and checkpoint stay in place.",
+          risk: "medium",
+          workspace,
+          impact: { required_phase: "reading", test_only: true },
+          payload: { sync_id, run_id },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const run = await requireClient(ctx).cancelRetlRun(workspace, sync_id, run_id);
+        return { status: "executed", decision_id: card.id, run };
+      },
+    },
+    {
       name: "connections_run_retl_sync",
       description:
         "Preview and propose (or execute live) a Reverse ETL sync run. When confirm=false, automatically runs a dry-run diff preview and embeds exact change counts in the Decision Card.",
@@ -747,6 +1143,51 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       async execute(input, ctx) {
         const { workspace, ...query } = input;
         return requireClient(ctx).listCdpProfiles(workspace, query);
+      },
+    },
+    {
+      name: "cdp_klaviyo_membership",
+      description: "Read the configured Klaviyo list and compare its profile counts with one audience sync. Other members may belong to unrelated sources. This does not change membership or verify marketing consent.",
+      inputSchema: CohortSyncRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id }: z.infer<typeof CohortSyncRef>, ctx) {
+        return requireClient(ctx).klaviyoMembership(workspace, sync_id);
+      },
+    },
+    {
+      name: "cdp_klaviyo_subscriptions",
+      description: "Compare email and SMS marketing consent with an isolated Klaviyo test receiver. No live requests.",
+      inputSchema: SubscriptionRef,
+      annotations: READ_API,
+      async execute({ workspace, profile_id }: z.infer<typeof SubscriptionRef>, ctx) {
+        return requireClient(ctx).klaviyoSubscriptions(workspace, profile_id);
+      },
+    },
+    {
+      name: "cdp_test_klaviyo_subscription",
+      description: "Rehearse one reviewed change on a test receiver. Check status again after a pending or uncertain result.",
+      inputSchema: SubscriptionInput,
+      annotations: WRITE_API,
+      async execute(input: z.infer<typeof SubscriptionInput>, ctx) {
+        const client = requireClient(ctx);
+        const { workspace, profile_id, channel, action, revision } = input;
+        const name = "cdp_test_klaviyo_subscription";
+        const digest = client.approvalDigest(name, { workspace, profile_id, channel, action, revision });
+        const card = buildDecisionCard({
+          action: name, title: "Review a Klaviyo test subscription",
+          summary: `Rehearse ${action} for ${channel} marketing on an isolated receiver. Local consent stays unchanged.`,
+          risk: "medium", workspace,
+          impact: { test_only: true, profile_id, channel, action },
+          payload: { digest },
+        });
+        const blocked = gateComposableMutation(input, ctx, card);
+        if (blocked) return blocked;
+        const result = await client.klaviyoSubscriptions(workspace, profile_id, { channel, action, revision });
+        const selected = result.channels.find(row => row.channel === channel);
+        if (!selected || selected.state === "ready" || selected.action !== null) {
+          throw new Error("Test action not confirmed. Read the subscription status before continuing.");
+        }
+        return { status: selected.state, decision_id: card.id, result };
       },
     },
     {
@@ -1264,7 +1705,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       name: "connections_apply_config",
       description:
         "Preview (dry_run=true) or apply a declarative archway.connections.config/1 configuration idempotently. Non-dry-run execution requires the reviewed approval_digest, confirm=true, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace: WorkspaceRef,
         config: z.record(z.string(), z.unknown()).describe("Desired archway.connections.config/1 JSON object"),
         dry_run: z.boolean().optional().default(false),
@@ -1405,20 +1846,16 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     {
       name: "connections_config_apply",
       description:
-        "Preview (dry_run=true default) or transactionally apply archway.connections.config.v1. Live apply requires dry_run=false, confirm=true, matching plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
-      inputSchema: z.strictObject({
-        workspace: WorkspaceRef,
-        config: z.record(z.string(), z.unknown()).describe("Desired config document"),
-        overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
-        dry_run: z.boolean().optional().default(true),
-        prune: z.boolean().optional().default(false),
-        confirm: z.boolean().optional().default(false),
-        plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN, "plan_hash must match sha256:<64-hex>").optional(),
-        expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN, "expected_revision must match sha256:<64-hex>").optional(),
-        idempotency_key: z.string().min(1).max(256).optional(),
-      }),
-      annotations: WRITE_API,
+        "Preview (dry_run=true default) or transactionally apply archway.connections.config.v1. Deletions are proposal-only in MCP. Live apply requires dry_run=false, confirm=true, matching plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: ConfigApply,
+      annotations: DELETE_API,
       async execute(input, ctx) {
+        if (input.authorize_destructive && (!input.prune || !isConnectionsConfigV1(input.config) || isLegacyConnectionsConfig(input.config))) {
+          return { status: "invalid", message: "Destructive authorization requires a v1 config with prune=true." };
+        }
+        if (!input.authorize_destructive && input.approval_digest !== undefined) {
+          return { status: "invalid", message: "A v1 approval digest only applies to a reviewed destructive prune." };
+        }
         let localCandidate: unknown = input.config;
         if (input.overlay !== undefined) {
           const base = validateConnectionsConfigV1(input.config, { skipAdapterUrlChecks: true });
@@ -1445,6 +1882,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         if (!validation.valid || !validation.canonical) {
           return { status: "invalid", validation };
         }
+        if (input.authorize_destructive) return reviewedConfigPrune(input, ctx, surface);
         const client = requireClient(ctx);
         if (input.dry_run) {
           return client.applyWorkspaceConfigV1(input.workspace, input.config, {

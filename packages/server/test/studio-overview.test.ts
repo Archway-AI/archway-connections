@@ -358,3 +358,87 @@ describe("Connections Studio server endpoints (/studio/overview and /deliveries)
     assert.equal(deadItem?.last_error, "delivery_retry_exhausted");
   });
 });
+
+it("counts uncertain writes separately until the operator reconciles a receipt", async ctx => {
+  const t = await createTestApp({ adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing") } });
+  ctx.after(() => t.drop());
+  const ids = [];
+  for (const slug of ["receipts", "unrelated"]) {
+    const w = await seedWorkspace(t, {
+      slug, scope: "marketing", destinations: [{ type: "fake_marketing", name: "marketing" }],
+    });
+    const ing = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ occurred_at: new Date().toISOString() }) });
+    assert.equal(ing.status, 202);
+    const rows = await t.pool.query(
+      "UPDATE deliveries SET status = 'maybe_delivered', attempts = 1 WHERE workspace_id = $1 RETURNING id", [w.workspaceId],
+    );
+    assert.equal(rows.rowCount, 1);
+    ids.push({ id: rows.rows[0].id, destination: w.dests.marketing });
+  }
+  const path = "/admin/v1/workspaces/receipts";
+  async function check(accepted: number, uncertain: number, rate: number | null) {
+    const overview = await t.call("GET", path + "/studio/overview", { admin: true });
+    const growth = await t.call("GET", path + "/analytics/overview?days=30", { admin: true });
+    assert.equal(overview.status, 200);
+    assert.equal(growth.status, 200);
+    const { counts, destinations_summary: [dest] } = overview.json;
+    const [metrics] = growth.json.destinations;
+    assert.deepEqual([counts.deliveries_delivered_24h, counts.deliveries_uncertain_24h], [accepted, uncertain]);
+    assert.deepEqual([dest.delivered_24h, dest.uncertain_24h, dest.success_rate_24h], [accepted, uncertain, rate]);
+    assert.deepEqual([metrics.delivered, metrics.uncertain, metrics.success_rate], [accepted, uncertain, rate]);
+  }
+  await check(0, 1, null);
+  const receipt = ids[0]!;
+  const settled = await t.call("POST", path + "/destinations/" + receipt.destination + "/settle-ambiguous", {
+    admin: true, body: { resolution: "delivered", delivery_ids: [receipt.id], reason: "Matched receiver receipt" },
+  });
+  assert.equal(settled.json.settled, 1);
+  await check(1, 0, 1);
+});
+
+it("reports dry runs separately from acceptance, including old receipts until a real send succeeds", async ctx => {
+  const adapter = fakeAdapter("fake_marketing", "marketing");
+  const t = await createTestApp({ adapters: { fake_marketing: {
+    ...adapter,
+    async send(items) {
+      return { dryRun: true, http: [], outcomes: items.map(() => ({ ok: true as const })) };
+    },
+  } } });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "shadow" }] });
+  const ing = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ occurred_at: new Date().toISOString() }) });
+  assert.equal(ing.status, 202);
+  assert.equal((await runWorkerOnce(t.deps)).claimed, 1);
+  async function get(route: string) {
+    const res = await t.call("GET", "/admin/v1/workspaces/shop/" + route, { admin: true });
+    assert.equal(res.status, 200);
+    return res.json;
+  }
+  async function check(status: "dry_run" | "delivered") {
+    const accepted = status === "delivered" ? 1 : 0;
+    const overview = await get("studio/overview");
+    const health = await get("destinations/" + w.dests.shadow + "/health?hours=24");
+    const analytics = await get("analytics/overview?days=30");
+    assert.equal(overview.counts.deliveries_delivered_24h, accepted);
+    assert.equal(overview.destinations_summary[0].delivered_24h, accepted);
+    assert.equal(overview.destinations_summary[0].last_delivered_at !== null, Boolean(accepted));
+    assert.equal(analytics.destinations[0].delivered, accepted);
+    assert.equal(health.counts[status], 1);
+    assert.equal(health.success_rate, accepted || null);
+    assert.equal(health.last_success_at !== null, Boolean(accepted));
+    assert.equal(health.hourly_24h.reduce((sum: number, h: { delivered: number }) => sum + h.delivered, 0), accepted);
+    const [event] = await get("events");
+    assert.equal(event.deliveries[0].status, status);
+    assert.equal((await get("log?event_row_id=" + event.id)).deliveries[0].status, status);
+    assert.equal((await get("deliveries?status=delivered")).deliveries.length, accepted);
+    const dryRuns = (await get("deliveries?status=dry_run")).deliveries;
+    assert.equal(dryRuns.length, 1 - accepted);
+    if (!accepted) assert.equal(dryRuns[0].delivered_at, null);
+  }
+  await check("dry_run");
+  await t.pool.query("UPDATE deliveries SET last_error_class = NULL WHERE workspace_id = $1", [w.workspaceId]);
+  await check("dry_run");
+  await t.pool.query(`INSERT INTO delivery_log(workspace_id,destination_id,delivery_id,event_id,attempt,outcome)
+    SELECT workspace_id,destination_id,id,event_id,2,'delivered' FROM deliveries WHERE workspace_id = $1`, [w.workspaceId]);
+  await check("delivered");
+});

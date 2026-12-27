@@ -26,6 +26,7 @@ import type {
 } from "../../../lib/cdp-types.ts";
 import { errorText, useStudioWriteAccess } from "../../../lib/cdp-write-client.ts";
 import { describeJson, ErrorAlert, ReadOnlyBanner } from "../../audiences/write-ui.tsx";
+import { KlaviyoSubscriptions } from "../KlaviyoSubscriptions.tsx";
 import { ProfileControls } from "../ProfileControls.tsx";
 
 interface LinkedRecords {
@@ -33,15 +34,28 @@ interface LinkedRecords {
   readonly records: readonly ObjectRecord[];
 }
 
-function KeyValueTable({ data, empty }: { readonly data: Readonly<Record<string, unknown>>; readonly empty: string }) {
+function KeyValueTable({ data, empty, computed }: {
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly empty: string;
+  readonly computed?: Readonly<Record<string, string>>;
+}) {
   const entries = Object.entries(data);
   if (entries.length === 0) return <p className="text-xs text-ds-muted">{empty}</p>;
   return (
-    <dl className="grid grid-cols-[minmax(8rem,auto)_1fr] gap-x-4 gap-y-1.5 text-xs">
+    <dl className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-4 gap-y-2 text-xs">
       {entries.map(([key, value]) => (
         <div key={key} className="contents">
-          <dt className="aui-mono text-ds-muted">{key}</dt>
-          <dd className="aui-mono break-all text-ds-foreground">{describeJson(value, 240)}</dd>
+          <dt className="aui-mono break-all text-ds-muted">{key}</dt>
+          <dd className="text-ds-foreground">
+            <span className="aui-mono break-all">{describeJson(value, 240)}</span>
+            {computed && (
+              <div className="mt-0.5 text-ds-muted">
+                {Object.hasOwn(computed, key) ? (
+                  <time dateTime={computed[key]} title={computed[key]}>Refreshed {formatTimestamp(computed[key])}</time>
+                ) : "Refresh time unavailable"}
+              </div>
+            )}
+          </dd>
         </div>
       ))}
     </dl>
@@ -187,7 +201,7 @@ export default function ProfileDetailPage() {
             <CardTitle>Traits</CardTitle>
           </CardHeader>
           <CardContent>
-            <KeyValueTable data={detail.traits} empty="No computed traits." />
+            <KeyValueTable data={detail.traits} computed={detail.trait_computed_at ?? {}} empty="No computed traits." />
           </CardContent>
         </Card>
       </div>
@@ -242,6 +256,14 @@ export default function ProfileDetailPage() {
           </CardContent>
         </Card>
       </div>
+
+      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
+        <KlaviyoSubscriptions
+          key={`${activeWorkspaceId}:${detail.profile_id}`}
+          profileId={detail.profile_id}
+          canWrite={!access.loading && access.canWrite}
+        />
+      )}
 
       <Card>
         <CardHeader>

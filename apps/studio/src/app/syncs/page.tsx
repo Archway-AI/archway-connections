@@ -20,23 +20,96 @@ import {
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
-import type { SyncsResponse } from "../../lib/types.ts";
+import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
+import { CustomRun } from "./CustomRun.tsx";
+import { SyncDrafts } from "./SyncDrafts.tsx";
+import { RunHistory } from "./RunHistory.tsx";
+import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
+
+const comparisonMetrics = [
+  ["rows_scanned", "Rows scanned"],
+  ["added", "New"],
+  ["updated", "Updated"],
+  ["removed", "Removed"],
+  ["unchanged", "Unchanged"],
+  ["events_accepted", "Events accepted"],
+  ["events_rejected", "Events rejected"],
+  ["queued_for_test", "Queued for test"],
+  ["held_by_consent", "Held by consent"],
+] as const;
+
+function RunComparison({ latest }: { latest: RetlRunSummary }) {
+  const prior = latest.previous;
+  if (!prior || latest.phase === "Silent baseline" || prior.phase === "Silent baseline") return null;
+  return (
+    <details className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+      <summary className="cursor-pointer font-medium text-ds-foreground">Compare last two runs</summary>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        <span>Previous · {formatTimestamp(prior.as_of)}</span>
+        <span>Latest · {formatTimestamp(latest.as_of)}</span>
+      </div>
+      <div className="mt-2 overflow-x-auto">
+        <table aria-label="Completed sync runs" className="aui-num w-full max-w-xl text-right">
+          <thead>
+            <tr className="text-ds-foreground">
+              <th scope="col" className="py-1 text-left">Metric</th>
+              <th scope="col" className="pl-2">Previous</th>
+              <th scope="col" className="pl-2">Latest</th>
+              <th scope="col" className="pl-2">Change</th>
+            </tr>
+          </thead>
+          <tbody>
+            {comparisonMetrics.map(([key, label]) => {
+              const before = prior[key];
+              const now = latest[key];
+              if (before == null && now == null) return null;
+              const difference = before == null || now == null ? null : now - before;
+              return (
+                <tr key={key} className="border-t border-ds-line">
+                  <th scope="row" className="py-1 text-left font-normal">{label}</th>
+                  <td className="pl-2">{formatCount(before)}</td>
+                  <td className="pl-2">{formatCount(now)}</td>
+                  <td className="pl-2 text-ds-foreground">
+                    {difference !== null && difference > 0 ? "+" : ""}{formatCount(difference)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-2">Accepted events can still be held by consent. Check Deliveries for the outcome.</p>
+    </details>
+  );
+}
 
 export default function SyncsPage() {
-  const { fetchJson } = useStudio();
+  const { activeWorkspaceId } = useStudio();
+  return <WorkspaceSyncs key={activeWorkspaceId} />;
+}
+
+function WorkspaceSyncs() {
+  const { fetchJson, canWrite, refreshOverview } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
   const defaultTabAppliedRef = useRef(false);
+  const latestLoad = useRef(0);
   const [data, setData] = useState<SyncsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [draftScope, setDraftScope] = useState<string | null>(null);
+  const [customRunId, setCustomRunId] = useState<string | null>(null);
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
+  const [deletedName, setDeletedName] = useState<string | null>(null);
 
   const loadSyncs = useCallback(async () => {
+    const request = ++latestLoad.current;
     setLoading(true);
     setError(null);
     try {
       const res = await fetchJson<SyncsResponse>("/api/studio/syncs");
+      if (request !== latestLoad.current) return;
       setData(res);
+      setDeletedName(name => name && res.syncs.some(sync => sync.name === name) ? null : name);
       if (
         !defaultTabAppliedRef.current &&
         res.syncs.length === 0 &&
@@ -46,9 +119,11 @@ export default function SyncsPage() {
       }
       defaultTabAppliedRef.current = true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
+      if (request === latestLoad.current) {
+        setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
+      }
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
   }, [fetchJson]);
 
@@ -62,11 +137,11 @@ export default function SyncsPage() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="retl">
+        <TabsList className="max-w-full">
+          <TabsTrigger value="retl" className="max-sm:px-2 max-sm:text-xs">
             Warehouse syncs ({formatCount(syncs.length)})
           </TabsTrigger>
-          <TabsTrigger value="attribution">
+          <TabsTrigger value="attribution" className="max-sm:px-2 max-sm:text-xs">
             Order attribution ({formatCount(attributionRows.length)})
           </TabsTrigger>
         </TabsList>
@@ -91,26 +166,43 @@ export default function SyncsPage() {
         </div>
       ) : null}
 
-      <TabsContent value="retl" className="m-0">
+      <TabsContent value="retl" className="m-0 min-w-0 space-y-4">
+        {deletedName && (
+          <p role="status" className="break-words text-sm text-ds-foreground">
+            Deleted <bdi className="break-all">{deletedName}</bdi>. Klaviyo profiles are unchanged.
+          </p>
+        )}
+        {canWrite ? <KlaviyoSetup refresh={loadSyncs} /> : null}
         <Card>
           <CardHeader>
-            <CardTitle>Reverse ETL warehouse syncs</CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle>Reverse ETL warehouse syncs</CardTitle>
+              <Button size="sm" variant="secondary" aria-expanded={draftScope === "workspace"}
+                onClick={() => setDraftScope(draftScope === "workspace" ? null : "workspace")}>
+                Sync drafts
+              </Button>
+            </div>
             <CardDescription>
               Scheduled SQL queries pulling modeled warehouse rows into Connections events and
               destinations.
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {draftScope === "workspace" && (
+              <SyncDrafts syncs={syncs} refresh={loadSyncs} />
+            )}
             {!loading && syncs.length === 0 ? (
               <EmptyState
                 icon={<Database className="size-5 text-ds-muted" aria-hidden="true" />}
                 title="No warehouse syncs configured"
-                description="Configure Reverse ETL syncs for PostgreSQL, BigQuery, Snowflake, or Databricks via the Connections API."
+                description="Warehouse models and their latest results appear here after setup."
               />
             ) : (
               <div className="space-y-3">
                 {syncs.map((sync) => {
                   const sqlOpen = expandedSqlId === sync.id;
+                  const customRunAvailable = sync.enabled && sync.klaviyo_test_revision &&
+                    sync.event_type === "identify" && sync.event_name === "identify" && sync.sync_mode === "upsert";
                   const summary = sync.last_run_summary;
                   return (
                     <div
@@ -129,16 +221,24 @@ export default function SyncsPage() {
                             />
                             <Badge tone="neutral">{sync.driver}</Badge>
                             <Badge tone="neutral">{sync.sync_mode}</Badge>
-                            <ConsentPill scope={sync.default_consent_scope} />
+                            {sync.klaviyo_test_revision ? (
+                              <Badge tone="neutral">Klaviyo · Test mode</Badge>
+                            ) : (
+                              <ConsentPill scope={sync.default_consent_scope} />
+                            )}
                           </div>
                           <p className="text-xs text-ds-muted">
                             Emits <span className="aui-mono text-ds-foreground">{sync.event_name}</span>{" "}
                             · PK <span className="aui-mono text-ds-foreground">{sync.primary_key_column}</span>{" "}
+                            {sync.klaviyo_test_revision && (
+                              <>· Klaviyo external ID <span className="aui-mono text-ds-foreground">{sync.column_mapping?.user_id ?? sync.primary_key_column}</span>{" "}</>
+                            )}
                             ·{" "}
                             {sync.schedule_minutes
                               ? `Every ${formatCount(sync.schedule_minutes)} min`
                               : "Manual run"}
                           </p>
+                          {sync.klaviyo_test_revision && <KlaviyoProfileColumns sync={sync} />}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -150,6 +250,18 @@ export default function SyncsPage() {
                           <span className="aui-num text-ds-muted">
                             {formatRelativeTime(sync.last_run_at)}
                           </span>
+                          {customRunAvailable && (
+                            <Button size="sm" variant="secondary" aria-expanded={customRunId === sync.id}
+                              onClick={() => setCustomRunId(customRunId === sync.id ? null : sync.id)}>
+                              Custom run
+                            </Button>
+                          )}
+                          {sync.klaviyo_test_revision && (
+                            <Button size="sm" variant="secondary" aria-expanded={draftScope === sync.id}
+                              onClick={() => setDraftScope(draftScope === sync.id ? null : sync.id)}>
+                              Draft history
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="sm"
@@ -160,13 +272,62 @@ export default function SyncsPage() {
                         </div>
                       </div>
 
+                      {customRunId === sync.id && customRunAvailable && (
+                        <CustomRun key={sync.klaviyo_test_revision} sync={sync} />
+                      )}
+
+                      {draftScope === sync.id && sync.klaviyo_test_revision && (
+                        <SyncDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
+                      )}
+
+                      {sync.klaviyo_test_revision ? (
+                        <KlaviyoSyncControls
+                          key={`${canWrite}:${sync.enabled}:${sync.schedule_minutes}`}
+                          sync={sync}
+                          refresh={loadSyncs}
+                          onDeleted={() => {
+                            setDeletedName(sync.name);
+                            setData(current => current && { ...current, syncs: current.syncs.filter(row => row.id !== sync.id) });
+                            void loadSyncs();
+                            void refreshOverview();
+                          }}
+                        />
+                      ) : <RunHistory sync={sync} />}
+
                       {sync.last_run_error ? (
                         <p className="mt-2 text-xs text-ds-danger">{sync.last_run_error}</p>
                       ) : null}
 
-                      {summary && Object.keys(summary).length > 0 ? (
+                      {sync.klaviyo_test_revision && sync.last_completed_summary ? (
+                        <div className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+                          <p className="font-semibold text-ds-foreground">Last completed run</p>
+                          <p className="aui-num mt-1">
+                            {String(sync.last_completed_summary.rows_scanned)}{" "}
+                            {sync.last_completed_summary.rows_scanned === 1 ? "row" : "rows"} scanned ·{" "}
+                            {String(sync.last_completed_summary.queued_for_test ?? 0)} queued for test ·{" "}
+                            {String(sync.last_completed_summary.held_by_consent ?? 0)} held by consent
+                          </p>
+                        </div>
+                      ) : null}
+
+                      {summary && sync.klaviyo_test_revision ? (
+                        <div className="aui-num mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+                          <p className="font-semibold text-ds-foreground">
+                            {summary.phase === "Silent baseline" ? "Silent baseline" : "Latest changes"}
+                          </p>
+                          <p className="mt-1">
+                            {String(summary.rows_scanned)} scanned · {String(summary.added)} new ·{" "}
+                            {String(summary.updated)} updated · {String(summary.unchanged)} unchanged
+                          </p>
+                          <p className="mt-1">
+                            {String(summary.queued_for_test ?? 0)} queued for test ·{" "}
+                            {String(summary.held_by_consent ?? 0)} held by consent ·{" "}
+                            {String(summary.events_rejected)} rejected
+                          </p>
+                        </div>
+                      ) : summary && Object.keys(summary).length > 0 ? (
                         <div className="mt-2 flex flex-wrap gap-3 text-[0.75rem] text-ds-muted">
-                          {Object.entries(summary).map(([k, v]) => (
+                          {Object.entries(summary).filter(([k]) => k !== "previous").map(([k, v]) => (
                             <span key={k} className="aui-num">
                               {k.replaceAll("_", " ")}:{" "}
                               <strong className="font-medium text-ds-foreground">
@@ -176,6 +337,8 @@ export default function SyncsPage() {
                           ))}
                         </div>
                       ) : null}
+
+                      {summary && <RunComparison latest={summary} />}
 
                       {sqlOpen ? (
                         <pre className="aui-mono mt-3 overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] text-ds-foreground">

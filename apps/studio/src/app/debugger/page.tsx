@@ -39,11 +39,7 @@ import {
 import { ListDetailSplit } from "../../components/ListDetailSplit.tsx";
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import {
-  prependStreamEvents,
-  subscribeStudioEventStream,
-  type StreamTransportMode,
-} from "../../lib/studio-sse.ts";
+import { useEventFeed } from "../../lib/use-event-feed.ts";
 import {
   formatCount,
   formatCurrencyMinor,
@@ -53,15 +49,13 @@ import {
   humanizeSourceName,
 } from "../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
-  DeliveryLogResponse,
   EventRecord,
   OrderTraceResponse,
   SchemasResponse,
   TrackingViolationRecord,
 } from "../../lib/types.ts";
 
-const STREAM_INTERVAL_MS = 5000;
+
 
 const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "all",
@@ -73,7 +67,7 @@ const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "order",
 ];
 
-type DeliveryFilterKey = "all" | "delivered" | "failed" | "blocked_consent" | "no_routes";
+type DeliveryFilterKey = "all" | "delivered" | "uncertain" | "dry_run" | "failed" | "blocked_consent" | "no_routes";
 
 const DELIVERY_FILTERS: ReadonlyArray<{
   readonly key: DeliveryFilterKey;
@@ -83,9 +77,19 @@ const DELIVERY_FILTERS: ReadonlyArray<{
   { key: "all", label: "All", matches: () => true },
   {
     key: "delivered",
-    label: "Delivered",
+    label: "Accepted",
     matches: (ev) =>
-      ev.deliveries.some((d) => d.status === "delivered" || d.status === "maybe_delivered"),
+      ev.deliveries.some((d) => d.status === "delivered"),
+  },
+  {
+    key: "dry_run",
+    label: "Dry run",
+    matches: (ev) => ev.deliveries.some((d) => d.status === "dry_run"),
+  },
+  {
+    key: "uncertain",
+    label: "Uncertain",
+    matches: (ev) => ev.deliveries.some((d) => d.status === "maybe_delivered"),
   },
   {
     key: "failed",
@@ -138,7 +142,7 @@ function DebuggerInner() {
   const initialEvent = searchParams.get("event") ?? "";
   const initialOrder = searchParams.get("order") ?? "";
 
-  const { activeWorkspaceId, overview, fetchJson, refreshOverview } = useStudio();
+  const { overview, fetchJson } = useStudio();
   const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [sourceFilter, setSourceFilter] = useState<string>(initialSource);
   const [eventNameFilter, setEventNameFilter] = useState<string>(initialEvent);
@@ -154,13 +158,11 @@ function DebuggerInner() {
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
   const [streaming, setStreaming] = useState<boolean>(true);
-  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
-  const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
-
-  const [events, setEvents] = useState<readonly EventRecord[]>([]);
-  const [eventsLoading, setEventsLoading] = useState<boolean>(true);
-  const [eventsError, setEventsError] = useState<string | null>(null);
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const { events, loading: eventsLoading, error: eventsError, selected: selectedEventId,
+    select: setSelectedEventId, refresh: loadEvents, fetchEventLog, streamMode, notice, lastLoadedAt } = useEventFeed({
+    sourceId: sourceFilter === "all" ? "" : sourceFilter,
+    eventName: debouncedEventNameFilter, limit: 200, live: streaming && activeTab === "stream",
+  });
   const [violations, setViolations] = useState<readonly TrackingViolationRecord[]>([]);
 
   // Order Trace state
@@ -185,73 +187,6 @@ function DebuggerInner() {
     return map;
   }, [overview?.destinations_summary]);
 
-  const loadEvents = useCallback(
-    async (silent = false) => {
-      if (!silent) setEventsLoading(true);
-      setEventsError(null);
-      try {
-        const params = new URLSearchParams({ limit: "200" });
-        if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
-        if (eventNameFilter.trim()) params.set("event_name", eventNameFilter.trim());
-        const data = await fetchJson<readonly EventRecord[]>(
-          `/api/studio/events?${params.toString()}`,
-        );
-        const list = Array.isArray(data) ? data : [];
-        setEvents(list);
-        setLastLoadedAt(new Date().toISOString());
-        setSelectedEventId((prev) => {
-          if (prev && list.some((e) => String(e.id) === prev)) return prev;
-          return list[0] ? String(list[0].id) : null;
-        });
-      } catch (err) {
-        setEventsError(err instanceof Error ? err.message : "Failed to load events.");
-      } finally {
-        if (!silent) setEventsLoading(false);
-      }
-    },
-    [fetchJson, sourceFilter, eventNameFilter],
-  );
-
-  useEffect(() => {
-    void loadEvents();
-  }, [loadEvents]);
-
-  useEffect(() => {
-    if (!streaming || activeTab !== "stream") {
-      setStreamMode("paused");
-      return;
-    }
-    const controller = new AbortController();
-    setStreamMode("connecting");
-    const params = new URLSearchParams({ poll_ms: "1000" });
-    if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
-    if (debouncedEventNameFilter) params.set("event_name", debouncedEventNameFilter);
-
-    subscribeStudioEventStream({
-      path: `/api/studio/events/stream?${params.toString()}`,
-      workspaceId: activeWorkspaceId,
-      signal: controller.signal,
-      onModeChange: setStreamMode,
-      onUnauthorized: () => {
-        void refreshOverview();
-      },
-      onEvent: (incoming) => {
-        setEvents((prev) => prependStreamEvents(prev, [incoming], 200));
-        setLastLoadedAt(new Date().toISOString());
-        setSelectedEventId((prev) => prev ?? String(incoming.id));
-      },
-    });
-    return () => controller.abort();
-  }, [streaming, activeTab, sourceFilter, debouncedEventNameFilter, activeWorkspaceId, refreshOverview]);
-
-  useEffect(() => {
-    if (!streaming || activeTab !== "stream" || streamMode !== "polling") return;
-    const timer = window.setInterval(() => {
-      void loadEvents(true);
-    }, STREAM_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [streaming, activeTab, streamMode, loadEvents]);
-
   // Violations only decorate the stream, so a failed load stays silent.
   useEffect(() => {
     let active = true;
@@ -269,22 +204,13 @@ function DebuggerInner() {
   const violationsByEventId = useMemo(() => {
     const map = new Map<string, TrackingViolationRecord[]>();
     for (const v of violations) {
-      const list = map.get(v.event_id);
+      const key = v.source_id + ":" + v.event_id;
+      const list = map.get(key);
       if (list) list.push(v);
-      else map.set(v.event_id, [v]);
+      else map.set(key, [v]);
     }
     return map;
   }, [violations]);
-
-  const fetchEventLog = useCallback(
-    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
-      const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
-      );
-      return res.entries ?? [];
-    },
-    [fetchJson],
-  );
 
   const runOrderTrace = useCallback(
     async (rawOrderId: string) => {
@@ -442,11 +368,13 @@ function DebuggerInner() {
               </button>
             </div>
             <span className="aui-num text-[0.6875rem] text-ds-muted" aria-live="polite">
-              {!streaming
-                ? `Updated ${formatTimestamp(lastLoadedAt)}`
-                : streamMode === "connecting"
-                  ? "Connecting…"
-                  : <span className="sr-only">Live</span>}
+              {streaming
+                ? streamMode === "sse"
+                  ? "Live · SSE"
+                  : streamMode === "polling"
+                    ? "Live · Polling (5s)"
+                    : "Connecting…"
+                : `Updated ${formatTimestamp(lastLoadedAt)}`}
             </span>
             <Button
               variant="secondary"
@@ -466,6 +394,11 @@ function DebuggerInner() {
       </div>
 
       <TabsContent value="stream" className="m-0 min-w-0 space-y-4">
+        {notice ? (
+          <p role="status" className="text-xs text-ds-muted">
+            {notice}
+          </p>
+        ) : null}
         {eventsError ? (
           <div
             role="alert"
@@ -549,24 +482,34 @@ function DebuggerInner() {
                 />
               )
             ) : (
-              <div className="divide-y divide-ds-line-soft">
+              <>
+                <div className="flex items-center justify-between gap-2 border-b border-ds-line px-4 py-2.5">
+                  <span className="text-xs font-semibold text-ds-foreground">Event stream</span>
+                  <span className="aui-num text-xs text-ds-muted">
+                    {formatCount(filteredEvents.length)} loaded
+                  </span>
+                </div>
+                <div className="divide-y divide-ds-line-soft">
                 {filteredEvents.map((ev) => {
                   const active = selectedEvent && String(selectedEvent.id) === String(ev.id);
                   const srcName = sourceMap.get(ev.source_id)?.name ?? "Source";
                   const deliveredCount = ev.deliveries.filter(
-                    (d) => d.status === "delivered" || d.status === "maybe_delivered",
+                    (d) => d.status === "delivered",
                   ).length;
+                  const uncertainCount = ev.deliveries.filter((d) => d.status === "maybe_delivered").length;
+                  const rehearsed = ev.deliveries.filter((d) => d.status === "dry_run").length;
                   const failedCount = ev.deliveries.filter(
                     (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
                   ).length;
                   const blockedCount = ev.deliveries.filter(
                     (d) => d.status === "blocked_consent",
                   ).length;
-                  const violationCount = violationsByEventId.get(ev.event_id)?.length ?? 0;
+                  const violationCount = violationsByEventId.get(ev.source_id + ":" + ev.event_id)?.length ?? 0;
                   const kind = inferEventKind(ev);
                   return (
                     <button
                       key={String(ev.id)}
+                      aria-label={`Inspect ${ev.event_id}`}
                       type="button"
                       onClick={() => setSelectedEventId(String(ev.id))}
                       className={`flex w-full cursor-pointer flex-col gap-1.5 px-4 py-3 text-left transition-colors ${
@@ -575,15 +518,15 @@ function DebuggerInner() {
                     >
                       <div className="flex min-w-0 items-center justify-between gap-2">
                         <span className="flex min-w-0 items-center gap-2">
-                          {violationCount > 0 || failedCount > 0 ? (
+                          {violationCount > 0 || failedCount > 0 || uncertainCount > 0 || blockedCount > 0 ? (
                             <AlertTriangle
                               className="size-3.5 shrink-0 text-ds-danger"
-                              aria-label={violationCount > 0 ? "Tracking-plan violation" : "Delivery failed"}
+                              aria-label={violationCount > 0 ? "Tracking-plan violation" : failedCount ? "Delivery failed" : uncertainCount ? "Outcome uncertain" : "Consent blocked"}
                             />
                           ) : (
                             <CheckCircle2
                               className="size-3.5 shrink-0 text-ds-accent"
-                              aria-label="Allowed"
+                              aria-label="Received"
                             />
                           )}
                           <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
@@ -611,9 +554,11 @@ function DebuggerInner() {
                           ) : null}
                           {deliveredCount > 0 ? (
                             <Badge tone="ok">
-                              <span className="aui-num">{deliveredCount}</span>&nbsp;sent
+                              <span className="aui-num">{deliveredCount}</span>&nbsp;accepted
                             </Badge>
                           ) : null}
+                          {uncertainCount > 0 ? <Badge tone="warn">{formatCount(uncertainCount)} uncertain</Badge> : null}
+                          {rehearsed > 0 ? <Badge tone="neutral">{formatCount(rehearsed)} dry run</Badge> : null}
                           {failedCount > 0 ? (
                             <Badge tone="err">
                               <span className="aui-num">{failedCount}</span>&nbsp;failed
@@ -632,18 +577,19 @@ function DebuggerInner() {
                     </button>
                   );
                 })}
-              </div>
+                </div>
+              </>
             )
           }
           detail={
             selectedEvent ? (
               <EventPayloadInspector
-                key={selectedEvent.event_id}
+                key={String(selectedEvent.id)}
                 event={selectedEvent}
                 sourceName={sourceMap.get(selectedEvent.source_id)?.name ?? selectedEvent.source_id}
                 sourceKind={sourceMap.get(selectedEvent.source_id)?.kind}
                 destinationMap={destinationMap}
-                violations={violationsByEventId.get(selectedEvent.event_id)}
+                violations={violationsByEventId.get(selectedEvent.source_id + ":" + selectedEvent.event_id)}
                 onTraceOrder={handleTraceOrder}
                 fetchEventLog={fetchEventLog}
               />
@@ -920,6 +866,7 @@ function DebuggerInner() {
 }
 
 export default function DebuggerPage() {
+  const { activeWorkspaceId } = useStudio();
   return (
     <Suspense
       fallback={
@@ -928,7 +875,7 @@ export default function DebuggerPage() {
         </div>
       }
     >
-      <DebuggerInner />
+      <DebuggerInner key={activeWorkspaceId} />
     </Suspense>
   );
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { buildJourneyHoldoutLiftReport, DEFAULT_MIN_PROFILES_PER_ARM, evaluateTraitAccess, JourneyGraphSchema } from "@archwayai/connections-cdp";
+import { buildJourneyHoldoutLiftReport, computeSrmReference, DEFAULT_MIN_PROFILES_PER_ARM, evaluateTraitAccess, JourneyGraphSchema } from "@archwayai/connections-cdp";
 import type { CupedCovariates, HoldoutArmRevenue, JourneyHoldoutLiftReport } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -9,6 +9,7 @@ import { nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { loadDataGraph } from "./data-graph.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { mountScoreEvaluation } from "./score-evaluation.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const instant = z.iso.datetime().refine((value) => !value.startsWith("0000-"));
@@ -18,19 +19,24 @@ export const LiftOptionsSchema = z.strictObject({
   windowDays: z.coerce.number().int().min(1).max(365).default(30),
   minProfilesPerArm: z.coerce.number().int().min(2).max(1_000_000).default(DEFAULT_MIN_PROFILES_PER_ARM),
   asOf: instant.optional(),
+  journeyVersionId: z.string().regex(UUID_RE).toLowerCase().optional(),
   splitNodeId: z.string().min(1).max(128).optional(),
   cupedLookbackDays: z.coerce.number().int().min(1).max(365).optional(),
   expectedHoldoutShare: z.coerce.number().gt(0).lt(1).optional(),
   sequentialAlpha: z.coerce.number().min(0.001).max(0.25).default(0.05),
-});
+  minRevenueLiftMinor: z.string().trim().min(1).pipe(z.coerce.number<string>().int().nonnegative()).optional(),
+  maxConversionLoss: z.string().trim().min(1).pipe(z.coerce.number<string>().min(0).max(1)).optional(),
+}).refine((o) => (o.minRevenueLiftMinor === undefined) === (o.maxConversionLoss === undefined));
 
 export class LiftInputError extends Error {
-  readonly code: "ambiguous_split_node";
+  readonly code: "ambiguous_split_node" | "ambiguous_journey_version" | "conflicting_holdout_share";
   readonly splitNodeIds: string[];
-  constructor(code: "ambiguous_split_node", splitNodeIds: string[]) {
+  readonly journeyVersionIds: string[];
+  constructor(code: LiftInputError["code"], ids: string[] = []) {
     super(code);
     this.code = code;
-    this.splitNodeIds = splitNodeIds;
+    this.splitNodeIds = code === "ambiguous_split_node" ? ids : [];
+    this.journeyVersionIds = code === "ambiguous_journey_version" ? ids : [];
   }
 }
 
@@ -59,10 +65,64 @@ function expectedHoldoutShareFromGraph(graphJson: unknown, splitNodeId: string |
   return holdoutWeight / totalWeight;
 }
 
+type LiftRow = {
+  journey_found: boolean;
+  split_nodes: string[];
+  versions: string[];
+  graph_json: unknown;
+  assigned_treatment: number;
+  assigned_holdout: number;
+  suppressed: number;
+  erased: number;
+  incomplete: number;
+  arms: ArmRow[] | null;
+};
+
+function experimentDiagnostics(
+  report: JourneyHoldoutLiftReport, row: LiftRow, declaredShare: number | undefined, options: z.output<typeof LiftOptionsSchema>,
+) {
+  const target = declaredShare ?? options.expectedHoldoutShare;
+  const assigned = target === undefined ? null : computeSrmReference(row.assigned_treatment, row.assigned_holdout, target);
+  const revenue = report.cuped?.adjusted_ci95_minor ?? report.net_revenue_per_user.ci95_minor;
+  const conversion = report.conversion.ci95;
+  const thresholds = options.minRevenueLiftMinor !== undefined && options.maxConversionLoss !== undefined
+    ? { min_revenue_lift_minor: options.minRevenueLiftMinor, max_conversion_loss: options.maxConversionLoss } : null;
+  function status() {
+    if (!row.versions.length) return "no_assignments";
+    if (assigned?.detected || report.srm?.detected) return "allocation_mismatch";
+    if (report.insufficient_sample) return "insufficient_sample";
+    if (declaredShare === undefined || !assigned || !report.srm) return "unknown_allocation";
+    if (row.incomplete) return "window_open";
+    if (conversion && conversion[1] < -(thresholds?.max_conversion_loss ?? 0)) return "harm";
+    if (!report.statistically_significant || !revenue) return "inconclusive";
+    if (revenue[1] < 0) return "harm";
+    return revenue[0] > 0 ? "positive" : "inconclusive";
+  }
+  const decision = status();
+  // Query thresholds are retrospective. Even a favorable result needs a prospective evaluation before activation.
+  const review = decision === "positive" && thresholds && revenue && conversion
+    && revenue[0] > thresholds.min_revenue_lift_minor && conversion[0] >= -thresholds.max_conversion_loss;
+  return {
+    status: decision,
+    journey_version_id: row.versions[0] ?? options.journeyVersionId ?? null,
+    allocation_source: declaredShare !== undefined ? "journey_version" : target !== undefined ? "query" : "unknown",
+    assigned_profiles: { treatment: row.assigned_treatment, holdout: row.assigned_holdout },
+    assignment_srm: assigned ? {
+      expected_holdout_share: assigned.expectedHoldoutShare, observed_holdout_share: assigned.observedHoldoutShare,
+      chi_squared: assigned.chiSquared, p_value: assigned.pValue, detected: assigned.detected,
+    } : null,
+    incomplete_profiles: row.incomplete,
+    thresholds,
+    recommendation: review ? "review_only" : "withhold",
+    activation_allowed: false,
+  } as const;
+}
+
 /**
  * Verified net revenue per profile in each `random_split` arm of a journey. When a journey contains multiple
  * `random_split` nodes, `options.splitNodeId` is required so distinct experiments are never pooled; omitting it
- * throws `LiftInputError("ambiguous_split_node")`. A profile's first assignment at the selected split node is its
+ * throws `LiftInputError("ambiguous_split_node")`. Multiple assigned versions require `journeyVersionId`.
+ * A profile's first assignment at the selected split node is its
  * enrollment. Revenue counts verified (`source_trust >= 2`) purchases in the report currency from enrollment until
  * `windowDays` later, less verified refunds of those orders in the same window, with each order's net floored at
  * zero. When `cupedLookbackDays` is supplied, pre-period verified net revenue over `[enrolled_at - lookback, enrolled_at)`
@@ -70,26 +130,33 @@ function expectedHoldoutShareFromGraph(graphJson: unknown, splitNodeId: string |
  */
 export async function computeJourneyHoldoutLift(
   deps: Deps, workspaceId: string, journeyId: string, options: z.output<typeof LiftOptionsSchema>,
-): Promise<JourneyHoldoutLiftReport | null> {
-  const asOf = options.asOf ?? nowOf(deps).toISOString();
+): Promise<(JourneyHoldoutLiftReport & { experiment: ReturnType<typeof experimentDiagnostics> }) | null> {
+  const now = nowOf(deps).toISOString();
+  const asOf = options.asOf ?? now;
+  const versionId = options.journeyVersionId ?? null;
   const splitNodeId = options.splitNodeId ?? null;
   const cupedLookbackDays = options.cupedLookbackDays ?? 0;
   const result = await runWithWorkspaceScope(workspaceId, () =>
-    deps.db.execute<{ journey_found: boolean; split_nodes: string[]; arms: ArmRow[] | null; suppressed: number; erased: number; graph_json: unknown }>(sql`
+    deps.db.execute<LiftRow>(sql`
     WITH split_steps AS (
-      SELECT r.profile_id, s.node_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
+      SELECT r.journey_version_id, r.profile_id, s.node_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
         s.executed_at, s.step_log_id
       FROM journey_runs r
       JOIN journey_run_steps s ON s.workspace_id = r.workspace_id AND s.run_id = r.run_id
       WHERE r.workspace_id = ${workspaceId}::uuid AND r.journey_id = ${journeyId}::uuid
+        AND (${versionId}::uuid IS NULL OR r.journey_version_id = ${versionId}::uuid)
         AND s.outcome = 'random_split' AND jsonb_typeof(s.detail -> 'is_holdout') = 'boolean'
         AND s.executed_at <= ${asOf}::timestamptz
     ), split_nodes AS (
       SELECT DISTINCT node_id FROM split_steps
+    ), experiment_versions AS (
+      SELECT DISTINCT journey_version_id FROM split_steps
+      WHERE ${splitNodeId}::text IS NULL OR node_id = ${splitNodeId}::text
     ), assignments AS (
       SELECT DISTINCT ON (s.profile_id) s.profile_id, s.is_holdout, s.executed_at AS enrolled_at
       FROM split_steps s
-      WHERE ${splitNodeId}::text IS NULL OR s.node_id = ${splitNodeId}::text
+      WHERE (${splitNodeId}::text IS NULL OR s.node_id = ${splitNodeId}::text)
+        AND (SELECT count(*) FROM experiment_versions) = 1
       ORDER BY s.profile_id, s.executed_at, s.step_log_id
     ), classified AS (
       SELECT a.*, p.suppressed_at IS NOT NULL AS suppressed,
@@ -200,19 +267,25 @@ export async function computeJourneyHoldoutLift(
         SELECT 1 FROM journeys WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
       ) AS journey_found,
       coalesce((SELECT array_agg(node_id ORDER BY node_id) FROM split_nodes), ARRAY[]::text[]) AS split_nodes,
+      ARRAY(SELECT journey_version_id::text FROM experiment_versions ORDER BY 1) AS versions,
+      (SELECT count(*) FROM assignments WHERE is_holdout)::int AS assigned_holdout,
+      (SELECT count(*) FROM assignments WHERE NOT is_holdout)::int AS assigned_treatment,
+      (SELECT count(*) FROM enrolled WHERE enrolled_at + make_interval(days => ${options.windowDays}::int)
+        > least(${asOf}::timestamptz, ${now}::timestamptz))::int AS incomplete,
       (SELECT jsonb_agg(arms) FROM arms) AS arms,
       (SELECT count(*) FILTER (WHERE suppressed AND NOT erased) FROM classified)::int AS suppressed,
       (SELECT count(*) FILTER (WHERE erased) FROM classified)::int AS erased,
       (SELECT jv.graph_json FROM journey_versions jv
        WHERE jv.workspace_id = ${workspaceId}::uuid AND jv.journey_id = ${journeyId}::uuid
-       ORDER BY jv.version_num DESC LIMIT 1) AS graph_json
+       AND jv.version_id = coalesce(${versionId}::uuid, (SELECT journey_version_id FROM experiment_versions LIMIT 1))) AS graph_json
   `),
   );
   const row = result.rows[0]!;
-  if (!row.journey_found) return null;
+  if (!row.journey_found || (versionId && !row.graph_json && !row.versions.length)) return null;
   if (splitNodeId === null && row.split_nodes.length > 1) {
     throw new LiftInputError("ambiguous_split_node", row.split_nodes);
   }
+  if (row.versions.length > 1) throw new LiftInputError("ambiguous_journey_version", row.versions);
   const resolvedSplitNodeId = splitNodeId ?? (row.split_nodes.length === 1 ? row.split_nodes[0]! : null);
   const foundArm = (isHoldout: boolean) => row.arms?.find((a) => a.is_holdout === isHoldout);
   const arm = (isHoldout: boolean): HoldoutArmRevenue => {
@@ -232,14 +305,20 @@ export async function computeJourneyHoldoutLift(
     treatmentCovariance: foundArm(false)?.covariance ?? 0,
     holdoutCovariance: foundArm(true)?.covariance ?? 0,
   } : undefined;
-  const expectedHoldoutShare = options.expectedHoldoutShare ?? expectedHoldoutShareFromGraph(row.graph_json, resolvedSplitNodeId);
-  return buildJourneyHoldoutLiftReport({
+  const declaredShare = expectedHoldoutShareFromGraph(row.graph_json, resolvedSplitNodeId);
+  if (declaredShare !== undefined && options.expectedHoldoutShare !== undefined
+    && Math.abs(declaredShare - options.expectedHoldoutShare) > 1e-12) {
+    throw new LiftInputError("conflicting_holdout_share");
+  }
+  const expectedHoldoutShare = declaredShare ?? options.expectedHoldoutShare;
+  const report = buildJourneyHoldoutLiftReport({
     journeyId, splitNodeId: resolvedSplitNodeId, currency: options.currency, windowDays: options.windowDays, asOf, minProfilesPerArm: options.minProfilesPerArm,
     treatment: arm(false), holdout: arm(true), excluded: { suppressed: row.suppressed, erased: row.erased },
     ...(cuped ? { cuped } : {}),
     ...(expectedHoldoutShare !== undefined ? { expectedHoldoutShare } : {}),
     sequentialAlpha: options.sequentialAlpha,
   });
+  return { ...report, experiment: experimentDiagnostics(report, row, declaredShare, options) };
 }
 
 const ENGAGEMENT_STATUSES = ["active", "cooling", "sunset_candidate"] as const;
@@ -359,6 +438,7 @@ export async function evaluatePredictiveTriggers(deps: Deps, workspaceId: string
 }
 
 export function mountLiftRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
+  mountScoreEvaluation(admin, deps, workspaceOf, computeJourneyHoldoutLift);
   admin.get("/workspaces/:ws/cdp/journeys/:journeyId/lift", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const journeyId = c.req.param("journeyId");
@@ -370,7 +450,9 @@ export function mountLiftRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: stri
       return report ? c.json(report) : c.json({ error: "not_found" }, 404);
     } catch (error) {
       if (error instanceof LiftInputError) {
-        return c.json({ error: error.code, split_node_ids: error.splitNodeIds }, 409);
+        if (error.code === "ambiguous_split_node") return c.json({ error: error.code, split_node_ids: error.splitNodeIds }, 409);
+        if (error.code === "ambiguous_journey_version") return c.json({ error: error.code, journey_version_ids: error.journeyVersionIds }, 409);
+        return c.json({ error: error.code }, 409);
       }
       throw error;
     }

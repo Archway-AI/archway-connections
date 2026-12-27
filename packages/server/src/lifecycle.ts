@@ -70,10 +70,42 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   await loop(() => del(sql`DELETE FROM shopify_order_bodies WHERE sha256 IN (
     SELECT sha256 FROM shopify_order_bodies WHERE created_at < ${cutoff(SHOPIFY_ORDER_BODY_DAYS)} ORDER BY created_at LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
+  // Backfills and clock skew can predate creation. A second source sharing the delivery key can arrive after the cutoff.
+  // Remember the destination on just the rows outside the normal horizon, until the events themselves expire.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
-    with gone as (delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch}) returning destination_id),
-    marked as (update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff}) where id in (select destination_id from gone) returning id)
+    with candidates as (
+      select id, destination_id from deliveries
+      where status not in ('pending', 'in_flight') and updated_at < ${delCutoff}
+      order by updated_at limit ${batch}
+    ), locked_destinations as (
+      -- Match replay's destination-before-delivery lock order. Busy work waits for a later prune pass.
+      select id from destinations where id in (select destination_id from candidates)
+      order by id for no key update skip locked
+    ), eligible as (
+      -- Recheck eligibility on the target row as we lock it. Replay may have requeued a candidate.
+      select d.id from deliveries d
+      join candidates c on c.id = d.id
+      join locked_destinations l on l.id = d.destination_id
+      where d.status not in ('pending', 'in_flight') and d.updated_at < ${delCutoff}
+      order by d.id for update of d skip locked
+    ), gone as (
+      delete from deliveries where id in (select id from eligible)
+      returning workspace_id, event_id, destination_id
+    ), marked as (
+      update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff})
+      where id in (select destination_id from gone) returning id, workspace_id, created_at, deliveries_pruned_through
+    ), exceptions as (
+      select e.id, array_agg(g.destination_id) as ids from gone g
+      join marked m on m.id = g.destination_id and m.workspace_id = g.workspace_id
+      join events e on e.workspace_id = g.workspace_id and e.event_id = g.event_id
+      where e.received_at < m.created_at or e.received_at >= m.deliveries_pruned_through
+      group by e.id
+    ), remembered as (
+      update events e set pruned_delivery_destinations = array(
+        select distinct id from unnest(e.pruned_delivery_destinations || b.ids) as dest(id)
+      ) from exceptions b where e.id = b.id and (e.pruned_delivery_destinations @> b.ids) is not true
+    )
     select count(*)::int as n from gone`)).rows[0]!.n);
   // Attribution: facts that the view hides are emptied (they keep their key), and whole facts go only past both the retention of events and the replay window of orders.
   // A dated refusal belongs to the message that stated it, and a message that is sent again while its event is retained is a duplicate of it. So a refusal is compacted only past the same time as a fact:
@@ -193,6 +225,19 @@ export async function hasAnyErasureTombstone(db: Deps["db"], workspaceId: string
     return res.rows.length > 0;
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
+}
+
+// A first warehouse snapshot can contain 10,000 profiles. Serialize that one
+// bulk checkpoint against erasure without taking tens of thousands of key locks.
+// Ordinary erasures share this workspace lock and still use their per-key locks.
+function baselineLock(workspaceId: string) {
+  return workspaceId.toLowerCase() + ":retl-initial-baseline";
+}
+
+export async function baselineIncludesErasedPerson(db: Deps["db"], workspaceId: string, keys: string[]) {
+  await acquireErasureLocks(db, [baselineLock(workspaceId)]);
+  const guards = erasureGuardsForKeys(workspaceId, keys);
+  return (await findErasureTombstones(db, workspaceId, guards.tombstoneHashes)).size > 0;
 }
 
 /** Matches all candidate hashes in one read after the caller has acquired the relevant locks. */
@@ -511,6 +556,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   }
   const now = nowOf(deps);
   const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;
+  const configuredSinks = [...(deps.erasureSinks ?? [])];
+  const sinkNames = new Set(configuredSinks.map(sink => sink.name));
+  if (sinkNames.size !== configuredSinks.length || [...sinkNames].some(name => !name.trim())) {
+    throw new Error("Erasure sinks need distinct, non-empty names");
+  }
   const pendingScopeHash = o.pendingSinkKey ? hashKey(`pending_scope:${workspaceId}:${o.pendingSinkKey}`) : undefined;
   const directEventSetSeed = [...new Set([
     ...extraEventTargets.map((t) => t.insertId ?? t.eventId),
@@ -525,6 +575,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
 
   const runErasureTx = async () =>
     inTransaction(deps, async (tx) => {
+      await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
       // One parameter for each list: a statement takes at most 65,535, and one person can have more events than that.
       const pgTextArray = (items: readonly string[]) => sql`${sql.param([...items])}::text[]`;
       const pgUuidArray = (items: readonly string[]) => sql`${sql.param([...items])}::uuid[]`;
@@ -774,6 +825,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       }
     };
     for (const t of extraEventTargets) addTarget(t, false);
+    // A deployment can temporarily remove a sink. Its earlier work must survive that change.
+    const pendingSinks = new Set(sinkNames);
     const pendingWarehouseSet = new Set<string>();
     const loadedPendingHashes = new Set<string>();
     if (lookupHashes.length > 0) {
@@ -790,7 +843,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         seenCiphertexts.add(ciphertext);
         const decoded = JSON.parse(
           unseal(ciphertext, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
-        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; orderIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
+        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; orderIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[]; pendingSinks?: string[] };
         for (const k of decoded.keys ?? []) pendingKeySet.add(k);
         for (const bk of decoded.browserKeys ?? []) if (typeof bk === "string" && bk.startsWith("iid:")) pendingBrowserKeySet.add(bk);
         for (const ak of decoded.allowedKeys ?? []) if (typeof ak === "string" && ak.length > 0) pendingAllowedKeySet.add(ak);
@@ -803,6 +856,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         for (const oid of decoded.orderIds ?? []) if (typeof oid === "string" && oid.length > 0) pendingOrderIdSet.add(oid);
         for (const t of decoded.eventTargets ?? []) if (t && typeof t.eventId === "string" && t.eventId.length > 0) addTarget(t, true);
         for (const wh of decoded.pendingWarehouses ?? []) pendingWarehouseSet.add(wh);
+        for (const name of decoded.pendingSinks ?? []) pendingSinks.add(name);
       }
     }
     const allExpandedKeys = [...pendingKeySet];
@@ -1067,19 +1121,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             ON CONFLICT (workspace_id, person_key_hash) DO NOTHING`,
       );
     }
-    if (pendingSinkHashes.length > 0 && ((deps.erasureSinks?.length ?? 0) > 0 || allPendingWarehouses.length > 0)) {
-      sealedPayload = seal(
-        JSON.stringify({
-          keys: finalExpandedKeys,
-          ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
-          ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
-          eventIds: finalEventIds,
-          ...(finalOrderIds.length > 0 ? { orderIds: finalOrderIds } : {}),
-          ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
-          ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
-        }),
-        deps.secretKey,
-      );
+    const retryScope = {
+      keys: finalExpandedKeys,
+      ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
+      ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
+      eventIds: finalEventIds,
+      ...(finalOrderIds.length > 0 ? { orderIds: finalOrderIds } : {}),
+      ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
+      ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
+    };
+    if (pendingSinkHashes.length > 0 && (pendingSinks.size > 0 || allPendingWarehouses.length > 0)) {
+      sealedPayload = seal(JSON.stringify({ ...retryScope, pendingSinks: [...pendingSinks] }), deps.secretKey);
       await tx.db.execute(
         sql`INSERT INTO privacy_erasure_pending_sinks (workspace_id, key_hash, encrypted_payload, updated_at)
             SELECT ${workspaceId}::uuid, h, ${sealedPayload}, ${now.toISOString()}::timestamptz
@@ -1116,6 +1168,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         allowedExtraKeys: finalAllowedExtraKeys,
         tombstoneHashes,
         pendingSinkHashes,
+        pendingSinks,
+        retryScope,
         sealedPayload,
         warehouseDests: warehouseTargets,
         cancelled: cancelledCount,
@@ -1144,9 +1198,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const label = errorLabel(e);
     return status !== undefined ? `${label} HTTP ${status}`.slice(0, 120) : label.slice(0, 120);
   };
-  const sinks: ErasureResult["sinks"] = {};
+  const sinks: ErasureResult["sinks"] = Object.fromEntries(
+    [...done.pendingSinks].map(name => [name, { ok: false, error: "erasure_sink_not_configured" }]),
+  );
   const allowedWarehouseKeys = [...new Set([...done.expandedKeys, ...done.browserKeys, ...done.allowedExtraKeys])];
-  for (const sink of deps.erasureSinks ?? []) {
+  for (const sink of configuredSinks) {
     try {
       await sink.erase({
         workspaceId,
@@ -1211,6 +1267,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   if (status === "completed" && done.sealedPayload && done.pendingSinkHashes.length > 0) {
     await deps.db.execute(
       sql`DELETE FROM privacy_erasure_pending_sinks
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND key_hash = ANY(${pgTextArrayTop(done.pendingSinkHashes)})
+            AND encrypted_payload = ${done.sealedPayload}`,
+    );
+  }
+  // Only still-outstanding names need to return. Fence this update exactly like completion.
+  if (status === "partial" && done.sealedPayload && configuredSinks.some(sink => sinks[sink.name]?.ok)) {
+    const pendingSinks = [...done.pendingSinks].filter(name => !sinks[name]?.ok);
+    const updated = seal(JSON.stringify({ ...done.retryScope, pendingSinks }), deps.secretKey);
+    await deps.db.execute(
+      sql`UPDATE privacy_erasure_pending_sinks SET encrypted_payload = ${updated}
           WHERE workspace_id = ${workspaceId}::uuid
             AND key_hash = ANY(${pgTextArrayTop(done.pendingSinkHashes)})
             AND encrypted_payload = ${done.sealedPayload}`,
@@ -1807,6 +1874,7 @@ export async function eraseOrders(
 
     const runOrderTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const beforeLock = await discoverVerifiedIn(tx, seedCheckouts, seedCheckoutRefs, seedKeys, seedProfiles, hasCdpTables);
         // Strict global lock hierarchy: Level 2 (order + checkout + keyed checkout_ref correlation locks)
@@ -2181,6 +2249,7 @@ export async function sweepLateCheckoutEvents(
 
     const runSweepTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const beforeLock = await discoverIn(tx, hasCdpTables);
         if (beforeLock.deleteIds.length === 0 && beforeLock.verifiedCheckouts.size === 0) {
@@ -2285,6 +2354,7 @@ export async function eraseBrowserVisits(
 
     const runBrowserTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const discover = async () => {
           const rows = await tx.db.select({

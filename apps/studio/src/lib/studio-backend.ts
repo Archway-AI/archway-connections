@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import {
   createConsoleOidcVerifier,
   createStaticOrgScopeAuthorizer,
@@ -404,6 +405,7 @@ export interface BackendRequestOptions {
   readonly env?: EnvRecord | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly maxResponseBytes?: number | undefined;
 }
 
@@ -462,13 +464,14 @@ export async function fetchConnectionsBackendRequest<T = unknown>(
 
   const maxBytes = options.maxResponseBytes ?? MAX_BACKEND_RESPONSE_BYTES;
   const fetcher = options.fetchImpl ?? fetch;
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 12_000);
   let upstream: Response;
   try {
     upstream = await fetcher(url.toString(), {
       method,
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs ?? 12_000),
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
       headers,
       ...(serializedBody !== undefined ? { body: serializedBody } : {}),
     });
@@ -521,13 +524,7 @@ export async function fetchConnectionsBackendRequest<T = unknown>(
 export async function fetchConnectionsBackendJson<T = unknown>(
   auth: AuthorizedStudioContext,
   relativePath: string,
-  options: {
-    readonly query?: Readonly<Record<string, string | null | undefined>> | undefined;
-    readonly env?: EnvRecord | undefined;
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly timeoutMs?: number | undefined;
-    readonly maxResponseBytes?: number | undefined;
-  } = {},
+  options: Pick<BackendRequestOptions, "query" | "env" | "fetchImpl" | "timeoutMs" | "signal" | "maxResponseBytes"> = {},
 ): Promise<BackendJsonResult<T>> {
   return fetchConnectionsBackendRequest<T>(auth, relativePath, {
     ...options,
@@ -773,6 +770,7 @@ export async function authorizeStudioMutationRequest(
 export async function readStudioMutationJsonBody(
   request: Request,
   options: {
+    readonly rejectDuplicateKeys?: boolean | undefined;
     readonly maxBytes?: number | undefined;
     readonly allowEmpty?: boolean | undefined;
   } = {},
@@ -808,7 +806,7 @@ export async function readStudioMutationJsonBody(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = options.rejectDuplicateKeys ? parseUniqueJson(rawText) : JSON.parse(rawText);
   } catch {
     return { ok: false, status: 400, error: "invalid_json" };
   }
@@ -827,6 +825,7 @@ export async function proxyAuthorizedConnectionsMutation(
   relativePath: string,
   options: {
     readonly allowEmptyBody?: boolean | undefined;
+    readonly rejectDuplicateKeys?: boolean | undefined;
     readonly maxRequestBytes?: number | undefined;
     readonly env?: EnvRecord | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
@@ -836,6 +835,7 @@ export async function proxyAuthorizedConnectionsMutation(
   const parsed = await readStudioMutationJsonBody(request, {
     maxBytes: options.maxRequestBytes,
     allowEmpty: options.allowEmptyBody,
+    rejectDuplicateKeys: options.rejectDuplicateKeys,
   });
   if (!parsed.ok) {
     return studioErrorResponse(parsed.error, parsed.status);

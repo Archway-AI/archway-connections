@@ -67,6 +67,19 @@ export interface CohortSyncRecord {
   readonly last_generation: number;
 }
 
+export interface KlaviyoMembership {
+  readonly sync_id: string;
+  readonly checked_at: string;
+  readonly expected: number;
+  readonly observed: number;
+  readonly matched: number;
+  readonly missing: number;
+  readonly other: number;
+  readonly pages: number;
+  readonly pending: number;
+  readonly dead_letter: number;
+}
+
 export interface CohortOutboxSnapshot {
   readonly counts: {
     readonly pending: number;
@@ -208,11 +221,12 @@ export interface ProfileSplitBody {
 }
 
 export const CONSENT_DEFAULTS = ["subscribed", "unsubscribed", "not_subscribed"] as const;
-/** `POST /api/studio/profiles/import-csv?source&default_email_consent&default_sms_consent`, body `text/csv`. */
+/** `POST /api/studio/profiles/import-csv?source&default_email_consent&default_sms_consent&report=skips`, body `text/csv`. */
 export interface ProfileImportResponse {
   readonly imported: number;
   readonly updated: number;
   readonly skipped: number;
+  readonly skip_counts?: Readonly<Record<"duplicate" | "unchanged" | "refused", number>>;
   readonly errors: readonly { readonly row: number; readonly message: string }[];
   readonly warnings: readonly { readonly row: number; readonly message: string }[];
 }
@@ -311,4 +325,31 @@ export function bodyRowIssues(
     }
   }
   return out;
+}
+
+export interface LiftSummary {
+  as_of: string;
+  journey_id: string;
+  currency: string;
+  window_days: number;
+  split_node_id?: string | null;
+  excluded_profiles: { suppressed: number; erased: number };
+  arms: Record<"treatment" | "holdout", {
+    profiles: number;
+    converters: number;
+    conversion_rate: number | null;
+    gross_revenue_minor: number;
+    refunds_minor: number;
+    net_revenue_minor: number;
+    net_revenue_per_user_minor: number | null;
+  }>;
+  experiment: {
+    status: string;
+    recommendation: "withhold" | "review_only";
+    journey_version_id: string | null;
+    incomplete_profiles: number;
+    assigned_profiles: Record<"treatment" | "holdout", number>;
+  };
+  net_revenue_per_user: { absolute_lift_minor: number | null; ci95_minor: [number, number] | null };
+  conversion: { absolute_lift: number | null; ci95: [number, number] | null };
 }

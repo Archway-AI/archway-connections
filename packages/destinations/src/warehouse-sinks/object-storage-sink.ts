@@ -194,14 +194,24 @@ export type ObjectBatch = { token: string; dataKey: string; manifestKey: string;
 /** The gzip NDJSON object and manifest for one batch. Rows are sorted by insert_id, so a batch's bytes do not depend on the order the worker sent them in. */
 export function buildObjectBatch(prefix: string, rows: readonly WarehouseEventRow[], location: (key: string) => string): ObjectBatch {
   const sorted = byInsertId(rows);
+  const body = gzipSync(Buffer.from(sorted.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8"));
+  return { ...describeBatch(prefix, sorted, body, location), body };
+}
+
+// A loader checks the digest of the bytes it received. Recompressing can change the gzip representation.
+function describeBatch(prefix: string, sorted: readonly WarehouseEventRow[], body: Uint8Array, location: (key: string) => string) {
   const token = batchToken(sorted);
   const partition = partitionOf(sorted[0]!);
   const base = prefix ? `${prefix}/` : "";
   const dataKey = dataKeyOf(base, partition, `${token}.ndjson.gz`);
   const manifestKey = `${base}_manifests/dt=${partition.dt}/${token}.manifest.json`;
-  const body = gzipSync(Buffer.from(sorted.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8"));
   const manifest = manifestJson({ token, location: location(dataKey), fileFormat: "NDJSON", body, sorted });
-  return { token, dataKey, manifestKey, body, manifest, rows: sorted.length };
+  return { token, dataKey, manifestKey, manifest, rows: sorted.length };
+}
+
+/** @internal The consumer derives the expected location from its own config, never from the supplied manifest. */
+export function describeStagedObject(config: ObjectStorageSinkConfig, sorted: readonly WarehouseEventRow[], body: Uint8Array) {
+  return describeBatch(config.prefix, sorted, body, targetOf(config).location);
 }
 
 export type ObjectUploadRole = "data" | "manifest" | "iceberg_commit" | "delta_commit";

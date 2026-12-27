@@ -285,6 +285,14 @@ function lookupKeys(input: ProfileDecisionRequest) {
  * appear: an email or phone match is reported by its hash. Erased and missing profiles are never served from cache.
  */
 export async function decideProfile(deps: Deps, workspaceId: string, input: ProfileDecisionRequest): Promise<ProfileDecision> {
+  const result = await readDecision(deps, workspaceId, input) ?? await readDecision(deps, workspaceId, input);
+  if (!result) throw new DecisionChangedError();
+  return result;
+}
+
+export class DecisionChangedError extends Error {}
+
+async function readDecision(deps: Deps, workspaceId: string, input: ProfileDecisionRequest): Promise<ProfileDecision | null> {
   const ws = workspaceId.toLowerCase();
   const fields = [...new Set(input.fields)].sort();
   const traitKeys = input.trait_keys && fields.includes("traits") ? [...new Set(input.trait_keys)].sort() : undefined;
@@ -293,16 +301,22 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
   const token = decisionCache.token(ws);
   const cacheKey = canonicalJson([ws, token, identifiersHash, fields, traitKeys ?? null]);
 
-  if (!input.bypass_cache) {
-    const hit = decisionCache.get(cacheKey);
-    if (hit && !(await hasAnyErasureTombstone(deps.db, ws, hit.tombstoneHashes))) {
+  const want = new Set<DecisionField>(fields);
+  let hit = input.bypass_cache ? undefined : decisionCache.get(cacheKey);
+  if (hit) {
+    if (await hasAnyErasureTombstone(deps.db, ws, hit.tombstoneHashes)
+      || decisionCache.token(ws) !== token || hit.expiresAt <= decisionCache.now()) {
+      decisionCache.delete(cacheKey);
+      hit = undefined;
+    } else if (!want.has("consent")) {
       return { state: hit.state, as_of: nowOf(deps).toISOString(), etag: hit.etag, cache: "HIT" };
     }
-    if (hit) decisionCache.delete(cacheKey);
   }
 
+  // Another server can commit a withdrawal without advancing this process's cache generation.
+  // Use the same scoped resolver for hits and misses, including split grants and raw transitions.
   const startedAt = decisionCache.now();
-  const resolved = await resolveWorkspaceProfile(deps, ws, {
+  const resolve = () => resolveWorkspaceProfile(deps, ws, {
     ...(input.profile_id !== undefined ? { profile_id: input.profile_id } : {}),
     ...(input.customer_id !== undefined ? { customer_id: input.customer_id } : {}),
     ...(input.email !== undefined ? { email: input.email } : {}),
@@ -314,6 +328,23 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
     include_objects: false,
   });
 
+  let resolved = await resolve();
+  let holdouts: HoldoutAssignment[] | undefined;
+  if (resolved.status === "resolved" && want.has("holdouts")) {
+    const id = resolved.profile.profile_id;
+    if (hit && hit.state.profile_id === id && hit.expiresAt > decisionCache.now()) {
+      holdouts = hit.state.holdouts;
+    } else {
+      holdouts = await loadHoldouts(deps, ws, id);
+      // Holdouts use a separate transaction that may have waited behind the consent writer.
+      if (want.has("consent")) {
+        resolved = await resolve();
+        if (resolved.status === "resolved" && resolved.profile.profile_id !== id) return null;
+      }
+    }
+  }
+  if (decisionCache.token(ws) !== token) return null;
+
   if (resolved.status !== "resolved") {
     const state: DecisionState =
       resolved.status === "erased" ? { status: "erased", profile_id: resolved.profile_id } : { status: "not_found" };
@@ -321,7 +352,6 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
   }
 
   const profile = resolved.profile;
-  const want = new Set<DecisionField>(fields);
   const state: Extract<DecisionState, { status: "resolved" }> = {
     status: "resolved",
     profile_id: profile.profile_id,
@@ -329,10 +359,18 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
     ...(want.has("traits") ? { traits: projectTraits(profile.attributes, traitKeys) } : {}),
     ...(want.has("audiences") ? { audiences: profile.segments.map((s) => ({ audience_id: s.audience_id, name: s.name })) } : {}),
     ...(want.has("scores") ? { scores: profile.scores } : {}),
-    ...(want.has("holdouts") ? { holdouts: await loadHoldouts(deps, ws, profile.profile_id) } : {}),
+    ...(holdouts ? { holdouts } : {}),
     ...(want.has("consent") ? { consent: profile.consent } : {}),
   };
   const etag = decisionEtag(state);
+  if (hit) {
+    if (hit.etag === etag && hit.expiresAt > decisionCache.now()) {
+      return { state: hit.state, as_of: resolved.as_of, etag, cache: "HIT" };
+    }
+    decisionCache.delete(cacheKey);
+    // A changed decision must not extend the lifetime of reused assignments.
+    if (holdouts && holdouts === hit.state.holdouts) return null;
+  }
   const personKeys = [
     `uid:${profile.profile_id}`,
     `profile:${profile.profile_id}`,

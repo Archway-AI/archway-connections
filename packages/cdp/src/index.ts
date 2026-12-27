@@ -7,3 +7,4 @@ export * from "./inapp.ts";
 export * from "./warehouse-audience.ts";
 export * from "./frequency-cap.ts";
 export * from "./scoring.ts";
+export * from "./score-evaluation.ts";

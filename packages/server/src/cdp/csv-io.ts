@@ -7,6 +7,7 @@
 //   Header columns (case-insensitive): email, phone, external_id, customer_id, email_consent, sms_consent. Every other
 //   column is a custom trait kept as a string. A blank cell leaves the trait or consent alone.
 //   Answer: { imported, updated, skipped, errors: [{ row, message }], warnings: [{ row, message }] }. `row` counts data rows from 1.
+//   Add `?report=skips` for counts of duplicate, unchanged and refused rows within `skipped`.
 //   `errors` are invalid rows. `warnings` explain rows that were refused or only partly applied, such as an erased
 //   person or a consent that was not changed because the person had unsubscribed.
 //
@@ -339,6 +340,7 @@ export type ImportOptions = {
   readonly source: string;
   readonly defaultConsent: { readonly email?: ConsentStatusValue; readonly sms?: ConsentStatusValue };
   readonly tcpa?: z.infer<typeof Tcpa>;
+  readonly reportSkips?: boolean;
 };
 
 type Identifier = "email" | "phone" | "external_id" | "customer_id";
@@ -438,7 +440,20 @@ export function buildImportRow(plan: Plan, cells: readonly string[], options: Im
 }
 
 type Row = { row: number; message: string };
-export type ImportResult = { imported: number; updated: number; skipped: number; errors: Row[]; warnings: Row[] };
+type SkipReason = "duplicate" | "unchanged" | "refused";
+export type ImportResult = {
+  imported: number;
+  updated: number;
+  skipped: number;
+  skip_counts?: Record<SkipReason, number>;
+  errors: Row[];
+  warnings: Row[];
+};
+
+function skip(result: ImportResult, reason: SkipReason): void {
+  result.skipped++;
+  if (result.skip_counts) result.skip_counts[reason]++;
+}
 
 const RANK_STATUS = sql`CASE l.status WHEN 'suppressed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'not_subscribed' THEN 2 WHEN 'pending_double_opt_in' THEN 3 ELSE 4 END`;
 
@@ -460,6 +475,8 @@ export async function importProfileRows(
   deps: Deps, workspaceId: string, plan: Plan, rows: AsyncIterable<string[]>, options: ImportOptions,
 ): Promise<ImportResult> {
   const result: ImportResult = { imported: 0, updated: 0, skipped: 0, errors: [], warnings: [] };
+  const seen = options.reportSkips ? new Set<string>() : undefined;
+  if (seen) result.skip_counts = { duplicate: 0, unchanged: 0, refused: 0 };
   const touched: string[] = [];
   let rowNo = 0;
   let unexpected = 0;
@@ -471,7 +488,10 @@ export async function importProfileRows(
       continue;
     }
     try {
-      await importOne(deps, workspaceId, rowNo, built, result, touched);
+      // A repeated row may follow a changed trait or an opt-out. Classify it only after checking current state.
+      const key = seen ? JSON.stringify(built.input) : "";
+      await importOne(deps, workspaceId, rowNo, built, result, touched, seen?.has(key) ?? false);
+      seen?.add(key);
     } catch {
       // One failed row must not discard the rows already written. Give up only when the database keeps failing.
       result.errors.push({ row: rowNo, message: "The row could not be written." });
@@ -483,7 +503,7 @@ export async function importProfileRows(
   return result;
 }
 
-async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: ImportRow, result: ImportResult, touched: string[]): Promise<void> {
+async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: ImportRow, result: ImportResult, touched: string[], repeated: boolean): Promise<void> {
   const nowIso = nowOf(deps).toISOString();
   const { input } = built;
   const ids = extractNormalizedIdentities({
@@ -494,7 +514,7 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
     WHERE workspace_id = ${workspaceId}::uuid
       AND (id_type, id_value_norm) IN (SELECT t.a, t.b FROM unnest(${sql.param(ids.map(i => i.idType))}::text[], ${sql.param(ids.map(i => i.idValueNorm))}::text[]) AS t(a, b))`)).rows;
   if (owners.length > 1) {
-    result.skipped++;
+    skip(result, "refused");
     result.warnings.push({ row: rowNo, message: "The identifiers belong to different profiles, so the row was not imported." });
     return;
   }
@@ -530,19 +550,21 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
   }
   // An import never reverses an unsubscribe or a suppression (also re-checked inside upsertProfile's lock).
   const applied: typeof consent = [];
+  let heldConsent = false;
   for (const entry of consent) {
     const now = current.get(entry.channel);
     if (now === entry.status) continue;
     const isSuppressed = now === "suppressed" || epSuppressed.has(entry.channel) || (entry.status === "subscribed" && profile.rows[0]?.suppressed_at != null);
     const blocked = isSuppressed || (now === "unsubscribed" && entry.status !== "unsubscribed");
     if (blocked) {
+      heldConsent = true;
       result.warnings.push({ row: rowNo, message: `${entry.channel} consent was not changed because the person is ${isSuppressed ? "suppressed" : "unsubscribed"}.` });
       continue;
     }
     applied.push(entry);
   }
   if (!changed && applied.length === 0) {
-    result.skipped++;
+    skip(result, heldConsent ? "refused" : repeated ? "duplicate" : "unchanged");
     return;
   }
   const out = await upsertProfile(deps, workspaceId, { ...input, profile_id: profileId, consent: applied }, { realtime: false, protectOptOut: true });
@@ -551,7 +573,7 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
       result.warnings.push({ row: rowNo, message: `${skipped.channel} consent was not changed because the person is ${skipped.reason}.` });
     }
     if (!changed && applied.length > 0 && (out.skipped_consent?.length ?? 0) === applied.length) {
-      result.skipped++;
+      skip(result, "refused");
       return;
     }
     result.updated++;
@@ -560,7 +582,7 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
 }
 
 function refused(result: ImportResult, row: number, error: string): void {
-  result.skipped++;
+  skip(result, "refused");
   const message = error === "profile_erased" ? "The person was erased, so the row was not imported."
     : error === "identity_policy_conflict" ? "The identity policy refused the row."
     : "An identifier belongs to another profile, so the row was not imported.";
@@ -652,6 +674,7 @@ export function mountCsvIoRoutes(
     }).safeParse(optionInput);
     if (!parsedOptions.success) return c.json({ error: "invalid_options", issues: parsedOptions.error.issues.map(i => ({ path: i.path, message: i.message })) }, 400);
     const options: ImportOptions = {
+      reportSkips: query.report === "skips",
       source: parsedOptions.data.source ?? "csv_import",
       defaultConsent: parsedOptions.data.default_consent ?? {},
       ...(parsedOptions.data.tcpa ? { tcpa: parsedOptions.data.tcpa } : {}),

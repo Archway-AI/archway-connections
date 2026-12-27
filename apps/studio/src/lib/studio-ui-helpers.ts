@@ -205,6 +205,7 @@ export interface DeliveryFunnelCounts {
   readonly queued: number;
   readonly failed: number;
   readonly maybeDelivered: number;
+  readonly dryRun: number;
   readonly delivered: number;
 }
 
@@ -219,7 +220,8 @@ export function computeDeliveryFunnel(
   const skipped = c("skipped");
   const failed = c("dead") + c("dropped");
   const queued = health.queue.pending + health.queue.in_flight;
-  const filtered = blockedConsent + skipped;
+  const dryRun = c("dry_run");
+  const filtered = blockedConsent + skipped + dryRun;
   const pendingOrFailed = queued + failed + maybeDelivered;
   const totalEligible = delivered + filtered + pendingOrFailed;
   return {
@@ -231,6 +233,7 @@ export function computeDeliveryFunnel(
     queued,
     failed,
     maybeDelivered,
+    dryRun,
     delivered,
   };
 }

@@ -22,5 +22,7 @@ export { createTenxTools, GOVERNED_ACTION_TYPES, GROWTH_PACK_NAMES } from "./ten
 export type { ErasureSubject } from "./admin-client.ts";
 export { ConnectionsMcpServer, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./mcp-server.ts";
 export type { McpServerOptions } from "./mcp-server.ts";
+export { handleWorkspaceMcp } from "./workspace-http.ts";
+export type { WorkspaceMcpReads } from "./workspace-http.ts";
 export { buildContextFromEnv, runCli } from "./cli.ts";
 export type { CliIo } from "./cli.ts";

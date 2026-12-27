@@ -127,6 +127,7 @@ export function ImportCsvDialog({
           csv: text,
           query: {
             source: source.trim() || undefined,
+            report: "skips",
             default_email_consent: emailConsent || undefined,
             default_sms_consent: smsConsent || undefined,
             tcpa_sender_id: tcpaSenderId.trim() || undefined,
@@ -244,7 +245,12 @@ export function ImportCsvDialog({
         <ErrorAlert message={action.error} />
         {result ? (
           <p role="status" className="rounded-ds-sm border border-ds-ok/40 bg-ds-ok-soft px-3 py-2 text-xs text-ds-foreground">
-            Imported {result.imported}, updated {result.updated}, skipped {result.skipped}.
+            Imported {result.imported}, updated {result.updated}, skipped {result.skipped}. Invalid rows {result.errors.length}.
+            {result.skip_counts && result.skipped > 0 ? (
+              <span className="mt-1 block">
+                Duplicates {result.skip_counts.duplicate} · Unchanged {result.skip_counts.unchanged} · Refused {result.skip_counts.refused}
+              </span>
+            ) : null}
           </p>
         ) : null}
         <IssueTable title="Errors" rows={result?.errors ?? failedRows} tone="err" />

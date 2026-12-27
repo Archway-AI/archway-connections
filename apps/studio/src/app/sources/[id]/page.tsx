@@ -71,11 +71,7 @@ import {
 import { MiniSparkline, SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
-import {
-  prependStreamEvents,
-  subscribeStudioEventStream,
-  type StreamTransportMode,
-} from "../../../lib/studio-sse.ts";
+import { useEventFeed } from "../../../lib/use-event-feed.ts";
 import { formatCsvCell } from "../../../lib/studio-ui-helpers.ts";
 import {
   formatCount,
@@ -86,8 +82,6 @@ import {
   humanizeSourceName,
 } from "../../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
-  DeliveryLogResponse,
   DestinationRecord,
   EventRecord,
   RotateSourceCredentialsPayload,
@@ -840,7 +834,8 @@ function OverviewTab({
                             ) : destSum ? (
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="ok" className="aui-num">
-                                  {formatCount(destSum.delivered_24h)} delivered
+                                  {formatCount(destSum.delivered_24h)} accepted
+                                  {destSum.uncertain_24h > 0 && ` · ${formatCount(destSum.uncertain_24h)} uncertain`}
                                 </Badge>
                                 <Badge tone={destSum.failed_24h > 0 ? "err" : "neutral"} className="aui-num">
                                   {formatCount(destSum.failed_24h)} failed
@@ -923,7 +918,7 @@ function CopyRow({ label, value }: { readonly label: string; readonly value: str
 
 /* ── Debugger tab (Real-time by default, Live|Pause, Track/Page/Identify/Screen/Order, Pretty/Raw/Violations) ── */
 
-const LIVE_POLL_MS = 4000;
+
 
 function DebuggerTab({
   source,
@@ -936,73 +931,11 @@ function DebuggerTab({
   readonly violations: readonly TrackingViolationRecord[];
   readonly onViewInSchema: (eventName: string) => void;
 }) {
-  const { activeWorkspaceId, fetchJson, refreshOverview } = useStudio();
-  const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [live, setLive] = useState(true);
-  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
+  const { events, loading, error, selected: selectedKey, select: setSelectedKey,
+    refresh: load, fetchEventLog, streamMode, notice } = useEventFeed({ sourceId: source.id, limit: 150, live });
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [search, setSearch] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-
-  const load = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const data = await fetchJson<readonly EventRecord[]>(
-          `/api/studio/events?source_id=${encodeURIComponent(source.id)}&limit=150`,
-        );
-        const list = Array.isArray(data) ? data : [];
-        setEvents(list);
-        setSelectedKey((prev) => {
-          if (prev && list.some((e) => String(e.id) === prev)) return prev;
-          return list[0] ? String(list[0].id) : null;
-        });
-        setError(null);
-      } catch (err) {
-        setError(errorMessage(err, "Failed to load events."));
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [fetchJson, source.id],
-  );
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // Real-time Server-Sent Events stream with Bearer auth + automatic fallback to polling
-  useEffect(() => {
-    if (!live) {
-      setStreamMode("paused");
-      return;
-    }
-    const controller = new AbortController();
-    setStreamMode("connecting");
-    subscribeStudioEventStream({
-      path: `/api/studio/events/stream?source_id=${encodeURIComponent(source.id)}&poll_ms=1000`,
-      workspaceId: activeWorkspaceId,
-      signal: controller.signal,
-      onModeChange: setStreamMode,
-      onUnauthorized: () => {
-        void refreshOverview();
-      },
-      onEvent: (incoming) => {
-        setEvents((prev) => prependStreamEvents(prev ?? [], [incoming], 150));
-        setSelectedKey((prev) => prev ?? String(incoming.id));
-      },
-    });
-    return () => controller.abort();
-  }, [live, source.id, activeWorkspaceId, refreshOverview]);
-
-  useEffect(() => {
-    if (!live || streamMode !== "polling") return;
-    const timer = window.setInterval(() => void load(true), LIVE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [live, streamMode, load]);
-
   const destinationMap = useMemo(
     () =>
       new Map(
@@ -1014,22 +947,13 @@ function DebuggerTab({
   const violationsByEventId = useMemo(() => {
     const map = new Map<string, TrackingViolationRecord[]>();
     for (const v of violations) {
+      if (v.source_id !== source.id) continue;
       const arr = map.get(v.event_id);
       if (arr) arr.push(v);
       else map.set(v.event_id, [v]);
     }
     return map;
-  }, [violations]);
-
-  const fetchEventLog = useCallback(
-    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
-      const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
-      );
-      return res.entries ?? [];
-    },
-    [fetchJson],
-  );
+  }, [violations, source.id]);
 
   const kindCounts = useMemo(() => {
     const counts: Record<"all" | EventKind, number> = {
@@ -1066,6 +990,11 @@ function DebuggerTab({
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      {notice ? (
+        <p role="status" className="text-xs text-ds-muted">
+          {notice}
+        </p>
+      ) : null}
       {error ? (
         <p role="alert" className="text-xs text-ds-danger">
           {error}
@@ -1099,7 +1028,15 @@ function DebuggerTab({
                     ) : null}
                     <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
                   </span>
-                  <span>Live</span>
+                  <span>
+                    {live
+                      ? streamMode === "sse"
+                        ? "Live · SSE"
+                        : streamMode === "polling"
+                          ? "Live · Polling"
+                          : "Live"
+                      : "Live"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1142,7 +1079,6 @@ function DebuggerTab({
                 <ArrowUpRight className="size-3.5" aria-hidden="true" />
               </Link>
             </div>
-
             {/* Event Type Chips: All | Track | Page | Identify | Screen | Group | Order */}
             <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
               {SOURCE_DEBUGGER_KINDS.map((k) => {
@@ -1165,7 +1101,7 @@ function DebuggerTab({
                 );
               })}
             </div>
-            {search.trim() && events !== null ? (
+            {search.trim() && (!loading || events.length > 0) ? (
               <p role="status" className="text-xs text-ds-muted">
                 {formatCount(filtered.length)} {filtered.length === 1 ? "event matches" : "events match"}
               </p>
@@ -1173,7 +1109,7 @@ function DebuggerTab({
           </>
         }
         list={
-          events === null ? (
+          loading && !events.length ? (
             <p className="px-3.5 py-8 text-xs text-ds-muted">Loading live events…</p>
           ) : filtered.length === 0 ? (
             <p className="px-3.5 py-10 text-center text-xs text-ds-muted">
@@ -1210,7 +1146,7 @@ function DebuggerTab({
                         ) : (
                           <CheckCircle2
                             className="size-3.5 shrink-0 text-ds-accent"
-                            aria-label="Allowed"
+                            aria-label="Received"
                           />
                         )}
                         <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">

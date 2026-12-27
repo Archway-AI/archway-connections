@@ -102,13 +102,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function enforcedPlans(plans: readonly TrackingPlanRecord[]): readonly TrackingPlanRecord[] {
-  return plans.filter((p) => p.status !== "disabled");
+  return plans.filter((p) => p.status === "active");
 }
 
 function buildCatalog(
   events: readonly EventRecord[],
   plans: readonly TrackingPlanRecord[],
   violations: readonly TrackingViolationRecord[],
+  sources: ReadonlyMap<string, string>,
 ): readonly CatalogRow[] {
   const groups = new Map<
     string,
@@ -135,11 +136,15 @@ function buildCatalog(
       }
     }
   }
-  const violating = new Set(violations.map((v) => v.event_name));
+  const violating = new Set(violations.filter((v) => !v.resolved_at).map((v) => v.event_name));
   const live = enforcedPlans(plans);
   return [...groups.entries()]
     .map(([name, g]) => {
-      const coveringPlan = live.find((p) => Object.hasOwn(p.rules?.events ?? {}, name)) ?? null;
+      const coveringPlan = live.find(({ rules }) => [...g.sources].every((id) => {
+        const binding = rules.sources?.find((entry) => entry.name === sources.get(id));
+        const contract = binding ? rules.versions?.[binding.version] : rules;
+        return Object.hasOwn(contract?.events ?? {}, name);
+      })) ?? null;
       const status: CoverageStatus = violating.has(name)
         ? "violating"
         : coveringPlan
@@ -194,6 +199,7 @@ interface EventRuleDraft {
 }
 
 interface PlanDraft {
+  readonly rawRules?: Readonly<Record<string, unknown>>;
   readonly name: string;
   readonly status: TrackingPlanPutPayload["status"];
   readonly enforcement: TrackingPlanPutPayload["enforcement_mode"];
@@ -253,9 +259,26 @@ function rulesToEventDrafts(rules: unknown): {
   };
 }
 
+// A visual edit must never silently narrow a versioned contract.
+function needsRawEditor(rules: Record<string, unknown>): boolean {
+  if (Object.keys(rules).some((key) => !["events", "allow_unlisted_events"].includes(key))) return true;
+  if (!isPlainObject(rules.events)) return true;
+  return Object.values(rules.events).some((event) => {
+    if (!isPlainObject(event) || Object.keys(event).some((key) => !["properties", "max_per_minute", "strip_unknown_properties"].includes(key))) return true;
+    if (event.properties === undefined) return false;
+    if (!isPlainObject(event.properties)) return true;
+    return Object.values(event.properties).some((p) =>
+      !isPlainObject(p) || Object.keys(p).some((key) => !["type", "required", "enum"].includes(key)) ||
+      (Array.isArray(p.enum) && p.enum.some((v) => typeof v === "string" && (
+        !v || v.includes(",") || v.trim() !== v || (!p.type && parseEnumValue(v, "any") !== v)
+      ))));
+  });
+}
+
 function planToDraft(plan: TrackingPlanRecord): PlanDraft {
   const { allowUnlisted, events } = rulesToEventDrafts(plan.rules);
   return {
+    ...(needsRawEditor(plan.rules) ? { rawRules: plan.rules } : {}),
     name: plan.name,
     status: pickOne(PLAN_STATUSES, plan.status, "draft"),
     enforcement: pickOne(ENFORCEMENT_MODES, plan.enforcement_mode, "observe"),
@@ -418,6 +441,7 @@ function draftToLooseRules(draft: PlanDraft): unknown {
 function describeSaveError(err: unknown): string {
   if (err instanceof StudioApiError) {
     if (err.status === 403) return "Your console role cannot change tracking plans.";
+    if (err.code === "tracking_plan_version_conflict") return "Published rules are immutable. Add a new version and update its source binding.";
     if (err.code === "invalid_tracking_plan") {
       return "The server rejected this tracking plan. Check event names, property rules, and enum values.";
     }
@@ -452,6 +476,7 @@ function SchemasInner() {
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogStatus, setCatalogStatus] = useState<"all" | CoverageStatus>("all");
+  const [showOpen, setShowOpen] = useState(true);
   const [expandedPlanId, setExpandedPlanId] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorSeed | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -493,6 +518,9 @@ function SchemasInner() {
 
   const plans = data?.tracking_plans ?? [];
   const violations = data?.violations ?? [];
+  const quarantine = error || loading ? null : data?.quarantine;
+  const reviewing = showOpen && quarantine !== null && quarantine !== undefined && quarantine.open_events > 0;
+  const rows = reviewing ? quarantine.violations : violations;
 
   const sourceNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -502,7 +530,10 @@ function SchemasInner() {
     return map;
   }, [overview?.sources_summary]);
 
-  const catalog = useMemo(() => buildCatalog(events, plans, violations), [events, plans, violations]);
+  const catalog = useMemo(() => {
+    const names = new Map(overview?.sources_summary.map((source) => [source.id, source.name]));
+    return buildCatalog(events, plans, violations, names);
+  }, [events, plans, violations, overview?.sources_summary]);
 
   const catalogCounts = useMemo(() => {
     const counts = { all: catalog.length, covered: 0, unlisted: 0, violating: 0 };
@@ -533,6 +564,10 @@ function SchemasInner() {
     }
     const target = enforcedPlans(plans)[0] ?? null;
     const base = target ? planToDraft(target) : emptyPlanDraft();
+    if (base.rawRules) {
+      openEditor(base, false);
+      return;
+    }
     const rule: EventRuleDraft = {
       id: nextDraftId(),
       name: row.name,
@@ -563,23 +598,23 @@ function SchemasInner() {
     void refreshOverview();
   };
 
-  const tabCount = (n: number) => <span className="aui-num">{formatCount(n)}</span>;
+  const tabCount = (n: number) => <span className="aui-num ml-1">({formatCount(n)})</span>;
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 max-w-full overflow-x-auto">
-          <TabsList>
-            <TabsTrigger value="catalog">Event catalog ({tabCount(catalog.length)})</TabsTrigger>
-            <TabsTrigger value="plans">Tracking plans ({tabCount(plans.length)})</TabsTrigger>
+          <TabsList className="flex flex-wrap [&>button]:whitespace-nowrap">
+            <TabsTrigger value="catalog">Event catalog{tabCount(catalog.length)}</TabsTrigger>
+            <TabsTrigger value="plans">Tracking plans{tabCount(plans.length)}</TabsTrigger>
             <TabsTrigger value="violations">
-              Contract violations ({tabCount(violations.length)})
+              Contract violations{tabCount(violations.length)}
             </TabsTrigger>
             <TabsTrigger value="rejections">
-              Engine rejections ({tabCount(data?.engine_rejections.length ?? 0)})
+              Engine rejections{tabCount(data?.engine_rejections.length ?? 0)}
             </TabsTrigger>
             <TabsTrigger value="erasures">
-              Privacy erasures ({tabCount(data?.erasures.length ?? 0)})
+              Privacy erasures{tabCount(data?.erasures.length ?? 0)}
             </TabsTrigger>
           </TabsList>
         </div>
@@ -834,7 +869,8 @@ function SchemasInner() {
                             <Badge tone="neutral">{plan.enforcement_mode}</Badge>
                           </td>
                           <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                            {formatCount(Object.keys(plan.rules?.events ?? {}).length)}
+                            {formatCount(new Set([plan.rules, ...Object.values(plan.rules.versions ?? {})]
+                              .flatMap((contract) => Object.keys(contract.events ?? {}))).size)}
                           </td>
                           <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
                             v{plan.version}
@@ -876,19 +912,31 @@ function SchemasInner() {
           <CardHeader>
             <CardTitle>Contract violations</CardTitle>
             <CardDescription>
-              Recent events flagged or blocked by an active tracking plan.
+              {loading ? "Checking quarantine…" : !quarantine ? "Quarantine status unavailable." :
+                quarantine.open_events === 0 ? "No open events in the tracked quarantine." :
+                  `${formatCount(quarantine.open_events)} ${quarantine.open_events === 1 ? "event needs" : "events need"} correction.`}
+              {" "}Resubmit through the original source with the same event ID and plan revision. Only a newly accepted correction closes the review.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {!loading && violations.length === 0 ? (
+            <div className="mb-3 flex flex-wrap items-center gap-2">
+              {quarantine && quarantine.open_events > 0 && (
+                <Button size="sm" variant="secondary" onClick={() => setShowOpen(!showOpen)}>
+                  {reviewing ? "Show recent history" : "Show open violations"}
+                </Button>
+              )}
+              <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadSchemas()}>Refresh violations</Button>
+              <span className="text-xs text-ds-muted">{reviewing ? "Open rules" : "Recent history"} · Up to 100 rows</span>
+            </div>
+            {!loading && rows.length === 0 ? (
               <EmptyState
                 title="No contract violations"
-                description="Incoming events are complying with your active tracking plans."
+                description="No recent rule failures were returned."
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[50rem] text-left text-xs">
-                  <thead>
+                <table className="block w-full text-left text-xs lg:table">
+                  <thead className="hidden lg:table-header-group">
                     <tr className="border-b border-ds-line text-ds-muted">
                       <th className="py-2 pr-3 font-medium">Event</th>
                       <th className="py-2 pr-3 font-medium">Rule code</th>
@@ -898,34 +946,41 @@ function SchemasInner() {
                       <th className="py-2 text-right font-medium">Debugger</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {violations.map((v) => (
-                      <tr key={String(v.id)}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">{v.event_name}</div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                            {v.event_id}
+                  <tbody className="block divide-y divide-ds-line-soft lg:table-row-group">
+                    {rows.map((v) => (
+                      <tr key={String(v.id)} className="grid min-w-0 grid-cols-2 gap-x-2 py-3 lg:table-row">
+                        <td className="col-span-2 min-w-0 break-all py-1 lg:py-2.5 lg:pr-3">
+                          <div className="font-medium text-ds-foreground">
+                            {v.event_name.startsWith("custom:") ? "Custom event" : v.event_name}
                           </div>
+                          {v.source_id && <div className="text-ds-muted">{sourceNames.get(v.source_id) ?? v.source_id}</div>}
+                          <details className="aui-mono max-w-64 text-[0.6875rem] text-ds-muted">
+                            <summary className="cursor-pointer">ID {v.event_id.slice(0, 12)}…</summary>
+                            {v.event_name.startsWith("custom:") && <div>{v.event_name}</div>}
+                            {v.event_id}
+                          </details>
                         </td>
-                        <td className="aui-mono py-2.5 pr-3 text-ds-danger">{v.rule_code}</td>
+                        <td className="aui-mono break-words py-2 lg:pr-3 text-ds-danger">{v.rule_code}</td>
                         <td className="py-2.5 pr-3">
-                          <Badge tone={v.action_taken === "block" ? "err" : "warn"}>
-                            {v.action_taken}
+                          <Badge tone={v.resolved_at ? "ok" : v.action_taken === "quarantined" ? "err" : "warn"}>
+                            {v.resolved_at ? "Corrected" : v.action_taken}
                           </Badge>
+                          {v.resolved_at && <div className="mt-1 text-ds-muted">{formatTimestamp(v.resolved_at)}</div>}
+                          {v.plan_version != null && <div className="mt-1 text-ds-muted">Revision {v.plan_version}</div>}
                         </td>
-                        <td className="aui-mono py-2.5 pr-3 text-ds-muted">
+                        <td className="aui-mono break-all py-1 lg:pr-3 text-ds-muted">
                           {v.sample_path ?? "-"}
                         </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
+                        <td className="aui-num py-1 text-left lg:pr-3 lg:text-right text-ds-muted">
                           {formatTimestamp(v.occurred_at)}
                         </td>
-                        <td className="py-2.5 text-right">
-                          <Link
+                        <td className="col-span-2 py-1 text-left lg:text-right">
+                          {v.event_name.startsWith("custom:") ? null : <Link
                             href={`/debugger?event=${encodeURIComponent(v.event_name)}`}
                             className="font-medium text-ds-accent hover:underline"
                           >
                             Inspect in Debugger
-                          </Link>
+                          </Link>}
                         </td>
                       </tr>
                     ))}
@@ -1072,6 +1127,28 @@ function ReadOnlyHint() {
 
 function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
   const { allowUnlisted, events } = rulesToEventDrafts(plan.rules);
+  if (needsRawEditor(plan.rules)) {
+    return (
+      <div className="space-y-3 rounded-ds-sm border border-ds-line p-3 text-xs">
+        <div className="font-medium">Default for other sources · {plan.enforcement_mode}</div>
+        {plan.rules.sources?.map((binding) => (
+          <div key={binding.name} className="flex flex-wrap items-center gap-2">
+            <strong>{binding.name}</strong>
+            <span>{binding.version} · {binding.enforcement_mode}</span>
+            <span className="text-ds-muted">
+              {Object.keys(plan.rules.versions?.[binding.version]?.events ?? {}).join(", ") || "No event rules"}
+            </span>
+          </div>
+        ))}
+        <details>
+          <summary className="cursor-pointer text-ds-accent">View all rules and conditions</summary>
+          <pre className="aui-mono mt-2 max-h-72 max-w-xl overflow-auto rounded-ds-sm bg-ds-subtle p-3">
+            {JSON.stringify(plan.rules, null, 2)}
+          </pre>
+        </details>
+      </div>
+    );
+  }
   return (
     <div className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1135,12 +1212,12 @@ function TrackingPlanEditor({
   readonly seed: EditorSeed;
   readonly canWrite: boolean;
   readonly onClose: () => void;
-  readonly onSave: (payload: TrackingPlanPutPayload) => Promise<TrackingPlanRecord | null>;
+  readonly onSave: (payload: Omit<TrackingPlanPutPayload, "rules"> & { rules: unknown }) => Promise<TrackingPlanRecord | null>;
   readonly onSaved: (saved: TrackingPlanRecord | null, name: string) => void;
 }) {
   const [draft, setDraft] = useState<PlanDraft>(seed.draft);
-  const [mode, setMode] = useState<"visual" | "raw">("visual");
-  const [rawText, setRawText] = useState("");
+  const [mode, setMode] = useState<"visual" | "raw">(seed.draft.rawRules ? "raw" : "visual");
+  const [rawText, setRawText] = useState(() => JSON.stringify(seed.draft.rawRules ?? {}, null, 2));
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1157,16 +1234,14 @@ function TrackingPlanEditor({
       ),
     }));
 
-  /** Parses the raw tab back into the draft. Returns null when the JSON is unusable. */
-  const draftFromRaw = (): PlanDraft | null => {
+  const readRaw = (): Record<string, unknown> | null => {
     try {
       const parsed: unknown = JSON.parse(rawText);
       if (!isPlainObject(parsed) || !isPlainObject(parsed["events"])) {
         setFormError('Rules JSON must be an object with an "events" object.');
         return null;
       }
-      const { allowUnlisted, events } = rulesToEventDrafts(parsed);
-      return { ...draft, allowUnlisted, events };
+      return parsed;
     } catch (err) {
       setFormError(`Rules JSON is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`);
       return null;
@@ -1179,25 +1254,29 @@ function TrackingPlanEditor({
       setRawText(JSON.stringify(draftToLooseRules(draft), null, 2));
       setMode("raw");
     } else if (next === "visual" && mode === "raw") {
-      const parsed = draftFromRaw();
+      const parsed = readRaw();
       if (!parsed) return;
-      setDraft(parsed);
+      if (needsRawEditor(parsed)) {
+        setFormError("Keep editing in Raw rules JSON to preserve source bindings, versions and advanced property rules.");
+        return;
+      }
+      setDraft({ ...draft, ...rulesToEventDrafts(parsed) });
       setMode("visual");
     }
   };
 
   const save = async () => {
     setFormError(null);
-    const current = mode === "raw" ? draftFromRaw() : draft;
-    if (!current) return;
-    const checked = draftToPayload(current);
+    const raw = mode === "raw" ? readRaw() : null;
+    if (mode === "raw" && !raw) return;
+    const checked = draftToPayload(raw ? { ...draft, events: [] } : draft);
     if (!checked.ok) {
       setFormError(checked.error);
       return;
     }
     setSaving(true);
     try {
-      const saved = await onSave(checked.payload);
+      const saved = await onSave(raw ? { ...checked.payload, rules: raw } : checked.payload);
       onSaved(saved, checked.payload.name);
     } catch (err) {
       setFormError(describeSaveError(err));
@@ -1221,8 +1300,9 @@ function TrackingPlanEditor({
         <DialogHeader>
           <DialogTitle>{seed.isNew ? "New tracking plan" : `Edit ${seed.draft.name}`}</DialogTitle>
           <DialogDescription>
-            Event rules are checked at ingress. Observe logs violations, quarantine holds events,
-            and drop discards them.
+            {seed.draft.rawRules?.versions
+              ? "Add a version and update its source binding. Default rules only apply to sources without a binding."
+              : "Observe records rule failures. Quarantine requires a corrected submission. Drop discards invalid events."}
           </DialogDescription>
         </DialogHeader>
 
@@ -1431,8 +1511,7 @@ function TrackingPlanEditor({
 
             <TabsContent value="raw" className="mt-3 min-w-0 space-y-2">
               <p className="text-xs text-ds-muted">
-                Edit <span className="aui-mono">allow_unlisted_events</span> and{" "}
-                <span className="aui-mono">events</span> in bulk. Switching back checks the JSON.
+                Edit the complete contract here. Use versions and sources to roll out rules by source. The server validates the saved document.
               </p>
               <textarea
                 aria-label="Raw rules JSON"

@@ -254,7 +254,11 @@ pub struct OrderEvent {
 }
 
 impl OrderEvent {
-    pub fn from_minor(order_id: impl Into<String>, currency: impl Into<String>, value_minor: i64) -> Self {
+    pub fn from_minor(
+        order_id: impl Into<String>,
+        currency: impl Into<String>,
+        value_minor: i64,
+    ) -> Self {
         Self {
             order_id: order_id.into(),
             currency: currency.into(),
@@ -268,7 +272,11 @@ impl OrderEvent {
         }
     }
 
-    pub fn from_total(order_id: impl Into<String>, currency: impl Into<String>, total: impl Into<String>) -> Self {
+    pub fn from_total(
+        order_id: impl Into<String>,
+        currency: impl Into<String>,
+        total: impl Into<String>,
+    ) -> Self {
         Self {
             order_id: order_id.into(),
             currency: currency.into(),
@@ -469,7 +477,8 @@ impl Event {
                     .properties
                     .insert("value_minor".into(), value_minor.into());
                 if !e.items.is_empty() {
-                    let items_val = serde_json::to_value(&e.items).map_err(|_| Error::InvalidEvent)?;
+                    let items_val =
+                        serde_json::to_value(&e.items).map_err(|_| Error::InvalidEvent)?;
                     e.common.properties.insert("items".into(), items_val);
                 }
                 if let Some(coupon) = e.coupon {

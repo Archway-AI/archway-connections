@@ -15,3 +15,4 @@ export * from "./money.ts";
 export * from "./transforms/index.ts";
 export * from "./migration/index.ts";
 export * from "./source-connectors/index.ts";
+export * from "./match-report.ts";

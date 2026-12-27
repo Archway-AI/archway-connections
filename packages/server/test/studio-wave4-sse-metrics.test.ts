@@ -539,3 +539,36 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
     assert.equal(forgedRes.status, 401);
   });
 });
+
+it("the debugger ties an attempt to its exact source row when message IDs repeat", async ctx => {
+  const t = await createTestApp({ adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics") } });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "trace-shop", scope: "analytics",
+    destinations: [{ name: "orders", type: "fake_analytics" }] });
+  const other = await seedWorkspace(t, { slug: "separate-shop" });
+  const base = "/admin/v1/workspaces/" + w.slug;
+  const source = await t.call("POST", base + "/sources", { admin: true, body: { kind: "http", name: "Second" } });
+  assert.equal(source.status, 201);
+  const eventId = "same_message_9000";
+  for (const key of [w.writeKey, source.json.write_key]) {
+    const response = await t.call("POST", "/v1/track", { key, body: evt({ event_id: eventId, consent: { scope: "analytics" } }) });
+    assert.equal(response.status, 202);
+  }
+  await runWorkerOnce(t.deps);
+  const inspect = async (id: string, ws = w.slug) =>
+    t.call("GET", "/admin/v1/workspaces/" + ws + "/log?event_id=" + eventId + "&event_row_id=" + id, { admin: true });
+  const records = await t.call("GET", base + "/events", { admin: true });
+  assert.equal(records.json.length, 2);
+  const routed = records.json.find((r: { source_id: string }) => r.source_id === w.httpSourceId);
+  const second = records.json.find((r: { source_id: string }) => r.source_id === source.json.id);
+  const log = (await inspect(routed.id)).json;
+  assert.equal(log.entries.length, 1);
+  assert.deepEqual(log.deliveries, routed.deliveries);
+  assert.deepEqual((await inspect(routed.id, other.slug)).json.deliveries, []);
+  assert.deepEqual((await inspect(second.id)).json.entries, []);
+  assert.deepEqual((await inspect(routed.id, other.slug)).json.entries, []);
+  assert.equal((await inspect("bad")).status, 400);
+  assert.equal((await inspect("")).status, 400);
+  assert.equal(routed.consent_stated, true);
+  assert.equal(routed.payload.protocol_version, "archway.event.v1");
+});

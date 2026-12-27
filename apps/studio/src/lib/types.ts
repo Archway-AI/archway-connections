@@ -1,3 +1,5 @@
+import type { MappingReview, ProfileField } from "./profile-mapping.ts";
+
 export interface StudioSessionContext {
   readonly actor: string;
   readonly org_id: string;
@@ -16,6 +18,7 @@ export interface StudioOverviewCounts {
   readonly events_total: number;
   readonly events_24h: number;
   readonly deliveries_delivered_24h: number;
+  readonly deliveries_uncertain_24h: number;
   readonly deliveries_failed_24h: number;
   readonly deliveries_pending: number;
   readonly deliveries_blocked_consent_24h: number;
@@ -61,6 +64,7 @@ export interface StudioDestinationSummary {
   readonly needs_reauth: boolean;
   readonly breaker_state: string;
   readonly delivered_24h: number;
+  readonly uncertain_24h: number;
   readonly failed_24h: number;
   readonly pending: number;
   readonly blocked_consent_24h: number;
@@ -122,6 +126,7 @@ export interface EventRecord {
   readonly occurred_at: string;
   readonly received_at: string;
   readonly consent_scope: string;
+  readonly consent_stated?: boolean;
   readonly payload: Record<string, unknown>;
   readonly deliveries: readonly EventDeliveryOutcome[];
 }
@@ -294,6 +299,7 @@ export interface DeliveryLogEntry {
 }
 
 export interface DeliveryLogResponse {
+  readonly deliveries?: readonly EventDeliveryOutcome[];
   readonly entries: readonly DeliveryLogEntry[];
   readonly next_before_id: number | null;
 }
@@ -369,12 +375,14 @@ export interface ProfileJourneyRun {
 }
 
 export interface ProfileDetailResponse {
+  readonly klaviyo_subscription_test?: true;
   readonly profile_id: string;
   readonly collection: string;
   readonly as_of: string;
   readonly suppressed: boolean;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly traits: Readonly<Record<string, unknown>>;
+  readonly trait_computed_at?: Readonly<Record<string, string>>;
   readonly audiences: Readonly<Record<string, unknown>>;
   readonly identities: readonly ProfileIdentity[];
   readonly endpoints: readonly ProfileEndpoint[];
@@ -414,15 +422,21 @@ export interface IdrResponse {
   readonly conflicts: readonly IdrConflict[];
 }
 
+interface PlanEvents {
+  readonly allow_unlisted_events?: boolean | undefined;
+  readonly events?: Readonly<Record<string, unknown>> | undefined;
+}
+
 export interface TrackingPlanRecord {
   readonly id: string;
   readonly workspace_id: string;
   readonly name: string;
   readonly status: string;
   readonly enforcement_mode: string;
-  readonly rules: {
-    readonly allow_unlisted_events?: boolean | undefined;
-    readonly events?: Readonly<Record<string, unknown>> | undefined;
+  readonly rules: PlanEvents & {
+    readonly versions?: Readonly<Record<string, PlanEvents>>;
+    readonly sources?: readonly { readonly name: string; readonly version: string; readonly enforcement_mode: string }[];
+    readonly [key: string]: unknown;
   };
   readonly version: number;
   readonly created_at: string;
@@ -430,6 +444,8 @@ export interface TrackingPlanRecord {
 }
 
 export interface TrackingViolationRecord {
+  readonly plan_version?: number | null;
+  readonly resolved_at?: string | null;
   readonly id: string | number;
   readonly source_id: string | null;
   readonly plan_id: string | null;
@@ -466,7 +482,13 @@ export interface ErasureRecord {
   readonly completed_at: string | null;
 }
 
+export interface QuarantineReview {
+  readonly open_events: number;
+  readonly violations: readonly TrackingViolationRecord[];
+}
+
 export interface SchemasResponse {
+  readonly quarantine?: QuarantineReview | null;
   readonly tracking_plans: readonly TrackingPlanRecord[];
   readonly violations: readonly TrackingViolationRecord[];
   readonly engine_rejections: readonly EngineRejectionRecord[];
@@ -535,7 +557,73 @@ export interface AudiencesResponse {
   readonly cohort_outbox: CohortOutboxResponse | null;
 }
 
+export interface RetlRunSummary {
+  readonly as_of?: string;
+  readonly phase?: string;
+  readonly rows_scanned: number;
+  readonly added: number;
+  readonly updated: number;
+  readonly removed: number;
+  readonly unchanged: number;
+  readonly events_accepted: number;
+  readonly events_rejected: number;
+  readonly queued_for_test?: number;
+  readonly held_by_consent?: number;
+  readonly previous?: Omit<RetlRunSummary, "previous">;
+}
+
+export interface RetlRun {
+  readonly id: string;
+  readonly sync_id: string;
+  readonly status: "reading" | "applying" | "completed" | "failed" | "cancelled" | "expired";
+  readonly trigger: "manual" | "scheduled";
+  readonly started_at: string;
+  readonly finished_at: string | null;
+  readonly can_cancel: boolean;
+  readonly warehouse_stop?: "unconfirmed" | "stopped" | "finished";
+  readonly summary: (Omit<RetlRunSummary, "previous"> & { readonly duration_ms: number }) | null;
+}
+
+export interface RetlRunPage {
+  readonly runs: readonly RetlRun[];
+  readonly next_cursor: string | null;
+}
+
+export interface QueryChange {
+  readonly before_sha256: string;
+  readonly after_sha256: string;
+  readonly rows: number;
+  readonly changed: number;
+  readonly held: number;
+}
+
+export type RetlSyncDraft = {
+  readonly id: string;
+  readonly sync_id: string;
+  readonly status: "pending" | "approved" | "rejected" | "withdrawn";
+  readonly draft_version: string;
+  readonly resource_version: string;
+  readonly created_at: string;
+  readonly decided_at: string | null;
+  readonly is_author: boolean;
+  readonly can_approve: boolean;
+  readonly can_reject: boolean;
+  readonly can_withdraw?: true;
+  readonly review_policy?: "owners";
+  readonly stale: boolean;
+} & ({
+  readonly before_schedule_minutes: number | null;
+  readonly proposed_schedule_minutes: number | null;
+  readonly current_schedule_minutes: number | null;
+} | { readonly mapping_change: MappingReview } | { readonly query_change: QueryChange });
+
+export interface RetlSyncDraftPage {
+  readonly drafts: readonly RetlSyncDraft[];
+  readonly next_cursor: string | null;
+}
+
 export interface RetlSyncRecord {
+  readonly klaviyo_test_revision?: string;
   readonly id: string;
   readonly source_id: string;
   readonly name: string;
@@ -544,6 +632,9 @@ export interface RetlSyncRecord {
   readonly connection_ref: string;
   readonly query_sql: string;
   readonly primary_key_column: string;
+  readonly column_mapping?: Readonly<Partial<Record<
+    "user_id" | "email" | ProfileField | "consent_scope", string
+  >> & { traits?: Readonly<Record<string, string>> }>;
   readonly event_name: string;
   readonly event_type: string;
   readonly sync_mode: string;
@@ -553,7 +644,8 @@ export interface RetlSyncRecord {
   readonly last_run_at: string | null;
   readonly last_run_status: string | null;
   readonly last_run_error: string | null;
-  readonly last_run_summary: Readonly<Record<string, unknown>> | null;
+  readonly last_run_summary: RetlRunSummary | null;
+  readonly last_completed_summary?: RetlRunSummary;
   readonly updated_at: string;
 }
 
@@ -715,6 +807,7 @@ export interface UpdateDestinationPayload {
 }
 
 export interface TestSendPayload {
+  readonly preview?: boolean | undefined;
   readonly event?: unknown;
   readonly source_id?: string | undefined;
   readonly live?: boolean | undefined;
@@ -738,6 +831,7 @@ export interface TestSendOutcome {
 }
 
 export interface TestSendResponse {
+  readonly preview?: unknown;
   readonly decision: {
     readonly kind: string;
     readonly reason?: string | undefined;

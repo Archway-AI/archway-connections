@@ -87,6 +87,7 @@ function resolveActiveNavId(pathname: string): string {
   if (pathname.startsWith("/sources")) return "sources";
   if (pathname.startsWith("/debugger")) return "debugger";
   if (pathname.startsWith("/destinations")) return "destinations";
+  if (pathname.startsWith("/migration")) return "migration";
   if (pathname.startsWith("/profiles")) return "profiles";
   if (pathname.startsWith("/schemas")) return "schemas";
   if (pathname.startsWith("/audiences")) return "audiences";
@@ -106,6 +107,8 @@ function resolveSectionTitle(activeId: string): string {
       return "Live Event Debugger";
     case "destinations":
       return "Destinations";
+    case "migration":
+      return "Website migration";
     case "profiles":
       return "Profiles & Identity";
     case "schemas":
@@ -178,7 +181,28 @@ function StudioWorkspaceFrame({
     document.documentElement.setAttribute("data-ds-mode", colorMode);
   }, [colorMode]);
 
+  const {
+    authStatus,
+    authReason,
+    authError,
+    launchStoreId,
+    consoleSession,
+    activeWorkspaceId,
+    canUseDefaultWorkspace,
+    selectWorkspaceId,
+    overview,
+    overviewError,
+    refreshOverview,
+    signInWithConsole,
+    signOutConsole,
+  } = useStudio();
+
+  const workspaceReady = authStatus === "authenticated" && activeWorkspaceId !== null;
   useEffect(() => {
+    if (!workspaceReady) {
+      setSearchOpen(false);
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -187,21 +211,7 @@ function StudioWorkspaceFrame({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const {
-    authStatus,
-    authReason,
-    authError,
-    launchStoreId,
-    consoleSession,
-    activeWorkspaceId,
-    overview,
-    overviewError,
-    refreshOverview,
-    signInWithConsole,
-    signOutConsole,
-  } = useStudio();
+  }, [workspaceReady]);
 
   const consoleFrame = useConsoleFrame(consoleSession?.expiresAt ?? null);
   const activeId = resolveActiveNavId(pathname);
@@ -231,6 +241,7 @@ function StudioWorkspaceFrame({
         icon: "route",
         ...(dlqCount !== undefined ? { count: dlqCount } : {}),
       },
+      { id: "migration", label: "Website migration", href: "/migration", icon: "flow" },
       { id: "profiles", label: "Profiles", href: "/profiles", icon: "people" },
       { id: "schemas", label: "Schemas", href: "/schemas", icon: "check" },
       { id: "audiences", label: "Audiences", href: "/audiences", icon: "pie" },
@@ -280,7 +291,7 @@ function StudioWorkspaceFrame({
   }
 
   const storeControl: FrameStoreControl | undefined =
-    authStatus === "authenticated"
+    workspaceReady
       ? {
           kind: "fixed",
           name: activeStoreDisplay.name,
@@ -288,7 +299,8 @@ function StudioWorkspaceFrame({
         }
       : undefined;
 
-  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting";
+  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting" ||
+    (authStatus === "authenticated" && !workspaceReady && !overviewError);
 
   return (
     <>
@@ -309,11 +321,11 @@ function StudioWorkspaceFrame({
           },
         }}
         {...(storeControl ? { store: storeControl } : {})}
-        search={{
+        {...(workspaceReady ? { search: {
           label: "Search",
           shortcut: "⌘K",
           onOpen: () => setSearchOpen(true),
-        }}
+        } } : {})}
         account={{
           name: accountDisplayName,
           items: [
@@ -361,17 +373,19 @@ function StudioWorkspaceFrame({
             >
               <div className="flex items-center gap-2">
                 <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                <span>Could not load workspace overview: {overviewError}</span>
+                <span>{overviewError}</span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void refreshOverview()}
-                className="gap-1.5"
-              >
-                <RefreshCw className="size-3.5" aria-hidden="true" />
-                <span>Retry</span>
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void refreshOverview()} className="gap-1.5">
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  <span>Retry</span>
+                </Button>
+                {canUseDefaultWorkspace && (
+                  <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>
+                    Use default workspace
+                  </Button>
+                )}
+              </div>
             </div>
           ) : null}
 
@@ -460,13 +474,13 @@ function StudioWorkspaceFrame({
                 </Button>
               </div>
             </div>
-          ) : (
-            <Fragment key={activeWorkspaceId ?? "ws"}>{children}</Fragment>
-          )}
+          ) : workspaceReady ? (
+            <Fragment key={activeWorkspaceId}>{children}</Fragment>
+          ) : null}
         </div>
       </AppFrame>
 
-      {authStatus === "authenticated" && searchOpen ? (
+      {workspaceReady && searchOpen ? (
         <StudioCommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
       ) : null}
     </>

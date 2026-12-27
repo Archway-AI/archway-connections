@@ -4,7 +4,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import { deliveries, destinations, events } from "../db/schema.ts";
-import type { DeliveryStatus } from "../db/schema.ts";
+import { deliveryOutcome, type DeliveryOutcome } from "./delivery-outcome.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { resolveShadowFence } from "../shadow-fence.ts";
@@ -26,6 +26,7 @@ export interface StudioOverviewCounts {
   readonly events_total: number;
   readonly events_24h: number;
   readonly deliveries_delivered_24h: number;
+  readonly deliveries_uncertain_24h: number;
   readonly deliveries_failed_24h: number;
   readonly deliveries_pending: number;
   readonly deliveries_blocked_consent_24h: number;
@@ -71,6 +72,7 @@ export interface StudioDestinationSummary {
   readonly needs_reauth: boolean;
   readonly breaker_state: string;
   readonly delivered_24h: number;
+  readonly uncertain_24h: number;
   readonly failed_24h: number;
   readonly pending: number;
   readonly blocked_consent_24h: number;
@@ -112,7 +114,7 @@ export interface StudioDeliveryItem {
   readonly destination_id: string;
   readonly destination_name: string;
   readonly destination_type: string;
-  readonly status: DeliveryStatus;
+  readonly status: DeliveryOutcome;
   readonly attempts: number;
   readonly last_error: string | null;
   readonly last_error_class: string | null;
@@ -164,6 +166,7 @@ export async function getStudioOverview(
         events_total: number;
         events_24h: number;
         deliveries_delivered_24h: number;
+        deliveries_uncertain_24h: number;
         deliveries_failed_24h: number;
         deliveries_pending: number;
         deliveries_blocked_consent_24h: number;
@@ -183,7 +186,8 @@ export async function getStudioOverview(
           (select count(*)::int from destinations where workspace_id = ${workspace.id}::uuid and paused_reason is not null) as destinations_paused,
           (select count(*)::int from events where workspace_id = ${workspace.id}::uuid) as events_total,
           (select count(*)::int from events where workspace_id = ${workspace.id}::uuid and received_at >= ${since24hIso}::timestamptz) as events_24h,
-          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('delivered', 'maybe_delivered') and created_at >= ${since24hIso}::timestamptz) as deliveries_delivered_24h,
+          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and ${deliveryOutcome("deliveries")} = 'delivered' and created_at >= ${since24hIso}::timestamptz) as deliveries_delivered_24h,
+          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status = 'maybe_delivered' and created_at >= ${since24hIso}::timestamptz) as deliveries_uncertain_24h,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('dead', 'dropped') and created_at >= ${since24hIso}::timestamptz) as deliveries_failed_24h,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('pending', 'in_flight')) as deliveries_pending,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status = 'blocked_consent' and created_at >= ${since24hIso}::timestamptz) as deliveries_blocked_consent_24h,
@@ -276,6 +280,7 @@ export async function getStudioOverview(
         needs_reauth_at: Date | string | null;
         breaker_state: string | null;
         delivered_24h: number;
+        uncertain_24h: number;
         failed_24h: number;
         pending: number;
         blocked_consent_24h: number;
@@ -292,6 +297,7 @@ export async function getStudioOverview(
           d.needs_reauth_at,
           rt.breaker_state,
           coalesce(dl.delivered_24h, 0)::int as delivered_24h,
+          coalesce(dl.uncertain_24h, 0)::int as uncertain_24h,
           coalesce(dl.failed_24h, 0)::int as failed_24h,
           coalesce(dl.pending, 0)::int as pending,
           coalesce(dl.blocked_consent_24h, 0)::int as blocked_consent_24h,
@@ -301,11 +307,12 @@ export async function getStudioOverview(
         left join (
           select
             destination_id,
-            count(*) filter (where status in ('delivered', 'maybe_delivered') and created_at >= ${since24hIso}::timestamptz)::int as delivered_24h,
+            count(*) filter (where ${deliveryOutcome("deliveries")} = 'delivered' and created_at >= ${since24hIso}::timestamptz)::int as delivered_24h,
+            count(*) filter (where status = 'maybe_delivered' and created_at >= ${since24hIso}::timestamptz)::int as uncertain_24h,
             count(*) filter (where status in ('dead', 'dropped') and created_at >= ${since24hIso}::timestamptz)::int as failed_24h,
             count(*) filter (where status in ('pending', 'in_flight'))::int as pending,
             count(*) filter (where status = 'blocked_consent' and created_at >= ${since24hIso}::timestamptz)::int as blocked_consent_24h,
-            max(delivered_at) filter (where status = 'delivered') as last_delivered_at
+            max(delivered_at) filter (where ${deliveryOutcome("deliveries")} = 'delivered') as last_delivered_at
           from deliveries
           where workspace_id = ${workspace.id}::uuid
           group by destination_id
@@ -349,6 +356,7 @@ export async function getStudioOverview(
       events_total: int(c?.events_total),
       events_24h: int(c?.events_24h),
       deliveries_delivered_24h: int(c?.deliveries_delivered_24h),
+      deliveries_uncertain_24h: int(c?.deliveries_uncertain_24h),
       deliveries_failed_24h: int(c?.deliveries_failed_24h),
       deliveries_pending: int(c?.deliveries_pending),
       deliveries_blocked_consent_24h: int(c?.deliveries_blocked_consent_24h),
@@ -397,6 +405,7 @@ export async function getStudioOverview(
         needs_reauth: row.needs_reauth_at !== null,
         breaker_state: row.breaker_state ?? "closed",
         delivered_24h: delivered24h,
+        uncertain_24h: int(row.uncertain_24h),
         failed_24h: failed24h,
         pending: int(row.pending),
         blocked_consent_24h: int(row.blocked_consent_24h),
@@ -429,6 +438,7 @@ const VALID_DELIVERY_STATUSES = new Set<string>([
   "pending",
   "in_flight",
   "delivered",
+  "dry_run",
   "maybe_delivered",
   "dead",
   "dropped",
@@ -436,9 +446,9 @@ const VALID_DELIVERY_STATUSES = new Set<string>([
   "blocked_consent",
 ]);
 
-export function parseDeliveryStatusFilter(raw: string | undefined): DeliveryStatus[] | null {
+export function parseDeliveryStatusFilter(raw: string | undefined): DeliveryOutcome[] | null {
   if (!raw || !raw.trim()) return [];
-  const out: DeliveryStatus[] = [];
+  const out: DeliveryOutcome[] = [];
   for (const part of raw.split(",")) {
     const token = part.trim().toLowerCase();
     if (!token) continue;
@@ -448,7 +458,7 @@ export function parseDeliveryStatusFilter(raw: string | undefined): DeliveryStat
       continue;
     }
     if (!VALID_DELIVERY_STATUSES.has(token)) return null;
-    const status = token as DeliveryStatus;
+    const status = token as DeliveryOutcome;
     if (!out.includes(status)) out.push(status);
   }
   return out;
@@ -457,7 +467,7 @@ export function parseDeliveryStatusFilter(raw: string | undefined): DeliveryStat
 export async function listDeliveries(
   deps: Deps,
   workspaceId: string,
-  q: { destinationId?: string; statuses?: readonly DeliveryStatus[]; limit?: number },
+  q: { destinationId?: string; statuses?: readonly DeliveryOutcome[]; limit?: number },
 ): Promise<{ deliveries: readonly StudioDeliveryItem[] }> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
@@ -465,7 +475,7 @@ export async function listDeliveries(
     const where = and(
       eq(deliveries.workspaceId, workspaceId),
       q.destinationId ? eq(deliveries.destinationId, q.destinationId) : undefined,
-      statuses ? inArray(deliveries.status, statuses) : undefined,
+      statuses ? inArray(deliveryOutcome("deliveries"), statuses) : undefined,
     );
     const rows = await deps.db
       .select({
@@ -475,7 +485,7 @@ export async function listDeliveries(
         destinationId: deliveries.destinationId,
         destinationName: destinations.name,
         destinationType: destinations.type,
-        status: deliveries.status,
+        status: deliveryOutcome("deliveries"),
         attempts: deliveries.attempts,
         lastError: deliveries.lastError,
         lastErrorClass: deliveries.lastErrorClass,
@@ -506,7 +516,7 @@ export async function listDeliveries(
         last_error_class: row.lastErrorClass,
         match_inputs: row.matchInputs ?? [],
         next_attempt_at: row.nextAttemptAt.toISOString(),
-        delivered_at: row.deliveredAt ? row.deliveredAt.toISOString() : null,
+        delivered_at: row.status === "delivered" && row.deliveredAt ? row.deliveredAt.toISOString() : null,
         created_at: row.createdAt.toISOString(),
         updated_at: row.updatedAt.toISOString(),
       })),

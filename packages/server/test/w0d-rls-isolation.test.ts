@@ -23,6 +23,7 @@ import { erasePerson, erasureHashOf } from "../src/lifecycle.ts";
 import type { ShadowFenceConfig } from "../src/shadow-fence.ts";
 import { createTestApp, createTestDb, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
+import { rewindConnectionsTables } from "./upgrade-fixture.ts";
 
 const W0D_TABLES = ["commerce_products", "commerce_product_variants", "cdp_custom_object_types", "cdp_custom_object_records"] as const;
 const COMPLIANCE_TABLES = ["compliance_erasure_certificates", "compliance_erasure_fanout"] as const;
@@ -122,6 +123,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
   it("upgrades a CDP database at 0026 through the core journal, and runCdpMigrations then changes nothing", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
+    await rewindConnectionsTables(t);
     // Put the database back where upstream-main 0026 leaves it: no W0-D DDL, 0024's apply body, 0026's generic force
     // body, and neither 0027 nor subsequent migrations recorded.
     await t.pool.query(`

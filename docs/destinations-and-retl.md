@@ -79,3 +79,45 @@ Poll read-only Postgres (`BEGIN TRANSACTION READ ONLY`) or ClickHouse (`readonly
 1. **Create sync:** `POST /admin/v1/workspaces/:ws/retl/syncs` (`sync_mode`: `upsert`, `insert_only`, or `diff` with `removed_event_name`).
 2. **Dry-run preview (zero side effects):** `POST /admin/v1/workspaces/:ws/retl/syncs/:id/run` with `{ "dry_run": true }` — returns exact `{ rows_scanned, added, updated, removed, unchanged, events_emitted, sample_changes }`.
 3. **Live execution:** `{ "dry_run": false }` — executes atomic per-chunk Postgres transactions combining lease verification/renewal, event ingestion/routing, and diff-state upserts, while preserving each removed row's last effective consent scope and non-PII identity mapping.
+
+### Schedule a sync after another sync
+
+Set `schedule_minutes` to an elapsed interval. Fifteen minutes after 01:45 in
+New York is 03:00 at the spring transition and 01:00 at the fall transition.
+Pollers use the instant they observed the interval and recheck it when claiming
+the lease. A delayed poll cannot claim a later interval.
+
+Use `depends_on_sync_id` on the admin sync POST or PATCH to require one other
+production sync in the same workspace. GET returns its UUID. PATCH with
+`null` to remove the prerequisite before deleting it. For portable config,
+write `"dependsOn": "People"` on the dependent entry in `retlSyncs` and
+include the sync named `People` in the same config. The review includes the
+link. Apply resolves names to local IDs regardless of declaration order.
+Missing, cross-workspace, self and circular references are invalid.
+
+Scheduled and manual live runs require the whole chain to be enabled and
+idle, with a successful run since the last edit and no refresh due. A
+successful run means the warehouse sync finished. Destination receipts and
+consent decisions remain separate. A dry run can still preview warehouse rows.
+
+`POST /internal/cron/retl` reports `blocked` entries with the affected
+`sync_id`, its direct `depends_on_sync_id` and a reason from the chain.
+Manual live runs return HTTP 409 with the same detail. A blocked attempt
+doesn't acquire a lease, query the warehouse or advance the checkpoint.
+
+| Reason | What to do |
+| --- | --- |
+| `upstream_failed` | Inspect the upstream diagnosis and rerun after repair. |
+| `upstream_disabled` | Review and enable the prerequisite. |
+| `upstream_running` | Wait for the current attempt or lease recovery. |
+| `upstream_pending` | Complete a run with the current settings. |
+| `upstream_due` | Let the next upstream refresh finish. |
+
+Admin and config changes to a running sync return HTTP 409. An emergency
+disable revokes its lease, preventing the driver from committing more work.
+Already committed batches remain. Klaviyo test syncs keep their reviewed
+pause procedure. After editing a prerequisite, run it successfully before
+running a dependent sync.
+
+Pollers prioritize runnable work. When the prerequisite recovers, a dependent
+that is still due can run on the next claim.

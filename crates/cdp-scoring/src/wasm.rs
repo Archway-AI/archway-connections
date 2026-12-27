@@ -18,7 +18,7 @@ const LIFT_V2_OUT: usize = 28;
 enum Session {
     Idle,
     Building(CohortBuilder),
-    Ready(Cohort),
+    Ready(Cohort, clv::ForecastCache),
 }
 
 struct State {
@@ -83,11 +83,16 @@ fn header_model(state: &State) -> Option<Option<Model>> {
     }
 }
 
-fn write_scores(output: &mut Vec<f64>, model: Model, scores: &[ProfileScore]) -> *const f64 {
+fn write_scores(
+    output: &mut Vec<f64>,
+    cohort: &Cohort,
+    rows: &[ProfileFeatures],
+    cache: Option<&mut clv::ForecastCache>,
+) -> *const f64 {
     output.clear();
-    output.reserve(OUT_HEADER + scores.len() * OUT_WIDTH);
-    output.extend_from_slice(&model.as_array());
-    for s in scores {
+    output.reserve(OUT_HEADER + rows.len() * OUT_WIDTH);
+    output.extend_from_slice(&cohort.model.as_array());
+    for s in cohort.iter_scores(rows, cache) {
         output.extend_from_slice(&[
             f64::from(s.rfm.recency),
             f64::from(s.rfm.frequency),
@@ -126,8 +131,8 @@ pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
     let (Some(features), Some(model)) = (frame(state, rows), header_model(state)) else {
         return std::ptr::null();
     };
-    let (model, scores) = super::score_profiles(&features, model);
-    write_scores(&mut state.output, model, &scores)
+    let cohort = Cohort::from_batch(&features, model);
+    write_scores(&mut state.output, &cohort, &features, None)
 }
 
 /// Starts pass one of a chunked cohort, discarding any earlier cohort.
@@ -173,7 +178,7 @@ pub extern "C" fn calibrate_from_sample() -> *const f64 {
         cohort.fitting_rows as f64,
         cohort.calibration_rows as f64,
     ]);
-    state.session = Session::Ready(cohort);
+    state.session = Session::Ready(cohort, clv::ForecastCache::default());
     state.output.as_ptr()
 }
 
@@ -181,12 +186,16 @@ pub extern "C" fn calibrate_from_sample() -> *const f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn score_profiles_with_model(rows: usize) -> *const f64 {
     let state = &mut *STATE.lock().unwrap();
-    let (Session::Ready(cohort), Some(features)) = (&state.session, frame(state, rows)) else {
+    let features = frame(state, rows);
+    let (Session::Ready(cohort, cache), Some(features)) = (&mut state.session, features) else {
         return std::ptr::null();
     };
-    let scores = cohort.score(&features);
-    let model = cohort.model;
-    write_scores(&mut state.output, model, &scores)
+    write_scores(
+        &mut state.output,
+        cohort,
+        &features,
+        (rows < cohort.rows).then_some(cache),
+    )
 }
 
 /// Treatment then holdout as (profiles, converters, net revenue, net revenue variance), then the
@@ -300,7 +309,8 @@ pub extern "C" fn compute_holdout_lift_v2() -> *const f64 {
         c.map_or(f64::NAN, |x| x.theta),
         c.map_or(f64::NAN, |x| x.variance_reduction_pct),
         c.map_or(f64::NAN, |x| x.adjusted_lift),
-        c.and_then(|x| x.adjusted_relative_lift_pct).unwrap_or(f64::NAN),
+        c.and_then(|x| x.adjusted_relative_lift_pct)
+            .unwrap_or(f64::NAN),
         c.map_or(f64::NAN, |x| x.adjusted_ci95.0),
         c.map_or(f64::NAN, |x| x.adjusted_ci95.1),
         c.and_then(|x| x.adjusted_t).unwrap_or(f64::NAN),
@@ -324,4 +334,43 @@ pub extern "C" fn compute_holdout_lift_v2() -> *const f64 {
         sr.map_or(f64::NAN, |x| flag(x.significant)),
     ];
     state.lift_v2_output.as_ptr()
+}
+
+#[test]
+fn recalibration_discards_both_grids_and_forecast_pairs() {
+    for (a, second_age) in [(0.5, 60.), (3., 55.)] {
+        let model = Model {
+            a,
+            ..Model::default()
+        };
+        assert_eq!(cohort_begin(), 1);
+        assert!(!scoring_input(2).is_null());
+        {
+            let mut state = STATE.lock().unwrap();
+            state.input[0] = 1.;
+            state.input[1..IN_HEADER].copy_from_slice(&model.as_array());
+            state.input[IN_HEADER + 5] = 45.;
+            state.input[IN_HEADER + IN_WIDTH + 5] = second_age;
+        }
+        assert_eq!(cohort_push(2), 1);
+        assert!(!calibrate_from_sample().is_null());
+
+        // A new age at the same frequency exercises the grid independently of a pair hit.
+        for age in [45., second_age] {
+            assert!(!scoring_input(1).is_null());
+            STATE.lock().unwrap().input[IN_HEADER + 5] = age;
+            assert!(!score_profiles_with_model(1).is_null());
+            let orders = STATE.lock().unwrap().output[OUT_HEADER + 5];
+            let row = ClvFeatures {
+                frequency: 0.,
+                recency: 0.,
+                age,
+                monetary_avg: 0.,
+            };
+            assert_eq!(
+                orders,
+                score_clv_bgnbd_batch(&[row], model)[0].predicted_orders_90d
+            );
+        }
+    }
 }

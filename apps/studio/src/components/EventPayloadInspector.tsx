@@ -242,7 +242,7 @@ export interface EventPayloadInspectorProps {
   readonly violations?: readonly TrackingViolationRecord[] | undefined;
   readonly onTraceOrder?: ((orderId: string) => void) | undefined;
   readonly onViewInSchema?: ((eventName: string) => void) | undefined;
-  readonly fetchEventLog?: ((eventId: string) => Promise<readonly DeliveryLogEntry[]>) | undefined;
+  readonly fetchEventLog?: ((rowId: string) => Promise<readonly DeliveryLogEntry[]>) | undefined;
 }
 
 export function EventPayloadInspector({
@@ -287,9 +287,9 @@ export function EventPayloadInspector({
     const next = !logOpen;
     setLogOpen(next);
     if (!next || !fetchEventLog) return;
-    if (log.status === "loading" || log.status === "loaded") return;
+    if (log.status === "loading") return;
     setLog({ status: "loading" });
-    fetchEventLog(event.event_id).then(
+    fetchEventLog(String(event.id)).then(
       (entries) => setLog({ status: "loaded", entries }),
       (err: unknown) =>
         setLog({
@@ -312,7 +312,7 @@ export function EventPayloadInspector({
             ) : (
               <CheckCircle2
                 className="mt-0.5 size-4 shrink-0 text-ds-accent"
-                aria-label="Allowed"
+                aria-label="Received"
               />
             )}
             <div className="min-w-0 space-y-0.5">
@@ -324,7 +324,7 @@ export function EventPayloadInspector({
                 <span className={matchingViolations.length > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
                   {matchingViolations.length > 0
                     ? `${formatCount(matchingViolations.length)} ${matchingViolations.length === 1 ? "violation" : "violations"}`
-                    : "Allowed"}
+                    : "No recorded violations"}
                 </span>
                 <span className="text-ds-dim" aria-hidden="true">·</span>
                 <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{event.event_id}</span>
@@ -428,6 +428,29 @@ export function EventPayloadInspector({
             <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
               {formatDebuggerTimestamp(event.occurred_at)}
             </dd>
+          </div>
+          <div>
+            <dt className="text-[0.6875rem] text-ds-muted">Consent stated in record</dt>
+            <dd>{event.consent_stated === undefined ? "Unknown" : event.consent_stated ? "Yes" : "No"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Stored protocol</dt>
+            <dd className="aui-mono break-all">{nonEmptyString(event.payload.protocol_version) ?? "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Consent policy</dt>
+            <dd className="aui-mono break-all">{isPlainObject(event.payload.consent)
+              ? nonEmptyString(event.payload.consent.policy_revision) ?? "Unknown" : "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Producer build</dt>
+            <dd className="aui-mono break-all">{nonEmptyString(event.payload.build) ?? "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Message routing</dt>
+            <dd className="break-words">{isPlainObject(event.payload.integrations)
+              ? Object.entries(event.payload.integrations).map(([key, enabled]) => key + (enabled ? " on" : " off")).join(", ") || "Defaults"
+              : "Defaults"}</dd>
           </div>
         </dl>
 
@@ -580,7 +603,7 @@ export function EventPayloadInspector({
                         <p className="break-words text-[0.75rem] text-ds-danger">{del.last_error}</p>
                       ) : null}
                       <Link
-                        href={`/destinations/${encodeURIComponent(del.destination_id)}?tab=tester&event=${encodeURIComponent(event.event_id)}`}
+                        href={`/destinations/${encodeURIComponent(del.destination_id)}?tab=tester&event=${encodeURIComponent(String(event.id))}`}
                         className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-ds-accent hover:underline"
                       >
                         <FlaskConical className="size-3" aria-hidden="true" />
@@ -591,7 +614,9 @@ export function EventPayloadInspector({
                       <span className="aui-num text-[0.6875rem] text-ds-muted">
                         {formatCount(del.attempts)} {del.attempts === 1 ? "attempt" : "attempts"}
                       </span>
-                      <StatusPill status={del.status} />
+                      <StatusPill status={del.status} label={
+                        del.status === "delivered" ? "Accepted" : del.status === "maybe_delivered" ? "Uncertain" : undefined
+                      } />
                     </div>
                   </div>
                 );
@@ -599,6 +624,12 @@ export function EventPayloadInspector({
             </div>
           )}
 
+          {event.deliveries.some((delivery) => delivery.status === "delivered") && (
+            <p className="text-xs text-ds-muted">Accepted means the destination accepted the request. Confirm the stored result in the destination.</p>
+          )}
+          {logOpen && log.status === "loaded" && log.entries.length > 30 && (
+            <p className="text-xs text-ds-muted">Showing the 30 most recent attempts. Earlier attempts are outside this view.</p>
+          )}
           {logOpen ? <AttemptLog state={log} destinationMap={destinationMap} /> : null}
         </section>
       </CardContent>
@@ -746,7 +777,7 @@ function AttemptLog({
           </tr>
         </thead>
         <tbody className="divide-y divide-ds-line-soft">
-          {state.entries.map((entry) => {
+          {state.entries.slice(0, 30).map((entry) => {
             const destId = entry.destination_id ?? entry.destinationId ?? null;
             const httpStatus = entry.response_status ?? entry.responseStatus ?? null;
             const duration = entry.duration_ms ?? entry.durationMs ?? null;

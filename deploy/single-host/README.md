@@ -75,7 +75,23 @@ curl -s http://127.0.0.1:9464/metrics | grep -E 'queue_depth|lag_seconds|dead_le
 curl -s -H "Authorization: Bearer $CONNECTIONS_ADMIN_KEY" http://$HOST:8787/metrics
 ```
 
-Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_letters` above 0 and `connections_breaker_state` of 2. With `SLACK_WEBHOOK_URL` set, the workers send those three themselves, once per cooldown.
+Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_letters` above 0 and `connections_breaker_state` of 2. With Slack configured, the workers send these warnings once per cooldown.
+
+### Workspace alerts
+
+Give each workspace owner a private Slack incoming webhook. Set `CONNECTIONS_WS_<WORKSPACE_ID>_ALERTS_SLACK_WEBHOOK_URL` in the worker secret environment, using the uppercase workspace UUID with underscores in place of hyphens. Restart all workers with the same routes. Keep these URLs out of workspace exports.
+
+A single workspace route switches **all** alert kinds to workspace routing. Missing routes fail closed and retry on a later evaluation. The worker sends IDs, status and measurements to owners and omits custom names, event data, queries and exception text. With no workspace routes, `SLACK_WEBHOOK_URL` selects the existing shared operations channel across all workspaces. Shared queue warnings can include destination names. Leave both settings unset to disable notifications.
+
+Every `ALERT_INTERVAL_MS` (default 30 seconds), the worker checks for changes. A sustained incident opens once, including across worker restarts. Each notification describes the state at the last check. Workers deliver incident changes before queue warnings, with up to four workspaces at a time. Each workspace receives its changes in sequence. The shared channel remains serial. Slow webhooks can delay the next check. Delivery processing runs independently.
+
+| Incident | Opens when | Recovers when |
+| --- | --- | --- |
+| `delivery_throttled` | A vendor rate-limit pause holds pending deliveries | The destination is enabled, the pause ended and no pending, in-flight or dead-letter rows remain |
+| `destination_stopped` | A disabled destination has pending deliveries | The same queue conditions hold |
+| `sync_failed` | An enabled warehouse sync last ran with an error | A successful run covers the current sync revision |
+
+A failed upstream alerts on the failed sync. Blocked descendants have no new failure to report. PostgreSQL stores each confirmed phase and leases a change for 60 seconds so competing workers can share the check. If a webhook accepts a message but the worker loses its acknowledgment, a retry can duplicate that message. A pause that starts and ends between evaluations can go unobserved.
 
 ## Row Level Security and least-privilege runtime role
 

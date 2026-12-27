@@ -8,7 +8,7 @@ The local Reverse ETL runner (`retl/runner.ts`) loads a whole model into Connect
 | `warehouses/warehouse-materialize.ts` | Mode 3. Computes an AudienceIR audience with a salted holdout inside the warehouse and emits entered and exited cohort deltas. |
 | `warehouses/redshift.ts` | Redshift Data API driver with its own SigV4 signer and the shared read-only SQL guard. |
 | `retl/object-actions.ts` | Maps rows to HubSpot, Salesforce and Klaviyo records and syncs them, behind the privacy firewall and the consent gate. |
-| `warehouses/scale-routes.ts` | `mountWarehouseScaleRoutes(admin, deps, workspaceOf)`, the admin routes below. It is not mounted in `app.ts` yet. |
+| `warehouses/scale-routes.ts` | `mountWarehouseScaleRoutes(admin, deps, workspaceOf)`, the admin routes below. The server mounts these routes in `app.ts`. |
 
 ## In-warehouse hash diff
 
@@ -21,9 +21,9 @@ The local Reverse ETL runner (`retl/runner.ts`) loads a whole model into Connect
 
 1. Create both tables if missing, then stage the model as hashes. The row hash covers the sorted hash columns and the consent scope.
 2. Refuse null or duplicate primary keys.
-3. Count added, updated, removed and unchanged rows.
-4. Stream the changes in keyset pages ordered by `primary_key_hash` (default 5,000 rows). An added or updated change carries only `selectColumns`: the primary key, the hash columns and the consent column. A removed change carries hashes only, because the state keeps no raw key.
-5. Upsert the stage into the state, delete removed keys in `diff` mode, and clear the stage.
+3. Count added, updated, removed and unchanged rows. At 5,000 or more staged rows, PostgreSQL first refreshes statistics on sync IDs and primary key hashes in both tables. Fresh syncs can otherwise trigger repeated full scans before autovacuum updates the estimates.
+4. Stream changes in bounded pages ordered by `primary_key_hash` (default 5,000 rows). An added or updated change carries only `selectColumns`: the primary key, the hash columns and the consent column. A removed change carries hashes only, because the state keeps no raw key.
+5. Apply updates, remove missing keys in `diff` mode and clear the stage. PostgreSQL prunes before insertion to avoid scanning a new baseline for removals.
 
 A dry run executes the same steps and then rolls back, so nothing changes. If `onBatch` throws, the whole run rolls back and the next run streams the same changes again. Downstream delivery should therefore be idempotent per change, as the event ids of the local runner are. The modes behave like the local runner: `insert_only` ignores updates, `upsert` ignores removals, and `diff` emits removals.
 
@@ -38,7 +38,9 @@ A dry run executes the same steps and then rolls back, so nothing changes. If `o
 
 The model SQL goes through the same read-only guard as Reverse ETL. ClickHouse and Postgres use `validateReadOnlySql`. The HTTP warehouses use the stricter `validateWarehouseSql`. Identifiers, the sync id and the page cursor must match strict patterns before they are written into SQL. Only planner output is typed `ManagedSql`, and only `ManagedSql` reaches the write path of an executor.
 
-The model is evaluated twice per run: once to stage it and once per page to fetch the changed rows. A model that is not deterministic, for example one that uses `NOW()`, can therefore return a changed row that differs from its staged hash.
+Use deterministic SQL. The PostgreSQL executor takes a transaction-scoped advisory lock for the state table and sync ID. A competing run fails before staging. The model and payload use one repeatable-read snapshot. A single cursor fetches bounded pages, and a changed payload that no longer matches its staged hash aborts the run. A concurrent change appears in the next run. An unchanged snapshot skips the payload query. Executors without a cursor use keyset queries and require a stable source for the entire run.
+
+Use the same PostgreSQL client inside `onBatch` to enqueue local delivery intents in the same transaction. If interrupted, the next run recomputes uncommitted pages. External side effects cannot be rolled back by this transaction. Read current consent again before delivery.
 
 ## Mode 3 audience materialization
 
@@ -72,7 +74,20 @@ Vendor notes:
 
 - HubSpot upserts with `batch/upsert` and an `idProperty`. That property must be unique on the HubSpot side, which `email` is for contacts. `mirror_delete` archives.
 - Salesforce upserts through sObject Collections, by an External ID field. Match values are escaped in SOQL. `mirror_delete` deletes.
-- Klaviyo uses `profile-import` for upserts and `data-privacy-deletion-jobs` for `mirror_delete`. A target field of the form `properties.<name>` maps to a custom property.
+- Klaviyo uses the destination adapter’s revision and `profile-import` for upserts. A target field of the form `properties.<name>` maps to a custom property. Update-only requires exactly one matching profile. Multiple matches and a next page both stop the update.
+- Every `mirror_delete` row needs an explicit flag. True, 1, t, yes and y request removal. False, 0, f, no and n request upsert. Missing or ambiguous flags stop the whole batch before dispatch. Conflicting operations on the same eligible key also stop the batch. A missing row in a snapshot never requests deletion on its own.
+- Klaviyo mirror removal requests [permanent profile deletion](https://developers.klaviyo.com/en/reference/request_profile_deletion) by email or phone number. An external ID is invalid for this operation. An `ok` result with `deletion_requested` records submission only. Verify completion separately before considering reinsertion, which requires fresh marketing permission. Use list membership operations to remove someone from a list while keeping the profile.
+
+### Review an email change across Klaviyo test accounts
+
+Use `runKlaviyoEmailChange` in a trusted server job for one warehouse row. The generic Admin and MCP previews remain offline. This separate operation reads the provider on preview and requires an explicit apply. Supply the workspace's graph, an `update_only` Klaviyo profile spec matching `external_id` with one `email` mapping, and a fresh row with marketing consent.
+
+1. Resolve each binding server-side from the authorized workspace. Pass distinct `destinationId`, `accountId` and `runtime` values in `destinations`. Each credential needs `accounts:read` and `profiles:read`. An update also requires `profiles:write`.
+2. Omit `dryRun` to preview. The operation [verifies each test account](https://developers.klaviyo.com/en/reference/get_accounts) before sending any row values. It [looks up the external ID and proposed email separately](https://developers.klaviyo.com/en/reference/get_profiles). A missing profile stays missing. A second owner, ambiguous lookup or incomplete page prevents a write. Each result names a local destination ID and omits raw identifiers and profile values.
+3. After operator approval, pass each approved destination's `review_digest` back as its `reviewDigest` and set `dryRun: false`. A digest detects changes to the binding, profile ID or old and new addresses. It confers no permission. Recheck authorization and load current consent before applying.
+4. The operation repeats the reads and [updates only the reviewed profile's email by profile ID](https://developers.klaviyo.com/en/reference/update_profile). It checks the saved email on the same profile by external ID before reporting success. A lost or unreadable update response, transient write error, failed verification request or mismatched readback returns `blocked` with `unconfirmed_update`. Reconcile the account before continuing. It never creates or merges a profile. Repeating a completed change reports `unchanged`.
+
+The lookups and update are separate requests. A competing edit can still occur after the final read. Inspect a rejected write such as HTTP 409 or an uncertain transport result in that account before retrying. Review again against current data. Other accounts settle independently.
 
 ## Admin routes
 
@@ -84,7 +99,7 @@ Vendor notes:
 
 ## Not yet wired
 
-- `app.ts` does not mount `mountWarehouseScaleRoutes`. Wave 3B does that.
+- The admin planning route only returns SQL. Enabling a schedule on a regular sync does not grant warehouse write access.
 - The cohort sync outbox does not consume `CohortDeltaBatch` yet. Until it does, do not commit a stateful materialization from a route, because the deltas would be lost.
 - Only Postgres and Redshift have write executors. Snowflake, BigQuery, Databricks and ClickHouse are plan-only until their drivers can run managed statements.
 - `scale-routes.ts` repeats the credential unsealing from `connections.ts`, because that file was out of scope. Move it there when Redshift joins `EXTERNAL_WAREHOUSE_KINDS`.

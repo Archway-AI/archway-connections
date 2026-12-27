@@ -1,5 +1,5 @@
 import { filterRowByPrivacy, filterTraitsByPrivacy } from "@archwayai/connections-cdp";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { COOKIE_CONSENT_SOURCE, isMessagingChannel } from "./consent-channels.ts";
@@ -56,6 +56,27 @@ export type Recipient =
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function effectiveLedgerRow(messaging: boolean) {
+  return sql`(NOT ${messaging}::boolean OR c.source <> ${COOKIE_CONSENT_SOURCE} OR c.status = 'subscribed')`;
+}
+
+/** A current suppression for any purpose protects the channel in both sends and subscription reviews. */
+export function channelSuppression(
+  workspace: SQL, profile: SQL, endpoint: SQL, channel: SQL, messaging: boolean, asOf: string,
+) {
+  return sql`
+    SELECT bool_or(latest.status = 'suppressed') AS channel_suppressed
+    FROM (
+      SELECT DISTINCT ON (c.purpose) c.status
+      FROM cdp_effective_consent c
+      WHERE c.workspace_id = ${workspace} AND c.profile_id = ${profile} AND c.channel = ${channel}
+        AND c.effective_at <= ${asOf}::timestamptz
+        AND (c.endpoint_id IS NULL OR c.endpoint_id = ${endpoint})
+        AND ${effectiveLedgerRow(messaging)}
+      ORDER BY c.purpose, c.effective_at DESC, (c.endpoint_id IS NOT NULL) DESC, (c.status = 'suppressed') DESC
+    ) latest`;
+}
+
 /** A single statement gives all recipients the same workspace, privacy and consent snapshot. */
 export async function lookupRecipients(
   db: Db, workspace: string, profileIds: string[], channel: Channel, purpose: string, asOf: string,
@@ -65,7 +86,7 @@ export async function lookupRecipients(
   // On a messaging channel, cookie/tracking withdrawals end only grants that cookie consent wrote, and its non-grant rows are ignored.
   const messaging = isMessagingChannel(channel);
   const followsCookies = sql`(NOT ${messaging}::boolean OR c.source = ${COOKIE_CONSENT_SOURCE})`;
-  const ledgerRow = sql`(NOT ${messaging}::boolean OR c.source <> ${COOKIE_CONSENT_SOURCE} OR c.status = 'subscribed')`;
+  const ledgerRow = effectiveLedgerRow(messaging);
   const isUuid = UUID_RE.test(workspace);
   const candidateWorkspace = isUuid
     ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
@@ -176,16 +197,7 @@ export async function lookupRecipients(
     FROM recipients_base r
     LEFT JOIN transitions t USING (ws, profile_id)
     LEFT JOIN LATERAL (
-      SELECT bool_or(latest.status = 'suppressed') AS channel_suppressed
-      FROM (
-        SELECT DISTINCT ON (c.purpose) c.status
-        FROM cdp_effective_consent c
-        WHERE c.workspace_id = r.ws AND c.profile_id = r.profile_id AND c.channel = ${channel}
-          AND c.effective_at <= ${asOf}::timestamptz
-          AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
-          AND ${ledgerRow}
-        ORDER BY c.purpose, c.effective_at DESC, (c.endpoint_id IS NOT NULL) DESC, (c.status = 'suppressed') DESC
-      ) latest
+      ${channelSuppression(sql`r.ws`, sql`r.profile_id`, sql`r.active_endpoint_id`, sql`${channel}`, messaging, asOf)}
     ) sup ON r.found AND NOT r.erased
     LEFT JOIN LATERAL (
       SELECT ev_c.resolved_status

@@ -231,6 +231,7 @@ function DestinationsInner() {
         needs_reauth: d.needs_reauth,
         breaker_state: s?.breaker_state ?? "closed",
         delivered_24h: s?.delivered_24h ?? 0,
+        uncertain_24h: s?.uncertain_24h ?? 0,
         failed_24h: s?.failed_24h ?? 0,
         pending: s?.pending ?? 0,
         blocked_consent_24h: s?.blocked_consent_24h ?? 0,
@@ -495,7 +496,7 @@ function DestinationsInner() {
                         <th className="py-2.5 pl-4 pr-2.5">Name</th>
                         <th className="py-2.5 pr-2.5">Sources</th>
                         <th className="py-2.5 pr-2.5">Status</th>
-                        <th className="py-2.5 pr-2.5 text-right">24h Del / Fail</th>
+                        <th className="py-2.5 pr-2.5 text-right">24h Accepted / Failed</th>
                         <th className="py-2.5 pr-4 text-right">Actions</th>
                       </tr>
                     </thead>
@@ -571,6 +572,7 @@ function DestinationsInner() {
                               </div>
                               <div className="text-[0.6875rem] text-ds-muted">
                                 {formatRate(dest.success_rate_24h)}
+                                {dest.uncertain_24h > 0 && ` · ${formatCount(dest.uncertain_24h)} uncertain`}
                               </div>
                             </td>
                             <td className="py-3 pr-4 text-right whitespace-nowrap">
@@ -857,7 +859,8 @@ function DestinationsInner() {
                 onValueChange={setLogStatusFilter}
                 options={[
                   { value: "all", label: "All outcomes" },
-                  { value: "delivered", label: "Delivered" },
+                  { value: "delivered", label: "Accepted" },
+                  { value: "dry_run", label: "Dry run" },
                   { value: "retry", label: "Retry" },
                   { value: "dead", label: "Dead" },
                   { value: "dropped", label: "Dropped" },

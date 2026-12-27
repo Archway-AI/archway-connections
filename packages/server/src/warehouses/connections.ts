@@ -6,7 +6,7 @@ import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { seal, unseal } from "../secrets.ts";
-import { malformed, WarehouseSafeError } from "./common.ts";
+import { malformed, type WarehouseReadControl, WarehouseSafeError } from "./common.ts";
 import { warehouseDriver } from "./drivers.ts";
 
 export const WarehouseConnectionRefSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
@@ -53,9 +53,11 @@ async function openWarehouseConnection(deps: Deps, identity: ConnectionIdentity,
   });
 }
 
-export async function queryWarehouseConnection(deps: Deps, identity: ConnectionIdentity, syncId: string, query: WarehouseQuery, maxRows: number) {
+export async function queryWarehouseConnection(
+  deps: Deps, identity: ConnectionIdentity, syncId: string, query: WarehouseQuery, maxRows: number, control?: WarehouseReadControl,
+) {
   const driver = await openWarehouseConnection(deps, identity, syncId);
-  return driver.query(query, { maxRows });
+  return driver.query(query, { maxRows, control });
 }
 
 export class WarehouseAudienceExecutor {

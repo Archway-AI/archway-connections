@@ -3,6 +3,7 @@ import { parseEvent } from "@archwayai/connections-spec";
 import { and, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
 import { sources } from "../db/schema.ts";
@@ -224,6 +225,7 @@ async function emitCatalogEvents(
     source,
     unblocked.map((item) => ({ event: item.event, stated: false })),
   );
+  await resolveCorrections(tx, source, plan, unblocked, results, nowOf(tx));
   for (let i = 0; i < unblocked.length; i++) {
     if (results[i]?.status === "accepted") {
       counts[unblocked[i]!.event.event_name as CatalogEventName] += 1;

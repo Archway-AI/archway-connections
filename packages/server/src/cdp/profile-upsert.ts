@@ -161,26 +161,24 @@ export async function upsertProfile(
       const skippedConsent: Array<{ channel: string; reason: string }> = [];
       let consentToWrite = input.consent ?? [];
       if (options.protectOptOut && consentToWrite.length > 0) {
-        const [profRow, epSuppressed, ledgerRows, allIdRows] = await Promise.all([
-          tx.db.execute<{ suppressed_at: string | null }>(
-            sql`SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
-          ),
-          tx.db.execute<{ channel: string }>(
-            sql`SELECT DISTINCT channel FROM cdp_channel_endpoints
+        const profRow = await tx.db.execute<{ suppressed_at: string | null }>(
+          sql`SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
+        );
+        const epSuppressed = await tx.db.execute<{ channel: string }>(
+          sql`SELECT DISTINCT channel FROM cdp_channel_endpoints
                 WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid AND status = 'suppressed'`,
-          ),
-          tx.db.execute<{ channel: string; status: string }>(
-            sql`SELECT DISTINCT ON (l.channel) l.channel, l.status FROM cdp_consent_ledger l
+        );
+        const ledgerRows = await tx.db.execute<{ channel: string; status: string }>(
+          sql`SELECT DISTINCT ON (l.channel) l.channel, l.status FROM cdp_consent_ledger l
                 WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${profileId}::uuid AND l.purpose = 'marketing'
                   AND l.effective_at <= ${nowIso}::timestamptz
                   AND NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = l.consent_id)
                 ORDER BY l.channel, l.effective_at DESC, (l.endpoint_id IS NOT NULL) DESC,
                   CASE l.status WHEN 'suppressed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'not_subscribed' THEN 2 WHEN 'pending_double_opt_in' THEN 3 ELSE 4 END`,
-          ),
-          tx.db.execute<{ id_type: string; id_value_norm: string }>(
-            sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`,
-          ),
-        ]);
+        );
+        const allIdRows = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
+          sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`,
+        );
         const profileSuppressed = profRow.rows[0]?.suppressed_at != null;
         const suppressedChannels = new Set(epSuppressed.rows.map((r) => (r.channel.startsWith("push_") ? "push" : r.channel)));
         const currentByChannel = new Map(ledgerRows.rows.map((r) => [r.channel, r.status]));

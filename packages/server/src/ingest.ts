@@ -14,7 +14,7 @@ import { errorFacts, isTransient } from "./safe-error.ts";
 import { WithdrawalSnapshot, normalizedWithdrawalKey, recordWithdrawal, recordWithdrawalsBatch, withdrawalFor } from "./consent-withdrawal.ts";
 import type { WithdrawalEntry, WithdrawalRow } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
-import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
+import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, findErasureTombstones, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds, shopifyCustomerPersonKeys } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
@@ -23,13 +23,15 @@ import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sou
 import { hasActiveEngineSource, isCommerceObservation, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
-import type { BlockedContract, TrackingPlan } from "./contracts/enforce.ts";
+import { resolveCorrections } from "./contracts/review.ts";
+import type { BlockedContract, CorrectionKey, TrackingPlan } from "./contracts/enforce.ts";
 import { activeTrackingPlan, parseActiveTrackingPlanRow } from "./contracts/plans.ts";
 import type { StoredTrackingPlanRow } from "./contracts/plans.ts";
 import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
 import { METRIC_EVENT_ID, metricAdmission, type MetricCapture } from "./metric-ingest.ts";
 import { triggerRealtimeAfterIngest } from "./cdp/realtime-evaluator.ts";
+import { isIsolatedTestWorkspace } from "./test-workspace.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
@@ -40,7 +42,10 @@ const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
   tx.cdpEnabled && !tx.shopifyAppProfiles && isShopifyAppSource(source.name) ? { ...tx, cdpEnabled: false } : tx;
 
 export function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
-  const base = [...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)];
+  return withCanonicalUids([...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)]);
+}
+
+function withCanonicalUids(base: string[]): string[] {
   const out = new Set<string>(base);
   for (const k of base) {
     if (k.startsWith("uid:")) {
@@ -255,7 +260,7 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
     inTransaction(deps, async (tx) => {
       const plan = await activeTrackingPlan(tx, source.workspaceId);
       const item: { event: ArchwayEvent; stated: boolean; blocked?: BlockedContract } = { event: parsed, stated: ownConsent };
-      const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
+      const result: typeof item & { correction?: CorrectionKey } = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
       const { event } = result;
       const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
       const txScope = withProfileScope(tx, source);
@@ -284,11 +289,13 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
           }
           lockedProfileIds = new Set(allProfileIds);
         }
-        return storeAndRouteIn(tx, source, clean, ownConsent, undefined, undefined, {
+        const stored = await storeAndRouteIn(tx, source, clean, ownConsent, undefined, undefined, {
           prelocked: true,
           lockedProfileIds,
           blocked: result.blocked,
         });
+        await resolveCorrections(tx, source, plan, [result], [stored], nowOf(tx));
+        return stored;
       };
       if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
         return storeLocked(event);
@@ -398,6 +405,52 @@ function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>)
   if (!uids?.length) return personKeys;
   const uidErased = item.revocationUidTombstoneHashes?.some((hash) => tombstones.has(hash)) ?? false;
   return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
+}
+
+// Match the stored warehouse key as well as the mapped external ID. Never
+// expand the scope of a withdrawal to a shared address or another row key.
+export function reviewedProfileKeys(row: {
+  rowKey: string; identity: { user_id?: string }; traits: Record<string, unknown>; effectiveConsentScope: ConsentScope;
+}) {
+  const traits = row.effectiveConsentScope === "marketing" ? row.traits : {};
+  const email = typeof traits.email === "string" ? traits.email : undefined;
+  const phone = typeof traits.phone === "string" ? traits.phone : undefined;
+  return withCanonicalUids([
+    ...personKeysOf({ user_id: row.rowKey }),
+    ...personKeysOf({ user_id: row.identity.user_id, email, phone }),
+    ...legacyPhonePersonKeys(phone),
+  ]);
+}
+
+// Silent checkpoints need the same erasure guards and withdrawals as event-backed
+// updates. Only the returned profiles can be checkpointed under these locks.
+export async function applyReviewedProfileConsent<T extends { userId: string; scope: ConsentScope; checkpointKeys?: string[] }>(
+  tx: Deps, workspaceId: string, dests: DestinationRow[], at: Date, changes: readonly T[],
+): Promise<T[]> {
+  if (!changes.length) return [];
+  const entries = changes.map(change => {
+    const keys = withCanonicalUids(personKeysOf({ user_id: change.userId }));
+    const guardKeys = change.checkpointKeys ?? keys;
+    const guards = erasureGuardsForKeys(workspaceId, guardKeys);
+    const withdrawal = change.scope !== "marketing" ? erasureGuardsForKeys(workspaceId, keys) : undefined;
+    return { keys, guardKeys, scope: change.scope, at, guards, withdrawal, change };
+  });
+  const locks = splitProfileLocks(workspaceId, entries.flatMap(entry => entry.guards.lockKeys));
+  await acquireErasureLocks(tx.db, locks.nonProfileLocks);
+  const mapped = await resolveBatchCdpProfileIds(tx, workspaceId, entries.flatMap(entry => entry.guardKeys));
+  await acquireErasureLocks(tx.db, [...locks.profileIds, ...mapped].map(id => profileLockKey(workspaceId, id)));
+  const erased = await findErasureTombstones(tx.db, workspaceId, entries.flatMap(entry => entry.guards.tombstoneHashes));
+  const live = entries.filter(entry => !entry.guards.tombstoneHashes.some(hash => erased.has(hash)));
+  // An erased warehouse key can block its checkpoint without blocking
+  // a withdrawal for a distinct, still-live external ID.
+  const withdrawals = entries.filter(entry => entry.withdrawal &&
+    !entry.withdrawal.tombstoneHashes.some(hash => erased.has(hash)));
+  await recordWithdrawalsBatch(tx, workspaceId, withdrawals, dests);
+  if (tx.cdpEnabled && withdrawals.length) {
+    const keys = withdrawals.flatMap(entry => entry.keys);
+    await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, keys));
+  }
+  return live.map(entry => entry.change);
 }
 
 async function applyEventWithdrawal(
@@ -959,6 +1012,14 @@ async function storePreparedBatch(
 
   const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds, resolvedProfileIds, enrichmentPersonKeys } =
     await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests, cdpTwoPhase, extraPersonKeys);
+
+  if (source.kind === "pixel" && dests.some(d =>
+    d.eventFilter.rehearsal === "website" && d.eventFilter.source_ids?.includes(source.id)) &&
+    (source.environment !== "test" || !await isIsolatedTestWorkspace(tx, source.workspaceId, dests))) {
+    return items.map(({ values }) => ({
+      event_id: values.eventId, status: "rejected", issues: [{ path: "source", message: "Use an isolated test workspace." }],
+    }));
+  }
 
   if (cdpTwoPhase) {
     // If late browser-purchase enrichment matched an existing server purchase or refund carrying person keys not yet
@@ -1653,7 +1714,7 @@ async function storeIngressBatch(
 ): Promise<IngestResult[]> {
   const tx = withProfileScope(deps, source);
   const lockSource = source.kind === "pixel" || source.kind === "http";
-  let items: readonly (ParsedIngress & { blocked?: BlockedContract })[];
+  let items: readonly (ParsedIngress & { blocked?: BlockedContract; correction?: CorrectionKey })[];
   let sourceLocked = false;
   if (plan) {
     // A handoff locks only its affected source. Concurrent captures share this lock through outbox insertion.
@@ -1672,12 +1733,14 @@ async function storeIngressBatch(
     const scoped = source.metricCapture?.backfill ? { ...event, properties: { ...event.properties, backfill: true } } : event;
     return { ...prepareEvent(tx, source, scoped, stated, raw), blocked };
   });
-  return storePreparedBatch(tx, source, prepared, {
+  const results = await storePreparedBatch(tx, source, prepared, {
     lockSource: lockSource && !sourceLocked,
     correlationKeys,
     extraPersonKeys: seedLocks.extraPersonKeys,
     extraProfileIds: seedLocks.extraProfileIds,
   });
+  await resolveCorrections(tx, source, plan, items, results, receivedAt);
+  return results;
 }
 
 async function runIngressBatchTx(

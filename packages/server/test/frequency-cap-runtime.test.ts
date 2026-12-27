@@ -635,6 +635,105 @@ describe("frequency caps on PostgreSQL 18", { skip: pgSkip }, () => {
 
   const cycle = (channelPort: ChannelActionPort) => runJourneyWorkerCycle(t.deps, { workerId: "freqcap-pg", channelPort });
 
+  it("reserves a single shared slot across two live journeys when the first worker's clock is ahead", async () => {
+    const w = await cappedWorkspace("fc-overlap", { ...emailOnePerDay, scope: "all_channels" });
+    const profileId = await createProfile(w.slug, "fc_overlap_1");
+    for (const channel of ["email", "in_app_feed"] as const) {
+      await enroll(w.slug, await sendJourney(w.slug, channel, "live"), profileId);
+    }
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const attempts: string[] = [];
+    const channelPort: ChannelActionPort = {
+      send: async req => {
+        attempts.push(req.idempotencyKey);
+        if (attempts.length === 1) {
+          started.resolve();
+          await release.promise;
+        }
+        return { sendId: req.idempotencyKey, status: "sent" };
+      },
+      retract: async () => {},
+    };
+    // Both workers have claimed different journeys before the receiver acknowledges the first send.
+    const ahead = new Date(clock.getTime() + 1000);
+    const first = runJourneyWorkerCycle({ ...t.deps, now: () => ahead }, { workerId: "ahead", limit: 1, channelPort });
+    try {
+      await Promise.race([started.promise, first]);
+      assert.equal(attempts.length, 1);
+      const second = await runJourneyWorkerCycle(t.deps, { workerId: "behind", limit: 1, channelPort });
+      assert.deepEqual([second.claimed, second.deferred, second.messagesSent, attempts.length], [1, 1, 0, 1]);
+    } finally {
+      release.resolve();
+      await first;
+    }
+    assert.equal((await first).messagesSent, 1);
+    assert.deepEqual((await ledger(w.workspaceId)).map(row => row.idempotency_key), attempts);
+    const { rows } = await t.pool.query("SELECT next_wake_at FROM journey_runs WHERE workspace_id=$1 AND status='waiting_time'", [w.workspaceId]);
+    assert.equal(rows.length, 1);
+    assert.ok(rows[0].next_wake_at.getTime() > ahead.getTime() + 86_400_000);
+  });
+
+  it("keeps a message queued without spending a cap slot until the reviewer gives an explicit decision", async () => {
+    const w = await cappedWorkspace("fc-review-decision", { ...emailOnePerDay, scope: "all_channels" });
+    const profileId = await createProfile(w.slug, "fc_review_decision");
+    const journey = await sendJourney(w.slug, "in_app_feed", "manual");
+    const run = await enroll(w.slug, journey, profileId);
+    const url = `/admin/v1/workspaces/${w.slug}/cdp/journeys/${journey}/runs/${run}/resume`;
+    assert.equal((await cycle(livePort().port)).waiting, 1);
+
+    for (const raw of ['{"action":"reject"', "", "{}", '{"decision":"reject"}', '{"action":"release"}']) {
+      const response = await t.call("POST", url, { admin: true, raw });
+      assert.equal(response.status, 400, raw);
+      assert.equal(response.json.error, "invalid_body");
+    }
+    const held = await t.pool.query(
+      `SELECT r.status, m.delivery_status FROM journey_runs r
+       JOIN in_app_messages m ON m.workspace_id = r.workspace_id AND m.journey_run_id = r.run_id
+       WHERE r.workspace_id = $1 AND r.run_id = $2`, [w.workspaceId, run],
+    );
+    assert.deepEqual(held.rows, [{ status: "awaiting_review", delivery_status: "queued" }]);
+    assert.deepEqual(await ledger(w.workspaceId), []);
+
+    const approved = await t.call("POST", url, { admin: true, body: { action: "approve" } });
+    assert.equal(approved.status, 200);
+    assert.deepEqual([approved.json.status, approved.json.released_in_app_count], ["completed", 1]);
+    assert.equal((await ledger(w.workspaceId)).length, 1);
+  });
+
+  it("rechecks a shared cap at manual approval and leaves a losing message queued for later review", async () => {
+    const w = await cappedWorkspace("fc-review-race", { id: "one", scope: "all_channels", maxSends: 1, windowSec: 3600 });
+    const profileId = await createProfile(w.slug, "fc_review_race");
+    const urls = [];
+    for (let i = 0; i < 2; i++) {
+      const journey = await sendJourney(w.slug, "in_app_feed", "manual");
+      const run = await enroll(w.slug, journey, profileId);
+      urls.push(`/admin/v1/workspaces/${w.slug}/cdp/journeys/${journey}/runs/${run}/resume`);
+    }
+    const live = livePort();
+    assert.equal((await cycle(live.port)).waiting, 2);
+    const approve = (url: string) => t.call("POST", url, { admin: true, body: { action: "approve" } });
+    const approvals = await Promise.all(urls.map(approve));
+    assert.deepEqual(approvals.map(r => r.status).sort(), [200, 409]);
+    const loser = approvals.findIndex(r => r.status === 409);
+    assert.equal(approvals[loser]!.json.error, "frequency_cap");
+    assert.equal(approvals[loser]!.json.retry_after_sec, 3601);
+    const statuses = async () => (await t.pool.query(
+      "SELECT delivery_status FROM in_app_messages WHERE workspace_id=$1 ORDER BY delivery_status", [w.workspaceId],
+    )).rows.map(row => row.delivery_status);
+    assert.deepEqual(await statuses(), ["delivered", "queued"]);
+    assert.equal((await ledger(w.workspaceId)).length, 1);
+    const original = clock.getTime();
+    try {
+      clock.setTime(original + 3_601_000);
+      assert.equal((await approve(urls[loser]!)).status, 200);
+      assert.deepEqual(await statuses(), ["delivered", "delivered"]);
+      assert.equal((await ledger(w.workspaceId)).length, 2);
+    } finally {
+      clock.setTime(original);
+    }
+  });
+
   it("leaves no ledger row for a CONNECTIONS_DRY_RUN_ALL send, so the first live send after cutover goes out and then caps", async () => {
     const w = await cappedWorkspace("fc-dry-run", emailOnePerDay);
     const profileId = await createProfile(w.slug, "fc_dry_1");

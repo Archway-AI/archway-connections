@@ -8,5 +8,6 @@ export async function GET(request: Request): Promise<Response> {
     "destination_id",
     "event_name",
     "limit",
+    "with_cursor",
   ]);
 }

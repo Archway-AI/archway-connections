@@ -7,6 +7,7 @@ export async function GET(request: Request): Promise<Response> {
     "destination_id",
     "status",
     "event_id",
+    "event_row_id",
     "before_id",
     "limit",
   ]);

@@ -31,6 +31,24 @@ Use `POST /audiences/resolve` to combine static lists with saved audiences and a
 }
 ```
 
+## Import profiles and download a list
+
+In **Profiles → Import CSV**, select a UTF-8 CSV with at least one identifier column (`email`, `phone`, `external_id` or `customer_id`). Leave the consent defaults blank to preserve existing choices. Explicit `email_consent` and `sms_consent` cells override file defaults. An import cannot reverse an opt-out or suppression. SMS subscriptions require a sender ID and disclosure hash. Importing a profile does not add it to a list.
+
+Studio calls `POST /profiles/import-csv?report=skips`. The optional report splits `skipped` into three counts. Omitting the query parameter preserves the original response shape.
+
+| Field in `skip_counts` | Meaning |
+| --- | --- |
+| `duplicate` | An earlier valid row in this file had the same parsed values and applying them again would change nothing. |
+| `unchanged` | The first occurrence already matched the stored profile. A repeated upload can include both unchanged and duplicate rows. |
+| `refused` | A policy or identity conflict blocked the entire change. Read the row warning. |
+
+Each row is checked against current profile and consent state. A row can update a trait while a warning explains why the requested subscription was refused. Such a row counts once as updated. Invalid rows appear in `errors`, outside `skipped`. Row numbers start at 1 after the header.
+
+In **Audiences → Static lists**, choose **Export CSV** on the list. The list, audience and suppression download endpoints require operator access within the selected workspace. Console callers must also be a person with the owner or admin role. A viewer can read list metadata but receives HTTP 403 on download. Exports escape spreadsheet formulas. List membership does not establish consent.
+
+Run `node --test scripts/csv-studio.mjs` with `TEST_DATABASE_ADMIN_URL` pointing to a local test PostgreSQL server and `PLAYWRIGHT_DIR` pointing to the installation of Playwright Core. Select `STUDIO_BROWSER=chromium` or `STUDIO_BROWSER=firefox`. The test creates isolated fixtures, repeats an upload after reloading Studio, checks the consent ledger and reads the downloaded CSV.
+
 ## Move one definition
 
 Use `GET /lists/:id/export`, `GET /segments/:id/export` or `GET /journeys/:id/export`. For a segment, supply its saved audience ID. The response contains `asset` and its canonical SHA-256 `digest`. The digest includes the schema version. List files contain metadata only. Keep personal data and credentials out of names, descriptions and rule literals.

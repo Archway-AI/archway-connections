@@ -1,4 +1,4 @@
-import type { BrowserLikeWindow } from "./types.ts";
+import type { BrowserLikeWindow, StorageLike } from "./types.ts";
 
 export function uuid(): string {
   const c = globalThis.crypto;
@@ -16,6 +16,15 @@ export function attempt<T>(fn: () => T): T | undefined {
     return fn();
   } catch {
     return undefined;
+  }
+}
+
+/** A browser may disallow removal while still permitting a non-replayable empty value. */
+export function clearStored(storage: StorageLike | undefined, key: string): void {
+  try {
+    storage?.removeItem(key);
+  } catch {
+    attempt(() => storage?.setItem(key, ""));
   }
 }
 
@@ -64,7 +73,7 @@ export function createFirstPartyStore(win: BrowserLikeWindow, opts: StoreOptions
     },
     clear() {
       mem = undefined;
-      attempt(() => ls?.removeItem(key));
+      clearStored(ls, key);
       setCookie("", 0);
     },
   };

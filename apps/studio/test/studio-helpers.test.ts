@@ -198,6 +198,16 @@ describe("Shell chrome helpers", () => {
     });
     assert.deepEqual(matched, { name: "Northwind Ceramics", host: "shopify" });
 
+    for (const activeWorkspaceId of [STORE_A, "22222222-2222-4222-8222-222222222222"]) {
+      const orgChoice = resolveActiveStoreDisplay({
+        consoleSession: makeSession({ storeId: null, tenantId: null }),
+        consoleFrame: frame,
+        activeWorkspaceId,
+        workspaceName: "Partner shop",
+      });
+      assert.deepEqual(orgChoice, { name: "Partner shop", host: "archway" });
+    }
+
     // Even when workspaceName is a raw UUID and Console frame is unavailable, never expose the UUID
     const fallback = resolveActiveStoreDisplay({
       consoleSession: makeSession(),

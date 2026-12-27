@@ -2,6 +2,7 @@
 // Reads ClickHouse `events FINAL` (with `readonly=1`) when configured and falls back cleanly to PostgreSQL 18.
 // Link clicks always come from PostgreSQL: a click states no consent, so it is not sent to ClickHouse.
 // Never returns emails, phones, names, IPs, user agents, raw query strings, or individual event/person IDs.
+import { deliveryOutcome } from "./delivery-outcome.ts";
 import { chQuery, chString, chTime, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import { sql } from "drizzle-orm";
@@ -118,6 +119,7 @@ export type GrowthAnalyticsOverview = {
     readonly paused_reason: string | null;
     readonly needs_reauth: boolean;
     readonly delivered: number;
+    readonly uncertain: number;
     readonly failed: number;
     readonly blocked_consent: number;
     readonly pending: number;
@@ -281,6 +283,7 @@ type RawDestinationHealth = {
   paused_reason: string | null;
   needs_reauth_at: string | Date | null;
   delivered: number | string;
+  uncertain: number | string;
   failed: number | string;
   blocked_consent: number | string;
   pending: number | string;
@@ -691,7 +694,8 @@ export async function getWorkspaceGrowthOverview(
         d.test_mode,
         d.paused_reason,
         d.needs_reauth_at,
-        coalesce(count(dl.id) filter (where dl.status in ('delivered', 'maybe_delivered')), 0)::int as delivered,
+        coalesce(count(dl.id) filter (where ${deliveryOutcome("dl")} = 'delivered'), 0)::int as delivered,
+        count(dl.id) filter (where dl.status = 'maybe_delivered')::int as uncertain,
         coalesce(count(dl.id) filter (where dl.status in ('dead', 'dropped')), 0)::int as failed,
         coalesce(count(dl.id) filter (where dl.status = 'blocked_consent'), 0)::int as blocked_consent,
         coalesce(count(dl.id) filter (where dl.status in ('pending', 'in_flight')), 0)::int as pending
@@ -822,6 +826,7 @@ export async function getWorkspaceGrowthOverview(
       paused_reason: d.paused_reason ?? null,
       needs_reauth: d.needs_reauth_at !== null,
       delivered,
+      uncertain: num(d.uncertain),
       failed,
       blocked_consent: num(d.blocked_consent),
       pending: num(d.pending),

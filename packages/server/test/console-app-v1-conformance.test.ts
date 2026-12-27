@@ -50,6 +50,7 @@ import {
 } from "../src/console-oidc.ts";
 import { lookupRecipients } from "../src/cdp/recipients.ts";
 import { resolvePathnameFromRawUrl, startConnectionsServer } from "../src/http-server.ts";
+import { actionLedgerConfigFromEnv, createActionLedgerBridge, receiptSigningBytes, RECEIPT_VERSION } from "../src/governance/action-ledger-bridge.ts";
 import { Metrics } from "../src/metrics.ts";
 import { startOpsServer } from "../src/ops-server.ts";
 import { newWorkerState } from "../src/worker.ts";
@@ -494,6 +495,231 @@ describe("DNS-pinned SSRF-safe pinnedJwksFetch and JWKS hardening", () => {
       jwks: { keys: [{ ...badJwk, d: "AQAB" }] },
     });
     assert.deepEqual(await privVerifier.verify(tok2), { ok: false, status: 401, error: "unauthorized" });
+  });
+});
+
+it("requires an independent review of the exact target plan before promoting a disabled destination", async ctx => {
+  const t = await createTestApp({ adapters: { meta: fakeAdapter("meta", "marketing"), ga4: fakeAdapter("ga4", "analytics") } });
+  ctx.after(() => t.drop());
+  const source = await seedWorkspace(t, { slug: "draft" });
+  const target = await seedWorkspace(t, { slug: "preview" });
+  const initial = await t.call("POST", "/admin/v1/workspaces/draft/destinations", {
+    admin: true,
+    body: {
+      type: "meta", name: "Purchase", enabled: false, test_mode: true, credential_ref: "draft_slot",
+      event_filter: { source_ids: [source.httpSourceId] }, config: {},
+    },
+  });
+  assert.equal(initial.status, 201, initial.text);
+
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const grants = new Map<string, { approver: string; digest: string }>();
+  const settlements: string[] = [];
+  const settlementKeys = new Set<string>();
+  let redeemed = 0;
+  const proposals: Array<{
+    actor: { id: string };
+    workspace_id: string;
+    config_review: { request_sha256: string; expected_revision: string; plan_hash: string };
+  }> = [];
+  const ledger = createActionLedgerBridge(actionLedgerConfigFromEnv({
+    CONNECTIONS_ACTION_LEDGER_MODE: "enforced",
+    CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW: "independent",
+    CONNECTIONS_ACTION_LEDGER_URL: "https://ledger.example.test",
+    CONNECTIONS_ACTION_LEDGER_RECEIPT_PUBLIC_KEY: publicKey.export({ type: "spki", format: "pem" }).toString(),
+  }), {
+    fetch: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const path = new URL(String(url)).pathname;
+      if (path === "/v1/actions/propose") {
+        proposals.push(body);
+        // Reuse the same action to check the approved digest even when the ledger gives a stale answer.
+        return Response.json({ action_id: "promotion", status: "pending_approval" });
+      }
+      if (path === "/v1/warrants/redeem") {
+        if (body.warrant_token === "old-ledger") return Response.json({ action_id: "promotion", warrant_id: "old" });
+        const grant = grants.get(body.warrant_token);
+        if (!grant) return Response.json({ error: "warrant_invalid" }, { status: 403 });
+        grants.delete(body.warrant_token);
+        return Response.json({
+          action_id: "promotion", warrant_id: `warrant_${++redeemed}`,
+          config_review: { approver: { kind: "person", id: grant.approver }, request_sha256: grant.digest },
+        });
+      }
+      assert.equal(path, "/v1/actions/promotion/settle");
+      settlements.push(`${body.warrant_id}:${body.outcome}`);
+      settlementKeys.add(new Headers(init?.headers).get("idempotency-key")!);
+      const unsigned = { ...body, action_id: "promotion", version: RECEIPT_VERSION, key_id: "fixture" };
+      const signature = signBytes(null, receiptSigningBytes(unsigned), privateKey).toString("base64url");
+      return Response.json({ receipt: { ...unsigned, signature } });
+    },
+  });
+  const idp = createEphemeralIdp();
+  const { adminKey: _removedAdminKey, ...deps } = t.deps;
+  const startApp = () => createApp({
+    ...deps, actionLedgerBridge: ledger,
+    consoleOidc: {
+      issuer: ISSUER, audience: AUDIENCE, clientId: CLIENT_ID, storeScope: "optional",
+      bindings: new Map([[ORG_ID + "\0" + STORE_A, source.workspaceId], [ORG_ID + "\0" + STORE_B, target.workspaceId]]),
+    },
+    consoleOidcOptions: { jwks: idp.jwks() },
+  });
+  const app = startApp();
+  const token = idp.sign({ sub: "operator", store_id: STORE_B });
+  const draft = await callOn(app, "GET", "/v1/config/export", { token: idp.sign({ store_id: STORE_A }) });
+  assert.equal(draft.status, 200, draft.text);
+  const config = draft.json.config;
+  const bind = (slot: string, type = "meta") => ({ config, overlay: { resources: { destinations: [
+    { name: "Purchase", type, credentialRef: { $secretRef: "env:" + slot } },
+  ] } } });
+  const plan = async (slot: string, type = "meta") => {
+    const desired = bind(slot, type);
+    const diff = await callOn(app, "POST", "/v1/config/diff", { token, body: desired });
+    assert.equal(diff.status, 200, diff.text);
+    return {
+      ...desired, dry_run: false, expected_revision: diff.json.current_revision, plan_hash: diff.json.plan_hash,
+      idempotency_key: "promotion_001",
+    };
+  };
+  const submit = (body: object, warrant?: string, path = "/v1/config/apply") =>
+    callOn(app, "POST", path, { token, body, headers: warrant ? { "x-archway-warrant": warrant } : {} });
+  const reviewed = await plan("preview_slot");
+  const adminPath = "/admin/v1/workspaces/preview/config/apply";
+  const legacy = { config: { schemaVersion: "archway.connections.config/1", destinations: [] }, dry_run: false };
+  assert.equal((await submit(legacy, undefined, adminPath)).status, 403);
+  const sharedKeyApp = createApp({ ...t.deps, actionLedgerBridge: ledger });
+  assert.equal((await callOn(sharedKeyApp, "POST", adminPath, { token: ADMIN_KEY, body: reviewed })).status, 403);
+  for (const field of ["expected_revision", "plan_hash", "idempotency_key"]) {
+    const incomplete = await submit({ ...reviewed, [field]: undefined });
+    assert.equal(incomplete.status, 400);
+    assert.equal(incomplete.json.error, "config_review_incomplete");
+  }
+  assert.equal(proposals.length, 0);
+  const awaiting = await submit(reviewed);
+  assert.equal(awaiting.status, 428, awaiting.text);
+  const card = proposals[0]!;
+  const approve = (warrant: string, approver: string) => {
+    grants.set(warrant, { approver, digest: card.config_review.request_sha256 });
+  };
+  approve("self", "console:operator");
+  const self = await submit(reviewed, "self");
+  assert.equal(self.status, 403);
+  assert.equal(self.json.error, "independent_review_required");
+  const refused = await ledger.receipts.get(target.workspaceId, "promotion");
+  assert.equal((await submit(reviewed, "self")).status, 403);
+  assert.equal(card.actor.id, "console:operator");
+  assert.equal(card.workspace_id, target.workspaceId);
+  assert.equal(card.config_review.expected_revision, reviewed.expected_revision);
+  assert.equal(card.config_review.plan_hash, reviewed.plan_hash);
+  assert.match(card.config_review.request_sha256, /^[0-9a-f]{64}$/);
+  assert.doesNotMatch(JSON.stringify(card), /preview_slot|draft_slot|Purchase/);
+
+  assert.equal((await submit(reviewed, "old-ledger")).json.error, "independent_review_required");
+
+  const destination = await plan("preview_slot", "ga4");
+  assert.notEqual(destination.plan_hash, reviewed.plan_hash);
+  approve("substitute", "console:reviewer");
+  assert.equal((await submit(destination, "substitute")).json.error, "warrant_invalid");
+  const switched = await plan("alternate_slot");
+  assert.notEqual(switched.plan_hash, reviewed.plan_hash);
+  approve("switch", "console:reviewer");
+  const wrong = await submit(switched, "switch");
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.json.error, "warrant_invalid");
+  const read = () => t.call("GET", "/admin/v1/workspaces/preview/destinations", { admin: true });
+  assert.deepEqual((await read()).json, []);
+
+  await ctx.test("settles every consumed refusal once without applying or accepting a second use", () => {
+    assert.deepEqual(settlements, ["warrant_1:failed", "old:failed", "warrant_2:failed", "warrant_3:failed"]);
+    assert.equal(refused?.verified, true);
+    assert.equal(refused?.receipt?.warrant_id, "warrant_1");
+    assert.equal(refused?.receipt?.outcome, "failed");
+  });
+
+  approve("approved", "console:reviewer");
+  const applied = await submit(reviewed, "approved", adminPath);
+  assert.equal(applied.status, 200, applied.text);
+  assert.equal(applied.json.applied, true);
+  assert.equal((await ledger.receipts.get(target.workspaceId, "promotion"))?.verified, true);
+  const local = await read();
+  assert.equal(local.json.length, 1);
+  assert.equal(local.json[0].credential_ref, "preview_slot");
+  assert.deepEqual(local.json[0].event_filter.source_ids, [target.httpSourceId]);
+  assert.equal(local.json[0].enabled, false);
+  assert.equal(local.json[0].test_mode, true);
+  const fresh = await callOn(app, "POST", "/v1/config/diff", { token, body: bind("preview_slot") });
+  assert.equal(fresh.status, 200, fresh.text);
+  assert.equal(fresh.json.has_changes, false);
+  const beforeStale = proposals.length;
+  await ctx.test("recovers a lost response only for the same person, workspace, review policy and request", async () => {
+    const recovered = await callOn(startApp(), "POST", "/v1/config/apply", {
+      token: idp.sign({ sub: "operator", store_id: STORE_B }), body: reviewed,
+    });
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(recovered.json, { ...applied.json, idempotent_replay: true });
+    assert.equal((await submit(switched)).json.code, "IDEMPOTENCY_CONFLICT");
+    const other = await callOn(app, "POST", adminPath, {
+      token: idp.sign({ sub: "colleague", store_id: STORE_B }), body: reviewed,
+    });
+    assert.equal(other.json.code, "IDEMPOTENCY_CONFLICT");
+    const elsewhere = await callOn(app, "POST", "/v1/config/apply", {
+      token: idp.sign({ sub: "operator", store_id: STORE_A }), body: reviewed,
+    });
+    assert.equal(elsewhere.json.code, "REVISION_MISMATCH");
+    assert.equal((await t.call("POST", adminPath, { admin: true, body: reviewed })).json.code, "IDEMPOTENCY_CONFLICT");
+    assert.equal(proposals.length, beforeStale);
+    assert.deepEqual((await read()).json, local.json);
+  });
+  const stale = await submit({ ...switched, idempotency_key: "stale_plan" }, "stale");
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.code, "REVISION_MISMATCH");
+  assert.equal(proposals.length, beforeStale);
+  assert.deepEqual((await read()).json, local.json);
+  assert.equal(settlementKeys.size, 5);
+  assert.equal(settlements.at(-1), "warrant_4:succeeded");
+  const ordinary = { ...await plan("preview_slot"), idempotency_key: "ordinary" };
+  assert.equal((await t.call("POST", adminPath, { admin: true, body: ordinary })).status, 200);
+  assert.equal((await submit(ordinary)).json.code, "IDEMPOTENCY_CONFLICT");
+
+  await ctx.test("checks permission to prune before proposing or redeeming an independent review", async () => {
+    const desired = { config: applied.json.rollback_snapshot, prune: true };
+    const before = proposals.length;
+    const previouslyRedeemed = redeemed;
+    const preview = await submit({ ...desired, dry_run: true });
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal((preview.json.plan as { summary: { delete: number } }).summary.delete, 1);
+    assert.equal(proposals.length, before);
+
+    const prune = {
+      ...desired, dry_run: false, expected_revision: preview.json.revision, plan_hash: preview.json.plan_hash,
+      idempotency_key: "prune_preview",
+    };
+    const confirmed = { ...prune, authorize_destructive: true };
+    assert.equal((await submit(confirmed)).status, 428);
+    assert.equal(proposals.length, before + 1);
+    grants.set("prune", { approver: "console:reviewer", digest: proposals.at(-1)!.config_review.request_sha256 });
+
+    const denied = await submit(prune, "prune");
+    assert.equal(denied.status, 403, denied.text);
+    assert.equal(denied.json.code, "DESTRUCTIVE_NOT_AUTHORIZED");
+    assert.equal(proposals.length, before + 1);
+    assert.equal(redeemed, previouslyRedeemed);
+    assert.deepEqual((await read()).json, local.json);
+
+    const removed = await submit(confirmed, "prune");
+    assert.equal(removed.status, 200, removed.text);
+    assert.equal((removed.json.applied_counts as { pruned: number }).pruned, 1);
+    assert.deepEqual((await read()).json, []);
+    assert.equal(redeemed, previouslyRedeemed + 1);
+    const replay = await submit(confirmed);
+    assert.equal(replay.status, 200, replay.text);
+    assert.deepEqual(replay.json, { ...removed.json, idempotent_replay: true });
+    const missingConfirmation = await submit(prune);
+    assert.equal(missingConfirmation.status, 409);
+    assert.equal(missingConfirmation.json.code, "IDEMPOTENCY_CONFLICT");
+    assert.ok(!missingConfirmation.text.includes("prune_preview"));
+    assert.equal(proposals.length, before + 2);
+    assert.equal(redeemed, previouslyRedeemed + 1);
   });
 });
 

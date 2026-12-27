@@ -248,6 +248,12 @@ test("governed traits require explicit result permissions and traverse scoped re
   const computed = await call("POST", "traits/compute", { asOf: AS_OF });
   assert.equal(computed.status, 200, computed.text);
   assert.deepEqual(await readTraits(t, w.workspaceId, profile), { cached: { offer_sum: 16 }, saved: { offer_sum: 16 } });
+  await t.db.execute(sql`
+    UPDATE cdp_related.offers SET amount = 21 WHERE workspace_id = ${w.workspaceId} AND offer_id = ${offer}
+  `);
+  const selected = await call("POST", "traits/compute", { asOf: AS_OF, profileIds: [profile] });
+  assert.equal(selected.status, 200, selected.text);
+  assert.deepEqual(await readTraits(t, w.workspaceId, profile), { cached: { offer_sum: 21 }, saved: { offer_sum: 21 } });
   const changed = await call("PUT", "data-graph", {
     graph: { ...graph, traits: { ...graph.traits, offer_sum: field("offer_sum", "integer", ["segmentation"]) } },
   });
@@ -402,4 +408,102 @@ test("unavailable managed keys cannot republish a custom graph audience based on
     assert.equal(unmanaged.status, 200, unmanaged.text);
     assert.deepEqual(unmanaged.json.profile_ids, [profile]);
   });
+});
+
+test("selected profiles agree with a clean rebuild after duplicate orders, late refunds, suppression and time zone changes", async ctx => {
+  const asOf = "2026-11-03T12:00:00.000Z";
+  let clock = new Date(asOf);
+  const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const call = admin(t, w.slug);
+  const compute = async (profileIds?: string[]) => {
+    const result = await call("POST", "traits/compute", { asOf, profileIds });
+    assert.equal(result.status, 200, result.text);
+    return result.json;
+  };
+  const changeZone = async (zone: string) => {
+    const sessions = await Promise.all(Array.from({ length: Math.max(1, t.runtimePool.totalCount) }, () => t.runtimePool.connect()));
+    try {
+      for (const session of sessions) {
+        await session.query("SELECT set_config('TimeZone', $1, false)", [zone]);
+        assert.equal((await session.query("SHOW TIME ZONE")).rows[0].TimeZone, zone);
+      }
+    } finally {
+      for (const session of sessions) session.release();
+    }
+  };
+  const track = async (event_id: string, user_id: string, occurred_at: string, value_minor: number) => {
+    const event = await t.call("POST", "/v1/track", {
+      key: w.writeKey, body: {
+        event_id, event_name: "order_adjustment", occurred_at, properties: { value_minor },
+        identity: { user_id }, consent: { scope: "marketing" },
+      },
+    });
+    assert.equal(event.status, 202, event.text);
+    const { rows } = await t.pool.query("SELECT profile_id FROM cdp_events WHERE workspace_id=$1 AND event_id=$2", [w.workspaceId, event_id]);
+    return rows[0].profile_id as string;
+  };
+  const trait = { ...definition, event_name: "order_adjustment" };
+  assert.equal((await call("POST", "traits", trait)).status, 200);
+  const buyer = await track("evt_first", "buyer", "2026-10-27T08:00:00-04:00", 1000);
+  const other = await track("evt_other", "other", "2026-11-02T08:00:00Z", 300);
+  const revoked = await track("evt_revoked", "revoked", "2026-11-02T09:00:00Z", 400);
+  const values = (id: string) => readTraits(t, w.workspaceId, id);
+  const fresh = async (id: string) => (await t.pool.query(
+    "SELECT computed_at FROM cdp_profile_computed_traits WHERE workspace_id=$1 AND profile_id=$2 AND trait_key='purchase_total'",
+    [w.workspaceId, id],
+  )).rows[0]?.computed_at.toISOString();
+  const ready = async () => (await t.pool.query(
+    "SELECT ready FROM cdp_managed_trait_keys WHERE workspace_id=$1 AND key='purchase_total'", [w.workspaceId],
+  )).rows[0].ready;
+  for (const profileIds of [[], ["invalid"], Array(1001).fill(buyer)]) {
+    assert.equal((await call("POST", "traits/compute", { profileIds })).status, 400);
+  }
+  const unready = await compute([buyer]);
+  assert.deepEqual(unready.requires_full_refresh, ["purchase_total"]);
+  assert.equal(unready.persisted, 0);
+  assert.equal(await ready(), false);
+  await changeZone("America/New_York");
+  assert.equal((await compute()).persisted, 3);
+  assert.equal(await ready(), true);
+  assert.equal(await fresh(other), asOf);
+  const before = await values(other);
+  assert.deepEqual((await values(buyer)).saved, { purchase_total: 1000 });
+
+  clock = new Date("2026-11-03T12:05:00Z");
+  await track("evt_first", "buyer", "2026-10-27T08:00:00-04:00", 1000);
+  await track("evt_expired", "buyer", "2026-10-27T07:59:59-04:00", 9000);
+  await track("evt_second", "buyer", "2026-11-01T01:10:00-05:00", 500);
+  assert.equal((await compute([buyer, buyer.toUpperCase()])).persisted, 1);
+  assert.deepEqual((await values(buyer)).saved, { purchase_total: 1500 });
+  await track("evt_late_refund", "buyer", "2026-11-01T01:30:00-04:00", -250);
+  await t.pool.query("UPDATE cdp_profiles SET suppressed_at=now() WHERE workspace_id=$1 AND profile_id=$2", [w.workspaceId, revoked]);
+  await changeZone("Asia/Kathmandu");
+  const partial = await compute([buyer, revoked]);
+  assert.equal(partial.persisted, 1);
+  assert.deepEqual(partial.skipped, []);
+  assert.equal(await fresh(buyer), clock.toISOString());
+  assert.equal(await fresh(other), asOf);
+  assert.deepEqual(await values(other), before);
+  const updated = await values(buyer);
+  assert.deepEqual(updated.saved, { purchase_total: 1250 });
+  assert.deepEqual(updated.cached, { purchase_total: 1250 });
+  assert.deepEqual(await values(revoked), { saved: {}, cached: {} });
+
+  // A definition the graph can no longer authorize must clear values even outside this selection.
+  await t.pool.query("UPDATE cdp_computed_traits SET property_path='unknown_field' WHERE workspace_id=$1 AND key='purchase_total'", [w.workspaceId]);
+  const invalid = await compute([buyer]);
+  assert.deepEqual(invalid.skipped, ["purchase_total"]);
+  assert.deepEqual(invalid.requires_full_refresh, []);
+  assert.equal(await ready(), false);
+  for (const id of [buyer, other]) assert.deepEqual(await values(id), { saved: {}, cached: {} });
+  assert.equal((await call("POST", "traits", trait)).status, 200);
+  assert.equal((await compute([buyer])).persisted, 0);
+  await changeZone("UTC");
+  assert.equal((await compute()).persisted, 2);
+  assert.deepEqual(await values(buyer), updated);
+  assert.deepEqual(await values(other), before);
+  assert.deepEqual(await values(revoked), { saved: {}, cached: {} });
+  ctx.diagnostic("New York and Kathmandu selected updates matched the UTC rebuild. Duplicate and expired orders contributed zero. The late refund changed 1500 to 1250. The other profile kept its original refresh time and the suppressed profile lost its value.");
 });

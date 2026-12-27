@@ -260,6 +260,8 @@ describe("Action Ledger v2 bridge", () => {
     assert.equal(ledgerOrigin("http://127.0.0.1:9", { allowLoopback: true }), "http://127.0.0.1:9");
     assert.throws(() => ledgerOrigin("http://10.0.0.1:9", { allowLoopback: true }), ActionLedgerConfigError);
     assert.deepEqual(actionLedgerConfigFromEnv({}), { mode: "off" });
+    assert.throws(() => actionLedgerConfigFromEnv({ CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW: "independent" }), ActionLedgerConfigError);
+    assert.throws(() => actionLedgerConfigFromEnv({ CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW: "unknown" }), ActionLedgerConfigError);
     assert.throws(() => actionLedgerConfigFromEnv({ CONNECTIONS_ACTION_LEDGER_MODE: "strict" }), ActionLedgerConfigError);
     assert.throws(() => actionLedgerConfigFromEnv({ CONNECTIONS_ACTION_LEDGER_MODE: "advisory" }), ActionLedgerConfigError);
     assert.throws(() => actionLedgerConfigFromEnv({ CONNECTIONS_ACTION_LEDGER_MODE: "enforced", CONNECTIONS_ACTION_LEDGER_URL: "https://ledger.archway.example" }), ActionLedgerConfigError);

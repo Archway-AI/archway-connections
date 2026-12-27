@@ -69,10 +69,12 @@ import type {
   ConnectionsLinkDomainV1,
   ConnectionsTrackingPlanV1,
   ConnectionsWorkspaceConfig,
+  SecretRef,
   TenantContext,
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { dependencyConflict, guardRetlEdit } from "./retl/dependencies.ts";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import {
@@ -152,6 +154,37 @@ function indexByTrimmedKey<T>(
     }
   }
   return { byKey, ambiguous };
+}
+
+// Bind only after all syncs exist. Both config writers hold the workspace lock here.
+async function bindRetlDependencies(
+  tx: Deps, workspaceId: string, desired: readonly { name: string; dependsOn?: string }[],
+  before: ReadonlyMap<string, { dependsOnSyncId: string | null }>,
+) {
+  const linked = desired.filter(s => s.dependsOn || before.get(s.name)?.dependsOnSyncId);
+  if (!linked.length) return;
+  const stored = indexByTrimmedKey(
+    await tx.db.select({ id: retlSyncs.id, name: retlSyncs.name, parent: retlSyncs.dependsOnSyncId })
+      .from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
+    row => row.name,
+  );
+  const lookup = (name: string) => {
+    const row = stored.byKey.get(name);
+    if (!row || stored.ambiguous.has(name)) dependencyConflict();
+    return row;
+  };
+  const links: { id: string; parent: string | null }[] = [];
+  for (const sync of linked) {
+    const row = lookup(sync.name);
+    const parent = sync.dependsOn ? lookup(sync.dependsOn).id : null;
+    if (row.parent !== parent) links.push({ id: row.id, parent });
+  }
+  if (!links.length) return;
+  const updated = await tx.db.execute(sql`
+    UPDATE retl_syncs r SET depends_on_sync_id = edge.parent
+      FROM jsonb_to_recordset(${JSON.stringify(links)}::jsonb) AS edge(id uuid, parent uuid)
+     WHERE r.id = edge.id AND r.workspace_id = ${workspaceId}::uuid AND r.running_token IS NULL`);
+  if (updated.rowCount !== links.length) dependencyConflict();
 }
 
 function rewriteAudienceConditionRefs(
@@ -338,6 +371,7 @@ type CoreConfigSnapshot = {
   }>;
   destinations: Array<{
     id: string;
+    retired: boolean;
     type: string;
     name: string;
     enabled: boolean;
@@ -372,6 +406,7 @@ type CoreConfigSnapshot = {
     removed_event_name: string | null;
     column_mapping: typeof retlSyncs.$inferSelect.columnMapping;
     default_consent_scope: typeof retlSyncs.$inferSelect.defaultConsentScope;
+    depends_on: string | null;
     schedule_minutes: typeof retlSyncs.$inferSelect.scheduleMinutes;
     last_run_status: typeof retlSyncs.$inferSelect.lastRunStatus;
   }>;
@@ -400,8 +435,14 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) r), '[]'::jsonb) AS sources,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT id, type, name, enabled, config, event_filter, consent_category, test_mode, credential_ref,
+               NOT enabled AND test_mode AND type = 'klaviyo' AND event_filter->>'rehearsal' = 'warehouse'
+               AND EXISTS (
+                 SELECT 1 FROM retl_sync_retirements r
+                 WHERE r.workspace_id = d.workspace_id AND r.destination_id = d.id
+                   AND d.event_filter->'source_ids' = jsonb_build_array(r.source_id)
+               ) AS retired,
                retry_window_hours, max_concurrency, requests_per_second, needs_reauth_at, paused_reason
-        FROM destinations WHERE workspace_id = ${workspaceId}::uuid
+        FROM destinations d WHERE workspace_id = ${workspaceId}::uuid
       ) r), '[]'::jsonb) AS destinations,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT name, status, enforcement_mode, rules_json
@@ -410,8 +451,9 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) r), '[]'::jsonb) AS tracking_plans,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT source_id, name, enabled, driver, connection_ref, query_sql, primary_key_column, event_name,
-               event_type, sync_mode, removed_event_name, column_mapping, default_consent_scope, schedule_minutes, last_run_status
-        FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid
+               event_type, sync_mode, removed_event_name, column_mapping, default_consent_scope, schedule_minutes, last_run_status,
+               (SELECT parent.name FROM retl_syncs parent WHERE parent.workspace_id = r.workspace_id AND parent.id = r.depends_on_sync_id) AS depends_on
+        FROM retl_syncs r WHERE workspace_id = ${workspaceId}::uuid
       ) r), '[]'::jsonb) AS retl_syncs,
       (SELECT row_to_json(ld) FROM (
         SELECT custom_domain, brand_name, apple_team_id, apple_bundle_ids, apple_app_clip_ids, apple_paths,
@@ -420,6 +462,11 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) ld) AS link_domain
   `);
   const row = res.rows[0];
+  for (const route of row?.destinations ?? []) {
+    if (route.event_filter.rehearsal !== "warehouse" || Object.keys(route.config).length) continue;
+    const defaults = adapterOf(deps, route.type)?.configSchema.safeParse({});
+    if (defaults?.success) route.config = defaults.data as Record<string, unknown>;
+  }
   return {
     sources: row?.sources ?? [],
     destinations: row?.destinations ?? [],
@@ -433,7 +480,8 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
   const core = await loadCoreConfigSnapshot(deps, workspaceId);
   const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
   const sourceRows = core.sources;
-  const destRows = core.destinations.map((d) => ({
+  // Keep retired names reserved in checkRehearsalChanges, outside the portable configuration.
+  const destRows = core.destinations.filter(d => !d.retired).map((d) => ({
     id: d.id,
     type: d.type,
     name: d.name,
@@ -521,6 +569,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
     columnMapping: r.column_mapping,
     defaultConsentScope: r.default_consent_scope,
     scheduleMinutes: r.schedule_minutes,
+    ...(r.depends_on && { dependsOn: r.depends_on.trim() }),
     observedLastRunStatus: r.last_run_status,
   }));
 
@@ -661,6 +710,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
   };
 
   return {
+    core,
     available,
     unbound,
     destRows,
@@ -1122,6 +1172,67 @@ function configuredFilter(dest: ConfigDestination, now: Date, sourceId: (name: s
   }, existing?.eventFilter);
 }
 
+function environmentBinding(ref: string | SecretRef | null) {
+  const value = typeof ref === "string" ? ref : secretRefToDbRef(ref);
+  return value?.replace(/^env:/, "").toUpperCase().replaceAll("-", "_");
+}
+
+function checkRehearsalChanges(
+  core: CoreConfigSnapshot,
+  desired: ConnectionsWorkspaceConfig | ConnectionsConfigV1Resources,
+  changes: ConnectionsConfigDiffResult["changes"] | ConnectionsConfigV1DiffPlan["changes"],
+) {
+  const actions = new Map(changes.filter(c => c.action !== "unchanged").map(c => [c.section + ":" + c.key, c.action]));
+  if (!actions.size) return;
+  function conflict(): never {
+    throw new HTTPException(409, { res: Response.json({ error: "use_rehearsal_controls" }, { status: 409 }) });
+  }
+  const pixels = new Set<string>();
+  const routeBindings = new Map<string, string | undefined>();
+  for (const route of core.destinations) {
+    routeBindings.set(route.name.trim(), environmentBinding(route.credential_ref));
+    if (!route.event_filter.rehearsal) continue;
+    if (actions.has("destinations:" + route.name.trim())) conflict();
+    if (route.event_filter.rehearsal === "website") {
+      for (const id of route.event_filter.source_ids ?? []) pixels.add(id);
+    }
+  }
+  const testSources = new Set(core.sources.filter(s => s.environment === "test").map(s => s.id));
+  const testSyncs = new Set<string>();
+  const syncBindings = new Map<string, string | undefined>();
+  for (const sync of core.retl_syncs) {
+    syncBindings.set(sync.name.trim(), environmentBinding(sync.connection_ref));
+    if (testSources.has(sync.source_id)) {
+      testSyncs.add(sync.name.trim());
+      if (actions.has("retlSyncs:" + sync.name.trim())) conflict();
+    }
+  }
+  if (pixels.size) {
+    const pixelNames = new Set(core.sources.filter(s => pixels.has(s.id)).map(s => s.name.trim()));
+    for (const name of pixelNames) if (actions.get("sources:" + name) === "delete") conflict();
+    for (const source of desired.sources ?? []) {
+      if (!actions.has("sources:" + source.name)) continue;
+      if (source.environment === "production") conflict();
+      if (pixelNames.has(source.name) && (source.environment !== "test" || source.defaultConsentScope === "marketing")) conflict();
+    }
+  }
+  for (const sync of desired.retlSyncs ?? []) {
+    const action = actions.get("retlSyncs:" + sync.name);
+    if (!action) continue;
+    if (sync.dependsOn && testSyncs.has(sync.dependsOn)) conflict();
+    if (pixels.size && action === "create") conflict();
+    const ref = environmentBinding(sync.connectionRef);
+    if (ref === "TEST_WAREHOUSE" && syncBindings.get(sync.name) !== ref) conflict();
+  }
+  for (const dest of desired.destinations ?? []) {
+    if (!actions.has("destinations:" + dest.name)) continue;
+    const ref = environmentBinding(dest.credentialRef);
+    if (routeBindings.get(dest.name) === ref) continue;
+    if (dest.type === "klaviyo" && (ref === "TEST_KLAVIYO" || ref === "WEBSITE_TEST_KLAVIYO")) conflict();
+    if (dest.type === "segment" && ref === "WEBSITE_TEST_SEGMENT") conflict();
+  }
+}
+
 export async function diffWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -1139,7 +1250,7 @@ export async function diffWorkspaceConfig(
   return runWithWorkspaceScope(workspaceId, async () => {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
-  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
+  const { exported: { config: current }, available, unbound, destRows, core } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
   const existing = indexByTrimmedKey(current.destinations, d => d.name);
 
   // Preview-only keys let new routes share a source without allocating or exposing database IDs.
@@ -1191,6 +1302,7 @@ export async function diffWorkspaceConfig(
   }
   validateRouteOwnership([...projected.values()], eligible);
   const diff = diffConnectionsConfigs(current, normalized);
+  checkRehearsalChanges(core, normalized, diff.changes);
   return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
   });
 }
@@ -1356,6 +1468,7 @@ export async function applyWorkspaceConfig(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
+          const { edit } = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
@@ -1376,13 +1489,15 @@ export async function applyWorkspaceConfig(
               columnMapping: sync.columnMapping,
               defaultConsentScope: sync.defaultConsentScope,
               scheduleMinutes: sync.scheduleMinutes,
-              updatedAt: now,
+              ...edit,
             })
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
           appliedCounts.retlSyncs! += 1;
         }
       }
     }
+
+    await bindRetlDependencies(tx, workspaceId, desired.retlSyncs, existingRetl.byKey);
 
     const existingDests = indexByTrimmedKey(currentDestinations, d => d.name);
     const sourceId = (name: string) => {
@@ -2002,7 +2117,7 @@ async function readWorkspaceConfigV1(
   const core = await loadCoreConfigSnapshot(deps, workspaceId);
   const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
   const sourceRows = core.sources;
-  const destRows = core.destinations.map((d) => ({
+  const destRows = core.destinations.filter(d => !d.retired).map((d) => ({
     id: d.id,
     type: d.type,
     name: d.name,
@@ -2050,7 +2165,7 @@ async function readWorkspaceConfigV1(
   };
 
   const exportedDestinations: ConnectionsDestinationV1[] = destRows.map((d) => {
-    const { source_ids: sourceIds, segment_since: _since, handoff: _handoff, ...predicates } = d.eventFilter;
+    const { source_ids: sourceIds, segment_since: _since, handoff: _handoff, rehearsal: _rehearsal, ...predicates } = d.eventFilter;
     return {
       type: d.type,
       name: d.name,
@@ -2090,6 +2205,7 @@ async function readWorkspaceConfigV1(
     columnMapping: r.column_mapping,
     defaultConsentScope: r.default_consent_scope,
     scheduleMinutes: r.schedule_minutes,
+    ...(r.depends_on && { dependsOn: r.depends_on.trim() }),
   }));
 
   const exportedLinkDomain: ConnectionsLinkDomainV1 | null = ld
@@ -2834,6 +2950,7 @@ async function planWorkspaceConfigV1(
   });
 
   const plan = diffConnectionsConfigV1(current, normalizedDesired, { prune });
+  checkRehearsalChanges(core, normalizedDesired.resources, plan.changes);
 
   // Validate Segment route ownership and safe prune constraints
   const eligible = new Set(
@@ -3136,6 +3253,7 @@ export async function applyWorkspaceConfigV1(
     readonly expectedPlanHash?: string;
     readonly idempotencyKey?: string;
     readonly auditActor?: ConfigAuditActor;
+    readonly independentReview?: boolean;
     readonly destructiveAuthorization?: ConfigV1DestructiveAuthorization;
     readonly onPlanned?: (planned: ConfigV1PlannedSnapshot) => void;
   } = {},
@@ -3152,7 +3270,17 @@ export async function applyWorkspaceConfigV1(
   }
   const idempotencyKey = options.idempotencyKey?.trim();
 
-  if (dryRun) {
+  const requireDestructiveAuthorization = (plan: ConnectionsConfigV1DiffPlan) => {
+    if (plan.summary.delete > 0 && options.destructiveAuthorization?.authorized !== true) {
+      throw new ConfigV1ApplyError(
+        403,
+        "DESTRUCTIVE_NOT_AUTHORIZED",
+        "Destructive config apply requires an authorized person and explicit confirmation",
+      );
+    }
+  };
+
+  const preview = async () => {
     const planned = await planWorkspaceConfigV1(deps, workspaceId, desiredRaw, {
       overlay: options.overlay,
       prune,
@@ -3181,8 +3309,10 @@ export async function applyWorkspaceConfigV1(
       );
     }
 
+    if (options.independentReview) requireDestructiveAuthorization(planned.plan);
+
     return {
-      ok: true,
+      ok: true as const,
       receipt: {
         schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
         schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
@@ -3201,7 +3331,8 @@ export async function applyWorkspaceConfigV1(
         ...(planned.adapted_from ? { adapted_from: planned.adapted_from } : {}),
       },
     };
-  }
+  };
+  if (dryRun && !options.independentReview) return preview();
 
   const desiredBounds = checkConnectionsConfigTreeBounds(desiredRaw, "config");
   if (!desiredBounds.ok) {
@@ -3244,44 +3375,39 @@ export async function applyWorkspaceConfigV1(
       prune,
       expectedRevision: options.expectedRevision ?? null,
       expectedPlanHash: options.expectedPlanHash ?? null,
+      ...(options.destructiveAuthorization?.authorized && { authorizeDestructive: true }),
+      ...(options.independentReview && { independentReview: { actor: options.auditActor?.actorId } }),
     }),
   );
+
+  const replay = async (tx: Deps) => {
+    if (!idempotencyKey) return;
+    const [stored] = await tx.db
+      .select()
+      .from(configApplyReceipts)
+      .where(and(eq(configApplyReceipts.workspaceId, workspaceId), eq(configApplyReceipts.idempotencyKey, idempotencyKey)))
+      .limit(1);
+    if (!stored) return;
+    if (stored.requestFingerprint !== requestFingerprint) {
+      throw new ConfigV1ApplyError(
+        409,
+        "IDEMPOTENCY_CONFLICT",
+        "Idempotency-Key was already used with a different request payload.",
+      );
+    }
+    const receipt = stored.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
+    return { ok: true as const, receipt: { ...receipt, idempotent_replay: true } };
+  };
+  // An approved write may have committed even when the client never received the response.
+  if (dryRun) return (await replay(deps)) ?? preview();
 
   return changeDestinations(deps, workspaceId, async (tx, currentDestinations) => {
     if (tx.cdpEnabled) {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     }
 
-    // Durable idempotency pre-check inside the serialized transaction BEFORE revision/plan gates!
-    if (idempotencyKey) {
-      const [existingReceipt] = await tx.db
-        .select()
-        .from(configApplyReceipts)
-        .where(
-          and(
-            eq(configApplyReceipts.workspaceId, workspaceId),
-            eq(configApplyReceipts.idempotencyKey, idempotencyKey),
-          ),
-        )
-        .limit(1);
-      if (existingReceipt) {
-        if (existingReceipt.requestFingerprint !== requestFingerprint) {
-          throw new ConfigV1ApplyError(
-            409,
-            "IDEMPOTENCY_CONFLICT",
-            "Idempotency-Key was already used with a different request payload.",
-          );
-        }
-        const stored = existingReceipt.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
-        return {
-          ok: true as const,
-          receipt: {
-            ...stored,
-            idempotent_replay: true,
-          },
-        };
-      }
-    }
+    const stored = await replay(tx);
+    if (stored) return stored;
 
     const planned = await planWorkspaceConfigV1(tx, workspaceId, desiredRaw, {
       overlay: options.overlay,
@@ -3310,13 +3436,7 @@ export async function applyWorkspaceConfigV1(
         "Expected config plan hash does not match the computed plan.",
       );
     }
-    if (planned.plan.summary.delete > 0 && options.destructiveAuthorization?.authorized !== true) {
-      throw new ConfigV1ApplyError(
-        403,
-        "DESTRUCTIVE_NOT_AUTHORIZED",
-        "Destructive config apply requires an authorized person and explicit confirmation",
-      );
-    }
+    requireDestructiveAuthorization(planned.plan);
 
     const desired = planned.desired.resources;
     const warnings = [...planned.plan.warnings];
@@ -3474,6 +3594,7 @@ export async function applyWorkspaceConfigV1(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
+          const { edit } = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
@@ -3494,13 +3615,15 @@ export async function applyWorkspaceConfigV1(
               columnMapping: sync.columnMapping,
               defaultConsentScope: sync.defaultConsentScope,
               scheduleMinutes: sync.scheduleMinutes,
-              updatedAt: now,
+              ...edit,
             })
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
           appliedCounts.retlSyncs! += 1;
         }
       }
     }
+
+    await bindRetlDependencies(tx, workspaceId, desired.retlSyncs ?? [], existingRetl.byKey);
 
     // 3. Destinations (create / update, plus prune deletes BEFORE source pruning)
     const existingDests = indexByTrimmedKey(currentDestinations, (d) => d.name);
@@ -3847,7 +3970,8 @@ export async function applyWorkspaceConfigV1(
 
       for (const trait of desiredCdp?.computedTraits ?? []) {
         const action = actionByKey.get(`cdp.computedTraits:${trait.key}`);
-        if (!dataGraphChanged && action !== "create" && action !== "update") continue;
+        const plannedWrite = action === "create" || action === "update";
+        if (!dataGraphChanged && !plannedWrite) continue;
         const parsed = TraitDefinitionSchema.parse({
           key: trait.key,
           name: trait.name,
@@ -3862,7 +3986,7 @@ export async function applyWorkspaceConfigV1(
         });
         try {
           await upsertTrait(tx, workspaceId, parsed, { allowDisabledUncompiled: true });
-          appliedCounts.cdpComputedTraits! += 1;
+          if (plannedWrite) appliedCounts.cdpComputedTraits! += 1;
         } catch (err) {
           if (err instanceof TraitDefinitionError) {
             warnings.push(`cdp.computedTraits.${trait.key}: skipped (${err.message})`);

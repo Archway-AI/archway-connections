@@ -11,6 +11,7 @@ import {
   ga4Adapter,
   googleAdsAdapter,
   klaviyoAdapter,
+  redactKlaviyoBody,
   metaAdapter,
   redditAdsAdapter,
   webhookAdapter,
@@ -533,4 +534,98 @@ describe("CDP outbound fences (HttpCampaignsChannelActionPort + sendCohortBatch)
       assert.ok(!raw.includes("a".repeat(64)), "shadow summary must not leak member hashes");
     }
   });
+});
+
+it("previews Klaviyo events and profiles without credentials or writes and matches the captured request at the same revision", async (ctx) => {
+  const sink = await startSink();
+  ctx.after(() => sink.close());
+  let reads = 0;
+  const urls: string[] = [];
+  const t = await createTestApp({
+    adapters: { klaviyo: klaviyoAdapter, meta: metaAdapter },
+    credentials: { async get() { reads++; return { private_api_key: "private-sentinel" }; } },
+    fetch: async (input, init) => {
+      urls.push(String(input));
+      return fetch(sink.baseUrl + new URL(String(input)).pathname, init);
+    },
+  });
+  ctx.after(() => t.drop());
+  const revision = "2026-07-15";
+  const w = await seedWorkspace(t, { destinations: [
+    { type: "klaviyo", name: "email", config: { revision, eventMap: { lead: "private-metric" } } },
+    { type: "klaviyo", name: "transformed", config: {
+      revision, transform: {
+        version: "archway.transform/1",
+        ops: [
+          { op: "drop_event", reason: "private_reason", when: 'event_name == "debug_ping"' },
+          { op: "rename_event", to: "identify", when: 'event_name == "purchase"' },
+        ],
+      },
+    } },
+    { type: "meta", name: "ads", config: { pixelId: "123456789" } },
+  ] });
+  const send = (body: unknown, destination = w.dests.email) =>
+    t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${destination}/test-send`, { admin: true, body });
+  const purchaser = purchaseEvt("private-order", {
+    occurred_at: new Date().toISOString(),
+    traits: { email: "private-buyer@example.org", first_name: "PrivateBuyer", extra: { privateAttribute: "private-value" } },
+    identity: { user_id: "private-customer" },
+    consent: { scope: "marketing" },
+  });
+  const examples = [
+    { event: purchaser, endpoint: "events" },
+    { event: { ...purchaser, event_name: "lead", properties: { privateField: "private-detail" } }, endpoint: "events" },
+    { event: { ...purchaser, event_name: "identify", type: "identify", properties: {} }, endpoint: "profile-import" },
+  ] as const;
+
+  t.deps.shadowFence = { dryRunAll: true, keepClickHouse: true, shadowSinkUrl: sink.baseUrl };
+  assert.equal((await send({ preview: true, live: true, event: purchaser })).status, 400);
+  assert.equal((await send({ preview: true, event: purchaser }, w.dests.ads)).status, 400);
+  const renamed = await send({ preview: true, event: purchaser }, w.dests.transformed);
+  assert.equal(renamed.json.preview?.url, "https://a.klaviyo.com/api/profile-import", renamed.text);
+  assert.doesNotMatch(renamed.text, /private|transform_trace/i);
+  const dropped = await send({ preview: true, event: { ...purchaser, event_name: "debug_ping", properties: {} } }, w.dests.transformed);
+  assert.equal(dropped.json.decision.kind, "skipped", dropped.text);
+  assert.doesNotMatch(dropped.text, /private|transform_trace/i);
+  const denied = await send({ preview: true, event: { ...purchaser, consent: { scope: "denied" } } });
+  assert.equal(denied.json.decision.kind, "blocked_consent");
+  assert.equal(denied.json.preview, undefined);
+  const skipped = await send({ preview: true, event: { ...purchaser, event_name: "private_unmapped", properties: {} } });
+  assert.equal(skipped.json.decision.kind, "skipped", skipped.text);
+  assert.doesNotMatch(skipped.text, /private/i);
+  for (const { event, endpoint } of examples) {
+    const result = await send({ preview: true, event });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.dry_run, true);
+    assert.equal(result.json.outcomes, undefined);
+    assert.doesNotMatch(result.text, /private|authorization|2500|"USD"|example\.org/i);
+    assert.equal(reads, 0);
+    assert.equal(urls.length, 0);
+    assert.equal(sink.hits.length, 0);
+    assert.equal(result.json.preview.url, `https://a.klaviyo.com/api/${endpoint}`);
+    assert.equal(result.json.preview.revision, revision);
+    assert.match(result.text, /"email":"\[redacted\]"/);
+  }
+  t.deps.shadowFence = { dryRunAll: false, keepClickHouse: true };
+  for (const [i, { event, endpoint }] of examples.entries()) {
+    const result = await send({ preview: true, event });
+    assert.equal(reads, i);
+    assert.equal(urls.length, i);
+    const sent = await send({ live: true, event });
+    assert.equal(sent.json.dry_run, false, sent.text);
+    assert.equal(sent.json.outcomes[0].ok, true);
+    assert.equal(reads, i + 1);
+    assert.equal(sink.hits.length, i + 1);
+    const hit = sink.hits[i]!;
+    assert.equal(hit.method, result.json.preview.method);
+    assert.equal(hit.url, `/api/${endpoint}`);
+    assert.equal(urls[i], result.json.preview.url);
+    assert.equal(hit.headers.revision, revision);
+    assert.match(JSON.stringify(hit.body), /private-buyer@example.org/);
+    assert.deepEqual(result.json.preview.body, redactKlaviyoBody(hit.body));
+  }
+  t.deps.shadowFence = { dryRunAll: true, keepClickHouse: true, shadowSinkUrl: sink.baseUrl };
+  const fenced = await send({ live: true, event: purchaser });
+  assert.equal(fenced.json.dry_run, true);
+  assert.equal(sink.hits.at(-1)?.url, "/webhook/connections/klaviyo");
 });

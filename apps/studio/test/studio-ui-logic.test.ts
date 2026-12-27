@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { studioJsonResponse } from "../src/lib/studio-backend.ts";
-import { parseSseBuffer, prependStreamEvents } from "../src/lib/studio-sse.ts";
+import { parseSseBuffer, prependStreamEvents, resumeCursor } from "../src/lib/studio-sse.ts";
 import {
   buildAstFromTriggerRows,
   computeDeliveryFunnel,
@@ -93,6 +93,7 @@ describe("Delivery Overview funnel reconciliation", () => {
     const funnel = computeDeliveryFunnel({
       counts: {
         delivered: 11840,
+        dry_run: 13,
         maybe_delivered: 7,
         dead: 2,
         dropped: 1,
@@ -104,12 +105,13 @@ describe("Delivery Overview funnel reconciliation", () => {
 
     assert.equal(funnel.delivered, 11840);
     assert.equal(funnel.maybeDelivered, 7);
-    assert.equal(funnel.filtered, 355);
+    assert.equal(funnel.dryRun, 13);
+    assert.equal(funnel.filtered, 368);
     assert.equal(funnel.queued, 6);
     assert.equal(funnel.failed, 3);
     assert.equal(funnel.pendingOrFailed, 16);
     assert.equal(funnel.totalEligible, funnel.delivered + funnel.filtered + funnel.pendingOrFailed);
-    assert.equal(funnel.totalEligible, 12211);
+    assert.equal(funnel.totalEligible, 12224);
   });
 });
 
@@ -212,7 +214,11 @@ describe("Wave 4 SSE frame parser and live stream deduplication", () => {
       deliveries: [],
     });
 
+    assert.equal(resumeCursor("2026-12-24T22:00:01.000Z|22222222-2222-4222-8222-222222222222"),
+      "2026-12-24T21:59:59.000Z|00000000-0000-0000-0000-000000000000");
     const existing = [makeEv("2", "page_viewed"), makeEv("1", "identify")];
+    const late = makeEv("9", "late");
+    assert.deepEqual(prependStreamEvents(existing, [{ ...late, received_at: "2026-12-24T21:59:59Z" }], 2), existing);
     const merged = prependStreamEvents(existing, [makeEv("3", "purchase"), makeEv("2", "page_viewed")], 3);
     assert.deepEqual(
       merged.map((e) => e.id),

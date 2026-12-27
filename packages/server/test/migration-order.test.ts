@@ -10,8 +10,9 @@ import { createTestDb } from "./helpers.ts";
 
 type Entry = { tag: string; when: number };
 const ALL = (JSON.parse(readFileSync(join(MIGRATIONS_DIR, "meta/_journal.json"), "utf8")) as { entries: Entry[] }).entries;
-const LAST = ALL.at(-1)!;
-const SKIPPED = ALL.slice(-3, -1);
+const ATTRIBUTION_IDX = ALL.findIndex((e) => e.tag === "0031_attribution_links_key");
+const ATTRIBUTION = ALL[ATTRIBUTION_IDX]!;
+const SKIPPED = ALL.slice(ATTRIBUTION_IDX - 2, ATTRIBUTION_IDX);
 const folders: string[] = [];
 /** A build that holds only these migrations, and `files` beside the ones of this build. */
 const build = (entries: Entry[], files: Record<string, string> = {}): string => {
@@ -61,11 +62,11 @@ describe("the order of the migrations of two builds", () => {
   });
 
   it("a build with an older migration that never ran and a newer one that waits applies neither", async () => {
-    const [skipped] = ALL.slice(-3);
+    const skipped = SKIPPED[0]!;
     const ahead = ALL.slice(0, -1).filter((e) => e !== skipped);
     const r = await run([build(ahead), MIGRATIONS_DIR]);
     assert.ok(r.error, "the start stops");
-    assert.ok(r.error.message.includes(skipped!.tag), r.error.message);
+    assert.ok(r.error.message.includes(skipped.tag), r.error.message);
     assert.deepEqual(r.applied, ahead.map((e) => e.tag));
   });
 
@@ -92,8 +93,8 @@ describe("the order of the migrations of two builds", () => {
     });
   }
 
-  it(`starts: the index of ${LAST.tag} was built before the migration`, async () => {
-    const r = await run([build(ALL.slice(0, -1)), MIGRATIONS_DIR], async (db) => { await db.execute("create index concurrently attribution_links_key_ix on attribution_links (workspace_id, key_hash)"); });
+  it(`starts: the index of ${ATTRIBUTION.tag} was built before the migration`, async () => {
+    const r = await run([build(ALL.slice(0, ATTRIBUTION_IDX)), MIGRATIONS_DIR], async (db) => { await db.execute("create index concurrently attribution_links_key_ix on attribution_links (workspace_id, key_hash)"); });
     assert.equal(r.error, undefined);
     assert.deepEqual(r.applied, every);
   });

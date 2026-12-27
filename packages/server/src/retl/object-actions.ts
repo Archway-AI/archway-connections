@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
+import { klaviyoAdapter } from "@archwayai/connections-destinations";
 import { readBoundedText } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentScope, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory } from "@archwayai/connections-spec";
@@ -71,6 +72,9 @@ export const ObjectSyncSpecSchema = z.strictObject({
     seen.add(field);
   });
   if (spec.sync_mode === "mirror_delete") {
+    if (spec.target === "klaviyo_profile" && spec.match_key.target_field === "external_id") {
+      ctx.addIssue({ code: "custom", path: ["match_key", "target_field"], message: "Klaviyo profile deletion requires email or phone_number" });
+    }
     if (!spec.delete_behavior) ctx.addIssue({ code: "custom", path: ["delete_behavior"], message: "mirror_delete requires delete_behavior" });
     else if (spec.delete_behavior.mode !== def.deleteMode) {
       ctx.addIssue({ code: "custom", path: ["delete_behavior", "mode"], message: `${spec.target} supports only ${def.deleteMode}` });
@@ -135,6 +139,17 @@ type Settled = { index: number; status: OutcomeStatus; reason?: string };
 
 const hashOf = (value: string) => createHash("sha256").update(value).digest("hex");
 const TRUTHY = new Set(["true", "1", "t", "yes", "y"]);
+const FALSY = new Set(["false", "0", "f", "no", "n"]);
+
+function deletionFlag(value: unknown, index: number): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "string") {
+    const flag = String(value).trim().toLowerCase();
+    if (TRUTHY.has(flag)) return true;
+    if (FALSY.has(flag)) return false;
+  }
+  throw new ObjectActionError("invalid_spec", `row ${index}: mirror_delete needs an explicit true or false flag`);
+}
 
 function cell(row: WarehouseRow, name: string): unknown {
   return Object.hasOwn(row, name) ? row[name] : undefined;
@@ -161,7 +176,7 @@ type Prepared = { ready: Ready } | { settled: Settled & { op: Op; matchHash: str
 function prepare(spec: ObjectSyncSpec, row: WarehouseRow, index: number, now: Date): Prepared {
   const def = OBJECT_TARGET_DEFS[spec.target];
   const deleting = spec.sync_mode === "mirror_delete" && spec.delete_behavior !== undefined &&
-    TRUTHY.has(String(cell(row, spec.delete_behavior.flag_column) ?? "").trim().toLowerCase());
+    deletionFlag(cell(row, spec.delete_behavior.flag_column), index);
   const op: Op = deleting ? "delete" : spec.sync_mode === "insert_only" ? "insert" : spec.sync_mode === "update_only" ? "update" : "upsert";
   const match = matchValue(spec.target, cell(row, spec.match_key.source_column));
   if (match === undefined) return { settled: { index, op, matchHash: "", status: "rejected", reason: "invalid_match_key" } };
@@ -219,7 +234,7 @@ function vendorHttp(runtime: ObjectActionRuntime, family: Family): Http {
   const token = runtime.credentials.token;
   if (typeof token !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(token)) throw new ObjectActionError("invalid_credentials", "invalid vendor credentials");
   const headers: Record<string, string> = family === "klaviyo"
-    ? { authorization: `Klaviyo-API-Key ${token}`, revision: "2025-01-15", "content-type": "application/vnd.api+json", accept: "application/vnd.api+json" }
+    ? { authorization: `Klaviyo-API-Key ${token}`, revision: klaviyoAdapter.configSchema.parse({}).revision, "content-type": "application/vnd.api+json", accept: "application/vnd.api+json" }
     : { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" };
   return async (method, url, body, allow = []) => {
     const target = new URL(url);
@@ -341,6 +356,135 @@ async function salesforce(def: TargetDef, spec: ObjectSyncSpec, op: Op, chunk: R
   return [...perItem(found, response.body), ...skip(missing, "not_found")];
 }
 
+const klaviyoProfile = z.object({ type: z.literal("profile"), id: z.string().regex(/^[A-Za-z0-9]{1,64}$/) });
+const klaviyoLookup = z.object({
+  data: z.array(klaviyoProfile.extend({
+    attributes: z.object({ external_id: z.string().nullish(), email: z.string().nullish() }).optional(),
+  })),
+  links: z.object({ next: z.unknown().optional() }).nullish(),
+});
+const klaviyoProfiles = "https://a.klaviyo.com/api/profiles/";
+
+async function lookupProfile(http: Http, field: string, value: string) {
+  const filter = encodeURIComponent(`equals(${field},"${value}")`);
+  const { body } = await http("GET", `${klaviyoProfiles}?filter=${filter}&fields%5Bprofile%5D=external_id,email`);
+  const lookup = klaviyoLookup.safeParse(body);
+  if (!lookup.success) throw new VendorFailure("retry", "unreadable_response");
+  const { data, links } = lookup.data;
+  if (data.length > 1 || links?.next != null) throw new VendorFailure("rejected", "ambiguous_match");
+  return data[0];
+}
+
+const klaviyoTestAccount = z.object({
+  data: z.tuple([z.object({ type: z.literal("account"), id: z.string(), attributes: z.object({ test_account: z.literal(true) }) })]),
+  links: z.object({ next: z.null().optional() }).nullish(),
+});
+
+type EmailChangeDestination = {
+  readonly accountId: string;
+  readonly destinationId: string;
+  readonly runtime: ObjectActionRuntime;
+  readonly reviewDigest?: string;
+};
+type EmailChangeOutcome = {
+  readonly destination_id: string;
+  readonly status: OutcomeStatus;
+  readonly reason?: string;
+  readonly review_digest?: string;
+};
+
+async function checkEmailChange(
+  { accountId, destinationId, runtime, reviewDigest }: EmailChangeDestination, ready: Ready, dryRun: boolean,
+): Promise<Omit<EmailChangeOutcome, "destination_id">> {
+  const email = ready.fields.email;
+  if (typeof email !== "string" || !z.email().max(254).safeParse(email).success) {
+    return { status: "rejected", reason: "invalid_email" };
+  }
+  if (!dryRun && !reviewDigest) return { status: "blocked", reason: "review_required" };
+  const http = vendorHttp(runtime, "klaviyo");
+  const account = await http("GET", "https://a.klaviyo.com/api/accounts?fields%5Baccount%5D=test_account");
+  const target = klaviyoTestAccount.safeParse(account.body);
+  if (!target.success || target.data.data[0].id !== accountId) return { status: "blocked", reason: "account_mismatch" };
+
+  const profile = await lookupProfile(http, "external_id", ready.match);
+  if (!profile) return { status: "skipped", reason: "not_found" };
+  if (profile.attributes?.external_id !== ready.match || profile.attributes.email === undefined) {
+    throw new VendorFailure("retry", "unreadable_response");
+  }
+  const next = await lookupProfile(http, "email", email);
+  if (next && next.id !== profile.id) return { status: "blocked", reason: "email_owned_by_another_profile" };
+  if (profile.attributes.email?.toLowerCase() === email.toLowerCase()) {
+    return { status: "skipped", reason: "unchanged" };
+  }
+  if (next) return { status: "retry", reason: "inconsistent_lookup" };
+
+  const digest = hashOf(JSON.stringify(["klaviyo-email-v1", destinationId, accountId, profile.id, ready.match, profile.attributes.email, email]));
+  if (dryRun) return { status: "planned", review_digest: digest };
+  if (reviewDigest !== digest) return { status: "blocked", reason: "stale_review" };
+
+  // The external ID selects the entity. Never change that key, create a profile or merge two profiles.
+  const unconfirmed = { status: "blocked", reason: "unconfirmed_update" } as const;
+  let acknowledged = false;
+  try {
+    const { body } = await http("PATCH", `${klaviyoProfiles}${profile.id}/`, {
+      data: { type: "profile", id: profile.id, attributes: { email } },
+    });
+    const updated = z.object({ data: klaviyoProfile }).safeParse(body);
+    if (!updated.success || updated.data.data.id !== profile.id) return unconfirmed;
+    acknowledged = true;
+    const saved = await lookupProfile(http, "external_id", ready.match);
+    if (saved?.id !== profile.id || saved.attributes?.external_id !== ready.match ||
+        saved.attributes.email?.toLowerCase() !== email.toLowerCase()) return unconfirmed;
+    return { status: "ok" };
+  } catch (error) {
+    // A lost PATCH response or failed verification may hide a committed update.
+    if (error instanceof VendorFailure && (acknowledged || error.status === "retry")) return unconfirmed;
+    throw error;
+  }
+}
+
+/** Trusted callers supply workspace-bound destinations. Preview reads only. Each reviewed account settles independently. */
+export async function runKlaviyoEmailChange(input: {
+  spec: unknown;
+  graph: SchemaGraph;
+  row: WarehouseRow;
+  destinations: readonly EmailChangeDestination[];
+  dryRun?: boolean;
+}): Promise<EmailChangeOutcome[]> {
+  const spec = parseObjectSyncSpec(input.spec, input.graph);
+  if (spec.target !== "klaviyo_profile" || spec.sync_mode !== "update_only" ||
+      spec.match_key.target_field !== "external_id" || spec.field_mappings.length !== 1 ||
+      spec.field_mappings[0]?.target_field !== "email") {
+    throw new ObjectActionError("invalid_spec", "email changes require update_only by external_id with one email mapping");
+  }
+  const ids = input.destinations.map(d => d.destinationId);
+  if (!ids.length || ids.some(id => !z.uuid().safeParse(id).success || id !== id.toLowerCase()) || new Set(ids).size !== ids.length) {
+    throw new ObjectActionError("invalid_spec", "provide distinct destination IDs");
+  }
+  const accounts = input.destinations.map(d => d.accountId);
+  if (accounts.some(id => !/^[A-Za-z0-9]{1,64}$/.test(id)) || new Set(accounts).size !== accounts.length) {
+    throw new ObjectActionError("invalid_spec", "provide distinct Klaviyo account IDs");
+  }
+  const prepared = prepare(spec, input.row, 0, new Date());
+  const results: EmailChangeOutcome[] = [];
+  for (const destination of input.destinations) {
+    const destination_id = destination.destinationId;
+    try {
+      const result = "ready" in prepared
+        ? await checkEmailChange(destination, prepared.ready, input.dryRun !== false)
+        : { status: prepared.settled.status, reason: prepared.settled.reason };
+      results.push({ destination_id, ...result });
+    } catch (error) {
+      if (error instanceof VendorFailure) {
+        results.push({ destination_id, status: error.status, reason: error.message });
+      } else if (error instanceof ObjectActionError && error.code === "invalid_credentials") {
+        results.push({ destination_id, status: "reauth", reason: error.code });
+      } else throw error;
+    }
+  }
+  return results;
+}
+
 async function klaviyo(spec: ObjectSyncSpec, op: Op, chunk: Ready[], http: Http): Promise<Settled[]> {
   const base = "https://a.klaviyo.com/api";
   const field = spec.match_key.target_field;
@@ -360,10 +504,7 @@ async function klaviyo(spec: ObjectSyncSpec, op: Op, chunk: Ready[], http: Http)
       const { status } = await http("POST", `${base}/profiles/`, { data: { type: "profile", attributes } }, [409]);
       settled.push(status === 409 ? { index: record.index, status: "skipped", reason: "exists" } : { index: record.index, status: "ok" });
     } else if (op === "update") {
-      const filter = encodeURIComponent(`equals(${field},"${record.match}")`);
-      const { body } = await http("GET", `${base}/profiles/?filter=${filter}`);
-      const data = !Array.isArray(body) && Array.isArray(body.data) ? body.data as { id?: unknown }[] : [];
-      const id = typeof data[0]?.id === "string" && /^[A-Za-z0-9]{1,64}$/.test(data[0].id) ? data[0].id : undefined;
+      const id = (await lookupProfile(http, field, record.match))?.id;
       if (!id) {
         settled.push({ index: record.index, status: "skipped", reason: "not_found" });
         continue;
@@ -374,7 +515,7 @@ async function klaviyo(spec: ObjectSyncSpec, op: Op, chunk: Ready[], http: Http)
       await http("POST", `${base}/data-privacy-deletion-jobs/`, {
         data: { type: "data-privacy-deletion-job", attributes: { profile: { data: { type: "profile", attributes: { [field]: record.match } } } } },
       });
-      settled.push({ index: record.index, status: "ok" });
+      settled.push({ index: record.index, status: "ok", reason: "deletion_requested" });
     }
   }
   return settled;
@@ -398,6 +539,15 @@ export async function runObjectActions(input: {
   const now = input.runtime?.now?.() ?? new Date();
   const prepared = input.rows.map((row, index) => prepare(spec, row, index, now));
   const ready = prepared.flatMap((p) => ("ready" in p ? [p.ready] : []));
+  if (spec.sync_mode === "mirror_delete") {
+    const operations = new Map<string, Op>();
+    for (const { index, match, op } of ready) {
+      const key = spec.match_key.target_field.toLowerCase() === "email" ? match.toLowerCase() : match;
+      const prior = operations.get(key);
+      if (prior && prior !== op) throw new ObjectActionError("invalid_spec", `row ${index}: conflicting mirror operations for one key`);
+      operations.set(key, op);
+    }
+  }
   const settled = new Map<number, Settled>();
   for (const p of prepared) if ("settled" in p) settled.set(p.settled.index, p.settled);
 

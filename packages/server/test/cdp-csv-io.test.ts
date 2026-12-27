@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { createApp } from "../src/app.ts";
 import { MAX_IMPORT_ROWS } from "../src/cdp/csv-io.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
@@ -101,6 +102,46 @@ describe("CDP CSV import and export", () => {
       assert.equal((await importCsv("email,external_id\ncy@example.com,ext-cy\n")).json.updated, 1);
       assert.equal((await q("SELECT profile_id FROM cdp_identities WHERE workspace_id=$1 AND id_type='external_id' AND id_value_norm='ext-cy'", [w.workspaceId])).rows[0].profile_id, before);
       assert.equal((await q("SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id=$1", [w.workspaceId])).rows[0].n > 0, true);
+    });
+
+    it("explains duplicate, unchanged, invalid and refused rows on both imports without changing opt-outs", async () => {
+      await importCsv("email,email_consent\nheld@example.com,unsubscribed\n");
+      const csv = [
+        "email,email_consent,country",
+        "new@example.com,subscribed,US",
+        "new@example.com,subscribed,US",
+        "invalid,subscribed,UK",
+        "held@example.com,subscribed,",
+      ].join("\n");
+      for (const first of [true, false]) {
+        const res = await importCsv(csv, "?report=skips");
+        assert.equal(res.status, 200);
+        assert.deepEqual([res.json.imported, res.json.updated, res.json.skipped], first ? [1, 0, 2] : [0, 0, 3]);
+        assert.deepEqual(res.json.skip_counts, { duplicate: 1, unchanged: first ? 0 : 1, refused: 1 });
+        assert.deepEqual(res.json.errors.map((e: { row: number }) => e.row), [3]);
+        assert.deepEqual(res.json.warnings.map((e: { row: number }) => e.row), [4]);
+        assert.doesNotMatch(res.text, /example.com/);
+        const states = async (email: string) => (await ledger((await profileByEmail(email)).profile_id)).map(x => x.status);
+        assert.deepEqual(await states("new@example.com"), ["subscribed"]);
+        assert.deepEqual(await states("held@example.com"), ["unsubscribed"]);
+      }
+    });
+
+    it("applies intervening trait changes and keeps a later withdrawal over a repeated grant", async () => {
+      const csv = [
+        "email,email_consent,tier",
+        "mixed@example.com,subscribed,a",
+        "mixed@example.com,unsubscribed,b",
+        "mixed@example.com,subscribed,a",
+      ].join("\n");
+      const res = await importCsv(csv, "?report=skips");
+      assert.deepEqual(res.json.skip_counts, { duplicate: 0, unchanged: 0, refused: 0 });
+      assert.equal(res.json.updated, 2);
+      assert.equal(res.json.warnings[0].row, 3);
+      const mixed = await profileByEmail("mixed@example.com");
+      assert.equal(mixed.attributes.tier, "a");
+      const statuses = (await ledger(mixed.profile_id)).map(x => x.status).sort();
+      assert.deepEqual(statuses, ["subscribed", "unsubscribed"]);
     });
 
     it("matches rows to one person across email, phone and external id, and refuses a row that spans two people", async () => {
@@ -271,6 +312,46 @@ describe("CDP CSV import and export", () => {
       assert.equal(res.headers.get("content-disposition"), `attachment; filename="list-${listId}.csv"`);
       assert.equal(lines.length - 1, 700);
       assert.equal(new Set(lines.slice(1).map(l => l.split(",")[0])).size, 700);
+    });
+
+    it("requires an operator for list, audience and suppression downloads even with read access", async () => {
+      const { adminKey: _static, ...common } = t.deps;
+      const app = createApp({
+        ...common,
+        consoleOidcVerifier: {
+          async verify(token) {
+            if (!["owner", "viewer", "viewer-operator", "owner-readonly"].includes(token)) {
+              return { ok: false, status: 401, error: "unauthorized" };
+            }
+            return { ok: true, principal: {
+              authSource: "console_oidc", actorKind: "person", actor: "csv-test", subject: "csv-test",
+              orgId: "csv-test", orgRole: token.startsWith("owner") ? "owner" : "viewer",
+              localRole: token === "owner" || token === "viewer-operator" ? "operator" : "read_only",
+              scope: "org", tenantId: w.workspaceId, allowedTenantIds: [w.workspaceId],
+              storeId: null, storeRole: null, commerceOrgId: null, jti: null, issuedAt: 1, expiresAt: 2,
+            } };
+          },
+        },
+      });
+      const read = (path: string, role: string, method = "GET") => app.request(path, {
+        method, headers: { authorization: "Bearer " + role },
+      });
+      assert.equal((await read(base() + "/lists", "viewer")).status, 200);
+      for (const resource of ["lists/" + listId, "audiences/" + audienceId, "suppressions"]) {
+        const path = "/" + resource + "/export.csv";
+        const allowed = await read(base() + path, "owner");
+        assert.equal(allowed.status, 200);
+        assert.match(allowed.headers.get("content-type") ?? "", /^text\/csv/);
+        await allowed.text();
+        for (const method of ["GET", "HEAD"]) {
+          const denied = await read(base() + path, "viewer", method);
+          assert.equal(denied.status, 403);
+          assert.equal(denied.headers.has("content-disposition"), false);
+        }
+        assert.equal((await read(base() + path, "viewer-operator")).status, 403);
+        assert.equal((await read(base() + path, "owner-readonly")).status, 403);
+        assert.equal((await read(base(other.slug) + path, "owner")).status, 403);
+      }
     });
 
     it("answers 404 for unknown, malformed and foreign ids", async () => {

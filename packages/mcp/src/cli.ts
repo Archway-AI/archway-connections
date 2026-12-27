@@ -1,14 +1,15 @@
 // Zero-dependency CLI for Archway Connections (`archway-connections`), sharing the exact tool registry & safety gates as MCP.
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, createReadStream, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
+import { isConnectionsConfigV1, isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
 import { initConnectionsAgentPack } from "./agent-pack.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
-import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
+import { createCliTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext } from "./tools.ts";
 
 export type CliIo = {
@@ -38,6 +39,24 @@ Usage:
   archway-connections filter test <expr>                          Offline post-consent filter test [--event-json JSON]
   archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
   archway-connections retl list <workspace>                       List Reverse ETL syncs
+  archway-connections retl trigger-status <workspace> (--sync-id UUID | --sync-slug SLUG)
+  archway-connections retl trigger <workspace> (--sync-id UUID | --sync-slug SLUG) --mode incremental|full_resync|reset_cdc --revision HEX --request-id UUID [--approval-digest HEX --confirm]
+  archway-connections retl review-deletion <workspace> <syncId>   Inspect test sync blockers, counts and deletion revision
+  archway-connections retl delete <workspace> <syncId>            --revision HEX [--approval-digest HEX --confirm]
+  archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
+  archway-connections retl drafts <workspace> [syncId]            List drafts [--status pending|approved|rejected|withdrawn] [--updated-since ISO] [--limit N] [--cursor UUID]
+  archway-connections retl draft <workspace> <syncId> <draftId>   Review the proposed change and both versions
+  archway-connections retl draft-query <workspace> <syncId> <draftId>   Display the original and proposed SQL
+  archway-connections retl export-draft <workspace> <syncId> <draftId>   Export a portable approved change
+  archway-connections retl preview-promotion <workspace> <syncId> --promotion-json JSON [--column COLUMN]
+  archway-connections retl submit-promotion <workspace> <syncId>  --promotion-json JSON [--column COLUMN] --preview-version HEX [--confirm]
+  archway-connections retl propose <workspace> <syncId>           --schedule-minutes N|manual --revision HEX [--confirm]
+  archway-connections retl propose-mapping <workspace> <syncId>   --field FIELD (--column COLUMN | --remove) --revision HEX [--confirm]
+  archway-connections retl propose-query <workspace> <syncId>     --query-file PATH|- --revision HEX [--confirm]
+  archway-connections retl approve|reject|withdraw <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove) | --query-sha256 HEX] [--confirm]
+  archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt. Only warehouse_stop=stopped confirms the query stopped
+  archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test read [--confirm]. Check retl status for the warehouse outcome
+  archway-connections retl explain <workspace> <syncId>           Compare recorded sync totals without exposing source rows
   archway-connections retl preview <workspace> <syncId>           Dry-run Reverse ETL diff preview [--max-rows N]
   archway-connections retl run <workspace> <syncId>               Propose (or with --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1, run) sync
   archway-connections replay <workspace> <destinationId>          Propose/run replay --from ISO --to ISO [--mode failed|all] [--confirm]
@@ -50,6 +69,9 @@ Usage:
   archway-connections cdp put-data-graph <workspace> --graph-json JSON [--confirm]
   archway-connections cdp put-idr-policy <workspace> --policy-json JSON [--confirm]
   archway-connections cdp split-profile <workspace> <profileId> --id-type TYPE --id-value VALUE --reason REASON [--confirm]
+  archway-connections cdp klaviyo-membership <workspace> <sync-id>   Compare a Klaviyo list with an audience sync
+  archway-connections cdp klaviyo-subscriptions <workspace> <profile-id>
+  archway-connections cdp test-klaviyo-subscription <workspace> <profile-id> <email|sms> <subscribe|unsubscribe> --revision HEX [--confirm --approval-digest HEX]
   archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
   archway-connections cdp profile <workspace> <profileId>         Inspect complete Profile 360 view
   archway-connections cdp audiences <workspace>                   List saved CDP audiences
@@ -75,7 +97,9 @@ Usage:
   archway-connections config validate (--config-json JSON|--config-file PATH) [--overlay PATH] [--workspace WS]
   archway-connections config diff <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
   archway-connections config drift <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
-  archway-connections config apply <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--dry-run] [--confirm --plan-hash HASH] [--expected-revision REV] [--idempotency-key KEY] [--prune]
+  archway-connections config apply <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--dry-run] [--confirm --plan-hash HASH] [--expected-revision REV] [--idempotency-key KEY] [--prune [--authorize-destructive]]
+  To review deletions, add --prune --authorize-destructive. Inspect the proposed deletions.
+  Repeat with --plan-hash HASH --expected-revision REV --approval-digest HEX --confirm after approval.
   archway-connections permissions audit <dir>                     Audit agent-pack permissions.json & mcp.json
   archway-connections pack verify <dir>                           Verify agent-pack checksums, symlinks, config, skills, and evals
   archway-connections init <dir> [--brand NAME] [--force]         Scaffold a checksum-pinned Connections agent pack
@@ -86,7 +110,7 @@ Global flags:
   --json                  Emit JSON output (default)
   --pretty                Pretty-print JSON output
   --compact               Emit compact single-line JSON output
-  --approval-digest <hex> Digest from the reviewed legacy/composable write proposal
+  --approval-digest <hex> Digest from the reviewed write proposal
   --plan-hash <hash>      Reviewed sha256 plan_hash for config apply
   --expected-revision <r> Optimistic concurrency sha256 revision (If-Match)
   --idempotency-key <key> Client-supplied Idempotency-Key for config apply
@@ -161,6 +185,17 @@ function writeInvocationLog(
   }
 }
 
+async function readModelSql(file: string, stdin: Readable) {
+  // Bound the stream before trimming and enforcing the 16,384 character limit.
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let sql = "";
+  for await (const chunk of file === "-" ? stdin : createReadStream(file)) {
+    sql += decoder.decode(chunk, { stream: true });
+    if (sql.length > 65_536) throw new Error("SQL input too large");
+  }
+  return sql + decoder.decode();
+}
+
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const startedAt = performance.now();
   let parsed;
@@ -168,6 +203,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     parsed = parseArgs({
       args: argv,
       allowPositionals: true,
+      tokens: true,
       strict: true,
       options: {
         help: { type: "boolean", short: "h", default: false },
@@ -182,6 +218,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "idempotency-key": { type: "string" },
         overlay: { type: "string" },
         prune: { type: "boolean", default: false },
+        "authorize-destructive": { type: "boolean", default: false },
         legacy: { type: "boolean", default: false },
         workspace: { type: "string" },
         brand: { type: "string" },
@@ -189,6 +226,20 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         purchase: { type: "string" },
         refund: { type: "string" },
         revision: { type: "string" },
+        "sync-id": { type: "string" },
+        "sync-slug": { type: "string" },
+        "request-id": { type: "string" },
+        "schedule-minutes": { type: "string" },
+        "promotion-json": { type: "string" },
+        "preview-version": { type: "string" },
+        field: { type: "string" },
+        column: { type: "string" },
+        remove: { type: "boolean" },
+        "draft-version": { type: "string" },
+        "query-file": { type: "string" },
+        "query-sha256": { type: "string" },
+        "resource-version": { type: "string" },
+        "updated-since": { type: "string" },
         url: { type: "string" },
         "admin-key-env": { type: "string" },
         hours: { type: "string" },
@@ -199,6 +250,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "id-value": { type: "string" },
         reason: { type: "string" },
         limit: { type: "string" },
+        cursor: { type: "string" },
         "event-name": { type: "string" },
         currency: { type: "string" },
         minor: { type: "string" },
@@ -259,6 +311,69 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
+  const mappingFlags = values.field !== undefined || values.column !== undefined || values.remove;
+  const draftDecision = positionals[0] === "retl" && ["approve", "reject", "withdraw"].includes(positionals[1] ?? "");
+  const proposingMapping = positionals[0] === "retl" && positionals[1] === "propose-mapping";
+  const proposingQuery = positionals[0] === "retl" && positionals[1] === "propose-query";
+  const readingQuery = positionals[0] === "retl" && positionals[1] === "draft-query";
+  const promotionCommand = positionals[0] === "retl" && ["export-draft", "preview-promotion", "submit-promotion"].includes(positionals[1] ?? "");
+  if (promotionCommand || values["promotion-json"] !== undefined || values["preview-version"] !== undefined) {
+    const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run"]);
+    const exporting = positionals[1] === "export-draft";
+    if (!exporting) allowed.add("promotion-json").add("column");
+    if (positionals[1] === "submit-promotion") allowed.add("preview-version").add("confirm");
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    if (!promotionCommand || positionals.length !== (exporting ? 5 : 4) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "For retl export-draft, preview-promotion or submit-promotion use each supported option once.",
+      } }) + "\n");
+      return 2;
+    }
+  } else if (proposingQuery || readingQuery || values["query-file"] !== undefined) {
+    const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run"]);
+    if (proposingQuery) allowed.add("revision").add("query-file").add("confirm");
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    if ((!proposingQuery && !readingQuery) || positionals.length !== (readingQuery ? 5 : 4) ||
+        (proposingQuery && (!values["query-file"] || !values.revision)) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "Use each supported option once. For propose-query supply --revision and --query-file PATH or --query-file - for stdin.",
+      } }) + "\n");
+      return 2;
+    }
+  } else if (mappingFlags || draftDecision || proposingMapping || values["query-sha256"] !== undefined) {
+    const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run", "confirm", "field", "column", "remove"]);
+    if (proposingMapping) allowed.add("revision");
+    else allowed.add("draft-version").add("resource-version");
+    if (draftDecision && !mappingFlags) allowed.add("query-sha256");
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    const invalidMapping = (proposingMapping || mappingFlags) && (!values.field || Boolean(values.remove) === (values.column !== undefined));
+    if ((!proposingMapping && !draftDecision) || invalidMapping || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "Use each supported option once. Supply --field with --column or --remove for mappings. Use --query-sha256 alone for SQL decisions.",
+      } }) + "\n");
+      return 2;
+    }
+  }
+  if (values["authorize-destructive"]) {
+    const allowed = new Set([
+      "json", "compact", "pretty", "url", "admin-key-env", "config-file", "config-json", "overlay", "prune",
+      "authorize-destructive", "dry-run", "confirm", "plan-hash", "expected-revision", "approval-digest", "idempotency-key",
+    ]);
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    const positionalFile = values["config-file"] === undefined && values["config-json"] === undefined;
+    if (positionals[0] !== "config" || positionals[1] !== "apply" || !values.prune ||
+        positionals.length !== (positionalFile ? 4 : 3) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "Use --authorize-destructive only with config apply <workspace> --prune and each option once.",
+      } }) + "\n");
+      return 2;
+    }
+  }
+
   const ctx = buildContextFromEnv(io.env, {
     url: values.url,
     adminKeyEnv: values["admin-key-env"],
@@ -282,7 +397,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     values["dry-run"] === true ||
     (cmd === "config" && positionals[1] === "apply" && !values.confirm);
 
-  const tools = createConnectionsTools();
+  const tools = createCliTools();
   const emit = (data: unknown) => {
     io.stdout.write(`${JSON.stringify(data, null, indent)}\n`);
   };
@@ -309,9 +424,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     }
     const res = await tool.execute(check.data, ctx);
     const failed = isToolResultFailure(res);
-    if (!tool.annotations.readOnlyHint && !failed && !effectiveDryRun) {
+    if (!tool.annotations.readOnlyHint && !effectiveDryRun) {
       const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
-      if (rec?.status === "executed" || rec?.applied === true) {
+      if (toolName === "connections_config_apply" && rec?.applied === true) {
+        mutated = rec.idempotent_replay !== true;
+      } else if (!failed && (rec?.status === "executed" || rec?.applied === true ||
+          (toolName === "cdp_test_klaviyo_subscription" && rec?.result) ||
+          (toolName === "connections_trigger_retl_sync" && rec?.accepted === true))) {
         mutated = true;
       }
     }
@@ -326,11 +445,12 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const parseJsonArg = (flag: string, raw: string | undefined): Record<string, unknown> | undefined => {
     if (!raw) return undefined;
     try {
-      const v = JSON.parse(raw);
+      const v = flag === "--promotion-json" ? parseUniqueJson(raw) : JSON.parse(raw);
       if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${flag} must be a JSON object`);
       return v as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`invalid ${flag}: expected a JSON object`, { cause: e });
+      const expected = flag === "--promotion-json" ? "a JSON object with unique property names" : "a JSON object";
+      throw new Error(`invalid ${flag}: expected ${expected}`, { cause: e });
     }
   };
 
@@ -429,6 +549,115 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         const sub = positionals[1];
         if (sub === "validate-sql") return await invoke("connections_validate_retl_sql", { query_sql: positionals[2] });
         if (sub === "list") return await invoke("connections_list_retl_syncs", { workspace: positionals[2] });
+        if (sub === "trigger-status" || sub === "trigger" || sub === "review-deletion" || sub === "delete") {
+          const trigger = sub === "trigger-status" || sub === "trigger";
+          const allowed = new Set(["json", "pretty", "compact", "url", "admin-key-env", "dry-run"]);
+          if (trigger) allowed.add("sync-id").add("sync-slug");
+          if (sub === "trigger") allowed.add("request-id").add("mode");
+          if (sub === "trigger" || sub === "delete") allowed.add("revision").add("confirm").add("approval-digest");
+          const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+          if (positionals.length !== (trigger ? 3 : 4) || flags.some(key => !allowed.delete(key))) {
+            emitError("USAGE_ERROR", "Specify one workspace and sync selector. Use each supported option once.");
+            return 2;
+          }
+          const approval = { revision: values.revision, confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"] };
+          if (!trigger) {
+            const target = { workspace: positionals[2], sync_id: positionals[3] };
+            if (sub === "review-deletion") return await invoke("connections_review_retl_deletion", target);
+            return await invoke("connections_delete_retl_sync", { ...target, ...approval });
+          }
+          const selector = { workspace: positionals[2], sync_id: values["sync-id"], sync_slug: values["sync-slug"] };
+          if (sub === "trigger-status") return await invoke("connections_get_retl_trigger", selector);
+          return await invoke("connections_trigger_retl_sync", {
+            ...selector, ...approval, request_id: values["request-id"], mode: values.mode,
+          });
+        }
+        if (promotionCommand) {
+          const target = { workspace: positionals[2], sync_id: positionals[3] };
+          if (sub === "export-draft") return await invoke("connections_export_retl_draft", { ...target, draft_id: positionals[4] });
+          const request = {
+            ...target, promotion: parseJsonArg("--promotion-json", values["promotion-json"]), column: values.column,
+          };
+          if (sub === "preview-promotion") return await invoke("connections_preview_retl_promotion", request);
+          return await invoke("connections_submit_retl_promotion", {
+            ...request, preview_version: values["preview-version"], confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        if (sub === "drafts") {
+          if (positionals.length !== 3 && positionals.length !== 4) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl drafts <workspace> [syncId]");
+            return 2;
+          }
+          return await invoke("connections_list_retl_drafts", {
+            workspace: positionals[2], sync_id: positionals[3], status: values.status,
+            updated_since: values["updated-since"], limit: numArg(values.limit), cursor: values.cursor,
+          });
+        }
+        if (sub === "propose") {
+          const minutes = values["schedule-minutes"];
+          if (positionals.length !== 4 || !minutes || (minutes !== "manual" && !/^[0-9]+$/.test(minutes))) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl propose <workspace> <syncId> --schedule-minutes N|manual --revision HEX");
+            return 2;
+          }
+          return await invoke("connections_propose_retl_draft", {
+            workspace: positionals[2], sync_id: positionals[3], schedule_minutes: minutes === "manual" ? null : Number(minutes),
+            revision: values.revision, confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        if (proposingQuery) {
+          let query_sql: string;
+          try {
+            query_sql = await readModelSql(values["query-file"]!, io.stdin);
+          } catch {
+            emitError("INVALID_ARGUMENTS", "Could not read model SQL. Supply a UTF-8 query of up to 16,384 characters.");
+            return 2;
+          }
+          return await invoke("connections_propose_retl_query", {
+            workspace: positionals[2], sync_id: positionals[3], revision: values.revision, query_sql,
+            confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        const mapping = { field: values.field, column: values.remove ? null : values.column };
+        if (sub === "propose-mapping") {
+          if (positionals.length !== 4) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl propose-mapping <workspace> <syncId> --field FIELD (--column COLUMN | --remove) --revision HEX");
+            return 2;
+          }
+          return await invoke("connections_propose_retl_mapping", {
+            workspace: positionals[2], sync_id: positionals[3], ...mapping,
+            revision: values.revision, confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        if (sub === "draft" || readingQuery || draftDecision) {
+          if (positionals.length !== 5) {
+            emitError("USAGE_ERROR", `Usage: archway-connections retl ${sub} <workspace> <syncId> <draftId>`);
+            return 2;
+          }
+          const target = { workspace: positionals[2], sync_id: positionals[3], draft_id: positionals[4] };
+          if (sub === "draft") return await invoke("connections_get_retl_draft", target);
+          if (readingQuery) return await invoke("connections_get_retl_draft_query", target);
+          return await invoke(`connections_${sub}_retl_draft`, {
+            ...target, draft_version: values["draft-version"], resource_version: values["resource-version"],
+            ...(mappingFlags && { mapping_change: mapping }),
+            ...(values["query-sha256"] !== undefined && { query_sha256: values["query-sha256"] }),
+            confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        if (sub === "history") {
+          return await invoke("connections_list_retl_runs", {
+            workspace: positionals[2], sync_id: positionals[3], limit: numArg(values.limit), cursor: values.cursor,
+          });
+        }
+        if (sub === "status" || sub === "cancel") {
+          if (positionals.length !== 5) {
+            emitError("USAGE_ERROR", `Usage: archway-connections retl ${sub} <workspace> <syncId> <runId>`);
+            return 2;
+          }
+          const target = { workspace: positionals[2], sync_id: positionals[3], run_id: positionals[4] };
+          if (sub === "status") return await invoke("connections_get_retl_run", target);
+          return await invoke("connections_cancel_retl_run", { ...target, confirm: values.confirm && !effectiveDryRun });
+        }
+        if (sub === "explain") return await invoke("connections_explain_retl_sync", { workspace: positionals[2], sync_id: positionals[3] });
         if (sub === "preview") {
           return await invoke("connections_preview_retl_sync", {
             workspace: positionals[2],
@@ -444,7 +673,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write("Usage: archway-connections retl <validate-sql|list|preview|run> ...\n");
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|draft-query|propose|propose-mapping|propose-query|approve|reject|withdraw|history|status|cancel|explain|preview|run> ...\n");
         return 2;
       }
       case "replay":
@@ -475,6 +704,27 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "put-data-graph") return await invoke("cdp_put_data_graph", { workspace: positionals[2], graph: parseJsonArg("--graph-json", values["graph-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "put-idr-policy") return await invoke("cdp_put_idr_policy", { workspace: positionals[2], policy: parseJsonArg("--policy-json", values["policy-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "split-profile") return await invoke("cdp_split_profile", { workspace: positionals[2], profile_id: positionals[3], id_type: values["id-type"], id_value_norm: values["id-value"], reason: values.reason, confirm: values.confirm, approval_digest: values["approval-digest"] });
+        if (sub === "klaviyo-membership") {
+          if (values["dry-run"]) {
+            emitError("USAGE_ERROR", "A comparison reads the configured Klaviyo list. No dry run is available.");
+            return 2;
+          }
+          const allowed = new Set(["json", "pretty", "compact", "url", "admin-key-env"]);
+          const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+          if (positionals.length !== 4 || flags.some(key => !allowed.delete(key))) {
+            emitError("USAGE_ERROR", "Specify one workspace and audience sync UUID. Use each supported option once.");
+            return 2;
+          }
+          return await invoke("cdp_klaviyo_membership", { workspace: positionals[2], sync_id: positionals[3] });
+        }
+        if (sub === "klaviyo-subscriptions" || sub === "test-klaviyo-subscription") {
+          const target = { workspace: positionals[2], profile_id: positionals[3] };
+          if (sub === "klaviyo-subscriptions") return await invoke("cdp_klaviyo_subscriptions", target);
+          return await invoke("cdp_test_klaviyo_subscription", {
+            ...target, channel: positionals[4], action: positionals[5], revision: values.revision,
+            confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"],
+          });
+        }
         if (sub === "profiles") {
           return await invoke("cdp_list_profiles", {
             workspace: positionals[2],
@@ -652,6 +902,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "apply") {
           const doc = readDocument("config", positionals[3]);
           const overlay = readOverlay();
+          if (values["authorize-destructive"] && (!isConnectionsConfigV1(doc) || isLegacyConnectionsConfig(doc))) {
+            emitError("INVALID_ARGUMENTS", "Destructive authorization requires an archway.connections.config.v1 document.");
+            return 2;
+          }
           const hasV1Flags = Boolean(
             overlay ||
               values.prune ||
@@ -676,6 +930,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             ...(overlay ? { overlay } : {}),
             dry_run: dryRun,
             prune: values.prune,
+            authorize_destructive: values["authorize-destructive"],
+            approval_digest: values["approval-digest"],
             confirm: values.confirm && !values["dry-run"],
             ...(values["plan-hash"] ? { plan_hash: values["plan-hash"] } : {}),
             ...(values["expected-revision"] ? { expected_revision: values["expected-revision"] } : {}),

@@ -17,6 +17,7 @@ import { WAREHOUSE_SINK_ADAPTERS } from "./warehouse-sinks/index.ts";
 
 export * from "./clickhouse/index.ts";
 export * from "./hubspot/index.ts";
+export { klaviyoPreviewSkip, previewKlaviyoRequest, redactKlaviyoBody, type KlaviyoItem } from "./klaviyo/index.ts";
 export * from "./posthog/index.ts";
 export * from "./reddit-ads/index.ts";
 export * from "./segment/index.ts";

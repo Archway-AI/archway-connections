@@ -2,9 +2,23 @@
 
 `@archwayai/connections-mcp` exposes every Connections 10x capability as a typed MCP tool. Three agent-pack skills chain those tools into closed loops: diagnose a ROAS drop, launch a holdout, and prove an erasure. Each loop ends with a Decision Card or a warrant request for a human. No loop applies, sends or deletes on its own.
 
+## Reviewing sync findings
+
+For a restricted assistant, start a dedicated stdio server with a workspace viewer credential and `CONNECTIONS_MCP_REVIEW_SYNC_ID` set to one sync UUID. The server offers only `connections_explain_retl_sync` for that sync. It exposes no resources and rejects calls to other tools, even if mutation support was enabled in the parent environment. An empty or malformed ID prevents startup.
+
+This setting applies to the MCP process. Keep its credentials, terminal and launcher configuration outside the assistant’s tools. A separate CLI, the full MCP server or a viewer with direct API access may read broader configuration including SQL.
+
+A viewer can use `connections_explain_retl_sync` or `archway-connections retl explain`. Cite `source`, `sync_id` and `as_of` with the finding. On failure the timestamp refers to the failed attempt. Use `previous.as_of` for the last completed counts.
+
+The optional `mapping_draft` shows which standard name and address mappings an operator could remove to minimize profile data. It excludes identity, consent, custom traits and source columns. A null draft means none of these standard targets are mapped. Removing a mapping leaves other copies of the data intact. The draft grants no authority to write, run or send.
+
+Compare `base_revision` with a fresh diagnosis. Discard a stale suggestion. To stop sending one optional field, use [the mapping review](studio-klaviyo.md#review-a-profile-mapping) and submit the field with a null column. A second operator must approve it. Never use the diagnostic diff as a replacement for the entire mapping.
+
 ## Tools
 
-21 tools, 110 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+The table covers 25 of the 133 tools available on the full MCP server. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+
+Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
 | Tool | Route | Kind |
 | --- | --- | --- |
@@ -16,6 +30,7 @@
 | `cdp_evaluate_predictive_triggers` | `POST /cdp/triggers/evaluate`, always `dry_run: true` | read |
 | `cdp_preview_warehouse_materialize` | `POST /cdp/audiences/warehouse-materialize` | read |
 | `cdp_profile_decision` | `POST /cdp/profiles/decision` | read |
+| `cdp_klaviyo_membership` | `GET /cdp/audience-syncs/:syncId/klaviyo-membership` | [list comparison](../packages/mcp/README.md#compare-a-klaviyo-list-with-an-audience-sync) |
 | `connections_list_erasure_certificates` | `GET /compliance/certificates?limit&before_seq` | read |
 | `connections_get_erasure_certificate` | `GET /compliance/certificates/:id` | read |
 | `connections_verify_erasure_chain` | `POST /compliance/certificates/verify-chain` | read |
@@ -25,12 +40,23 @@
 | `connections_governance_attention` | `GET /governance/attention` | read |
 | `connections_governance_propose` | `POST /governance/propose` | read (records a ledger proposal) |
 | `connections_plan_in_warehouse_retl` | `POST /retl/in-warehouse-plan` | read |
+| `connections_explain_retl_sync` | `GET /retl/syncs/:id/diagnosis` | read |
+| `connections_review_retl_deletion` | `GET /retl/syncs/:id/retirement` | operator review |
+| `connections_delete_retl_sync` | `DELETE /retl/syncs/:id/retirement` | [reviewed test sync deletion](studio-klaviyo.md#delete-a-paused-warehouse-sync) |
 | `connections_preview_retl_object_actions` | `POST /retl/object-actions/preview` | read |
 | `connections_dry_run_transform` | none | offline |
 | `connections_list_growth_packs` | none | offline |
 | `connections_preview_growth_pack` | none | offline |
 
 Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the server's route schema, so a bad input fails in the tool before any request.
+
+After an uncertain list update, call `cdp_klaviyo_membership` with the workspace and audience sync UUID. It reads the configured Klaviyo list on demand. Check `missing`, `pending` and `dead_letter` before considering another run. Members counted in `other` can come from other sources. Leave them in place. This comparison cannot establish consent or settle a pending delivery.
+
+For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). When `review_policy` is `owners`, a different Console owner must decide the draft. An author with `can_withdraw: true` can close it through `connections_withdraw_retl_draft`. Check both versions and repeat the proposed field and column for mappings. Verify `withdrawn` in history before submitting a replacement.
+
+For [model SQL review](../packages/mcp/README.md#review-a-warehouse-model-query), submit a read-only change with `connections_propose_retl_query`. Review projected counts and both digests in the draft. Use `connections_get_retl_draft_query` only in a private session where warehouse SQL can be displayed. Repeat `query_change.after_sha256` as `query_sha256` with both versions for approval, rejection or withdrawal. To restore the original query, submit it for a fresh review.
+
+To [promote a change between test environments](../packages/mcp/README.md#promote-an-approved-change-between-test-environments), export an effective approved schedule or mapping, bind it to the target and inspect the new diff. The target requires its own approval. SQL drafts cannot be promoted. A source credential, warehouse column or prior review version never belongs in the portable JSON.
 
 ### Gated writes
 

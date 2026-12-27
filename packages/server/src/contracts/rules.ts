@@ -1,45 +1,11 @@
-import { EventName, firstUnstorable, PROPERTY_SCHEMAS } from "@archwayai/connections-spec";
+import { firstUnstorable, PROPERTY_SCHEMAS } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { MAX_SOURCE_RATE_LIMIT_PER_MINUTE } from "@archwayai/connections-sdk";
+import { matchesTrackingPropertyType, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, TrackingRulesDocumentSchema } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
 export const MAX_MINUTE_LIMIT = MAX_SOURCE_RATE_LIMIT_PER_MINUTE;
 const MAX_RULE_BYTES = 64 * 1024;
-const MAX_EVENTS = 100;
-const MAX_PROPERTIES = 50;
-
-const primitive = z.union([z.string().max(128), z.number(), z.boolean(), z.null()]);
-const propertyName = z.string().regex(/^[a-z_][a-z0-9_]{0,63}$/i)
-  .refine((name) => !Object.hasOwn(Object.prototype, name));
-const propertyType = z.enum(["string", "boolean", "number", "integer", "null"]);
-const matchesType = (value: unknown, type: z.infer<typeof propertyType>): boolean => {
-  switch (type) {
-    case "null": return value === null;
-    case "number": return typeof value === "number" && Number.isFinite(value);
-    case "integer": return Number.isSafeInteger(value);
-    default: return typeof value === type;
-  }
-};
-
-const propertyRule = z.strictObject({
-  type: propertyType.optional(),
-  required: z.boolean().default(false),
-  enum: z.array(primitive).min(1).max(20).optional(),
-}).refine(({ type, enum: values }) => !type || !values || values.every((value) => matchesType(value, type)));
-
-const eventRule = z.strictObject({
-  max_per_minute: z.number().int().min(1).max(MAX_MINUTE_LIMIT).optional(),
-  strip_unknown_properties: z.boolean().default(false),
-  properties: z.record(propertyName, propertyRule)
-    .refine((properties) => Object.keys(properties).length <= MAX_PROPERTIES)
-    .default({}),
-});
-
-export const TrackingRules = z.strictObject({
-  allow_unlisted_events: z.boolean().default(true),
-  events: z.record(EventName.refine((name) => !Object.hasOwn(Object.prototype, name)), eventRule)
-    .refine((events) => Object.keys(events).length <= MAX_EVENTS),
-});
+export const TrackingRules = TrackingRulesDocumentSchema;
 export type TrackingRules = z.infer<typeof TrackingRules>;
 
 const trackingPlanInput = z.strictObject({
@@ -67,7 +33,15 @@ export function parseTrackingPlan(input: unknown) {
   const raw = rules ?? rules_json;
   const parsed = TrackingRules.safeParse(raw);
   if (!parsed.success || firstUnstorable(parsed.data)) return undefined;
-  return { ...fields, rules: parsed.data };
+  const result = { ...fields, rules: parsed.data };
+  // Published versions must fit on the next read/write, including expanded defaults.
+  if (result.rules.versions && Buffer.byteLength(JSON.stringify(result)) > MAX_RULE_BYTES) return undefined;
+  return result;
+}
+
+export function contractForSource(rules: TrackingRules, sourceName: string) {
+  const binding = rules.sources?.find((entry) => entry.name === sourceName);
+  return binding ? { rules: rules.versions![binding.version]!, mode: binding.enforcement_mode } : { rules };
 }
 
 export type RuleCode = keyof typeof SAMPLE_PATH;
@@ -93,11 +67,14 @@ export function evaluateProperties(event: ArchwayEvent, rules: TrackingRules, re
   let current = event;
   for (const [key, check] of Object.entries(rule.properties)) {
     if (!Object.hasOwn(event.properties, key)) {
-      if (check.required) problems.add("missing_property");
+      const when = check.required_if;
+      if (check.required || (when && Object.hasOwn(event.properties, when.property) && event.properties[when.property] === when.equals)) {
+        problems.add("missing_property");
+      }
       continue;
     }
     const value = event.properties[key];
-    const problem = check.type && !matchesType(value, check.type) ? "invalid_property_type"
+    const problem = check.type && !matchesTrackingPropertyType(value, check.type) ? "invalid_property_type"
       : check.enum && !check.enum.some((allowed) => allowed === value) ? "invalid_property_enum" : undefined;
     if (problem && removable.includes(key)) {
       const { [key]: _removed, ...properties } = current.properties;

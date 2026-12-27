@@ -17,6 +17,9 @@ import type { DestinationRow } from "./router.ts";
 export const stricter = (a: ConsentCategory, b: ConsentCategory | null | undefined): ConsentCategory => (a === "marketing" || b === "marketing" ? "marketing" : b === "analytics" || a === "analytics" ? "analytics" : a);
 
 export const WITHDRAWN = "consent withdrawn";
+// Person and profile advisory locks last until commit. Limit a bulk suppression
+// transaction to a fraction of PostgreSQL's shared lock table.
+export const SUPPRESSION_TX_ENTRIES = 1_000;
 const RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 const categoryOf = (deps: Deps, d: DestinationRow): ConsentCategory | undefined => {
   const adapter = deps.adapters[d.type];

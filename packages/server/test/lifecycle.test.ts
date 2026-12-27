@@ -4,7 +4,8 @@ import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import { MemoryNotifier, SlackWebhookNotifier, evaluateAlerts } from "../src/alerts.ts";
 import { deliveries, deliveryLog, destinationRuntime, destinations, erasureReceipts, events } from "../src/db/schema.ts";
-import type { ErasureSink } from "../src/deps.ts";
+import { runWithSystemScope, withWorkspaceScope } from "../src/db/client.ts";
+import { inTransaction, type ErasureSink } from "../src/deps.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
@@ -33,6 +34,26 @@ const count = async (table: "events" | "deliveries" | "delivery_log") => Number(
 const DAY = 86_400_000;
 
 describe("retention", () => {
+  for (const lockDestination of [true, false]) {
+    it(`skips an expired dead delivery being requeued under a ${lockDestination ? "destination" : "row"} lock`, async () => {
+      await post("race_pending_01");
+      await post("race_expired_01");
+      await t.db.update(deliveries).set({ status: "dead", updatedAt: new Date(Date.now() - 31 * DAY) });
+      await withWorkspaceScope(t.runtimeDb, w.workspaceId, async replay => {
+        if (lockDestination) await replay.execute(sql`select id from destinations where id = ${w.dests.ads!} for share`);
+        await replay.execute(sql`update deliveries set status = 'pending', updated_at = now() where event_id = 'race_pending_01'`);
+        // A separate maintenance connection must skip the busy destination, or just the busy row if its destination is free.
+        await runWithSystemScope(() => inTransaction(t.deps, async maintenance => {
+          await maintenance.db.execute(sql`set local lock_timeout = '1s'`);
+          assert.equal((await pruneOnce(maintenance)).deliveries, lockDestination ? 0 : 1);
+        }));
+      });
+      assert.equal((await pruneOnce(t.deps)).deliveries, lockDestination ? 1 : 0);
+      assert.deepEqual(await t.db.select({ eventId: deliveries.eventId, status: deliveries.status }).from(deliveries),
+        [{ eventId: "race_pending_01", status: "pending" }]);
+    });
+  }
+
   it("prunes by age in batches, keeps what is still being delivered, and never deletes an event that has a delivery", async () => {
     for (const id of ["old_done_0001", "old_pending_01", "new_done_0001", "old_orphan_01"]) await post(id);
     await runWorkerOnce(t.deps);
@@ -109,6 +130,28 @@ describe("erasure", () => {
     assert.equal(again.status, "completed");
     assert.equal(again.events_deleted, 0, "Postgres had nothing left; only the sink ran again");
     assert.ok(seen[0]!.some((k) => k.startsWith("em:")) && !seen[0]!.join(" ").includes("example.com"));
+  });
+
+  it("keeps an absent sink pending until it confirms the original event scope", async () => {
+    await seedTwo();
+    const attempts: Parameters<ErasureSink["erase"]>[0][] = [];
+    const sink: ErasureSink = { name: "archive", async erase(input) {
+      attempts.push(input);
+      if (attempts.length === 1) throw new Error("unreachable");
+    } };
+    const erase = (...sinks: ErasureSink[]) => erasePerson({ ...t.deps, erasureSinks: sinks }, w.workspaceId, person);
+    assert.equal((await erase(sink)).status, "partial");
+    assert.equal((await erase()).status, "partial");
+    const other = await erase({ name: "other", async erase() {} });
+    assert.equal(other.status, "partial");
+    assert.deepEqual(other.sinks.archive, { ok: false, error: "erasure_sink_not_configured" });
+    const result = await erase(sink);
+    assert.equal(result.status, "completed");
+    assert.equal(result.events_deleted, 0);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0]!.eventIds.length, 1);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal((await t.pool.query("select * from privacy_erasure_pending_sinks")).rowCount, 0);
   });
 
   it("is an admin endpoint: refuses an empty subject, erases, and lists receipts without identifiers", async () => {

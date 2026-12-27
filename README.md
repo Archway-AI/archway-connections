@@ -66,7 +66,7 @@ pnpm dogfood:smoke              # end-to-end Monday -> Month 2/6 smoke verificat
 pnpm chaos -- --events 100000   # chaos and load proof against a local Postgres 18; see docs/load.md
 ```
 
-The worker claims rows with `FOR UPDATE SKIP LOCKED` and a lease it renews while a slow send runs. Each destination has its own loop, concurrency limit, token-bucket rate, 429 and `Retry-After` pause and circuit breaker, all shared across workers through Postgres, so a failing vendor pauses only itself. Deliveries to one person at one destination go in order (Klaviyo profile before event); there is no global order. `SIGTERM` stops new sends, releases unsent claims and lets in-flight sends finish. Alerts (dead letters, lag, breaker open) go to `SLACK_WEBHOOK_URL` when set. Erasure: `POST /admin/v1/workspaces/<slug>/erasures`. Deploy files for one host: `deploy/single-host/`.
+The worker claims rows with `FOR UPDATE SKIP LOCKED` and a lease it renews while a slow send runs. Each destination has its own loop, concurrency limit, token-bucket rate, 429 and `Retry-After` pause and circuit breaker, all shared across workers through Postgres, so a failing vendor pauses only itself. Deliveries to one person at one destination go in order (Klaviyo profile before event); there is no global order. `SIGTERM` stops new sends, releases unsent claims and lets in-flight sends finish. The worker can [route redacted incidents and recoveries to each workspace owner](deploy/single-host/README.md#workspace-alerts) or use one `SLACK_WEBHOOK_URL` for operations. Erasure: `POST /admin/v1/workspaces/<slug>/erasures`. Deploy files for one host: `deploy/single-host/`.
 
 On Vercel, call `GET /internal/cron/deliver` with `Authorization: Bearer $CRON_SECRET` on a schedule; it drains the queue for up to 25 seconds.
 
@@ -80,6 +80,9 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+[Rehearse a worker rollback](docs/recovery-outage.md) with two local PostgreSQL clusters and independent receipt checks.
+
+- [Rehearse a Klaviyo migration in Studio](docs/studio-klaviyo.md) covers Website handoff, Warehouse profile changes, consent, recovery and rollback in an isolated test workspace.
 - [Destination amounts](docs/destination-money.md) covers choosing and previewing revenue, order total and individual refunds for each destination.
 - [Creator credit from discount codes](docs/creator-credit.md) covers creators, their codes and the report that credits an order by the code a shopper typed.
 - [Signed webhook sources](docs/webhook-sources.md) covers Shopify, Stripe, Zendesk, Gorgias and paid mobile attribution postbacks.

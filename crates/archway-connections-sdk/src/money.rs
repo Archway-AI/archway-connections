@@ -44,7 +44,11 @@ pub fn to_minor(amount: &str, currency: &str) -> Option<i64> {
 
     let exp = currency_exponent(currency) as usize;
     let whole_trimmed = whole.trim_start_matches('0');
-    let effective_whole = if whole_trimmed.is_empty() { "0" } else { whole_trimmed };
+    let effective_whole = if whole_trimmed.is_empty() {
+        "0"
+    } else {
+        whole_trimmed
+    };
     if effective_whole.len() + exp > 18 {
         return None;
     }
@@ -68,7 +72,11 @@ pub fn to_minor(amount: &str, currency: &str) -> Option<i64> {
     if parsed > i128::from(MAX_SAFE_MINOR_UNITS) {
         return None;
     }
-    let signed = if negative && parsed != 0 { -parsed } else { parsed };
+    let signed = if negative && parsed != 0 {
+        -parsed
+    } else {
+        parsed
+    };
     i64::try_from(signed).ok()
 }
 

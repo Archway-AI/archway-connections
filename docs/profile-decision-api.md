@@ -71,7 +71,7 @@ Each server process keeps a bounded LRU cache of resolved decisions: 4,096 entri
 | --- | --- |
 | `ETag` | `"<first 32 hex characters of a SHA-256>"` over the decision without `as_of` and `cache`. Equal state gives an equal ETag, whether it was cached or not. |
 | `X-Decision-Cache` | `HIT` or `MISS`. |
-| `Cache-Control` | `private, max-age=10` for a resolved decision on the public route, `no-store` for erased and not-found answers. Admin responses keep the console's `private, no-store`. |
+| `Cache-Control` | Resolved public decisions with consent use `private, no-store`. A resolved public decision without consent uses `private, max-age=10`. Erased and missing answers use `no-store`. Admin responses keep `private, no-store`. |
 | `Vary` | `Authorization, X-Write-Key` |
 
 Send the last `ETag` in `If-None-Match` to get `304 Not Modified` with no body when nothing changed.
@@ -80,7 +80,9 @@ Send the last `ETag` in `If-None-Match` to get `304 Not Modified` with no body w
 
 **Hot-path scope.** `decideProfile` passes `include_events: false` and `include_objects: false` to `resolveWorkspaceProfile`, so the Decision API query skips both recent event aggregation and custom-object record scans.
 
-**Across processes.** Every cache hit first checks the erasure tombstones for the profile and the request's identifiers (including legacy bare 10-digit phone hashes), a primary-key lookup. An erasure handled by another server process is therefore refused at once. Other changes made in another process, such as a consent withdrawal or a trait update, show after at most 10 seconds; use `bypass_cache: true` on the admin route to read through.
+**Across processes.** Each cache lookup checks erasure tombstones first. When the request includes consent (the default), the server resolves the profile from PostgreSQL before reusing the response or issuing a 304. It rechecks the profile after a separate holdout query in case another writer committed a withdrawal while the query waited. A hit can reuse an unexpired holdout assignment and the matching response. It still costs a profile lookup. Two consecutive invalidations can return 503 with `Retry-After: 1`.
+
+A decision describes the database state at the final profile read. Recheck eligibility at delivery time. Requests omitting consent and cached holdout assignments can lag other processes by up to ten seconds. The admin route accepts `bypass_cache: true` for a fresh lookup.
 
 **Hit rate.** The generation is per workspace. A workspace that records consent withdrawals all the time (for example, many events with stated `analytics` or `denied` consent) clears its cache that often, and most reads then miss.
 

@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
+import { compareMatchRates } from "@archwayai/connections-sdk";
+import { ConsentBlock } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Pool } from "pg";
@@ -9,7 +12,9 @@ import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
-import { destinationTypes, emailOnlyDestinations, sendCohortBatch, validateCohortDestination, validCohortMember } from "./cohort-adapters.ts";
+import {
+  destinationTypes, emailOnlyDestinations, klaviyoProfileId, readKlaviyoList, sendCohortBatch, validateCohortDestination, validCohortMember,
+} from "./cohort-adapters.ts";
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
@@ -363,6 +368,130 @@ export async function runDueCohortSyncs(deps: Deps) {
   return { attempted: due.rows.length, failed };
 }
 
+const matchTarget = z.strictObject({
+  workspaceId: z.uuid(), audienceId: z.uuid(), syncId: z.uuid(),
+  accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  provider: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  region: z.string().regex(/^[a-z0-9-]{2,32}$/),
+  revision: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+});
+type MatchTarget = z.infer<typeof matchTarget>;
+const assignment = z.strictObject({
+  subject: z.uuid(), arm: z.enum(["treatment", "holdout"]), consent: ConsentBlock, suppressed: z.boolean(),
+});
+const roster = z.strictObject({ asOf: z.iso.datetime(), assignments: z.array(assignment).max(100_000) });
+const receipt = z.strictObject({
+  target: matchTarget, asOf: z.iso.datetime(),
+  outcomes: z.array(z.strictObject({
+    subject: z.uuid(), match: z.enum(["matched", "unmatched", "unobservable"]), exposed: z.boolean(),
+  })).max(100_000),
+});
+export type CohortMatchReader = {
+  target: MatchTarget;
+  read: (asOf: string) => Promise<unknown>;
+};
+
+function sameTarget(a: MatchTarget, b: MatchTarget) {
+  return a.workspaceId === b.workspaceId && a.audienceId === b.audienceId && a.syncId === b.syncId &&
+    a.accountId === b.accountId && a.provider === b.provider && a.region === b.region && a.revision === b.revision;
+}
+
+/**
+ * Read a pre-existing account snapshot. The host owns the grants, assignment and consent at the cutoff.
+ * A provider supplies only match and exposure outcomes. No roster or identifiers go to the reader.
+ */
+export async function readCohortMatchReport(
+  deps: Deps, readers: readonly CohortMatchReader[], requested: MatchTarget, snapshot: z.infer<typeof roster>,
+) {
+  const target = matchTarget.parse(requested);
+  function approvedReader() {
+    const eligible = readers.filter(r => sameTarget(r.target, target));
+    if (eligible.length !== 1) throw new Error("Cohort measurement target is not uniquely approved");
+    return eligible[0]!;
+  }
+  const reader = approvedReader();
+  const { asOf, assignments } = roster.parse(snapshot);
+  const subjects = new Set(assignments.map(row => row.subject.toLowerCase()));
+  if (subjects.size !== assignments.length) throw new Error("Duplicate cohort assignment");
+  const { workspaceId, syncId, audienceId, accountId, ...provider } = target;
+  const scope = () => runWithWorkspaceScope(workspaceId, () => deps.db.execute(sql`
+    SELECT 1 FROM cdp_audience_syncs
+    WHERE workspace_id=${workspaceId} AND id=${syncId} AND audience_id=${audienceId}
+      AND (SELECT count(*) FROM cdp_profiles WHERE workspace_id=${workspaceId}
+        AND profile_id = ANY(${sql.param([...subjects])}::uuid[])) = ${subjects.size}`));
+  if ((await scope()).rowCount !== 1) throw new Error("Cohort measurement scope mismatch");
+  // Both scope verification and remote reads yield to the host. A revoked or replaced reader
+  // can neither start a lookup nor release results from an earlier grant.
+  if (approvedReader() !== reader) throw new Error("Cohort measurement reader changed");
+  let raw: unknown;
+  try {
+    raw = await reader.read(asOf);
+  } catch {
+    throw new Error("Cohort measurement lookup failed");
+  }
+  if ((await scope()).rowCount !== 1) throw new Error("Cohort measurement scope mismatch");
+  const result = receipt.safeParse(raw);
+  if (approvedReader() !== reader) throw new Error("Cohort measurement reader changed");
+  if (!result.success || result.data.asOf !== asOf || !sameTarget(result.data.target, target)) {
+    throw new Error("Cohort measurement receipt mismatch");
+  }
+  const outcomes = new Map(result.data.outcomes.map(row => [row.subject.toLowerCase(), row]));
+  if (outcomes.size !== subjects.size || outcomes.size !== result.data.outcomes.length) {
+    throw new Error("Cohort measurement requires one outcome per assignment");
+  }
+  const observations = assignments.map(row => {
+    const outcome = outcomes.get(row.subject.toLowerCase());
+    if (!outcome) throw new Error("Missing cohort measurement outcome");
+    return { ...row, match: outcome.match, exposed: outcome.exposed };
+  });
+  const source = { workspaceId, ...provider };
+  return { syncId, audienceId, accountId, ...compareMatchRates([source], { ...source, asOf, observations }) };
+}
+
+const maxLocalMembers = 10_000;
+const listMember = z.strictObject({ external_id: klaviyoProfileId });
+type ListSnapshot = Sync & {
+  members: { profile_id: string; sealed_payload: string }[];
+  pending: number;
+  dead_letter: number;
+};
+
+// One statement captures the sync, its sealed membership and the unsettled work at one database snapshot.
+async function listSnapshot(deps: Deps, workspace: string, id: string) {
+  const result = await deps.db.execute<ListSnapshot>(sql`
+    SELECT s.*, s.xmin::text AS sync_version, jobs.*,
+      (SELECT coalesce(json_agg(m ORDER BY m.profile_id),'[]') FROM (
+        SELECT profile_id, sealed_payload, payload_digest FROM cdp_sync_members
+        WHERE workspace_id=s.workspace_id AND sync_id=s.id ORDER BY profile_id LIMIT ${maxLocalMembers + 1}
+      ) m) AS members
+    FROM cdp_audience_syncs s
+    CROSS JOIN LATERAL (
+      SELECT count(*) FILTER (WHERE status IN ('pending','leased'))::int AS pending,
+             count(*) FILTER (WHERE status='dead_letter')::int AS dead_letter,
+             count(*) FILTER (WHERE status='leased')::int AS leased,
+             sum(attempts)::text AS attempts, max(updated_at)::text AS last_change
+      FROM cdp_cohort_outbox WHERE workspace_id=s.workspace_id AND sync_id=s.id AND status<>'delivered'
+    ) jobs
+    WHERE s.workspace_id=${workspace} AND s.id=${id} AND s.destination_type='klaviyo_list'`);
+  return result.rows[0];
+}
+
+function openListSnapshot(deps: Deps, sync: ListSnapshot) {
+  const settings = openSettings(deps, sync);
+  validateCohortDestination("klaviyo_list", settings.config, settings.credentials, deps.cohortLoopbackOrigin);
+  const field = settings.config.external_id_field;
+  if (typeof field !== "string" || !field || field !== sync.config_json.external_id_field) throw new Error();
+  const expected = new Set<string>();
+  for (const row of sync.members) {
+    const payload = unseal(row.sealed_payload, deps.secretKey, {
+      aad: memberAad(sync, row.profile_id),
+      previousSecretKeys: deps.previousSecretKeys,
+    });
+    expected.add(listMember.parse(JSON.parse(payload)).external_id);
+  }
+  return { expected, settings };
+}
+
 export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
   const path = "/workspaces/:ws/cdp/audience-syncs";
   admin.get(path, async (c) => {
@@ -370,6 +499,43 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!w) return c.json({ error: "not_found" }, 404);
     const result = await deps.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} ORDER BY id`);
     return c.json(result.rows.map(publicSync));
+  });
+  admin.get(`${path}/:syncId/klaviyo-membership`, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (c.req.method !== "GET" || new URL(c.req.url).search || c.req.raw.body ||
+        c.req.header("transfer-encoding") || (c.req.header("content-length") ?? "0") !== "0") {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("syncId");
+    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+    const sync = await listSnapshot(deps, w.id, id);
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    if (sync.members.length > maxLocalMembers) return c.json({ error: "membership_limit" }, 422);
+    let local;
+    try {
+      local = openListSnapshot(deps, sync);
+    } catch {
+      return c.json({ error: "membership_unavailable" }, 409);
+    }
+    let remote;
+    try {
+      remote = await readKlaviyoList({
+        ...local.settings, loopbackOrigin: deps.cohortLoopbackOrigin, shadowFence: deps.shadowFence,
+      }, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(12_000)]));
+    } catch {
+      return c.json({ error: "membership_read_failed" }, 502);
+    }
+    if (remote.error) return c.json({ error: remote.error }, remote.error === "membership_limit" ? 422 : 409);
+    if (!isDeepStrictEqual(sync, await listSnapshot(deps, w.id, id))) return c.json({ error: "membership_changed" }, 409);
+    const expected = local.expected.size;
+    const observed = remote.members.size;
+    const matched = local.expected.intersection(remote.members).size;
+    return c.json({
+      sync_id: sync.id, checked_at: nowOf(deps).toISOString(), expected, observed, matched,
+      missing: expected - matched, other: observed - matched, pages: remote.pages,
+      pending: sync.pending, dead_letter: sync.dead_letter,
+    });
   });
   admin.post(path, async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

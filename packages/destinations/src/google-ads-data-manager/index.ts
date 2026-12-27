@@ -255,8 +255,15 @@ const eventIndex = (field: string | undefined): number | undefined => {
 };
 
 // ---- Send -------------------------------------------------------------------------------------------------------------------------------
-async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<GoogleAdsDataManagerConfig>["send"]>[1]): Promise<SendResult> {
+async function send(
+  items: MappedItem[],
+  ctx: Parameters<DestinationAdapter<GoogleAdsDataManagerConfig>["send"]>[1],
+  checkGrant?: () => Promise<DeliveryError | undefined>,
+): Promise<SendResult> {
   const fail = (http: HttpRecord[], error: DeliveryError): SendResult => ({ http, outcomes: items.map(() => ({ ok: false as const, error })) });
+  // Keep ctx.fetch stable for OAuth cache and in-flight coalescing. A token response never proves current authority.
+  let blocked = checkGrant && await checkGrant();
+  if (blocked) return fail([], blocked);
   const auth = await accessToken(ctx);
   if (!auth.token) return fail([auth.record], auth.error!);
 
@@ -285,6 +292,8 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     },
   });
 
+  blocked = checkGrant && await checkGrant();
+  if (blocked) return fail([auth.record], blocked);
   let r = await postIngest(auth.token);
   const http: HttpRecord[] = [auth.record, r.record];
   const tokensUsed: string[] = [auth.token];
@@ -292,32 +301,39 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     // Discard any un-scrubbed upstream 401 body before retrying with a fresh OAuth token.
     r.record.responseExcerpt = "";
     invalidateAccessToken(ctx, auth.token);
+    blocked = checkGrant && await checkGrant();
+    if (blocked) return fail(http, blocked);
     const refreshed = await accessToken({ ...ctx, forceRefresh: true, staleToken: auth.token });
     http.push(refreshed.record);
     if (!refreshed.token) return fail(http, refreshed.error!);
     tokensUsed.push(refreshed.token);
+    blocked = checkGrant && await checkGrant();
+    if (blocked) return fail(http, blocked);
     r = await postIngest(refreshed.token);
     http.push(r.record);
   }
-  if (r.error) return fail(http, r.error);
+  const scrubAuth = makeScrubber([...tokensUsed, ...Object.values(ctx.credentials)]);
+  if (r.error) return fail(http, { ...r.error, message: scrubAuth(r.error.message) });
 
   const scrub = makeScrubber([...tokensUsed, ...Object.values(ctx.credentials), ...dm.flatMap((i) => [i.event.transactionId, ...Object.values(i.event.adIdentifiers ?? {}), ...(i.event.userData?.userIdentifiers ?? []).flatMap((u) => ("address" in u ? [u.address.givenName, u.address.familyName, u.address.postalCode] : Object.values(u)))])]);
+  // A vendor can echo credentials even in structured fields. Scrub values before JSON escaping and truncation.
+  const excerpt = (summary: Obj) => JSON.stringify(summary, (_key, value) => typeof value === "string" ? scrub(value) : value).slice(0, 500);
   const body = parseJson(r.text);
   const ok2xx = r.status !== undefined && r.status >= 200 && r.status < 300;
 
   if (ok2xx) {
     // The vendor's body holds only ids and field paths, but the log keeps a derived summary like the other adapters.
     const warnings = Array.isArray(body?.fieldWarnings) ? (body.fieldWarnings as Obj[]).map((w) => ({ field: str(w.field), reason: str(w.reason) })) : [];
-    r.record.responseExcerpt = JSON.stringify({ requestId: str(body?.requestId), fieldWarnings: warnings }).slice(0, 500);
+    r.record.responseExcerpt = excerpt({ requestId: str(body?.requestId), fieldWarnings: warnings });
     return { http, outcomes: items.map(() => ({ ok: true as const })) };
   }
 
   const e = parseRpcError(body);
-  r.record.responseExcerpt = JSON.stringify({ status: e.status, reason: e.reason, requestId: e.requestId, violations: e.violations.map((v) => ({ field: v.field, reason: v.reason })) }).slice(0, 500);
+  r.record.responseExcerpt = excerpt({ status: e.status, reason: e.reason, requestId: e.requestId, violations: e.violations.map((v) => ({ field: v.field, reason: v.reason })) });
   const daily = e.quotaLimit?.includes("PerDay") ?? false;
   const make = (code: string, detail: string): DeliveryError => {
     const retry = code === "CONVERSION_ACTION_TOO_RECENTLY_CREATED" ? THREE_HOURS_MS : daily ? SIX_HOURS_MS : retryAfterMs(r.headers);
-    return { message: scrub(`${code}${detail ? `: ${detail}` : ""}`).slice(0, 300), status: r.status, code, ...(retry === undefined ? {} : { retryAfterMs: retry }) };
+    return { message: scrub(`${code}${detail ? `: ${detail}` : ""}`).slice(0, 300), status: r.status, code: scrubAuth(code), ...(retry === undefined ? {} : { retryAfterMs: retry }) };
   };
 
   // Violations that name an event by index belong to that event (and every item merged into its slot); the rest of the request was not ingested.
@@ -339,7 +355,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
   return fail(http, make(code, first ? `${first.field ?? ""} ${first.description ?? ""}`.trim() : e.message ?? ""));
 }
 
-export const googleAdsDataManagerAdapter: DestinationAdapter<GoogleAdsDataManagerConfig> = {
+export const googleAdsDataManagerAdapter: DestinationAdapter<GoogleAdsDataManagerConfig> & { send: typeof send } = {
   type: "google_ads_data_manager",
   label: "Google Ads (Data Manager API)",
   category: "marketing",

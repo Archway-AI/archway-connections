@@ -37,9 +37,11 @@ For each `send_message` node that is live or manual, after the erasure, lease an
 1. The node's channel maps to a cap channel: `email`, `sms` and `push` to themselves, `in_app_feed` and `in_app_modal` to `in_app`.
 2. When the workspace has a policy, a live send atomically checks the profile's sends and reserves its slot in `cdp_frequency_sends` inside a transaction under a per-profile advisory lock (`pg_advisory_xact_lock`), preventing concurrent journey workers from racing past `maxSends` or cooldowns.
 3. A blocked send parks the run at the same node, status `waiting_time`, until `now + retryAfterSec`. The run logs step `frequency_cap_deferred` with `channel`, `cap_channel`, `reason`, `retry_after_sec`, `matched_rule_id` (for rules) and `wake_at`. When the run wakes, the worker evaluates again. Another constraint may still apply.
-4. If the channel port returns `deferred`, `skipped`, `suppressed`, or `held_for_review` (or throws), the worker immediately releases the reserved slot so unsent messages never burn cap quota. Manual in-app messages held for review check the cap before queueing and record their send only when an operator approves the message (never when rejected).
+4. If the channel port returns `deferred`, `skipped`, `suppressed`, or `held_for_review` (or throws), the worker immediately releases the reserved slot so unsent messages never burn cap quota. Manual in-app messages check the cap before queueing. Approval reserves a slot under the same lock as a live send. If another journey has taken the last slot, the approval endpoint returns HTTP 409 with `error: frequency_cap`, `reason` and `retry_after_sec`. The message stays queued, and the operator can approve it again after the wait. Rejecting a message consumes no slot.
 
 The worker reads each workspace's policy once per cycle. A workspace without a policy pays that one read and nothing per send: the worker neither reads nor writes the ledger.
+
+Live decisions count every committed reservation in the active window even if the reserving worker’s clock was ahead. The wait includes that difference. Historical evaluations keep their time cutoff and ignore sends after the requested instant.
 
 Things to know:
 

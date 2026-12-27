@@ -58,6 +58,16 @@ describe("TransformSpec schema", () => {
     rejects([proto]);
   });
 
+  it("allows Segment path handling only for copies from safe property paths", () => {
+    const copy = { op: "copy", from: "properties.cart.item", target: "properties.item", path_mode: "segment" };
+    accepts([copy]);
+    for (const from of ["identity.user_id", "traits.email", "context.title", "properties.cart[0]", "properties.constructor"]) {
+      rejects([{ ...copy, from }]);
+    }
+    rejects([{ ...copy, path_mode: "other" }]);
+    rejects([{ ...copy, op: "rename" }]);
+  });
+
   it("refuses unknown fields on an op, so `consent` cannot ride along", () => {
     rejects([{ op: "set", target: "properties.a", value: 1, consent: { scope: "marketing" } }]);
     assert.equal(parseTransformSpec({ ...spec([]), consent: { scope: "marketing" } }).ok, false);

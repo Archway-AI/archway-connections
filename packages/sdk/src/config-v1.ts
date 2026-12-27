@@ -11,6 +11,7 @@ import {
   ConnectionsTrackingRulesSchema,
   DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
   MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
+  checkRetlDependencies,
   validateConnectionsConfig,
 } from "./config-as-code.ts";
 import type {
@@ -288,7 +289,8 @@ export const ConnectionsRetlSyncV1Schema = z.strictObject({
   columnMapping: ConnectionsRetlColumnMappingSchema.default({}),
   defaultConsentScope: ConsentScope.default("unknown"),
   scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
-  observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
+  dependsOn: z.string().trim().min(1).max(128).optional(),
+  observedLastRunStatus: z.enum(["ok", "error", "cancelled"]).nullable().optional(),
 });
 
 export const ConnectionsLinkDomainV1Schema = z.strictObject({
@@ -785,6 +787,7 @@ function normalizeResourcesV1(
         columnMapping: stableSortValue(r.columnMapping) as z.output<typeof ConnectionsRetlColumnMappingSchema>,
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
+        ...(r.dependsOn && { dependsOn: r.dependsOn }),
       }))
       .sort((a, b) => compareCodePoints(a.name, b.name));
   }
@@ -1177,6 +1180,7 @@ export function validateConnectionsConfigV1(
 
   if (res.retlSyncs) {
     checkUniqueKeys("resources.retlSyncs", res.retlSyncs.map((r) => r.name.trim()), issues);
+    checkRetlDependencies(res.retlSyncs, issues, "resources.retlSyncs");
     for (const sync of res.retlSyncs) {
       const sqlCheck =
         sync.driver === "postgres" || sync.driver === "clickhouse"
@@ -1939,9 +1943,10 @@ export function diffConnectionsConfigV1(
 
     if (change.section === "trackingPlans" && (change.action === "create" || change.action === "update")) {
       const after = change.after as ConnectionsTrackingPlanV1;
-      if (after.enforcementMode === "drop") {
+      const modes = [after.enforcementMode, ...(after.rules.sources ?? []).map((source) => source.enforcement_mode)];
+      if (modes.includes("drop")) {
         elevate("high", `trackingPlans.${change.key} uses enforcementMode "drop"`);
-      } else if (after.enforcementMode === "quarantine") {
+      } else if (modes.includes("quarantine")) {
         elevate("medium", `trackingPlans.${change.key} uses enforcementMode "quarantine"`);
       }
     }
@@ -1957,6 +1962,9 @@ export function diffConnectionsConfigV1(
           "high",
           `retlSyncs.${change.key} widens defaultConsentScope from "${before.defaultConsentScope}" to "${after.defaultConsentScope}"`,
         );
+      }
+      if (before?.dependsOn && before.dependsOn !== after.dependsOn) {
+        elevate("medium", `retlSyncs.${change.key} changes a run prerequisite`);
       }
       if (after.enabled && !before?.enabled) {
         elevate("medium", `retlSyncs.${change.key} enables scheduled Reverse ETL ingestion`);
@@ -2117,9 +2125,29 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           rules: {
             type: "object",
             additionalProperties: false,
+            dependentRequired: { versions: ["sources"], sources: ["versions"] },
             properties: {
               allow_unlisted_events: { type: "boolean" },
               events: { type: "object" },
+              versions: {
+                type: "object", minProperties: 1, maxProperties: 20,
+                propertyNames: { pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                additionalProperties: {
+                  type: "object", additionalProperties: false, required: ["events"],
+                  properties: { allow_unlisted_events: { type: "boolean" }, events: { type: "object" } },
+                },
+              },
+              sources: {
+                type: "array", maxItems: 100,
+                items: {
+                  type: "object", additionalProperties: false, required: ["name", "version", "enforcement_mode"],
+                  properties: {
+                    name: { type: "string", minLength: 1, maxLength: 128 },
+                    version: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                    enforcement_mode: { type: "string", enum: ["observe", "quarantine", "drop"] },
+                  },
+                },
+              },
             },
           },
         },
@@ -2141,8 +2169,9 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           removedEventName: { type: ["string", "null"] },
           columnMapping: { type: "object" },
           defaultConsentScope: { $ref: "#/$defs/ConsentScope" },
+          dependsOn: { type: "string", minLength: 1, maxLength: 128 },
           scheduleMinutes: { type: ["integer", "null"], minimum: 1, maximum: 10080 },
-          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", null] },
+          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", "cancelled", null] },
         },
       },
       LinkDomain: {

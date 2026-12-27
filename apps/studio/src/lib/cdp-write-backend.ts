@@ -12,6 +12,8 @@ import {
   STUDIO_CSRF_HEADER,
   STUDIO_IDEMPOTENCY_HEADER,
   type CohortSyncsResponse,
+  type KlaviyoMembership,
+  type LiftSummary,
   type MetricSampleEvent,
   type ObjectTypesResponse,
   type StudioCsrfResponse,
@@ -50,6 +52,7 @@ export interface CdpWriteSpec {
   readonly backendPath: (params: Readonly<Record<string, string>>) => string;
   readonly body: BodyKind;
   readonly maxBodyBytes: number;
+  readonly requireOidc: boolean;
   readonly requireReason: boolean;
   readonly forwardReason: boolean;
   readonly query: readonly string[];
@@ -66,6 +69,7 @@ function spec(
     params: [],
     body: "json",
     maxBodyBytes: 256 * KIB,
+    requireOidc: false,
     requireReason: false,
     forwardReason: false,
     query: [],
@@ -100,10 +104,15 @@ export const CDP_WRITE_ROUTES = {
     requireReason: true,
     forwardReason: true,
   }),
+  klaviyoSubscriptionTest: spec("POST", (p) => `/cdp/profiles/${p["profileId"]}/klaviyo-subscriptions`, {
+    params: ["profileId"],
+    maxBodyBytes: KIB,
+    requireOidc: true,
+  }),
   profileImport: spec("POST", () => "/cdp/profiles/import-csv", {
     body: "csv",
     maxBodyBytes: 8 * MIB,
-    query: ["source", "default_email_consent", "default_sms_consent", "tcpa_sender_id", "tcpa_disclosure_hash"],
+    query: ["source", "report", "default_email_consent", "default_sms_consent", "tcpa_sender_id", "tcpa_disclosure_hash"],
   }),
   suppressionsBulk: spec("POST", () => "/cdp/suppressions/bulk", {
     body: "json_or_csv",
@@ -189,7 +198,7 @@ const WRITE_TIMEOUT_MS = 30_000;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
 
 type BackendTarget =
-  | { readonly ok: true; readonly baseUrl: string; readonly authorization: string }
+  | { readonly ok: true; readonly mode: "oidc" | "static"; readonly baseUrl: string; readonly authorization: string }
   | { readonly ok: false; readonly error: string };
 
 function resolveBackendTarget(env: EnvRecord, token: string): BackendTarget {
@@ -213,10 +222,10 @@ function resolveBackendTarget(env: EnvRecord, token: string): BackendTarget {
   }
   const baseUrl = rawBase.replace(/\/+$/, "");
   if (env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() === "oidc") {
-    return { ok: true, baseUrl, authorization: `Bearer ${token}` };
+    return { ok: true, mode: "oidc", baseUrl, authorization: `Bearer ${token}` };
   }
   const adminKey = env["CONNECTIONS_ADMIN_KEY"]?.trim();
-  if (adminKey) return { ok: true, baseUrl, authorization: `Bearer ${adminKey}` };
+  if (adminKey) return { ok: true, mode: "static", baseUrl, authorization: `Bearer ${adminKey}` };
   return { ok: false, error: "connections_backend_auth_unconfigured" };
 }
 
@@ -433,6 +442,7 @@ export async function handleCdpWrite(
 
   const target = resolveBackendTarget(env, auth.token);
   if (!target.ok) return finish(studioErrorResponse(target.error, 503));
+  if (route.requireOidc && target.mode !== "oidc") return finish(studioErrorResponse("operator_token_required", 403));
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -656,6 +666,53 @@ export async function handleSyncsGet(request: Request, options: ReadOptions = {}
   return studioJsonResponse(body, 200);
 }
 
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isMembership(value: unknown, syncId: string): value is KlaviyoMembership {
+  if (!isPlainObject(value) || Object.keys(value).length !== 10) return false;
+  const { sync_id, checked_at, expected, observed, matched, missing, other, pages, pending, dead_letter } = value;
+  return sync_id === syncId && typeof checked_at === "string" && Number.isFinite(Date.parse(checked_at))
+    && new Date(checked_at).toISOString() === checked_at
+    && isCount(expected) && isCount(observed) && isCount(matched) && isCount(missing) && isCount(other)
+    && expected === matched + missing && observed === matched + other
+    && isCount(pages) && pages > 0 && isCount(pending) && isCount(dead_letter);
+}
+
+export async function handleKlaviyoMembershipGet(
+  request: Request,
+  routeContext: CdpRouteContext,
+  options: ReadOptions = {},
+): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const id = normalizeUuidLower((await routeContext.params)?.["syncId"] ?? "");
+  if (!id || request.method !== "GET" || new URL(request.url).search || request.body) {
+    return studioErrorResponse("invalid_request", 400);
+  }
+  const env = options.env ?? process.env;
+  if (env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() !== "oidc") {
+    return studioErrorResponse("operator_token_required", 403);
+  }
+  const res = await fetchConnectionsBackendJson<unknown>(
+    gate.auth,
+    `/cdp/audience-syncs/${id}/klaviyo-membership`,
+    { ...backendOptions(options), timeoutMs: 20_000, signal: request.signal },
+  );
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) return studioErrorResponse("forbidden", res.status);
+    if (res.status === 404) return studioErrorResponse("not_found", 404);
+    if (res.status === 409 && (res.error === "membership_changed" || res.error === "membership_unavailable")) {
+      return studioErrorResponse(res.error, 409);
+    }
+    if (res.status === 422 && res.error === "membership_limit") return studioErrorResponse(res.error, 422);
+  }
+  return res.ok && res.status === 200 && isMembership(res.data, id)
+    ? studioJsonResponse(res.data)
+    : studioErrorResponse("membership_read_failed", 502);
+}
+
 export async function handleObjectTypesGet(request: Request, options: ReadOptions = {}): Promise<Response> {
   const gate = await authorizeRead(request, options);
   if ("denied" in gate) return gate.denied;
@@ -728,6 +785,61 @@ export async function handleSuppressionsGet(request: Request, options: ReadOptio
     return studioJsonResponse({ ...res.data, suppressions: masked }, 200);
   }
   return studioJsonResponse(res.data, 200);
+}
+
+export async function handleLiftGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const params = new URL(request.url).searchParams;
+  if (!params.has("journeyId")) {
+    const list = await fetchConnectionsBackendJson<{ journeys: { journey_id: string; name: string }[] }>(
+      gate.auth, "/cdp/journeys", backendOptions(options),
+    );
+    if (!list.ok) {
+      if (list.status === 404) return studioJsonResponse({ journeys: [] }, 200);
+      return studioErrorResponse(list.error, list.status);
+    }
+    return studioJsonResponse({ journeys: list.data.journeys.map(({ journey_id, name }) => ({ journey_id, name })) }, 200);
+  }
+  const id = normalizeUuidLower(params.get("journeyId") ?? "");
+  const query = queryFrom(request, ["currency", "journeyVersionId", "splitNodeId"]);
+  if (!id || !/^[A-Z]{3}$/.test(query.currency ?? "")) return studioErrorResponse("invalid_lift_options", 400);
+  const res = await fetchConnectionsBackendJson<LiftSummary>(
+    gate.auth, `/cdp/journeys/${id}/lift`, backendOptions(options, query),
+  );
+  if (!res.ok) {
+    if (res.status === 409 && isPlainObject(res.body)) {
+      for (const key of ["journey_version_ids", "split_node_ids"]) {
+        const ids = res.body[key];
+        if (Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string" && id.length <= 128)) {
+          return studioJsonResponse({ choose: key, ids }, 200);
+        }
+      }
+    }
+    return studioErrorResponse(res.error, res.status);
+  }
+  const { arms, experiment, net_revenue_per_user, conversion, currency, window_days, split_node_id } = res.data;
+  const { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
+  const { absolute_lift_minor, ci95_minor } = net_revenue_per_user;
+  const { suppressed, erased } = res.data.excluded_profiles;
+  const armSummary = (arm: LiftSummary["arms"]["treatment"]) => ({
+    profiles: arm.profiles,
+    converters: arm.converters,
+    conversion_rate: arm.conversion_rate,
+    gross_revenue_minor: arm.gross_revenue_minor,
+    refunds_minor: arm.refunds_minor,
+    net_revenue_minor: arm.net_revenue_minor,
+    net_revenue_per_user_minor: arm.net_revenue_per_user_minor,
+  });
+  return studioJsonResponse({
+    as_of: res.data.as_of, journey_id: id,
+    currency, window_days, split_node_id,
+    excluded_profiles: { suppressed, erased },
+    arms: { treatment: armSummary(arms.treatment), holdout: armSummary(arms.holdout) },
+    experiment: { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles },
+    conversion: { absolute_lift: conversion.absolute_lift, ci95: conversion.ci95 },
+    net_revenue_per_user: { absolute_lift_minor, ci95_minor },
+  }, 200);
 }
 
 export async function handleMetricsGet(request: Request, options: ReadOptions = {}): Promise<Response> {

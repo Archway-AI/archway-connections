@@ -70,6 +70,8 @@ test("scores only the selected workspace and derives local-time affinity from hu
     const inspected = await t.call("GET", path + `/profiles/${human}`, { admin: true });
     assert.equal(inspected.status, 200, inspected.text);
     assert.equal(inspected.json.traits.engagement_status, "active");
+    assert.equal(inspected.json.trait_computed_at.engagement_status, response.json.computedAt);
+    assert.deepEqual(Object.keys(inspected.json.trait_computed_at).sort(), Object.keys(inspected.json.traits).sort());
     const resolveActive = () => t.call("POST", path + "/audiences/resolve", {
       admin: true,
       body: { context: "analytics", ir: {
@@ -85,6 +87,16 @@ test("scores only the selected workspace and derives local-time affinity from hu
     const bad = await t.call("POST", path + "/scores/compute", { admin: true, body: { timezone: "UTC'); SELECT 1; --" } });
     assert.equal(bad.status, 400, bad.text);
     assert.deepEqual(await saved(), scores);
+
+    // The request zone is the fallback for a missing or unrecognized profile zone.
+    for (const [profileZone, hour] of [[null, 18], ["Etc/NoSuchZone", 18], ["UTC", 22], ["America/New_York", 18]] as const) {
+      await t.db.execute(sql`
+        UPDATE cdp_profiles SET attributes = ${JSON.stringify(profileZone ? { timezone: profileZone } : {})}::jsonb
+        WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${human}::uuid
+      `);
+      await computeScores(t.deps, w.workspaceId, { asOf, timezone: "America/New_York", chunkSize: 1 });
+      assert.equal((await saved()).find(row => row.profile_id === human)!.score.best_send_hour, hour);
+    }
 
     await t.db.execute(sql`UPDATE cdp_profiles SET suppressed_at = now() WHERE profile_id = ${human}::uuid`);
     await computeScores(t.deps, w.workspaceId, { asOf });
@@ -126,12 +138,23 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   assert.equal(paid.json.calibration.gamma, 200);
   const custom = await t.call("PUT", path + "/data-graph", { admin: true, body: { graph: {
     parentModel: "person",
+    traits: { visible_count: { name: "visible_count", valueType: "integer", sensitivity: "public", allowed_uses: ["personalization"] } },
     models: { person: {
       name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
       columns: { profile_id: { name: "profile_id", valueType: "uuid", sensitivity: "public", allowed_uses: ["segmentation"] } },
     } },
   } } });
   assert.equal(custom.status, 200, custom.text);
+  // A graph replacement normally invalidates these rows. Simulate pre-existing
+  // data so the GET must enforce both permissions and the value match itself.
+  await t.pool.query("UPDATE cdp_profiles SET traits_cache = $1 WHERE profile_id = $2",
+    [{ hidden_rank: 7, visible_count: 2 }, profileId]);
+  await t.pool.query(`INSERT INTO cdp_profile_computed_traits(workspace_id,profile_id,trait_key,value_json,computed_at)
+    VALUES ($1,$2,'hidden_rank','7',now()), ($1,$2,'visible_count','1',now())`, [w.workspaceId, profileId]);
+  const restricted = await t.call("GET", path + "/profiles/" + profileId, { admin: true });
+  assert.equal(restricted.status, 200);
+  assert.deepEqual(restricted.json.traits, { visible_count: 2 });
+  assert.deepEqual(restricted.json.trait_computed_at, {});
   const refused = await request({ asOf, currency: "USD" });
   assert.equal(refused.status, 400, refused.text);
   assert.equal(refused.json.error, "unsupported_scoring_graph");
@@ -161,6 +184,10 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
   `)).rows;
   const run = (chunkSize?: number) => computeScores(t.deps, w.workspaceId, { asOf, ...(chunkSize ? { chunkSize } : {}) });
 
+  await t.pool.query("UPDATE cdp_profiles SET traits_cache = $1 WHERE workspace_id = $2",
+    [{ loyalty: "gold", predicted_aov: -1 }, w.workspaceId]);
+  await t.pool.query(`INSERT INTO cdp_profile_computed_traits (workspace_id, profile_id, trait_key, value_json)
+    VALUES ($1, $2, 'predicted_aov', '-1')`, [w.workspaceId, ids[0]]);
   const streamed = await run(3);
   assert.equal(streamed.scanned, 10);
   assert.equal(streamed.scored, 10);
@@ -169,16 +196,35 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
   assert.equal(streamed.persisted, rows.length);
   assert.equal(new Set(rows.map((row) => row.profile_id)).size, 10);
   assert.equal(rows.filter((row) => row.trait_key === "predicted_aov" && Number(row.value_json) > 0).length, 10);
-  const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
-    SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid
-  `);
-  assert.ok(cached.rows.every((row) => typeof row.traits_cache.predicted_aov === "number"));
+  async function verifyCache() {
+    const cached = await t.pool.query(`
+      SELECT p.traits_cache, jsonb_object_agg(t.trait_key,t.value_json) AS scores
+      FROM cdp_profiles p JOIN cdp_profile_computed_traits t USING (workspace_id,profile_id)
+      WHERE p.workspace_id = $1 GROUP BY p.profile_id, p.traits_cache`, [w.workspaceId]);
+    assert.equal(cached.rowCount, ids.length);
+    for (const row of cached.rows) assert.deepEqual(row.traits_cache, { loyalty: "gold", ...row.scores });
+  }
+  await verifyCache();
+
+  // An extra hour still contains all expected JSON values but must be repaired.
+  await t.pool.query(`UPDATE cdp_profiles SET traits_cache = jsonb_set(traits_cache, '{send_time_distribution,24}', '0')
+    WHERE workspace_id = $1 AND profile_id = $2`, [w.workspaceId, ids[0]]);
+  const otherVersions = async () => (await t.pool.query(`
+    SELECT profile_id, xmin::text FROM cdp_profiles
+    WHERE workspace_id = $1 AND profile_id <> $2 ORDER BY profile_id`, [w.workspaceId, ids[0]])).rows;
+  const unchanged = await otherVersions();
 
   // Chunks are ranked and calibrated against the whole cohort, so the chunk size does not change a score.
   for (const chunkSize of [4, 100, undefined]) {
     const again = await run(chunkSize);
+    assert.equal(again.persisted, rows.length);
+    const fresh = await t.pool.query(`SELECT 1 FROM cdp_profile_computed_traits
+      WHERE workspace_id = $1 AND computed_at = $2`, [w.workspaceId, again.computedAt]);
+    assert.equal(fresh.rowCount, rows.length);
     assert.deepEqual(again.calibration, streamed.calibration);
     assert.deepEqual(await stored(), rows);
+    await verifyCache();
+    assert.deepEqual(await otherVersions(), unchanged);
   }
 
   await assert.rejects(run(-1), { code: "invalid_score_options" });
@@ -346,6 +392,40 @@ test("converts a refund paid in the buyer's currency at the order's own totals, 
   await refund("elsewhere", "1.00", "CHF");
   const other = await scores();
   assert.deepEqual([other.calibration.gamma, other.unconvertedRefunds], [100, 1]);
+});
+
+test("converts refunds using only the latest trusted purchase terms effective at the score cutoff", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "refund-cutoff", scope: "marketing" });
+  const buyer = randomUUID();
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    VALUES (${w.workspaceId}::uuid, ${buyer}::uuid, '2026-01-01T00:00:00Z')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at)
+    VALUES (${w.workspaceId}::uuid, ${buyer}::uuid, 'order', 'paid', 'USD', 400, '2026-01-02T00:00:00Z')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO cdp_events (workspace_id, profile_id, event_id, event_name, effective_at, properties, source_trust)
+    SELECT ${w.workspaceId}::uuid, ${buyer}::uuid, id, name, at_time::timestamptz, props::jsonb, trust FROM (VALUES
+      ('credit', 'refund', '2026-01-03T00:00:00Z', '{"order_id":"order","currency":"EUR","value_minor":150}', 2),
+      ('first', 'purchase', '2026-01-04T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":300}', 2),
+      ('public', 'purchase', '2026-01-05T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":200}', 1),
+      ('revised', 'purchase', '2026-01-06T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":600}', 2)
+    ) AS evidence(id, name, at_time, props, trust)
+  `);
+  const score = async (asOf: string) => {
+    const response = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/scores/compute`, {
+      admin: true, body: { asOf, currency: "USD" },
+    });
+    assert.equal(response.status, 200, response.text);
+    return [response.json.calibration.gamma, response.json.unconvertedRefunds];
+  };
+  assert.deepEqual(await score("2026-01-03T00:00:00Z"), [200, 1]);
+  assert.deepEqual(await score("2026-01-05T00:00:00Z"), [100, 0]);
+  assert.deepEqual(await score("2026-01-06T00:00:00Z"), [150, 0]);
 });
 
 test("scores verified human email activity from a trusted batch and rejects public and proxy signals", async (ctx) => {

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
+import { klaviyoAdapter, klaviyoPreviewSkip, previewKlaviyoRequest, type KlaviyoItem } from "@archwayai/connections-destinations";
+import { handleWorkspaceMcp } from "@archwayai/connections-mcp";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { buildConnectionsMcpManifest, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import { buildConnectionsMcpManifest, canonicalJsonV1, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
 import { createStudioRouter } from "@archwayai/connections-studio";
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
@@ -14,6 +16,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
+import { checkWebsiteSourceChange, WebsiteMigration, websiteMigration } from "./admin/website-migration.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff, SettleAmbiguousRequest, settleAmbiguousDeliveries } from "./admin/segment-bridge.ts";
 import { destinationHealth, formatEventStreamCursor, listEngineRejections, listEvents, listEventsSince, listLog, parseEventStreamCursor, sourceMetrics, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
@@ -21,9 +24,16 @@ import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
-import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
-import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
+import { destinations, retlSyncRetirements, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
+import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
+import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
+import { cancelRetlRun, findRetlSyncs, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
+import { mountKlaviyoSubscriptionTest } from "./cdp/klaviyo-subscriptions.ts";
+import { registerRetlRetirementRoutes } from "./retl/retirement.ts";
+import { registerRetlTriggerRoutes } from "./retl/triggers.ts";
+import { registerRetlDraftRoutes } from "./retl/drafts.ts";
+import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
 import { MetricHistoryBusy } from "./cdp/metric-history.ts";
@@ -47,6 +57,7 @@ import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sou
 import { CONNECTOR_SOURCE_KINDS, connectorProviderOfKind, isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { connectorAad } from "./sources/connector-runtime.ts";
 import { mountAdminSourceConnectorRoutes, mountSourceConnectorWebhookRoute } from "./sources/connector-routes.ts";
+import { httpBatchProfiles, readProfiledBatch, validateProfiledBatch, type HttpBatchProfile } from "./http-batch.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
 import { drain } from "./worker.ts";
@@ -60,12 +71,13 @@ import { mountLinkAttributionRoutes } from "./links/attribution-loop-routes.ts";
 import { mountCreatorRoutes } from "./creators/routes.ts";
 import { mountReconciliationRoutes } from "./admin/reconciliation-routes.ts";
 import { mountComplianceRoutes } from "./compliance/routes.ts";
-import { governAdminMutation, mountGovernanceRoutes, resolveGovernanceBridge, setRequestGovernanceActor, setRequestGovernanceBridge } from "./governance/routes.ts";
+import { getRequestGovernanceBridge, governAdminMutation, mountGovernanceRoutes, resolveGovernanceBridge, setRequestGovernanceActor, setRequestGovernanceBridge } from "./governance/routes.ts";
 import type { GovernanceActor } from "./governance/routes.ts";
 import type { ActionLedgerBridge } from "./governance/action-ledger-bridge.ts";
 import { mountWarehouseScaleRoutes } from "./warehouses/scale-routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
-import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
+import { reviewQuarantine } from "./contracts/review.ts";
+import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan, TrackingPlanVersionConflict } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
 import {
   applyAdminSecurityHeadersToResponse,
@@ -112,6 +124,7 @@ export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const READ_ONLY_ADMIN_POST_RE = /^\/admin\/v1\/workspaces\/[^/]+\/config\/(?:validate|diff)$/;
+const WORKSPACE_MCP_RE = /^\/admin\/v1\/workspaces\/[^/]+\/mcp$/;
 const ANALYTICS_OVERVIEW_PATH_RE = /^\/admin\/v1\/workspaces\/[^/]+\/analytics\/overview$/;
 const STATIC_ADMIN_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
   authSource: "static_key",
@@ -195,7 +208,7 @@ const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
+type Env = { Variables: { source: SourceRow; batchProfile?: HttpBatchProfile; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
@@ -578,11 +591,13 @@ async function handleConfigV1Apply(
   })();
 
   c.header("cache-control", "no-store");
-  const runApply = async () => {
+  const independentReview = !dryRun && getRequestGovernanceBridge(c)?.independentConfigReview === true;
+  const runApply = async (preview = dryRun) => {
     try {
       const res = await applyWorkspaceConfigV1(deps, workspaceId, config, {
         overlay,
-        dryRun,
+        dryRun: preview,
+        independentReview,
         prune,
         expectedRevision,
         expectedPlanHash,
@@ -602,6 +617,7 @@ async function handleConfigV1Apply(
           400,
         );
       }
+      if (preview && !dryRun && !res.receipt.idempotent_replay) return c.body(null, 204);
       c.header("etag", `"${res.receipt.revision}"`);
       c.header("x-archway-config-sha256", res.receipt.content_sha256);
       return c.json({ ok: true, ...res.receipt });
@@ -616,6 +632,22 @@ async function handleConfigV1Apply(
     }
   };
   if (!dryRun) {
+    let configReview;
+    if (independentReview) {
+      if (auditActor?.actorKind !== "person") return c.json({ error: "independent_review_required" }, 403);
+      if (!expectedRevision || !expectedPlanHash || !idempotencyKey) return c.json({ error: "config_review_incomplete" }, 400);
+      // Check before consuming the warrant. The writer repeats the checks under its transaction lock.
+      const preview = await runApply(true);
+      if (preview.status !== 204) return preview;
+      configReview = {
+        expected_revision: expectedRevision,
+        plan_hash: expectedPlanHash,
+        request_sha256: sha256Hex(canonicalJsonV1({
+          workspaceId, actor: auditActor.actorId, config, overlay, prune, expectedRevision, expectedPlanHash, idempotencyKey,
+          ...(destructiveAuthorization?.authorized && { authorizeDestructive: true }),
+        })),
+      };
+    }
     return governAdminMutation(
       c,
       deps,
@@ -624,8 +656,9 @@ async function handleConfigV1Apply(
         actionType: "connections.config.apply",
         riskTier: "high",
         summary: `Apply workspace config v1 (prune=${prune})`,
-        impactPreview: { dry_run: false, prune, has_expected_plan_hash: expectedPlanHash !== undefined },
-        ...(idempotencyKey ? { idempotencyKey } : {}),
+        impactPreview: { dry_run: false, prune, authorize_destructive: destructiveAuthorization?.authorized === true, has_expected_plan_hash: expectedPlanHash !== undefined },
+        configReview,
+        idempotencyKey: configReview ? `cfg_${configReview.request_sha256}` : idempotencyKey,
         ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
       },
       runApply,
@@ -833,7 +866,7 @@ export function createApp(deps: Deps) {
   const app = new Hono<Env>();
 
   app.use("*", async (c, next) => {
-    setRequestGovernanceBridge(c.req.raw, governanceBridge);
+    setRequestGovernanceBridge(c, governanceBridge);
     await next();
     if (c.res) {
       c.res = decorateSurfaceResponse(c.req.path, c.res);
@@ -845,6 +878,9 @@ export function createApp(deps: Deps) {
   // The one place an unexpected error ends. Hono's default prints the error, and a database error carries the failing statement with its parameters: a producer's raw email,
   // phone and name. This handler logs the class and code only, never the message, the request body, the query string or any parameter, and answers with no detail.
   app.onError((err, c) => {
+    if (err instanceof TrackingPlanVersionConflict) {
+      return decorateSurfaceResponse(c.req.path, c.json({ error: "tracking_plan_version_conflict" }, 409));
+    }
     if (err instanceof HTTPException) {
       return decorateSurfaceResponse(c.req.path, err.getResponse());
     }
@@ -1319,9 +1355,14 @@ export function createApp(deps: Deps) {
     if (!c.var.slot) throw new Error("the middleware took no slot for a collection route");
     return refused(c, c.var.slot);
   };
-  pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  const batchProfiles = httpBatchProfiles(deps.httpBatchProfiles);
+  const nativeLimit = bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge });
+  // Only header authentication can identify a source before reading a larger upload.
+  const deferBatchBody = (c: Context<Env>) => batchProfiles.size > 0 && c.req.method === "POST"
+    && ["/v1/b", "/v1/batch"].includes(c.req.path) && !!writeKeyOf(c);
+  pub.use("*", (c, next) => deferBatchBody(c) ? next() : nativeLimit(c, next));
   const sourceLimiter = new SourceRateLimiter();
-  pub.use("*", async (c, next) => {
+  const readCompressed = async (c: Context<Env>) => {
     const encoding = c.req.header("content-encoding")?.toLowerCase();
     if (encoding && encoding !== "identity") {
       if (encoding !== "gzip" || !["/v1/b", "/v1/batch"].includes(c.req.path)) return c.json({ error: "unsupported_encoding" }, 415);
@@ -1335,6 +1376,13 @@ export function createApp(deps: Deps) {
         if (err instanceof Error && "code" in err && err.code === "ERR_BUFFER_TOO_LARGE") return tooLarge(c);
         return c.json({ error: "invalid_batch" }, 400);
       }
+    }
+  };
+  pub.use("*", async (c, next) => {
+    const deferred = deferBatchBody(c);
+    if (!deferred) {
+      const problem = await readCompressed(c);
+      if (problem) return problem;
     }
     let key = writeKeyOf(c);
     if (!key) {
@@ -1385,9 +1433,12 @@ export function createApp(deps: Deps) {
       // body with the key in it and no credentials, which needs no preflight.
       c.header("access-control-allow-origin", "*");
     }
+    if (deferred && source.kind === "http" && source.name !== SHOPIFY_PIXEL_SOURCE_NAME) {
+      const profile = batchProfiles.get(source.id);
+      if (profile) c.set("batchProfile", profile);
+    }
     const resolvedSource = source;
-    return runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
-      // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
+    const takeSlot = () => runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
       const gate = await sourceLimiter.take(deps.db, resolvedSource.id, resolvedSource.rateLimitPerMinute, nowOf(deps));
       if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
       c.set("source", resolvedSource);
@@ -1401,6 +1452,13 @@ export function createApp(deps: Deps) {
       }
       await next();
     });
+    if (deferred && !c.var.batchProfile) {
+      return nativeLimit(c, async () => {
+        const response = await readCompressed(c) ?? await takeSlot();
+        if (response) c.res = response;
+      });
+    }
+    return takeSlot();
   });
   const trustProxy = deps.trustProxy === true;
   const enginePreAuthLimiter = new MemoryRateLimiter();
@@ -1429,10 +1487,11 @@ export function createApp(deps: Deps) {
   };
 
   const filterWithIngressGuard = (source: SourceRow, raws: unknown[], reqMeta: { userAgent?: string }) => {
-    if (!deps.ingressGuard) return { kept: raws, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
+    const droppedAt: number[] = [];
+    if (!deps.ingressGuard) return { kept: raws, droppedAt, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
     const kept: unknown[] = [];
     const dropped: Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> = [];
-    for (const raw of raws) {
+    for (const [index, raw] of raws.entries()) {
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
       const evType = typeof rec?.type === "string" ? rec.type.trim().toLowerCase() : null;
       const explicitName = typeof rec?.event_name === "string" ? rec.event_name : typeof rec?.event === "string" ? rec.event : null;
@@ -1446,9 +1505,12 @@ export function createApp(deps: Deps) {
         eventId: evId,
       });
       if (verdict.allow) kept.push(raw);
-      else dropped.push({ event_id: evId, status: "dropped_guardrail", reason: verdict.reason });
+      else {
+        droppedAt.push(index);
+        dropped.push({ event_id: evId, status: "dropped_guardrail", reason: verdict.reason });
+      }
     }
-    return { kept, dropped };
+    return { kept, dropped, droppedAt };
   };
 
   // A collection route records what its messages state, then answers with the allowance of its source (the middleware took the slot when it found the source, as on main), then runs the code that it always ran:
@@ -1474,7 +1536,40 @@ export function createApp(deps: Deps) {
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
-    const raw = await readJson(c);
+    let raw: unknown;
+    if (c.var.batchProfile) {
+      const encoding = c.req.header("content-encoding")?.toLowerCase();
+      if (encoding && encoding !== "identity" && encoding !== "gzip") return c.json({ error: "unsupported_encoding" }, 415);
+      const upload = await readProfiledBatch(c.req.raw, c.var.batchProfile, encoding === "gzip", MAX_BODY_BYTES, MAX_BATCH_EVENTS);
+      if (!upload.ok) return c.json(upload.body, upload.status);
+      if ("envelope" in upload) {
+        const reqMeta = meta(c);
+        if (reqMeta.origin !== undefined && !deps.collectorOrigins?.includes(reqMeta.origin)) return c.json({ error: "forbidden" }, 403);
+        for (const part of upload.envelope.parts) await attribute(c, () => readBatch(part), reqMeta);
+        const limited = admit(c);
+        if (limited) return limited;
+        const validated = validateProfiledBatch(upload.envelope);
+        if (!validated.ok) return c.json(validated.body, 400);
+
+        const stored: Awaited<ReturnType<typeof ingestRaw>> = [];
+        type GuardDrop = ReturnType<typeof filterWithIngressGuard>["dropped"][number];
+        const results: Array<GuardDrop | typeof stored[number]> = [];
+        for (const body of validated.chunks) {
+          const { kept, dropped, droppedAt } = filterWithIngressGuard(c.var.source, body.events, reqMeta);
+          const saved = kept.length
+            ? await ingestRaw(deps, c.var.source, kept, { ...reqMeta, sentAt: body.sentAt }, body.consent, c.var.preloadedPlan)
+            : [];
+          stored.push(...saved);
+          const ordered: typeof results = [...saved];
+          dropped.forEach((drop, i) => ordered.splice(droppedAt[i]!, 0, drop));
+          results.push(...ordered);
+        }
+        const summary = summarize(stored);
+        const dropped = (summary.body.dropped ?? 0) + results.length - stored.length;
+        return c.json({ ...summary.body, ...(dropped ? { dropped } : {}), results }, summary.status);
+      }
+      raw = upload.native;
+    } else raw = await readJson(c);
     await attribute(c, () => readBatch(raw), meta(c));
     const limited = admit(c);
     if (limited) return limited;
@@ -1805,7 +1900,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         auth.principal.localRole === "read_only" &&
         method !== "GET" &&
         method !== "HEAD" &&
-        !(method === "POST" && READ_ONLY_ADMIN_POST_RE.test(normPath))
+        !(method === "POST" && READ_ONLY_ADMIN_POST_RE.test(normPath)) &&
+        !(deps.workspaceMcpEnabled && method === "POST" && WORKSPACE_MCP_RE.test(normPath))
       ) {
         return c.json({ error: "forbidden" }, 403);
       }
@@ -1882,8 +1978,34 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     await runWithWorkspaceScope(w.id, () => next());
   };
 
+  const workspaceMcpPath = "/workspaces/:ws/mcp";
+  if (deps.workspaceMcpEnabled) {
+    // Reject keys and slugs before the normal guard can resolve a slug with system privileges.
+    admin.use(workspaceMcpPath, async (c, next) => {
+      const caller = principalByRequest.get(c.req.raw);
+      if (caller?.authSource !== "console_oidc" || !UUID_RE.test(c.req.param("ws"))) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+      await next();
+    });
+  }
   admin.use("/workspaces/:ws", guardWorkspaceRequest);
   admin.use("/workspaces/:ws/*", guardWorkspaceRequest);
+
+  // Bulk contact downloads require the same operator authority as Studio's export action.
+  for (const resource of ["lists/:listId", "audiences/:audienceId", "suppressions"]) {
+    admin.use(`/workspaces/:ws/cdp/${resource}/export.csv`, async (c, next) => {
+      const caller = principalByRequest.get(c.req.raw);
+      if (caller?.localRole !== "operator") return c.json({ error: "forbidden" }, 403);
+      if (
+        caller.authSource === "console_oidc" &&
+        (caller.actorKind !== "person" || (caller.orgRole !== "owner" && caller.orgRole !== "admin"))
+      ) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+      await next();
+    });
+  }
 
   const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
   const workspaceOf = async (ref: string) => {
@@ -1957,9 +2079,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       {
         workspaceId: w.id,
         actionType: "connections.tracking_plan.put",
-        riskTier: "medium",
+        riskTier: plan.enforcement_mode === "drop" || plan.rules.sources?.some((s) => s.enforcement_mode === "drop") ? "high" : "medium",
         summary: `Update tracking plan ${plan.name} (${plan.status})`,
-        impactPreview: { name: plan.name, status: plan.status, event_rule_count: Object.keys(plan.rules.events).length, allow_unlisted_events: plan.rules.allow_unlisted_events },
+        impactPreview: {
+          name: plan.name, status: plan.status, event_rule_count: Object.keys(plan.rules.events).length,
+          allow_unlisted_events: plan.rules.allow_unlisted_events,
+          ...(plan.rules.versions && { version_count: Object.keys(plan.rules.versions).length, source_count: plan.rules.sources?.length ?? 0 }),
+        },
         ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
       },
       async () => {
@@ -1973,6 +2099,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const limit = parseQueryInt(c.req.query("limit"), { min: 1, max: MAX_TRACKING_VIOLATIONS });
     if (!limit.ok) return c.json({ error: "invalid_limit" }, 400);
+    const review = c.req.query("review");
+    if (review === "open") return c.json(await reviewQuarantine(deps, w.id, limit.value ?? 50));
+    if (review !== undefined) return c.json({ error: "invalid_review" }, 400);
     return c.json({ violations: await listTrackingViolations(deps, w.id, limit.value ?? 50) });
   });
 
@@ -2027,10 +2156,14 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
       keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }
-    const [s] = await deps.db.insert(sources).values({
-      id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
-      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
-    }).onConflictDoNothing().returning();
+    const environment = b.data.environment ?? "production";
+    const [s] = await deps.db.transaction(async tx => {
+      await checkWebsiteSourceChange(tx, w.id, { environment });
+      return tx.insert(sources).values({
+        id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
+        defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment, rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
+      }).onConflictDoNothing().returning();
+    });
     if (!s) return c.json({ error: "conflict" }, 409);
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
   });
@@ -2057,12 +2190,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (Object.keys(b.data).length === 0) return c.json({ error: "invalid_body" }, 400);
     const { disabled } = b.data;
     const disableAt = deps.now ? sql`${nowOf(deps).toISOString()}::timestamptz` : sql`clock_timestamp()`;
-    const [s] = await deps.db.update(sources).set({
-      rateLimitPerMinute: b.data.rate_limit_per_minute,
-      defaultConsentScope: b.data.default_consent_scope,
-      environment: b.data.environment,
-      disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
-    }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    const [s] = await deps.db.transaction(async tx => {
+      await checkWebsiteSourceChange(tx, w.id, { id: existing.id, ...b.data });
+      return tx.update(sources).set({
+        rateLimitPerMinute: b.data.rate_limit_per_minute,
+        defaultConsentScope: b.data.default_consent_scope,
+        environment: b.data.environment,
+        disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
+      }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    });
     if (!s) return c.json({ error: "not_found" }, 404);
     return c.json({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null });
   });
@@ -2157,26 +2293,37 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const data = r.data as Record<string, unknown>;
     return { ok: true as const, data: hasTransform ? { ...data, transform: validatedTransform } : data };
   };
-  const sourcesInWorkspace = async (workspaceId: string, ids: string[]) => {
-    const rows = await deps.db.select({ id: sources.id }).from(sources).where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids)));
+  const routableSources = async (tx: Deps, workspaceId: string, ids: string[]) => {
+    const rows = await tx.db.select({ id: sources.id }).from(sources)
+      .leftJoin(retlSyncRetirements, and(
+        eq(retlSyncRetirements.workspaceId, sources.workspaceId), eq(retlSyncRetirements.sourceId, sources.id),
+      ))
+      .where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids), isNull(retlSyncRetirements.syncId)));
     return rows.length === ids.length;
+  };
+  // Check after acquiring the same workspace lock used to retire a sync.
+  const checkBindings = async (tx: Deps, workspaceId: string, ids?: string[] | null) => {
+    if (ids && !await routableSources(tx, workspaceId, ids)) {
+      throw new HTTPException(400, { res: Response.json({ error: "invalid_source_ids" }, { status: 400 }) });
+    }
   };
   admin.post("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const b = DestinationInput.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const sourceIds = b.data.event_filter?.source_ids;
-    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? {};
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
-    const [d] = await changeDestinations(deps, w.id, tx => tx.db.insert(destinations).values({
-      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
-      eventFilter: destinationFilter(b.data.type, b.data.enabled ?? false, nowOf(tx), b.data.event_filter ?? {}),
-      consentCategory: b.data.consent_category ?? null,
-      testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
-    }).onConflictDoNothing().returning());
+    const [d] = await changeDestinations(deps, w.id, async tx => {
+      await checkBindings(tx, w.id, b.data.event_filter?.source_ids);
+      return tx.db.insert(destinations).values({
+        workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
+        eventFilter: destinationFilter(b.data.type, b.data.enabled ?? false, nowOf(tx), b.data.event_filter ?? {}),
+        consentCategory: b.data.consent_category ?? null,
+        testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
+      }).onConflictDoNothing().returning();
+    });
     return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
   });
   admin.patch("/workspaces/:ws/destinations/:id", async (c) => {
@@ -2185,8 +2332,6 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const b = DestinationPatch.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const sourceIds = b.data.event_filter?.source_ids;
-    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? d.config;
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
@@ -2194,6 +2339,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const outcome = await changeDestinations(deps, w.id, async (tx, current) => {
       const before = current.find(row => row.id === d.id);
       if (!before) return { kind: "not_found" as const };
+      await checkBindings(tx, w.id, b.data.event_filter?.source_ids);
+      if (before.eventFilter.rehearsal === "warehouse") {
+        const [retired] = await tx.db.select({ id: retlSyncRetirements.syncId }).from(retlSyncRetirements)
+          .where(and(eq(retlSyncRetirements.workspaceId, w.id), eq(retlSyncRetirements.destinationId, d.id)));
+        if (retired) throw new HTTPException(409, { res: Response.json({ error: "retired_destination" }, { status: 409 }) });
+      }
       const beforeUpdatedMs = new Date(before.updatedAt).getTime();
       if (expectedUpdatedMs !== null && beforeUpdatedMs !== expectedUpdatedMs) {
         return { kind: "conflict" as const, currentUpdatedAt: new Date(before.updatedAt).toISOString() };
@@ -2234,6 +2385,28 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!input.success) return c.json({ error: "invalid_body" }, 400);
     c.header("cache-control", "no-store");
     return c.json(await destinationMoney(deps, w.id, c.req.param("id"), input.data));
+  });
+
+  admin.post("/workspaces/:ws/website-migration", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const parsed = WebsiteMigration.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "invalid_website_migration" }, 400);
+    const input = parsed.data;
+    c.header("cache-control", "no-store");
+    const run = async () => c.json(await websiteMigration(deps, w.id, input));
+    if (input.action !== "setup" && input.action !== "apply") return run();
+    return governAdminMutation(c, deps, {
+      workspaceId: w.id,
+      actionType: "connections.segment.handoff",
+      riskTier: "high",
+      summary: input.action === "setup" ? "Set up test website routes" : "Switch test website delivery to " + input.to,
+      impactPreview: {
+        source_id: input.source_id, target: "Klaviyo", test_mode: true, revision: input.revision,
+        to: input.action === "setup" ? "segment" : input.to,
+      },
+      idempotencyKey: "website-" + input.action + "-" + input.revision,
+    }, run);
   });
 
   admin.post("/workspaces/:ws/destinations/:id/segment-handoff", async c => {
@@ -2311,15 +2484,22 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const adapter = adapterOf(d.type);
     if (!adapter) return c.json({ error: "no_adapter" }, 400);
-    const b = z.object({ event: z.unknown().optional(), source_id: SourceId.optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const rawBody = await c.req.text();
+    const b = z.object({
+      event: z.unknown().optional(), source_id: SourceId.optional(),
+      live: z.boolean().optional(), preview: z.boolean().optional(),
+    }).safeParse(rawBody.trim() ? await c.req.json().catch(() => null) : {});
     if (!b.success) return c.json({ error: "invalid_body" }, 400);
+    const preview = b.data.preview;
+    if (preview && (b.data.live || adapter.map !== klaviyoAdapter.map || d.type !== "klaviyo")) return c.json({ error: "invalid_preview" }, 400);
     if (d.eventFilter.source_ids && !b.data.source_id) return c.json({ error: "source_id_required" }, 400);
-    if (b.data.source_id && !await sourcesInWorkspace(w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
+    if (b.data.source_id && !await routableSources(deps, w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
     const now = nowOf(deps);
     const parsed = parseEvent(b.data.event ?? SAMPLE_PURCHASE(now), { now, consent: { scope: "unknown" } });
-    if (!parsed.ok) return c.json({ error: "invalid_event", issues: parsed.issues }, 400);
+    if (!parsed.ok) return c.json({ error: "invalid_event", ...(preview ? {} : { issues: parsed.issues }) }, 400);
     const testMode = b.data.live ? d.testMode : true;
     const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
+    if (preview && decision.kind === "skipped") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(decision.reason) } });
     if (decision.kind !== "pending") return c.json({ decision });
     let event = applyConsentGate(parsed.event);
     const { transform: rawTransform, ...adapterConfigRaw } = (d.config ?? {}) as Record<string, unknown>;
@@ -2334,6 +2514,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       }
       try {
         const tr = await runTransformPipeline(event, pipeline);
+        if (preview && tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: "The transform dropped this event." } });
         if (tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: `transform dropped: ${tr.reason}` }, transform_trace: tr.trace });
         if (tr.kind === "error") return c.json({ error: "transform_failed", code: tr.code }, 422);
         event = tr.event;
@@ -2343,6 +2524,14 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       }
     }
     const mapped = adapter.map(event, { config, testMode, now });
+    if (preview) {
+      if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(mapped.reason) } });
+      return c.json({
+        decision: { kind: "pending" }, test_mode: true, dry_run: true,
+        match_inputs: mapped.matchInputs,
+        preview: previewKlaviyoRequest(mapped.item as KlaviyoItem, config),
+      });
+    }
     if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason }, ...(transformTrace ? { transform_trace: transformTrace } : {}) });
     const fence = resolveShadowFence(deps.shadowFence);
     const fenced = isDestinationFenced(d.type, fence);
@@ -2441,10 +2630,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     column_mapping: s.columnMapping,
     default_consent_scope: s.defaultConsentScope,
     schedule_minutes: s.scheduleMinutes,
+    depends_on_sync_id: s.dependsOnSyncId,
     last_run_at: s.lastRunAt,
     last_run_status: s.lastRunStatus,
     last_run_error: s.lastRunError,
-    last_run_summary: s.lastRunSummary,
+    // The durable summary belongs to the last completed run. Never report its totals as a failed attempt.
+    last_run_summary: s.lastRunStatus === "ok" ? s.lastRunSummary : null,
+    ...(s.lastRunStatus !== "ok" && s.lastRunSummary && { last_completed_summary: s.lastRunSummary }),
     updated_at: s.updatedAt,
   });
   const retlOf = async (workspaceId: string, id: string): Promise<RetlSyncRow | undefined> => {
@@ -2453,12 +2645,68 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     return r;
   };
 
+  if (deps.workspaceMcpEnabled) {
+    admin.all(workspaceMcpPath, async (c) => {
+      const [workspace] = await deps.db.select({ id: workspaces.id }).from(workspaces)
+        .where(eq(workspaces.id, c.req.param("ws")));
+      if (!workspace) return c.json({ error: "not_found" }, 404);
+      const workspaceId = workspace.id;
+      return handleWorkspaceMcp(c.req.raw, {
+        findSyncs: (limit, cursor) => findRetlSyncs(deps, workspaceId, limit, cursor),
+        async listRuns(id, limit, cursor) {
+          const [sync] = await deps.db.select({ id: retlSyncs.id }).from(retlSyncs)
+            .where(and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, id)));
+          return sync && listRetlRuns(deps, { workspaceId, id }, limit, cursor);
+        },
+        getRun: (id, runId) => getRetlRun(deps, { workspaceId, id }, runId),
+        async explain(id) {
+          const sync = await retlOf(workspaceId, id);
+          return sync && diagnoseRetlSync(sync, syncRevision(sync));
+        },
+      });
+    });
+  }
+
+  admin.post("/workspaces/:ws/retl/klaviyo", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const input = KlaviyoSyncAction.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body", detail: "Check the test connection, model and profile columns." }, 400);
+    const action = input.data;
+    const execute = async () => c.json(await manageKlaviyoSync(deps, w.id, action));
+    c.header("cache-control", "no-store");
+    try {
+      if (action.action === "preview" || action.action === "preview_changes" || action.action === "run") return await execute();
+      const summary = {
+        start: "Configure a test warehouse sync",
+        pause: "Pause a test warehouse sync",
+        resume: "Resume a test warehouse sync",
+      };
+      return await governAdminMutation(c, deps, {
+        workspaceId: w.id, actionType: "connections.config.apply", riskTier: "medium",
+        summary: summary[action.action],
+        impactPreview: {
+          operation: action.action, target: "Klaviyo", test_mode: true,
+          ...(action.action === "resume" && { schedule_minutes: action.schedule_minutes, apply_reviewed_consent_holds: true }),
+        },
+        idempotencyKey: "warehouse-" + action.action + "-" + action.revision,
+      }, execute);
+    } catch (error) {
+      if (error instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: "Configure the test warehouse connection." }, 424);
+      if (error instanceof RetlSafeError) return c.json({ error: "retl_error", detail: error.message }, 409);
+      if (error instanceof HTTPException) throw error;
+      return c.json({ error: "warehouse_failed", detail: "Check the model SQL and test connection, then retry." }, 502);
+    }
+  });
+
   admin.post("/workspaces/:ws/retl/syncs", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const b = RetlSyncInputSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const created = await deps.db.transaction(async (tx) => {
+      if (b.data.depends_on_sync_id) await checkDependency(tx, w.id, null, b.data.depends_on_sync_id);
+      await checkWebsiteSourceChange(tx, w.id, { environment: "production" });
       const [src] = await tx
         .insert(sources)
         .values({ workspaceId: w.id, kind: "reverse_etl", name: `retl:${b.data.name}`, defaultConsentScope: b.data.default_consent_scope, environment: "production" })
@@ -2483,6 +2731,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           columnMapping: b.data.column_mapping,
           defaultConsentScope: b.data.default_consent_scope,
           scheduleMinutes: b.data.schedule_minutes ?? null,
+          dependsOnSyncId: b.data.depends_on_sync_id,
         })
         .onConflictDoNothing()
         .returning();
@@ -2494,22 +2743,91 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.get("/workspaces/:ws/retl/syncs", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    return c.json((await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, w.id))).map(retlView));
+    const rows = await deps.db.select({ sync: retlSyncs, environment: sources.environment }).from(retlSyncs)
+      .innerJoin(sources, eq(sources.id, retlSyncs.sourceId)).where(eq(retlSyncs.workspaceId, w.id));
+    return c.json(rows.map(({ sync, environment }) => ({
+      ...retlView(sync),
+      ...(environment === "test" && { klaviyo_test_revision: syncRevision(sync) }),
+    })));
+  });
+
+  registerRetlRetirementRoutes(admin, deps, workspaceOf, principalByRequest);
+  registerRetlTriggerRoutes(admin, deps, workspaceOf, principalByRequest);
+  registerRetlDraftRoutes(admin, deps, workspaceOf, principalByRequest);
+
+  const runPage = z.strictObject({
+    limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(10),
+    cursor: z.uuid().optional(),
+  });
+  admin.get("/workspaces/:ws/retl/syncs/:id/runs", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const sync = w && await retlOf(w.id, c.req.param("id"));
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    const page = runPage.safeParse(c.req.query());
+    if (!page.success || Object.values(c.req.queries()).some(values => values.length > 1)) {
+      return c.json({ error: "invalid_page" }, 400);
+    }
+    const result = await listRetlRuns(deps, sync, page.data.limit, page.data.cursor);
+    return result ? c.json(result) : c.json({ error: "invalid_cursor" }, 400);
+  });
+
+  admin.get("/workspaces/:ws/retl/syncs/:id/runs/:runId", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const { id, runId } = c.req.param();
+    if (!w || !UUID_RE.test(id) || !UUID_RE.test(runId)) return c.json({ error: "not_found" }, 404);
+    const run = await getRetlRun(deps, { workspaceId: w.id, id }, runId);
+    return run ? c.json(run) : c.json({ error: "not_found" }, 404);
+  });
+
+  admin.post("/workspaces/:ws/retl/syncs/:id/runs/:runId/cancel", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const { id, runId } = c.req.param();
+    if (!w || !UUID_RE.test(id) || !UUID_RE.test(runId)) return c.json({ error: "not_found" }, 404);
+    if (!z.strictObject({}).safeParse(await c.req.json().catch(() => null)).success) return c.json({ error: "invalid_body" }, 400);
+    const sync = { workspaceId: w.id, id };
+    const run = await getRetlRun(deps, sync, runId);
+    if (!run) return c.json({ error: "not_found" }, 404);
+    if (run.status === "cancelled") return c.json(run);
+    if (!run.can_cancel) return c.json({ error: "run_not_cancellable" }, 409);
+    return governAdminMutation(c, deps, {
+      workspaceId: w.id, actionType: "connections.config.apply", riskTier: "medium",
+      summary: "Cancel a test warehouse run before applying changes",
+      impactPreview: { operation: "cancel", test_mode: true, sync_id: run.sync_id, run_id: run.id },
+      idempotencyKey: "warehouse-cancel-" + run.id,
+    }, async () => {
+      const cancelled = await cancelRetlRun(deps, sync, runId);
+      if (cancelled === undefined) return c.json({ error: "not_found" }, 404);
+      return cancelled ? c.json(cancelled) : c.json({ error: "run_not_cancellable" }, 409);
+    });
+  });
+
+  admin.get("/workspaces/:ws/retl/syncs/:id/diagnosis", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sync = w && await retlOf(w.id, c.req.param("id"));
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    return c.json(diagnoseRetlSync(sync, syncRevision(sync)));
   });
 
   admin.patch("/workspaces/:ws/retl/syncs/:id", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const existing = w ? await retlOf(w.id, c.req.param("id")) : undefined;
     if (!w || !existing) return c.json({ error: "not_found" }, 404);
+    const [test] = await testProfileSync(deps, w.id, existing.id);
+    if (test) return c.json({ error: "use_klaviyo_sync_actions" }, 409);
     const b = RetlSyncPatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const nextSql = b.data.query_sql ?? existing.querySql;
-    const sqlCheck = validateRetlSql(nextSql, b.data.driver ?? existing.driver);
-    if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
-    const nextMode = b.data.sync_mode ?? existing.syncMode;
-    const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : existing.removedEventName;
-    if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
-    const [updated] = await deps.db.transaction(async (tx) => {
+    return deps.db.transaction(async (tx) => {
+      if (b.data.depends_on_sync_id !== undefined) await checkDependency(tx, w.id, existing.id, b.data.depends_on_sync_id);
+      const { current, edit } = await guardRetlEdit(tx, w.id, existing.id, b.data.enabled, nowOf(deps));
+      const nextSql = b.data.query_sql ?? current.querySql;
+      const sqlCheck = validateRetlSql(nextSql, b.data.driver ?? current.driver);
+      if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
+      const nextMode = b.data.sync_mode ?? current.syncMode;
+      const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : current.removedEventName;
+      if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
       if (b.data.default_consent_scope !== undefined || b.data.name !== undefined) {
         await tx
           .update(sources)
@@ -2519,28 +2837,29 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           })
           .where(eq(sources.id, existing.sourceId));
       }
-      return tx
+      const [updated] = await tx
         .update(retlSyncs)
         .set({
           ...(b.data.name !== undefined ? { name: b.data.name } : {}),
           ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}),
           ...(b.data.driver !== undefined ? { driver: b.data.driver } : {}),
           ...(b.data.connection_ref !== undefined ? { connectionRef: b.data.connection_ref } : {}),
-          querySql: nextSql,
+          ...(b.data.query_sql !== undefined ? { querySql: nextSql } : {}),
           ...(b.data.primary_key_column !== undefined ? { primaryKeyColumn: b.data.primary_key_column } : {}),
           ...(b.data.event_name !== undefined ? { eventName: b.data.event_name } : {}),
           ...(b.data.event_type !== undefined ? { eventType: b.data.event_type } : {}),
-          syncMode: nextMode,
-          removedEventName: nextRemoved ?? null,
+          ...(b.data.sync_mode !== undefined ? { syncMode: nextMode } : {}),
+          ...(b.data.removed_event_name !== undefined ? { removedEventName: nextRemoved } : {}),
           ...(b.data.column_mapping !== undefined ? { columnMapping: b.data.column_mapping } : {}),
           ...(b.data.default_consent_scope !== undefined ? { defaultConsentScope: b.data.default_consent_scope } : {}),
+          ...(b.data.depends_on_sync_id !== undefined ? { dependsOnSyncId: b.data.depends_on_sync_id } : {}),
           ...(b.data.schedule_minutes !== undefined ? { scheduleMinutes: b.data.schedule_minutes } : {}),
-          updatedAt: nowOf(deps),
+          ...edit,
         })
         .where(eq(retlSyncs.id, existing.id))
         .returning();
+      return c.json(retlView(updated!));
     });
-    return c.json(retlView(updated!));
   });
 
   admin.delete("/workspaces/:ws/retl/syncs/:id", async (c) => {
@@ -2549,6 +2868,16 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !existing) return c.json({ error: "not_found" }, 404);
     const now = nowOf(deps);
     await deps.db.transaction(async (tx) => {
+      await lockDependencies(tx, w.id);
+      const [binding] = await tx.select({ sourceId: sources.id, environment: sources.environment }).from(retlSyncs)
+        .innerJoin(sources, and(eq(sources.id, retlSyncs.sourceId), eq(sources.workspaceId, retlSyncs.workspaceId)))
+        .where(and(eq(retlSyncs.workspaceId, w.id), eq(retlSyncs.id, existing.id))).for("update");
+      if (!binding || binding.sourceId !== existing.sourceId || binding.environment === "test") {
+        throw new HTTPException(409, { res: Response.json({ error: "review_sync_deletion" }, { status: 409 }) });
+      }
+      const [dependent] = await tx.select({ id: retlSyncs.id }).from(retlSyncs)
+        .where(and(eq(retlSyncs.workspaceId, w.id), eq(retlSyncs.dependsOnSyncId, existing.id))).limit(1);
+      if (dependent) dependencyConflict();
       await tx.delete(retlSyncs).where(eq(retlSyncs.id, existing.id));
       await tx.update(sources).set({ disabledAt: now, name: `retl:deleted:${existing.id}` }).where(eq(sources.id, existing.sourceId));
     });
@@ -2565,9 +2894,10 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       const result = await runRetlSync(deps, existing.id, { dryRun: b.data.dry_run, maxRows: b.data.max_rows, workspaceId: w.id });
       return c.json(result);
     } catch (e) {
+      if (e instanceof RetlBlocked) return c.json({ error: "retl_blocked", ...e.detail }, 409);
       if (e instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: e.message }, 424);
       if (e instanceof RetlSafeError) {
-        const status = /already running|lease expired/.test(e.message) ? 409 : 400;
+        const status = e instanceof RetlCancelled || /already running|lease expired/.test(e.message) ? 409 : 400;
         return c.json({ error: "retl_error", detail: e.message }, status);
       }
       throw e;
@@ -2596,11 +2926,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const q = c.req.query();
     if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    if (q.event_row_id !== undefined && !UUID_RE.test(q.event_row_id)) return c.json({ error: "invalid_query", detail: "event_row_id must be a UUID" }, 400);
     const beforeId = parseQueryInt(q.before_id, { min: 1, max: Number.MAX_SAFE_INTEGER });
     if (!beforeId.ok) return c.json({ error: "invalid_query", detail: "before_id must be a positive integer" }, 400);
     const limit = parseQueryInt(q.limit, { min: 1, max: 500 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 500" }, 400);
-    return c.json(await listLog(deps, w.id, { destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: beforeId.value, limit: limit.value }));
+    return c.json(await listLog(deps, w.id, { eventRowId: q.event_row_id, destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: beforeId.value, limit: limit.value }));
   });
   admin.get("/workspaces/:ws/events", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -2610,7 +2941,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
-    return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+    const startedAt = nowOf(deps);
+    const rows = await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value });
+    if (q.with_cursor !== "1") return c.json(rows);
+    // Start at the beginning of the newest millisecond. A concurrent insert can
+    // sort before the newest UUID. Studio deduplicates this overlap by row ID.
+    const cursor = formatEventStreamCursor(rows[0]?.received_at ?? startedAt, "00000000-0000-0000-0000-000000000000");
+    return c.json({ events: rows, cursor });
   });
   const MAX_SSE_STREAMS_PER_WORKSPACE = 8;
   const SSE_OVERLAP_LOOKBACK_MS = 2_000;
@@ -3021,6 +3358,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   mountAdminSourceConnectorRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf, getAuditActor);
+    if (deps.klaviyoSubscriptionTest) mountKlaviyoSubscriptionTest(admin, deps, workspaceOf, principalByRequest);
     mountLiftRoutes(admin, deps, workspaceOf);
   }
   return admin;

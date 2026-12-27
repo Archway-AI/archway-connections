@@ -4,7 +4,7 @@
 //   delivery_log what happened on each attempt (no secrets, no raw personal data)
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import { bigint, boolean, date, doublePrecision, foreignKey, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, date, doublePrecision, foreignKey, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { CONNECTOR_SOURCE_KINDS, WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
@@ -93,7 +93,7 @@ export const destinations = pgTable("destinations", {
   /** Non-secret settings, validated by the adapter's configSchema (ids, eventMap, ...). */
   config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
   /** Optional authenticated source allowlist, then predicates over post-consent events. */
-  eventFilter: jsonb("event_filter").$type<{ source_ids?: string[]; segment_since?: string; handoff?: { at: string; relay: string; target: string; owner: "segment" | "direct"; empty?: boolean }; include?: string[]; exclude?: string[]; when?: FilterNode }>().notNull().default({}),
+  eventFilter: jsonb("event_filter").$type<{ source_ids?: string[]; rehearsal?: "website" | "warehouse"; segment_since?: string; handoff?: { at: string; relay: string; target: string; owner: "segment" | "direct"; empty?: boolean }; include?: string[]; exclude?: string[]; when?: FilterNode }>().notNull().default({}),
   /** Can only make the adapter's category stricter (analytics to marketing). */
   consentCategory: text("consent_category", { enum: ["marketing", "analytics"] }),
   testMode: boolean("test_mode").notNull().default(false),
@@ -308,6 +308,12 @@ export type RetlColumnMappingRecord = {
 };
 
 export type RetlRunSummaryRecord = {
+  as_of?: string;
+  previous?: Omit<RetlRunSummaryRecord, "previous">;
+  phase?: string;
+  marketing?: number;
+  held_by_consent?: number;
+  queued_for_test?: number;
   dry_run: boolean;
   rows_scanned: number;
   added: number;
@@ -339,16 +345,113 @@ export const retlSyncs = pgTable("retl_syncs", {
   columnMapping: jsonb("column_mapping").$type<RetlColumnMappingRecord>().notNull().default({}),
   defaultConsentScope: text("default_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
   scheduleMinutes: integer("schedule_minutes"),
+  dependsOnSyncId: uuid("depends_on_sync_id"),
   /** Lease columns preventing overlapping concurrent runs of the same sync across pooled connections and workers. */
   runningToken: uuid("running_token"),
   runningUntil: ts("running_until"),
   lastRunAt: ts("last_run_at"),
-  lastRunStatus: text("last_run_status", { enum: ["ok", "error"] }),
+  lastRunStatus: text("last_run_status", { enum: ["ok", "error", "cancelled"] }),
   lastRunError: text("last_run_error"),
   lastRunSummary: jsonb("last_run_summary").$type<RetlRunSummaryRecord>(),
   createdAt: ts("created_at").notNull().defaultNow(),
   updatedAt: ts("updated_at").notNull().defaultNow(),
-}, (t) => [unique("retl_syncs_workspace_name_ux").on(t.workspaceId, t.name)]);
+}, (t) => [
+  unique("retl_syncs_workspace_name_ux").on(t.workspaceId, t.name),
+  unique("retl_syncs_workspace_id_ux").on(t.workspaceId, t.id),
+  check("retl_syncs_no_self_check", sql`${t.dependsOnSyncId} <> ${t.id}`),
+  foreignKey({ name: "retl_syncs_dependency_fk", columns: [t.workspaceId, t.dependsOnSyncId], foreignColumns: [t.workspaceId, t.id] }),
+  index("retl_syncs_dependency_ix").on(t.workspaceId, t.dependsOnSyncId).where(sql`${t.dependsOnSyncId} IS NOT NULL`),
+]);
+
+export const retlSyncRuns = pgTable("retl_sync_runs", {
+  id: id(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  workspaceId: uuid("workspace_id").notNull(),
+  syncId: uuid("sync_id").notNull(),
+  leaseToken: uuid("lease_token").notNull(),
+  status: text("status", { enum: ["reading", "applying", "completed", "failed", "cancelled", "expired"] }).notNull(),
+  warehouseStop: text("warehouse_stop", { enum: ["stopped", "finished"] }),
+  trigger: text("trigger", { enum: ["manual", "scheduled"] }).notNull(),
+  startedAt: ts("started_at").notNull(),
+  finishedAt: ts("finished_at"),
+  summary: jsonb("summary").$type<Omit<RetlRunSummaryRecord, "previous">>(),
+}, (t) => [
+  foreignKey({ name: "retl_sync_runs_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_runs_history_ix").on(t.workspaceId, t.syncId, t.position),
+  uniqueIndex("retl_sync_runs_target_ix").on(t.workspaceId, t.syncId, t.id),
+  uniqueIndex("retl_sync_runs_open_ix").on(t.workspaceId, t.syncId).where(sql`${t.finishedAt} IS NULL`),
+  check("retl_sync_runs_warehouse_stop_check", sql`${t.warehouseStop} IS NULL OR (${t.status} = 'cancelled' AND ${t.warehouseStop} IN ('stopped', 'finished'))`),
+]);
+
+export const retlSyncDrafts = pgTable("retl_sync_drafts", {
+  id: id(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  workspaceId: uuid("workspace_id").notNull(),
+  syncId: uuid("sync_id").notNull(),
+  authorHash: text("author_hash").notNull(),
+  baseVersion: text("base_version").notNull(),
+  beforeScheduleMinutes: integer("before_schedule_minutes"),
+  proposedScheduleMinutes: integer("proposed_schedule_minutes"),
+  mappingField: text("mapping_field", { enum: ["first_name", "last_name", "city", "region", "postal_code", "country"] }),
+  beforeColumn: text("before_column"),
+  proposedColumn: text("proposed_column"),
+  beforeQuerySql: text("before_query_sql"),
+  proposedQuerySql: text("proposed_query_sql"),
+  queryDigest: text("query_digest"),
+  queryRows: integer("query_rows"),
+  queryChanged: integer("query_changed"),
+  queryHeld: integer("query_held"),
+  status: text("status", { enum: ["pending", "approved", "rejected", "withdrawn"] }).notNull().default("pending"),
+  reviewerHash: text("reviewer_hash"),
+  reviewedVersion: text("reviewed_version"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  decidedAt: ts("decided_at"),
+}, (t) => [
+  foreignKey({ name: "retl_sync_drafts_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_drafts_pending_ix").on(t.workspaceId, t.syncId).where(sql`${t.status} = 'pending'`),
+  uniqueIndex("retl_sync_drafts_inbox_ix").on(t.workspaceId, t.position),
+  uniqueIndex("retl_sync_drafts_history_ix").on(t.workspaceId, t.syncId, t.position),
+]);
+
+export const RETL_TRIGGER_MODES = ["incremental", "full_resync", "reset_cdc"] as const;
+
+export const retlSyncTriggers = pgTable("retl_sync_triggers", {
+  workspaceId: uuid("workspace_id").notNull(),
+  requestId: uuid("request_id").notNull(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  syncId: uuid("sync_id").notNull(),
+  authorHash: text("author_hash").notNull(),
+  revision: text("revision").notNull(),
+  mode: text("mode", { enum: RETL_TRIGGER_MODES }).notNull(),
+  runId: uuid("run_id"),
+  stale: boolean("stale").notNull().default(false),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.requestId] }),
+  foreignKey({ name: "retl_sync_triggers_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  foreignKey({ name: "retl_sync_triggers_run_fk", columns: [t.workspaceId, t.syncId, t.runId], foreignColumns: [retlSyncRuns.workspaceId, retlSyncRuns.syncId, retlSyncRuns.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_triggers_pending_ix").on(t.workspaceId, t.syncId).where(sql`${t.runId} IS NULL AND NOT ${t.stale}`),
+  uniqueIndex("retl_sync_triggers_history_ix").on(t.workspaceId, t.syncId, t.position),
+]);
+
+/** The receipt outlives the sync, including the history and checkpoints that cascade with it. */
+export const retlSyncRetirements = pgTable("retl_sync_retirements", {
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  syncId: uuid("sync_id").notNull(),
+  sourceId: uuid("source_id").notNull(),
+  destinationId: uuid("destination_id").notNull(),
+  actorHash: text("actor_hash").notNull(),
+  revision: text("revision").notNull(),
+  checkpointRows: integer("checkpoint_rows").notNull(),
+  runs: integer("runs").notNull(),
+  drafts: integer("drafts").notNull(),
+  triggers: integer("triggers").notNull(),
+  deletedAt: ts("deleted_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.syncId] }),
+  unique().on(t.workspaceId, t.sourceId),
+  unique().on(t.workspaceId, t.destinationId),
+]);
 
 export type RetlRowIdentityRecord = {
   user_id?: string;
@@ -409,11 +512,17 @@ export const trackingPlanViolations = pgTable("tracking_plan_violations", {
   planId: uuid("plan_id").notNull().references(() => trackingPlans.id, { onDelete: "cascade" }),
   eventId: text("event_id").notNull(),
   eventName: text("event_name").notNull(),
+  planVersion: integer("plan_version"),
+  resolvedAt: ts("resolved_at"),
+  alertClaim: uuid("alert_claim"),
+  alertClaimUntil: ts("alert_claim_until"),
   ruleCode: text("rule_code").notNull(),
   actionTaken: text("action_taken").notNull(),
   samplePath: text("sample_path").notNull(),
   occurredAt: ts("occurred_at").notNull().defaultNow(),
 }, t => [
+  index("tracking_plan_review_ix").on(t.workspaceId, t.sourceId, t.planId, t.planVersion, t.eventId, t.eventName)
+    .where(sql`${t.actionTaken} = 'quarantined' AND ${t.planVersion} IS NOT NULL`),
   index("tracking_plan_violations_recent_ix").on(t.workspaceId, t.occurredAt.desc()),
   index("tracking_plan_violations_prune_ix").on(t.occurredAt),
 ]);

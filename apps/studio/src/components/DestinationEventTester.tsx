@@ -200,6 +200,7 @@ function decisionView(r: TestSendResponse): DecisionView {
   const decision = r.decision;
   switch (decision.kind) {
     case "pending": {
+      if (r.preview) return { tone: "ok", title: "Klaviyo request preview", detail: "No credentials read. No request sent." };
       const failed = (r.outcomes ?? []).find((o) => !o.ok);
       if (failed) {
         return {
@@ -330,6 +331,10 @@ function ResultPanel({ result }: { readonly result: TesterResult | null }) {
         )}
       </div>
 
+      {r.preview !== undefined ? (
+        <JsonBlock label="Request body and revision (redacted)" value={r.preview} />
+      ) : null}
+
       {r.transform_trace !== undefined ? (
         <details className="min-w-0 rounded-ds-sm border border-ds-line bg-ds-card p-2.5">
           <summary className="cursor-pointer text-xs font-semibold text-ds-foreground">
@@ -420,7 +425,7 @@ export function DestinationEventTester({
   const [activePreset, setActivePreset] = useState<PresetId | null>("purchase");
   const [sourceId, setSourceId] = useState<string>(NO_SOURCE);
   const [live, setLive] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [pending, setPending] = useState<"preview" | "send" | null>(null);
   const [result, setResult] = useState<TesterResult | null>(null);
   const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
   const [eventsError, setEventsError] = useState<StudioErrorView | null>(null);
@@ -439,8 +444,10 @@ export function DestinationEventTester({
   const loadEvent = useCallback((event: EventRecord) => {
     setText(pretty(event.payload));
     setActivePreset(null);
-    setLoadedEventId(event.event_id);
-    if (event.source_id) setSourceId(event.source_id);
+    setLoadedEventId(String(event.id));
+    setSourceId(event.source_id || NO_SOURCE);
+    setInitialNotice(null);
+    setResult(null);
   }, []);
 
   const loadEvents = useCallback(async () => {
@@ -449,16 +456,16 @@ export function DestinationEventTester({
       // A deep link may point at an older event, so look further back for it.
       const limit = initialEventId ? 200 : 30;
       const data = await fetchJson<readonly EventRecord[]>(`/api/studio/events?limit=${limit}`);
-      const list = Array.isArray(data) ? data : [];
-      setEvents(list.slice(0, 30));
+      const list: readonly EventRecord[] = Array.isArray(data) ? data : [];
+      setEvents(list);
       if (initialEventId) {
-        const match = list.find((e) => e.event_id === initialEventId || String(e.id) === initialEventId);
-        if (match) {
-          loadEvent(match);
-          setInitialNotice(null);
-        } else {
-          setInitialNotice(`Event ${initialEventId} is not among the 200 most recent events.`);
-        }
+        const row = list.find((event) => String(event.id) === initialEventId);
+        const legacy = list.filter((event) => event.event_id === initialEventId);
+        const match = row ?? (legacy.length === 1 ? legacy[0] : undefined);
+        if (match) loadEvent(match);
+        else setInitialNotice(legacy.length > 1
+          ? "Multiple sources share this event ID. Choose the source and event from the list."
+          : "This event is not among the 200 most recent events.");
       }
     } catch (err) {
       setEventsError(describeStudioError(err, "Failed to load recent events."));
@@ -470,19 +477,21 @@ export function DestinationEventTester({
   }, [loadEvents]);
 
   const applyPreset = (preset: PresetId) => {
+    setResult(null);
     setText(pretty(sampleEvent(preset)));
     setActivePreset(preset);
     setLoadedEventId(null);
   };
 
-  const send = async () => {
+  const send = async (preview = false) => {
     if (!parsed.ok || sourceMissing) return;
     const body: TestSendPayload = {
       event: parsed.value,
       ...(sourceId !== NO_SOURCE ? { source_id: sourceId } : {}),
-      live,
+      ...(preview ? { preview: true } : { live }),
     };
-    setSending(true);
+    setResult(null);
+    setPending(preview ? "preview" : "send");
     try {
       const response = await mutateJson<TestSendResponse>(
         `/api/studio/destinations/${encodeURIComponent(destination.id)}/test-send`,
@@ -498,7 +507,7 @@ export function DestinationEventTester({
         setResult({ kind: "error", error: describeStudioError(err, "Test send failed.") });
       }
     } finally {
-      setSending(false);
+      setPending(null);
     }
   };
 
@@ -515,8 +524,8 @@ export function DestinationEventTester({
   const eventOptions = [
     { value: NO_EVENT, label: events === null ? "Loading recent events…" : "Load from live Debugger" },
     ...(events ?? []).map((event) => ({
-      value: event.event_id,
-      label: `${event.event_name} · ${formatRelativeTime(event.received_at)} · ${event.event_id.slice(0, 12)}`,
+      value: String(event.id),
+      label: `${event.event_name} · ${sources.find((source) => source.id === event.source_id)?.name ?? "Unknown source"} · ${formatRelativeTime(event.received_at)} · ${event.event_id.slice(0, 12)}`,
     })),
   ];
 
@@ -542,6 +551,7 @@ export function DestinationEventTester({
                   type="button"
                   size="sm"
                   variant={activePreset === preset.id ? "ink" : "secondary"}
+                  disabled={pending !== null}
                   aria-pressed={activePreset === preset.id}
                   onClick={() => applyPreset(preset.id)}
                 >
@@ -556,10 +566,10 @@ export function DestinationEventTester({
             <SelectField
               id="tester-load-event"
               aria-label="Load a recent event"
-              value={loadedEventId && events?.some((e) => e.event_id === loadedEventId) ? loadedEventId : NO_EVENT}
-              disabled={!events || events.length === 0}
+              value={loadedEventId && events?.some((e) => String(e.id) === loadedEventId) ? loadedEventId : NO_EVENT}
+              disabled={pending !== null || !events || events.length === 0}
               onValueChange={(value) => {
-                const event = events?.find((e) => e.event_id === value);
+                const event = events?.find((e) => String(e.id) === value);
                 if (event) loadEvent(event);
               }}
               options={eventOptions}
@@ -584,7 +594,8 @@ export function DestinationEventTester({
               id="tester-source"
               aria-label="Source"
               value={sourceId}
-              onValueChange={setSourceId}
+              disabled={pending !== null}
+              onValueChange={(value) => { setSourceId(value); setResult(null); }}
               options={sourceOptions}
             />
             {sourceRequired ? (
@@ -607,10 +618,12 @@ export function DestinationEventTester({
             </div>
             <textarea
               id="tester-json"
+              readOnly={pending !== null}
               rows={18}
               spellCheck={false}
               value={text}
               onChange={(e) => {
+                setResult(null);
                 setText(e.target.value);
                 setActivePreset(null);
               }}
@@ -620,6 +633,20 @@ export function DestinationEventTester({
               <p className="break-words text-[0.6875rem] text-ds-danger">{parsed.message}</p>
             ) : null}
           </div>
+
+          {destination.type === "klaviyo" ? (
+            <Button
+              type="button"
+              variant="secondary"
+              className="w-full gap-1.5"
+              disabled={!canWrite || pending !== null || !parsed.ok || sourceMissing}
+              title={!canWrite ? READ_ONLY_HINT : undefined}
+              onClick={() => void send(true)}
+            >
+              <FlaskConical className="size-3.5" aria-hidden="true" />
+              {pending === "preview" ? "Previewing…" : "Preview Klaviyo request"}
+            </Button>
+          ) : null}
 
           <div className="flex min-w-0 items-start justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
             <div className="min-w-0 space-y-1">
@@ -646,7 +673,7 @@ export function DestinationEventTester({
             <Switch
               id="tester-live"
               checked={live}
-              disabled={!canWrite}
+              disabled={!canWrite || pending !== null}
               onCheckedChange={setLive}
             />
           </div>
@@ -654,12 +681,12 @@ export function DestinationEventTester({
           <Button
             type="button"
             className="w-full gap-1.5"
-            disabled={!canWrite || sending || !parsed.ok || sourceMissing}
+            disabled={!canWrite || pending !== null || !parsed.ok || sourceMissing}
             title={!canWrite ? READ_ONLY_HINT : undefined}
             onClick={() => void send()}
           >
             <Send className="size-3.5" aria-hidden="true" />
-            {sending ? "Sending…" : "Send test event"}
+            {pending === "send" ? "Sending…" : "Send test event"}
           </Button>
         </CardContent>
       </Card>

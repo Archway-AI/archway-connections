@@ -1,4 +1,5 @@
 // Read side of the admin API: the event inspector, the delivery log and per-destination health. Nothing here returns a secret or a raw personal value.
+import { deliveryOutcome } from "./delivery-outcome.ts";
 import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import { matchesCommerceId } from "../db/commerce.ts";
@@ -51,15 +52,20 @@ export function parseEventStreamCursor(raw: string | undefined | null): EventStr
   return { receivedAt: new Date(ms), id: idPart };
 }
 
+const eventDeliveries = {
+  eventRowId: deliveries.eventRowId, destinationId: deliveries.destinationId,
+  status: deliveryOutcome("deliveries"), attempts: deliveries.attempts, lastError: deliveries.lastError,
+};
+
 export async function listEvents(deps: Deps, workspaceId: string, q: { sourceId?: string; destinationId?: string; eventName?: string; limit?: number }) {
   return runWithWorkspaceScope(workspaceId, async () => {
     const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
     const where = and(eq(events.workspaceId, workspaceId), q.sourceId ? eq(events.sourceId, q.sourceId) : undefined, q.eventName ? eq(events.eventName, q.eventName) : undefined,
       q.destinationId ? sql`exists (select 1 from deliveries d where d.event_row_id = ${events.id} and d.destination_id = ${q.destinationId})` : undefined);
     const rows = await deps.db.select().from(events).where(where).orderBy(desc(events.receivedAt), desc(events.id)).limit(limit);
-    const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
+    const ds = rows.length ? await deps.db.select(eventDeliveries).from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
     return rows.map((r) => ({
-      id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, payload: maskEvent(r.payload),
+      id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, consent_stated: r.consentStated, payload: maskEvent(r.payload),
       deliveries: ds.filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId)).map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
     }));
   });
@@ -88,7 +94,7 @@ export async function listEventsSince(
       q.destinationId ? sql`exists (select 1 from deliveries d where d.event_row_id = ${events.id} and d.destination_id = ${q.destinationId})` : undefined,
     );
     const rows = await deps.db.select().from(events).where(where).orderBy(asc(events.receivedAt), asc(events.id)).limit(limit);
-    const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
+    const ds = rows.length ? await deps.db.select(eventDeliveries).from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
     return rows.map((r) => ({
       id: r.id,
       event_id: r.eventId,
@@ -97,6 +103,7 @@ export async function listEventsSince(
       occurred_at: r.occurredAt,
       received_at: r.receivedAt,
       consent_scope: r.consentScope,
+      consent_stated: r.consentStated,
       payload: maskEvent(r.payload),
       deliveries: ds
         .filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId))
@@ -211,14 +218,25 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
   });
 }
 
-export async function listLog(deps: Deps, workspaceId: string, q: { destinationId?: string; status?: string; eventId?: string; beforeId?: number; limit?: number }) {
+export async function listLog(deps: Deps, workspaceId: string, q: { destinationId?: string; status?: string; eventId?: string; eventRowId?: string; beforeId?: number; limit?: number }) {
   return runWithWorkspaceScope(workspaceId, async () => {
     const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
     const rows = await deps.db.select().from(deliveryLog).where(and(
       eq(deliveryLog.workspaceId, workspaceId), q.destinationId ? eq(deliveryLog.destinationId, q.destinationId) : undefined,
+      q.eventRowId ? inArray(deliveryLog.deliveryId, deps.db.select({ id: deliveries.id }).from(deliveries)
+        .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.eventRowId, q.eventRowId)))) : undefined,
       q.status ? sql`${deliveryLog.outcome} = ${q.status}` : undefined, q.eventId ? eq(deliveryLog.eventId, q.eventId) : undefined, q.beforeId ? lt(deliveryLog.id, q.beforeId) : undefined,
     )).orderBy(desc(deliveryLog.id)).limit(limit);
-    return { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+    const result = { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+    if (!q.eventRowId) return result;
+    const current = await deps.db.select({
+      destination_id: deliveries.destinationId, status: deliveryOutcome("deliveries"),
+      attempts: deliveries.attempts, last_error: deliveries.lastError,
+    }).from(deliveries).where(and(
+      eq(deliveries.workspaceId, workspaceId), eq(deliveries.eventRowId, q.eventRowId),
+      q.destinationId ? eq(deliveries.destinationId, q.destinationId) : undefined,
+    ));
+    return { ...result, deliveries: current };
   });
 }
 
@@ -249,7 +267,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
         limit 1
       ),
       window_rows as (
-        select d.status, d.match_inputs, d.created_at
+        select ${deliveryOutcome("d")} as status, d.match_inputs, d.created_at
         from deliveries d
         join dest on dest.id = d.destination_id
         where d.created_at >= ${sinceIso}::timestamptz
@@ -295,7 +313,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
          order by l.id desc limit 1) as last_error,
         (select d.delivered_at
          from deliveries d
-         where d.destination_id = dest.id and d.status = 'delivered'
+         where d.destination_id = dest.id and ${deliveryOutcome("d")} = 'delivered'
          order by d.delivered_at desc limit 1) as last_success_at,
         coalesce((
           select jsonb_agg(
@@ -511,7 +529,7 @@ export async function traceOrder(deps: Deps, workspaceId: string, orderId: strin
   const eventRowIds = eventRows.map((r) => r.event.id);
   const deliveryRows = eventRowIds.length
     ? await deps.db
-      .select({ delivery: deliveries, destName: destinations.name, destType: destinations.type })
+      .select({ delivery: deliveries, outcome: deliveryOutcome("deliveries"), destName: destinations.name, destType: destinations.type })
       .from(deliveries)
       .innerJoin(destinations, eq(destinations.id, deliveries.destinationId))
       .where(inArray(deliveries.eventRowId, eventRowIds))
@@ -588,9 +606,9 @@ export async function traceOrder(deps: Deps, workspaceId: string, orderId: strin
         destination_id: d.delivery.destinationId,
         destination_name: d.destName,
         destination_type: d.destType,
-        status: d.delivery.status,
+        status: d.outcome,
         attempts: d.delivery.attempts,
-        delivered_at: d.delivery.deliveredAt,
+        delivered_at: d.outcome === "delivered" ? d.delivery.deliveredAt : null,
         last_error: safeTraceDeliveryError(d.delivery.status, d.delivery.lastError, d.delivery.lastErrorClass),
         match_inputs: d.delivery.matchInputs,
       };

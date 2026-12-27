@@ -13,7 +13,7 @@ pub use lift::{
     compute_srm,
 };
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod wasm;
 
 fn bounded_positive(value: f64, max: f64) -> f64 {
@@ -74,64 +74,72 @@ pub struct RfmScore {
     pub segment: RfmSegment,
 }
 
-/// Exact distribution of one RFM key across a cohort: sorted distinct values with counts.
-/// Chunks merge without loss, so a quintile drawn from it equals the single-batch midrank quintile.
+/// Unweighted observations for one RFM key. Pages append without merging prior observations.
 #[derive(Clone, Default)]
 pub struct RankSketch {
     values: Vec<f64>,
-    counts: Vec<u64>,
-    below: Vec<u64>,
-    total: u64,
 }
 
 impl RankSketch {
     pub fn push(&mut self, keys: &mut [f64]) {
         keys.sort_unstable_by(f64::total_cmp);
-        let (mut values, mut counts) = (
-            Vec::with_capacity(self.values.len() + keys.len()),
-            Vec::with_capacity(self.values.len() + keys.len()),
-        );
-        let (mut i, mut j) = (0, 0);
-        while i < self.values.len() || j < keys.len() {
-            let take_old = j == keys.len() || (i < self.values.len() && self.values[i] <= keys[j]);
-            let (value, count) = if take_old {
-                i += 1;
-                (self.values[i - 1], self.counts[i - 1])
+        self.values.extend_from_slice(keys);
+    }
+
+    /// Exact midrank on the observations so far, even between pushes.
+    pub fn quintile(&self, value: f64) -> u8 {
+        let mut rank = 0u64;
+        for &key in &self.values {
+            rank += u64::from(key < value) + u64::from(key <= value);
+        }
+        1 + (5 * rank / (2 * self.values.len().max(1) as u64)).min(4) as u8
+    }
+
+    fn seal(mut self) -> Quintiles {
+        self.values.sort_unstable_by(f64::total_cmp);
+        let n = self.values.len();
+        // Each fifth starts either at its boundary value or just above it.
+        // The midrank puts the entire tie on the same side, even across several fifths.
+        Quintiles(std::array::from_fn(|i| {
+            if n == 0 {
+                return f64::INFINITY;
+            }
+            let value = self.values[((i + 1) * n).div_ceil(5) - 1];
+            if self.quintile(value) > (i + 1) as u8 {
+                value
             } else {
-                j += 1;
-                (keys[j - 1], 1)
-            };
-            if values.last() == Some(&value) {
-                *counts.last_mut().unwrap() += count;
-            } else {
-                values.push(value);
-                counts.push(count);
+                value.next_up()
+            }
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct Quintiles([f64; 4]);
+
+impl Quintiles {
+    fn quintile(&self, value: f64) -> u8 {
+        1 + self.0.iter().filter(|&&cut| value >= cut).count() as u8
+    }
+}
+
+#[test]
+fn sealed_ranks_preserve_midpoints_and_gaps() {
+    let mut ranks = RankSketch::default();
+    for n in 0..100 {
+        let cuts = ranks.clone().seal();
+        for value in [f64::NEG_INFINITY, -3., -0., 1., 2., 5., f64::MAX] {
+            for probe in [value.next_down(), value, value.next_up()] {
+                if probe != f64::INFINITY {
+                    assert_eq!(cuts.quintile(probe), ranks.quintile(probe));
+                }
             }
         }
-        self.total += keys.len() as u64;
-        self.values = values;
-        self.counts = counts;
-        self.below.clear();
-    }
-
-    fn seal(&mut self) {
-        self.below.clear();
-        let mut sum = 0;
-        for &count in &self.counts {
-            self.below.push(sum);
-            sum += count;
-        }
-    }
-
-    /// Midrank quintile from 1 to 5. Call after the last push.
-    pub fn quintile(&self, value: f64) -> u8 {
-        let index = self.values.partition_point(|&x| x < value);
-        let (start, count) = match self.values.get(index) {
-            Some(&x) if x == value => (self.below[index], self.counts[index]),
-            _ => (self.below.get(index).copied().unwrap_or(self.total), 0),
-        };
-        // Only a value absent from the cohort can reach 5 before the clamp.
-        1 + (5 * (2 * start + count) / (2 * self.total.max(1))).min(4) as u8
+        ranks.push(&mut [if n % 3 == 0 {
+            f64::NEG_INFINITY
+        } else {
+            (n % 8) as f64 - 3.
+        }]);
     }
 }
 
@@ -156,20 +164,34 @@ pub struct RfmRanks {
 
 impl RfmRanks {
     pub fn push(&mut self, rows: &[RfmFeatures]) {
-        let mut keys: Vec<_> = rows.iter().map(|r| r.recency_key()).collect();
-        self.recency.push(&mut keys);
-        keys = rows.iter().map(|r| r.frequency_key()).collect();
-        self.frequency.push(&mut keys);
-        keys = rows.iter().map(|r| r.monetary_key()).collect();
-        self.monetary.push(&mut keys);
+        for &row in rows {
+            self.push_row(row);
+        }
     }
 
-    fn seal(&mut self) {
-        self.recency.seal();
-        self.frequency.seal();
-        self.monetary.seal();
+    fn push_row(&mut self, row: RfmFeatures) {
+        self.recency.values.push(row.recency_key());
+        self.frequency.values.push(row.frequency_key());
+        self.monetary.values.push(row.monetary_key());
     }
 
+    fn seal(self) -> RfmQuintiles {
+        RfmQuintiles {
+            recency: self.recency.seal(),
+            frequency: self.frequency.seal(),
+            monetary: self.monetary.seal(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RfmQuintiles {
+    recency: Quintiles,
+    frequency: Quintiles,
+    monetary: Quintiles,
+}
+
+impl RfmQuintiles {
     fn score(&self, row: RfmFeatures) -> RfmScore {
         let (r, f, m) = (
             self.recency.quintile(row.recency_key()),
@@ -189,7 +211,7 @@ impl RfmRanks {
 pub fn score_rfm_batch(rows: &[RfmFeatures]) -> Vec<RfmScore> {
     let mut ranks = RfmRanks::default();
     ranks.push(rows);
-    ranks.seal();
+    let ranks = ranks.seal();
     rows.iter().map(|&row| ranks.score(row)).collect()
 }
 
@@ -216,27 +238,29 @@ pub struct EngagementScore {
     pub status: EngagementStatus,
 }
 
+impl EngagementFeatures {
+    fn score(&self) -> EngagementScore {
+        let weighted = 0.1 * bounded_positive(self.verified_opens, 1e6)
+            + 0.3 * bounded_positive(self.human_clicks, 1e6)
+            + 0.4 * bounded_positive(self.sessions, 1e6)
+            + 0.8 * bounded_positive(self.purchases, 1e6);
+        let score_0_100 = -100. * (-weighted).exp_m1();
+        let status = if score_0_100 >= 60. {
+            EngagementStatus::Active
+        } else if score_0_100 >= 20. {
+            EngagementStatus::Cooling
+        } else {
+            EngagementStatus::SunsetCandidate
+        };
+        EngagementScore {
+            score_0_100: score_0_100 + 0.,
+            status,
+        }
+    }
+}
+
 pub fn score_engagement_sunset_batch(rows: &[EngagementFeatures]) -> Vec<EngagementScore> {
-    rows.iter()
-        .map(|row| {
-            let weighted = 0.1 * bounded_positive(row.verified_opens, 1e6)
-                + 0.3 * bounded_positive(row.human_clicks, 1e6)
-                + 0.4 * bounded_positive(row.sessions, 1e6)
-                + 0.8 * bounded_positive(row.purchases, 1e6);
-            let score_0_100 = -100. * (-weighted).exp_m1();
-            let status = if score_0_100 >= 60. {
-                EngagementStatus::Active
-            } else if score_0_100 >= 20. {
-                EngagementStatus::Cooling
-            } else {
-                EngagementStatus::SunsetCandidate
-            };
-            EngagementScore {
-                score_0_100: score_0_100 + 0.,
-                status,
-            }
-        })
-        .collect()
+    rows.iter().map(EngagementFeatures::score).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -246,31 +270,41 @@ pub struct SendTimeScore {
     pub distribution: [f64; 24],
 }
 
+#[derive(Clone)]
+struct SendTimePrior([f64; 24]);
+
+impl SendTimePrior {
+    fn new(counts: [f64; 24]) -> Self {
+        let prior = counts.map(|value| bounded_positive(value, 1e12) + 1.);
+        let total: f64 = prior.iter().sum();
+        Self(prior.map(|value| 12. * (value / total)))
+    }
+
+    fn score(&self, local_hours: &[f64; 24]) -> SendTimeScore {
+        let counts = local_hours.map(|value| bounded_positive(value, 1e6));
+        let samples: f64 = counts.iter().sum();
+        let mut distribution = [0.; 24];
+        let mut best_local_hour = 0;
+        for h in 0..24 {
+            distribution[h] = (counts[h] + self.0[h]) / (samples + 12.);
+            if distribution[h] > distribution[best_local_hour] {
+                best_local_hour = h;
+            }
+        }
+        SendTimeScore {
+            best_local_hour,
+            confidence_0_1: samples / (samples + 12.),
+            distribution,
+        }
+    }
+}
+
 pub fn score_send_time_affinity_batch(
     rows: &[[f64; 24]],
     prior_counts: [f64; 24],
 ) -> Vec<SendTimeScore> {
-    let prior = prior_counts.map(|value| bounded_positive(value, 1e12) + 1.);
-    let prior_total: f64 = prior.iter().sum();
-    rows.iter()
-        .map(|row| {
-            let counts = row.map(|value| bounded_positive(value, 1e6));
-            let samples: f64 = counts.iter().sum();
-            let mut distribution = [0.; 24];
-            let mut best_local_hour = 0;
-            for h in 0..24 {
-                distribution[h] = (counts[h] + 12. * (prior[h] / prior_total)) / (samples + 12.);
-                if distribution[h] > distribution[best_local_hour] {
-                    best_local_hour = h;
-                }
-            }
-            SendTimeScore {
-                best_local_hour,
-                confidence_0_1: samples / (samples + 12.),
-                distribution,
-            }
-        })
-        .collect()
+    let prior = SendTimePrior::new(prior_counts);
+    rows.iter().map(|row| prior.score(row)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -301,8 +335,8 @@ pub struct CohortBuilder {
 /// Pass two: a frozen model and cohort statistics that score any chunk of the cohort.
 #[derive(Clone)]
 pub struct Cohort {
-    ranks: RfmRanks,
-    prior: [f64; 24],
+    ranks: RfmQuintiles,
+    prior: SendTimePrior,
     pub model: Model,
     pub rows: usize,
     pub fitting_rows: usize,
@@ -315,9 +349,8 @@ impl CohortBuilder {
     }
 
     pub fn push(&mut self, rows: &[ProfileFeatures]) {
-        self.ranks
-            .push(&rows.iter().map(|row| row.rfm).collect::<Vec<_>>());
         for row in rows {
+            self.ranks.push_row(row.rfm);
             for (sum, &events) in self.prior.iter_mut().zip(&row.local_hours) {
                 *sum += bounded_positive(events, 1e6);
             }
@@ -330,16 +363,15 @@ impl CohortBuilder {
 
     /// Fits the model once on the whole fitting cohort, or on its stratified sample above
     /// `MAX_CALIBRATION_ROWS`. A supplied model is normalized instead.
-    pub fn finish(mut self, model: Option<Model>) -> Cohort {
-        self.ranks.seal();
+    pub fn finish(self, model: Option<Model>) -> Cohort {
         let calibration_rows = self.fitting.len().min(MAX_CALIBRATION_ROWS);
         let model = match model {
             Some(model) => model.normalized(),
             None => calibrate_from_sample(&self.fitting),
         };
         Cohort {
-            ranks: self.ranks,
-            prior: self.prior,
+            ranks: self.ranks.seal(),
+            prior: SendTimePrior::new(self.prior),
             model,
             rows: self.rows,
             fitting_rows: self.fitting.len(),
@@ -349,32 +381,40 @@ impl CohortBuilder {
 }
 
 impl Cohort {
+    fn from_batch(rows: &[ProfileFeatures], model: Option<Model>) -> Self {
+        let mut builder = CohortBuilder::default();
+        builder.push(rows);
+        builder.finish(model)
+    }
+
     pub fn score(&self, rows: &[ProfileFeatures]) -> Vec<ProfileScore> {
-        let clv = score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
-        let engagement =
-            score_engagement_sunset_batch(&rows.iter().map(|r| r.engagement).collect::<Vec<_>>());
-        let send = score_send_time_affinity_batch(
-            &rows.iter().map(|r| r.local_hours).collect::<Vec<_>>(),
-            self.prior,
+        self.iter_scores(rows, None).collect()
+    }
+
+    fn iter_scores(
+        &self,
+        rows: &[ProfileFeatures],
+        cache: Option<&mut clv::ForecastCache>,
+    ) -> impl Iterator<Item = ProfileScore> {
+        let clv = clv::score_page(
+            &rows.iter().map(|r| r.clv).collect::<Vec<_>>(),
+            self.model,
+            cache,
         );
-        rows.iter()
-            .zip(clv)
-            .zip(engagement)
-            .zip(send)
-            .map(|(((row, clv), engagement), send_time)| ProfileScore {
-                rfm: self.ranks.score(row.rfm),
-                clv,
-                engagement,
-                send_time,
-            })
-            .collect()
+        rows.iter().zip(clv).map(|(row, clv)| ProfileScore {
+            rfm: self.ranks.score(row.rfm),
+            clv,
+            engagement: row.engagement.score(),
+            send_time: self.prior.score(&row.local_hours),
+        })
     }
 }
 
 /// Scores one batch as a whole cohort: the single-chunk case of `CohortBuilder` and `Cohort`.
-pub fn score_profiles(rows: &[ProfileFeatures], model: Option<Model>) -> (Model, Vec<ProfileScore>) {
-    let mut builder = CohortBuilder::default();
-    builder.push(rows);
-    let cohort = builder.finish(model);
+pub fn score_profiles(
+    rows: &[ProfileFeatures],
+    model: Option<Model>,
+) -> (Model, Vec<ProfileScore>) {
+    let cohort = Cohort::from_batch(rows, model);
     (cohort.model, cohort.score(rows))
 }

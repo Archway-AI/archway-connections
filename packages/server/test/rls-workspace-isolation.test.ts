@@ -451,6 +451,28 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         [syncA, wsA, srcA, syncB, wsB, srcB],
       );
       await t.pool.query(
+        `INSERT INTO retl_sync_runs (workspace_id, sync_id, lease_token, status, trigger, started_at)
+         VALUES ($1, $2, uuidv7(), 'reading', 'manual', now()), ($3, $4, uuidv7(), 'reading', 'manual', now())`,
+        [wsA, syncA, wsB, syncB],
+      );
+      await t.pool.query(
+        `INSERT INTO retl_sync_drafts (workspace_id, sync_id, author_hash, base_version, proposed_schedule_minutes)
+         VALUES ($1, $2, 'author', 'base', 15), ($3, $4, 'other', 'base', 30)`,
+        [wsA, syncA, wsB, syncB],
+      );
+      await t.pool.query(
+        `INSERT INTO retl_sync_triggers (workspace_id, sync_id, request_id, author_hash, revision, mode)
+         VALUES ($1, $2, uuidv7(), 'author', 'base', 'incremental'), ($3, $4, uuidv7(), 'other', 'base', 'reset_cdc')`,
+        [wsA, syncA, wsB, syncB],
+      );
+      await t.pool.query(
+        `INSERT INTO retl_sync_retirements
+           (workspace_id, sync_id, source_id, destination_id, actor_hash, revision, checkpoint_rows, runs, drafts, triggers)
+         VALUES ($1, uuidv7(), uuidv7(), uuidv7(), 'author', 'base', 1, 0, 0, 0),
+                ($2, uuidv7(), uuidv7(), uuidv7(), 'other', 'base', 1, 0, 0, 0)`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
         "INSERT INTO retl_sync_state (sync_id, row_key, row_hash) VALUES ($1, 'k1', 'h1'), ($2, 'k2', 'h2')",
         [syncA, syncB],
       );
@@ -568,6 +590,10 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           "source_rate_windows",
           "retl_syncs",
           "retl_sync_state",
+          "retl_sync_runs",
+          "retl_sync_drafts",
+          "retl_sync_triggers",
+          "retl_sync_retirements",
           "alert_state",
           "consent_withdrawals",
           "shopify_erasures",
@@ -709,6 +735,18 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         const srwRows = await tx.execute<{ source_id: string }>(sql`SELECT source_id FROM source_rate_windows`);
         assert.deepEqual(srwRows.rows.map((r) => r.source_id), [srcA]);
 
+        const retlRuns = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_runs`);
+        assert.deepEqual(retlRuns.rows.map(r => r.sync_id), [syncA]);
+
+        const retlDrafts = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_drafts`);
+        assert.deepEqual(retlDrafts.rows.map(r => r.sync_id), [syncA]);
+
+        const retlTriggers = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_triggers`);
+        assert.deepEqual(retlTriggers.rows.map(r => r.sync_id), [syncA]);
+
+        const retired = await tx.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM retl_sync_retirements`);
+        assert.deepEqual(retired.rows.map(r => r.workspace_id), [wsA]);
+
         const retlStateRows = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_state`);
         assert.deepEqual(retlStateRows.rows.map((r) => r.sync_id), [syncA]);
 
@@ -786,6 +824,39 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         await assert.rejects(
           tx.transaction(async (sp) => {
             await sp.execute(sql`INSERT INTO retl_sync_state (sync_id, row_key, row_hash) VALUES (${syncB}, 'forged-k', 'forged-h')`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_runs (workspace_id, sync_id, lease_token, status, trigger, started_at, finished_at)
+              VALUES (${wsB}, ${syncB}, uuidv7(), 'failed', 'manual', now(), now())`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_drafts (workspace_id, sync_id, author_hash, base_version, proposed_schedule_minutes)
+              VALUES (${wsB}, ${syncB}, 'foreign', 'base', 60)`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_retirements
+              (workspace_id, sync_id, source_id, destination_id, actor_hash, revision, checkpoint_rows, runs, drafts, triggers)
+              VALUES (${wsB}, uuidv7(), uuidv7(), uuidv7(), 'foreign', 'base', 1, 0, 0, 0)`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_triggers (workspace_id, sync_id, request_id, author_hash, revision, mode)
+              VALUES (${wsB}, ${syncB}, uuidv7(), 'foreign', 'base', 'incremental')`);
           }),
           isRlsViolation,
         );

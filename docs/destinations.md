@@ -77,6 +77,7 @@ All facts read from developers.google.com/data-manager on 6 Dec 2026 (reference 
 - Identifiers are sent raw (not hashed): email, phone in E.164, external_id. An event with none is skipped. Revenue goes in the top-level `value` and `value_currency`.
 - One event per request (bulk jobs fail whole on one repeated `unique_id`).
 - Klaviyo has no sandbox, so test mode is a dry run. Marketing consent changes only through the subscription endpoints, which are not used.
+- The separate CDP `klaviyo_list` sync uses a Klaviyo profile ID for each [list addition](https://developers.klaviyo.com/en/reference/add_profiles_to_list) and [removal](https://developers.klaviyo.com/en/reference/remove_profiles_from_list). Both use the destination's default revision and leave subscription consent unchanged. `packages/server/test/klaviyo-actions.test.ts` checks list, profile and purchase requests on loopback with a local consent ledger. It does not verify a Klaviyo account.
 - Mapping: product_view Viewed Product, product_added Added to Cart, checkout_started Started Checkout, purchase Placed Order, refund Refunded Order, checkout_abandoned Checkout Abandoned, identify and customer_created profile-import. `lead` only via `eventMap`.
 - Credential `private_api_key`. Config `revision`, `phoneCountryCode`, `eventMap`.
 

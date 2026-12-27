@@ -33,6 +33,7 @@ import type { DestinationRow } from "../router.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
+import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { storeAndRouteBatchIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
@@ -309,12 +310,13 @@ async function persistInboxEvents(
   const unblocked = assessed.filter((item) => !("blocked" in item && item.blocked));
   if (unblocked.length === 0) return;
   // All telemetry in this operation is for the one profile already locked by the inbox transaction.
-  await storeAndRouteBatchIn(
+  const results = await storeAndRouteBatchIn(
     tx,
     { ...source, userIdKind: "profile" },
     unblocked.map((item) => ({ event: item.event, stated: false })),
     { prelocked: true, lockedProfileIds: new Set([canonicalUuid(profileId)]), dests: opts.dests },
   );
+  await resolveCorrections(tx, source, plan, unblocked, results, nowOf(tx));
 }
 
 function mapMessageRow(row: Record<string, unknown>): InAppFeedMessage {
