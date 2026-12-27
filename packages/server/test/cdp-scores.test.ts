@@ -394,6 +394,40 @@ test("converts a refund paid in the buyer's currency at the order's own totals, 
   assert.deepEqual([other.calibration.gamma, other.unconvertedRefunds], [100, 1]);
 });
 
+test("converts refunds using only the latest trusted purchase terms effective at the score cutoff", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "refund-cutoff", scope: "marketing" });
+  const buyer = randomUUID();
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    VALUES (${w.workspaceId}::uuid, ${buyer}::uuid, '2026-01-01T00:00:00Z')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at)
+    VALUES (${w.workspaceId}::uuid, ${buyer}::uuid, 'order', 'paid', 'USD', 400, '2026-01-02T00:00:00Z')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO cdp_events (workspace_id, profile_id, event_id, event_name, effective_at, properties, source_trust)
+    SELECT ${w.workspaceId}::uuid, ${buyer}::uuid, id, name, at_time::timestamptz, props::jsonb, trust FROM (VALUES
+      ('credit', 'refund', '2026-01-03T00:00:00Z', '{"order_id":"order","currency":"EUR","value_minor":150}', 2),
+      ('first', 'purchase', '2026-01-04T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":300}', 2),
+      ('public', 'purchase', '2026-01-05T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":200}', 1),
+      ('revised', 'purchase', '2026-01-06T00:00:00Z', '{"order_id":"order","presentment_currency":"EUR","presentment_total_minor":600}', 2)
+    ) AS evidence(id, name, at_time, props, trust)
+  `);
+  const score = async (asOf: string) => {
+    const response = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/scores/compute`, {
+      admin: true, body: { asOf, currency: "USD" },
+    });
+    assert.equal(response.status, 200, response.text);
+    return [response.json.calibration.gamma, response.json.unconvertedRefunds];
+  };
+  assert.deepEqual(await score("2026-01-03T00:00:00Z"), [200, 1]);
+  assert.deepEqual(await score("2026-01-05T00:00:00Z"), [100, 0]);
+  assert.deepEqual(await score("2026-01-06T00:00:00Z"), [150, 0]);
+});
+
 test("scores verified human email activity from a trusted batch and rejects public and proxy signals", async (ctx) => {
   const clock = new Date();
   const t = await createTestApp({ cdpEnabled: true, now: () => clock });

@@ -192,30 +192,15 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
           END AS zone
           FROM eligible p
         ), paid AS MATERIALIZED (
-          SELECT o.profile_id, o.order_id, o.currency, o.total_minor, o.created_at
+          SELECT o.profile_id, o.order_id, o.currency, o.total_minor, o.created_at, p.zone
           FROM profiles p JOIN commerce_orders o USING (profile_id)
           WHERE o.workspace_id = ${workspaceId}::uuid AND o.status = 'paid' AND o.created_at <= ${cutoff}::timestamptz
         ), selected_orders AS MATERIALIZED (
           SELECT o.*, row_number() OVER (PARTITION BY o.profile_id ORDER BY o.created_at, o.order_id) AS purchase_number
           FROM paid o WHERE o.currency = ${scoreCurrency}::text
-        ), denominated_orders AS MATERIALIZED (
-          -- An order priced in one currency and paid in another carries both totals.
-          SELECT o.*, paid_in.currency AS presentment_currency, paid_in.total_minor AS presentment_total_minor
-          FROM selected_orders o LEFT JOIN LATERAL (
-            SELECT e.properties ->> 'presentment_currency' AS currency,
-              (e.properties ->> 'presentment_total_minor')::numeric AS total_minor
-            FROM cdp_events e
-            WHERE e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id AND e.event_name = 'purchase'
-              AND e.source_trust >= 2 AND e.properties ->> 'order_id' = o.order_id
-              AND (e.properties ->> 'presentment_total_minor') ~ '^[1-9][0-9]{0,15}$'
-            ORDER BY e.effective_at DESC, e.event_id DESC LIMIT 1
-          ) paid_in ON true
-        ), refund_events AS (
+        ), latest_refunds AS (
           SELECT DISTINCT ON (o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id))
-            o.profile_id, o.order_id,
-            CASE WHEN e.properties ->> 'currency' = o.currency THEN 'order'
-                 WHEN e.properties ->> 'currency' = o.presentment_currency THEN 'presentment'
-                 ELSE 'unconverted' END AS denomination,
+            o.profile_id, o.order_id, o.total_minor, o.currency AS order_currency, e.properties ->> 'currency' AS currency,
             CASE WHEN jsonb_typeof(e.properties -> 'refund_minor') = 'number'
                       AND (e.properties ->> 'refund_minor') ~ '^[0-9]{1,16}$'
                       AND (e.properties -> 'refund_minor') <= '9007199254740991'::jsonb
@@ -224,29 +209,47 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
             coalesce(jsonb_typeof(e.properties -> 'cumulative_refund_minor') = 'number'
               AND e.properties -> 'cumulative_refund_minor' = e.properties -> 'value_minor'
               AND NOT e.properties ? 'refund_minor', false) AS snapshot
-          FROM denominated_orders o
+          FROM selected_orders o
           JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id
             AND e.event_name = 'refund' AND e.effective_at BETWEEN o.created_at AND ${cutoff}::timestamptz
             AND e.properties ->> 'order_id' = o.order_id
           WHERE e.source_trust >= 2 AND jsonb_typeof(e.properties -> 'value_minor') = 'number'
           ORDER BY o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id),
             e.effective_at DESC, e.event_id DESC
+        ), presentment AS (
+          SELECT DISTINCT ON (r.profile_id, r.order_id) r.profile_id, r.order_id,
+            e.properties ->> 'presentment_currency' AS currency,
+            (e.properties ->> 'presentment_total_minor')::numeric AS presentment_total_minor
+          FROM (SELECT DISTINCT profile_id, order_id FROM latest_refunds WHERE currency <> order_currency) r
+          JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = r.profile_id
+            AND e.event_name = 'purchase' AND e.properties ->> 'order_id' = r.order_id
+          WHERE e.source_trust >= 2 AND e.effective_at <= ${cutoff}::timestamptz
+            AND (e.properties ->> 'presentment_total_minor') ~ '^[1-9][0-9]{0,15}$'
+          ORDER BY r.profile_id, r.order_id, e.effective_at DESC, e.event_id DESC
+        ), refund_events AS (
+          SELECT r.*, p.presentment_total_minor,
+            CASE WHEN r.currency = r.order_currency THEN 'order'
+                 WHEN r.currency = p.currency THEN 'presentment'
+                 ELSE 'unconverted' END AS denomination
+          -- presentment is keyed by latest_refunds, so no right-only rows exist. FULL keeps
+          -- PostgreSQL on a merge or hash join even when it estimates one refund for a large page.
+          FROM latest_refunds r FULL JOIN presentment p USING (profile_id, order_id)
         ), denominated_refunds AS (
           -- A snapshot can overlap any or all individual refunds. Use the larger confirmed amount once.
-          SELECT profile_id, order_id, denomination, greatest(
+          SELECT profile_id, order_id, total_minor, presentment_total_minor, denomination, greatest(
             sum(greatest(refund_minor, 0)) FILTER (WHERE NOT snapshot),
             max(refund_minor) FILTER (WHERE snapshot), 0
           ) AS total FROM refund_events WHERE denomination <> 'unconverted'
-          GROUP BY profile_id, order_id, denomination
+          GROUP BY profile_id, order_id, total_minor, presentment_total_minor, denomination
         ), refunds AS (
           -- Converted at the order's own two totals, after summing, so a full refund nets to exactly zero.
-          SELECT r.profile_id, r.order_id, sum(CASE r.denomination WHEN 'order' THEN r.total
-            ELSE round(r.total * o.total_minor / o.presentment_total_minor) END) AS total
-          FROM denominated_refunds r JOIN denominated_orders o USING (profile_id, order_id)
-          GROUP BY r.profile_id, r.order_id
+          SELECT profile_id, order_id, sum(CASE denomination WHEN 'order' THEN total
+            ELSE round(total * total_minor / presentment_total_minor) END) AS total
+          FROM denominated_refunds GROUP BY profile_id, order_id
         ), order_values AS (
           SELECT o.*, greatest(o.total_minor - coalesce(r.total, 0), 0) AS net_minor
-          FROM selected_orders o LEFT JOIN refunds r USING (profile_id, order_id)
+          -- As above, every refund came from selected_orders. Avoid rescanning all refunds per order.
+          FROM selected_orders o FULL JOIN refunds r USING (profile_id, order_id)
         ), purchase_features AS MATERIALIZED (
           -- Materialized so the final join hashes it once instead of regrouping orders for every profile.
           SELECT profile_id, count(*)::float8 AS orders,
@@ -276,8 +279,8 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
               )
             )
           UNION ALL
-          SELECT o.profile_id, p.zone, o.created_at, 'purchase'
-          FROM paid o JOIN profiles p USING (profile_id)
+          SELECT o.profile_id, o.zone, o.created_at, 'purchase'
+          FROM paid o
           WHERE o.created_at >= ${cutoff}::timestamptz - interval '8760 hours'
         ), localized AS (
           SELECT profile_id, kind, extract(hour FROM occurred_at AT TIME ZONE zone)::int AS local_hour,
