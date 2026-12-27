@@ -7,6 +7,7 @@ import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatTimestamp } from "../../lib/format.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type { RetlRun, RetlRunPage, RetlSyncRecord } from "../../lib/types.ts";
+import { warehouseOutcome } from "./run-outcome.ts";
 
 const runNotes = {
   reading: "Reading the warehouse model.",
@@ -178,10 +179,11 @@ export function RunHistory({ sync, cancelRun }: {
                       )}
                     </div>
                   </div>
+                  {run.status === "cancelled" && <p role="status">{warehouseOutcome(run)}</p>}
                   {expanded && <RunDetails run={run} />}
                   {canCancel && confirm === run.id && (
                     <div className="space-y-2 rounded-ds-sm bg-ds-card p-3">
-                      <p>Stop this test run before any changes apply? The warehouse query may finish.
+                      <p>Cancel this test run before changes apply? Connections will try to stop the warehouse query.
                         The saved checkpoint and schedule stay unchanged.</p>
                       <div className="flex flex-wrap gap-2">
                         <Button size="sm" variant="danger" disabled={cancelling}

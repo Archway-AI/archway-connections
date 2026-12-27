@@ -684,7 +684,7 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
     },
     {
       name: "connections_get_retl_run",
-      description: "Inspect one Reverse ETL attempt, its trigger, times, cancellation eligibility and completed counts. A missing summary is not a zero.",
+      description: "Inspect one Reverse ETL attempt, cancellation eligibility and completed counts. Only warehouse_stop=stopped confirms a stopped query. With warehouse_stop=finished the results were discarded. A missing or unconfirmed value means the query may still be running.",
       inputSchema: RetlRunRef,
       annotations: READ_API,
       async execute({ workspace, sync_id, run_id }: z.infer<typeof RetlRunRef>, ctx) {
@@ -913,14 +913,14 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
     draftDecision("reject"),
     {
       name: "connections_cancel_retl_run",
-      description: "Propose cancelling a specific test sync run during the warehouse read. Execution requires confirmation and mutation permission. The warehouse query may continue.",
+      description: "Propose cancelling one test sync run during its warehouse read. Execution requires confirmation and mutation permission. Check warehouse_stop with connections_get_retl_run to verify the query stopped.",
       inputSchema: RetlCancel,
       annotations: { ...WRITE_API, idempotentHint: true },
       async execute({ workspace, sync_id, run_id, confirm }: z.infer<typeof RetlCancel>, ctx) {
         const card = buildDecisionCard({
           action: "cancel_retl_run",
           title: "Cancel this test warehouse run",
-          summary: "Discard this read before changes apply. The warehouse query may finish. The sync schedule and checkpoint stay in place.",
+          summary: "Discard this read before changes apply and try to stop the warehouse query. The query may finish. The schedule and checkpoint stay in place.",
           risk: "medium",
           workspace,
           impact: { required_phase: "reading", test_only: true },

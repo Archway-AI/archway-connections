@@ -76,6 +76,7 @@ const RetlRun = z.object({
   started_at: z.iso.datetime(),
   finished_at: z.iso.datetime().nullable(),
   can_cancel: z.boolean(),
+  warehouse_stop: z.enum(["unconfirmed", "stopped", "finished"]).optional(),
   summary: z.object({
     as_of: z.iso.datetime().optional(),
     dry_run: z.literal(false),
@@ -91,7 +92,9 @@ const RetlRun = z.object({
     held_by_consent: RunCount.optional(),
     duration_ms: RunCount,
   }).nullable(),
-}).refine(run => (run.status === "completed") === (run.summary !== null) && (!run.can_cancel || run.status === "reading"));
+}).refine(run => (run.status === "completed") === (run.summary !== null) &&
+  (!run.can_cancel || run.status === "reading") &&
+  (run.status === "cancelled" ? run.finished_at !== null : run.warehouse_stop === undefined));
 const RetlHistory = z.object({ runs: z.array(RetlRun).max(100), next_cursor: RetlCursor.nullable() });
 
 export const RetlDeletionRevision = z.string().regex(/^[a-f0-9]{64}$/);
@@ -499,8 +502,9 @@ export class ConnectionsAdminClient {
 
   async listRetlRuns(workspace: string, syncId: string, page: { limit?: number; cursor?: string } = {}) {
     const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs`;
-    const result = RetlHistory.safeParse(await this.call("GET", path, undefined, page, true));
-    if (!result.success || result.data.runs.some(run => run.sync_id !== syncId.toLowerCase())) {
+    const response = await this.callWithStatus("GET", path, undefined, page, true);
+    const result = RetlHistory.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.runs.some(run => run.sync_id !== syncId.toLowerCase())) {
       throw new Error("Unexpected sync history response.");
     }
     return result.data;
@@ -508,8 +512,10 @@ export class ConnectionsAdminClient {
 
   async getRetlRun(workspace: string, syncId: string, runId: string) {
     const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs/${seg(runId)}`;
-    const result = RetlRun.safeParse(await this.call("GET", path, undefined, undefined, true));
-    if (!result.success || result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
+    const response = await this.callWithStatus("GET", path, undefined, undefined, true);
+    const result = RetlRun.safeParse(response.data);
+    if (response.status !== 200 || !result.success ||
+        result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
       throw new Error("Unexpected sync run response.");
     }
     return result.data;
@@ -517,9 +523,10 @@ export class ConnectionsAdminClient {
 
   async cancelRetlRun(workspace: string, syncId: string, runId: string) {
     const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs/${seg(runId)}/cancel`;
-    const result = RetlRun.safeParse(await this.call("POST", path, {}, undefined, true));
-    if (!result.success || result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
-        result.data.status !== "cancelled" || !result.data.finished_at) {
+    const response = await this.callWithStatus("POST", path, {}, undefined, true);
+    const result = RetlRun.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.status !== "cancelled" ||
+        result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
       throw new Error("Cancellation not confirmed. Check the run status before retrying.");
     }
     return result.data;

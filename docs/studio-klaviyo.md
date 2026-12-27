@@ -99,7 +99,17 @@ Open **Run history** on a sync to see its most recent attempts. Each page holds 
 
 History starts when the run history migration is installed. It excludes previews and silent baselines. It survives pause and resume. Deleting the sync also removes its attempt history.
 
-During **Reading**, writers can choose **Cancel run** on a test warehouse sync and then **Confirm cancellation**. A confirmed cancellation prevents the worker from applying rows even if the warehouse finishes the query. It cannot stop the warehouse job itself. The checkpoint and schedule stay in place. Use **Retry changes** to read the current model again, or **Pause sync** to stop future runs.
+During **Reading**, writers can choose **Cancel run** on a test warehouse sync and then **Confirm cancellation**. **Cancelled** means Connections blocked the worker from applying rows. The checkpoint and schedule stay in place. The worker also tries to stop the warehouse query.
+
+Use **Refresh history** or reopen **View details** on that run to check the warehouse outcome. Each cancelled row shows the latest evidence. The Admin API returns it as `warehouse_stop`.
+
+| Outcome | What the warehouse confirmed |
+| --- | --- |
+| `unconfirmed` or absent on older servers | The query may still be running. Confirmation may never arrive. |
+| `stopped` | The warehouse confirmed the query stopped. |
+| `finished` | The warehouse finished the query. Connections discarded the results. |
+
+Use **Retry changes** to read the current model again, or **Pause sync** to stop future runs.
 
 Once **Applying** begins, cancellation is unavailable. If the state changes during confirmation, refresh the history and check the outcome. Studio and scheduled polls distinguish cancellations from failures. Cancelling a run does not trigger a sync failure alert. Downstream dependencies still wait for a successful sync.
 
@@ -178,7 +188,7 @@ A two-operator schedule review checks rejection, dismissal, approval, a rollback
 
 The deletion test cancels a review, changes the sync from another session and rejects the stale confirmation. It drops a successful acknowledgement and checks the original receipt after a retry. It also creates a replacement with the same name and verifies that retrying through the CLI and MCP leaves the replacement untouched. A fresh review authorizes the replacement separately. The test receiver checks that only the eligible profile remains.
 
-A separate test holds a BigQuery fixture response while the operator cancels the run. The late worker must be refused. One retry, eight manual repeats and one scheduled run produce one profile. The browser verifies both pages and the cancelled attempt. The CLI and MCP read the same history as the owner API. The test saves the receiver checks under `history-`.
+A separate test holds a local BigQuery fixture response while the operator cancels the run. The first receipt reports `unconfirmed`. The fixture accepts a stop request and still reports the job running before confirming that it stopped. The worker must fail to apply changes. One retry, eight manual repeats and one scheduled run produce one profile. The browser verifies both pages and the cancelled attempt. The CLI and MCP read the same history as the owner API. The test saves the receiver checks under `history-`.
 
 Two isolated workspaces exercise pause and resume. Both change a value after review, reject the stale confirmation and verify that the original checkpoint survives a fresh confirmation. The PostgreSQL case resumes on a 15-minute schedule and the BigQuery fixture resumes manually. Each repeats the run, compares the results, pauses again and checks saved settings through the API, CLI and MCP. The BigQuery case then withdraws consent, resumes and verifies that **Replay all events** blocks the previously delivered update before another run. Their local receipts and readbacks use the prefixes `resume-postgres-` and `resume-bigquery-`.
 

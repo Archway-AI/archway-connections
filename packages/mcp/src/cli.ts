@@ -48,8 +48,8 @@ Usage:
   archway-connections retl propose <workspace> <syncId>           --schedule-minutes N|manual --revision HEX [--confirm]
   archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--confirm]
   archway-connections retl reject <workspace> <syncId> <draftId>  --draft-version HEX --resource-version HEX [--confirm]
-  archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt and its cancellation eligibility
-  archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test run during its warehouse read [--confirm]
+  archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt. Only warehouse_stop=stopped confirms the query stopped
+  archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test read [--confirm]. Check retl status for the warehouse outcome
   archway-connections retl explain <workspace> <syncId>           Compare recorded sync totals without exposing source rows
   archway-connections retl preview <workspace> <syncId>           Dry-run Reverse ETL diff preview [--max-rows N]
   archway-connections retl run <workspace> <syncId>               Propose (or with --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1, run) sync

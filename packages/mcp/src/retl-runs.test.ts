@@ -37,7 +37,16 @@ function fixture(respond?: () => Response) {
     assert.doesNotMatch(JSON.stringify(reply), /private-value/);
     return reply.result as { isError?: boolean; structuredContent: { status: string; run: unknown } };
   };
-  return { calls, fetch, mcp };
+  const cli = async (sub: string, ...args: string[]) => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const code = await runCli(["retl", sub, sync.workspace, sync.sync_id, ...args], {
+      stdin: new PassThrough(), stdout, stderr, fetch, env: { ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+    });
+    assert.equal(code, 0, stderr.read()?.toString());
+    return JSON.parse(stdout.read().toString());
+  };
+  return { calls, cli, mcp };
 }
 
 it("lists one page and reads one specific attempt with only the public summary fields", async () => {
@@ -71,10 +80,49 @@ it("only cancels a named run with explicit confirmation and mutation permission"
   assert.deepEqual(calls, [{ method: "POST", url: endpoint + "/" + target.run_id + "/cancel", body: "{}" }]);
 });
 
+it("reads warehouse outcomes separately from cancellation and never exposes job details", async () => {
+  for (const run of [
+    cancelled,
+    { ...cancelled, warehouse_stop: "unconfirmed" },
+    { ...cancelled, warehouse_stop: "stopped" },
+    { ...cancelled, warehouse_stop: "finished" },
+  ]) {
+    const { mcp, cli } = fixture(() => Response.json({ ...run, job_reference: "private-value" }));
+    const receipt = await mcp("connections_cancel_retl_run", { ...target, confirm: true }, true);
+    assert.equal(receipt.structuredContent.status, "executed");
+    assert.deepEqual(receipt.structuredContent.run, run);
+    assert.deepEqual((await cli("cancel", target.run_id, "--confirm")).run, run);
+    assert.deepEqual((await mcp("connections_get_retl_run", target)).structuredContent, run);
+    assert.deepEqual(await cli("status", target.run_id), run);
+    const page = { runs: [run], next_cursor: null };
+    const history = fixture(() => Response.json({ runs: [{ ...run, job_id: "private-value" }], next_cursor: null }));
+    assert.deepEqual((await history.mcp("connections_list_retl_runs", sync)).structuredContent, page);
+    assert.deepEqual(await history.cli("history"), page);
+  }
+});
+
+it("rejects conflicting or invalid warehouse evidence on readback", async () => {
+  const stopped = { ...cancelled, warehouse_stop: "stopped" };
+  const detail = fixture(() => Response.json(stopped, { status: 202 }));
+  const page = fixture(() => Response.json({ runs: [stopped], next_cursor: null }, { status: 202 }));
+  assert.equal((await detail.mcp("connections_get_retl_run", target)).isError, true);
+  assert.equal((await page.mcp("connections_list_retl_runs", sync)).isError, true);
+  for (const run of [
+    { ...completed, warehouse_stop: "stopped" },
+    { ...cancelled, warehouse_stop: "private-value" },
+    { ...stopped, finished_at: null },
+    { ...stopped, can_cancel: true },
+  ]) {
+    const { mcp } = fixture(() => Response.json(run));
+    assert.equal((await mcp("connections_get_retl_run", target)).isError, true);
+  }
+});
+
 it("never reports cancellation for a stale, unapproved or mismatched attempt", async () => {
   for (const response of [
     Response.json({ detail: "private-value" }, { status: 409 }),
     Response.json({ status: "pending_approval", detail: "private-value" }, { status: 202 }),
+    Response.json({ ...cancelled, warehouse_stop: "stopped" }, { status: 202 }),
     Response.json(completed),
     Response.json({ ...cancelled, id: sync.sync_id }),
     Response.json({ ...cancelled, sync_id: target.run_id }),
@@ -85,16 +133,7 @@ it("never reports cancellation for a stale, unapproved or mismatched attempt", a
 });
 
 it("uses the same CLI contract and never cancels in dry-run mode", async () => {
-  const { calls, fetch } = fixture();
-  const cli = async (sub: string, ...args: string[]) => {
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    const code = await runCli(["retl", sub, sync.workspace, sync.sync_id, ...args], {
-      stdin: new PassThrough(), stdout, stderr, fetch, env: { ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
-    });
-    assert.equal(code, 0, stderr.read()?.toString());
-    return JSON.parse(stdout.read().toString());
-  };
+  const { calls, cli } = fixture();
   assert.deepEqual(await cli("history", "--limit", "1", "--cursor", sync.sync_id), { runs: [completed], next_cursor: target.run_id });
   assert.deepEqual(await cli("status", target.run_id), completed);
   assert.equal((await cli("cancel", target.run_id, "--confirm", "--dry-run")).status, "proposal_required");

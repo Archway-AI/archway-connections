@@ -108,7 +108,9 @@ Use a new UUID for each intent. The second command proposes the request. Review 
 2. Use `connections_get_retl_run` with the same scope and a specific `run_id`. Only completed runs have summary counts. An accepted event may still be awaiting delivery.
 3. If `can_cancel` is true, review the Decision Card from `connections_cancel_retl_run` with that exact workspace, sync and run. The proposal sends no request. To proceed after approval, supply `confirm: true` (CLI `--confirm`) with mutations enabled. The owner API checks the run again.
 
-Cancellation discards the selected test run's results before changes start applying. The warehouse query may finish. The saved checkpoint and schedule stay in place. Refresh the run status if you receive an error or the request times out.
+An `executed` cancellation prevents Connections from applying the selected test run's results. The saved checkpoint and schedule stay in place. The worker also tries to stop the warehouse query. Check `run.warehouse_stop` in the cancellation receipt.
+
+Read the same run again with `connections_get_retl_run` or `archway-connections retl status <workspace> <syncId> <runId>`, especially after an error or timeout. On the returned run, only `warehouse_stop: "stopped"` confirms that the warehouse stopped the query. `"finished"` means the query finished and Connections discarded the results. If the value is `"unconfirmed"` or missing on an older server, the query may still be running.
 
 ## Review a warehouse schedule with a second operator
 

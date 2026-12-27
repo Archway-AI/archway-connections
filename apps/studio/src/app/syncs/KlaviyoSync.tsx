@@ -6,6 +6,7 @@ import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount } from "../../lib/format.ts";
 import type { RetlRun, RetlSyncRecord } from "../../lib/types.ts";
 import { ScheduleOptions } from "./ScheduleOptions.tsx";
+import { confirmedCancellation } from "./run-outcome.ts";
 import { RunHistory } from "./RunHistory.tsx";
 import { DeleteSync } from "./DeleteSync.tsx";
 
@@ -334,7 +335,7 @@ export function KlaviyoSyncControls({ sync, refresh, onDeleted }: Refresh & { sy
       `/api/studio/syncs/${encodeURIComponent(sync.id)}/runs/${encodeURIComponent(id)}/cancel`,
       { method: "POST", body: {} },
     );
-    if (run.sync_id !== sync.id || run.id !== id || run.status !== "cancelled") {
+    if (run.sync_id !== sync.id || run.id !== id || !confirmedCancellation(run)) {
       throw new Error("Unconfirmed cancellation");
     }
     if (request === activeRequest.current) {

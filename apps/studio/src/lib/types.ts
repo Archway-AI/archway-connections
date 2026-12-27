@@ -578,6 +578,7 @@ export interface RetlRun {
   readonly started_at: string;
   readonly finished_at: string | null;
   readonly can_cancel: boolean;
+  readonly warehouse_stop?: "unconfirmed" | "stopped" | "finished";
   readonly summary: (Omit<RetlRunSummary, "previous"> & { readonly duration_ms: number }) | null;
 }
 
