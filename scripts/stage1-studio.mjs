@@ -9,7 +9,7 @@ import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { verifyConfigAccess, verifyDiagnosis, verifySurfaces } from "./stage1-surfaces.mjs";
+import { verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -742,7 +742,15 @@ async function warehouse(t, page, fixture, web) {
   assert.equal(await page.getByText("Compare last two runs").count(), 0);
   assert.equal(await stateCount(), 101);
   await vendor.check("Unchanged after query failure", [updated, added], ["wh-2", "wh-3"]);
+  await click(page, "Run history");
+  const attempts = page.getByRole("region", { name: /^Run history for / }).getByRole("listitem");
+  await visible(attempts.first(), "Failed");
+  await click(attempts.first(), "View details");
+  await visible(attempts.first(), /The run failed/);
+  assert.doesNotMatch(await attempts.first().innerText(), /scanned|queued for test/);
+  await visible(attempts.nth(1), "Completed");
   await screenshot(page, "07-query-failure");
+  await click(page, "Run history");
   await change("alter table unavailable rename to warehouse_profiles");
   const recovered = await sync("Retry changes", "run");
   assert.equal(recovered.events_accepted, 1);
@@ -863,7 +871,6 @@ async function warehouse(t, page, fixture, web) {
 }
 
 
-// No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
 async function compareRuns(page, expected) {
   const toggle = page.getByText("Compare last two runs", { exact: true });
   await toggle.click();
@@ -1021,6 +1028,99 @@ async function resumeWarehouse(t, page, fixture, driver) {
   if (output) await writeReceipts(vendor, "resume-" + driver + "-");
 }
 
+test("Cancel a warehouse read, retry once and page through run history", { timeout: 240_000 }, t =>
+  withWebsite(t, async (page, _browser, _source, fixture) => {
+    const { db, deps, warehouse, advance, vendor, drain } = fixture;
+    const sync = (name, action) => post(page, name, "/api/studio/syncs", action);
+    await page.clock.install({ time: deps.now() });
+    await page.locator('a[href="/syncs"]:visible').first().click();
+    await click(page, "New Klaviyo sync");
+    await page.getByLabel("Warehouse driver").selectOption("bigquery");
+    await page.getByRole("combobox", { name: "Schedule", exact: true }).selectOption("15");
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    await sync("Preview changes", "preview_changes");
+    const history = page.getByRole("region", { name: /^Run history for / });
+    await click(page, "Run history");
+    await visible(history, "No recorded runs yet.");
+    const checkpoint = async () => (await db.pool.query(
+      "select row_hash, version from retl_sync_state where sync_id = $1", [id],
+    )).rows;
+    const before = await checkpoint();
+    assert.equal(before.length, 1);
+
+    warehouse.config.timeoutMs = 30_000;
+    warehouse.bigqueryRows[0][2] = "Reviewed";
+    const gate = warehouse.holdNextRead();
+    const pending = page.waitForResponse(r => r.url().endsWith("/api/studio/syncs") && r.request().method() === "POST");
+    let cancelled;
+    try {
+      await click(page, "Run changes");
+      await Promise.race([gate.started, pending.then(() => assert.fail("Run ended before the model was read"))]);
+      await click(history, "Refresh history");
+      await visible(history, "Reading");
+      await click(history, "Cancel run");
+      await click(history, "Keep running");
+      await click(history, "Cancel run");
+      await screenshot(page, "history-confirm");
+      cancelled = await post(page, "Confirm cancellation", "/cancel");
+      assert.deepEqual([cancelled.status, cancelled.can_cancel, cancelled.summary], ["cancelled", false, null]);
+      assert.equal(cancelled.sync_id, id);
+      await visible(history, "Cancelled");
+      await button(page, "Retry changes").waitFor();
+      assert.deepEqual(await checkpoint(), before);
+      await drain();
+      assert.equal(vendor.requests.length, 0);
+      await vendor.check("Cancelled while reading", [], ["bq-1"]);
+    } finally {
+      gate.release();
+    }
+    assert.equal((await pending).status(), 409, "The stale worker must lose its lease");
+    assert.deepEqual(await checkpoint(), before);
+    await page.reload();
+    const recovered = await sync("Retry changes", "run");
+    assert.deepEqual([recovered.updated, recovered.queued_for_test], [1, 1]);
+    await drain();
+    await vendor.check("Retried the cancelled read", [{ externalId: "bq-1", firstName: "Reviewed", events: [] }], []);
+    for (let i = 0; i < 8; i++) {
+      const repeat = await sync("Run changes", "run");
+      assert.equal(repeat.events_emitted, 0);
+    }
+    advance(16);
+    await page.clock.setSystemTime(deps.now());
+    const scheduled = await runDueRetlSyncs(deps);
+    assert.equal(scheduled.executed, 1);
+    assert.equal(scheduled.results[0].events_emitted, 0);
+    await page.reload();
+    await click(page, "Run history");
+    await visible(history, "Scheduled");
+    const rows = history.getByRole("listitem");
+    assert.equal(await rows.count(), 10);
+    await click(rows.last(), "View details");
+    await visible(rows.last(), /1 queued for test/);
+    assert.equal(await button(history, "Cancel run").count(), 0);
+    await screenshot(page, "history-completed");
+    await page.setViewportSize(mobile);
+    await click(history, "Older runs");
+    await visible(history, "Cancelled");
+    assert.equal(await rows.count(), 1);
+    await click(history, "View details");
+    await visible(history, cancelled.id);
+    await visible(history, /Stopped before applying changes/);
+    await screenshot(page, "history-cancelled-mobile");
+    await click(history, "Newer runs");
+    await visible(history, "Scheduled");
+    assert.equal(await rows.count(), 10);
+    await verifyRunHistory(fixture, id, cancelled, recovered);
+    await drain();
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("No repeats after paging", [{ externalId: "bq-1", firstName: "Reviewed", events: [] }], []);
+    t.diagnostic("Cancel during read saved no change. Late worker returned 409. One retry, eight manual repeats and one scheduled run produced one profile.");
+    t.diagnostic("Eleven attempts across two pages matched the API, CLI and MCP. The viewer could not cancel.");
+    if (output) await writeReceipts(vendor, "history-");
+  }));
+
+// No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
 async function writeReceipts({ requests, checkpoints }, prefix = "") {
   const effects = new Map();
   const receipts = requests.flatMap(({ path, body, status, revision }) => {

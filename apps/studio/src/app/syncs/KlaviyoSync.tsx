@@ -1,10 +1,11 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount } from "../../lib/format.ts";
-import type { RetlSyncRecord } from "../../lib/types.ts";
+import type { RetlRun, RetlSyncRecord } from "../../lib/types.ts";
+import { RunHistory } from "./RunHistory.tsx";
 
 type Preview = { revision: string; rows: number; marketing: number; held: number };
 type ChangePreview = Preview & { added: number; updated: number; unchanged: number };
@@ -287,6 +288,7 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
   const [schedule, setSchedule] = useState(sync.schedule_minutes);
   const [review, setReview] = useState<Review | null>(null);
   const [pending, setPending] = useState<SyncAction["action"] | "preview" | null>(null);
+  const activeRequest = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const revision = sync.klaviyo_test_revision;
   const busy = pending !== null;
@@ -302,6 +304,7 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
 
   async function previewChanges() {
     if (!canWrite || busy || !revision) return;
+    activeRequest.current++;
     setPending("preview");
     resetReview(schedule);
     try {
@@ -323,17 +326,41 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
 
   async function execute(input: SyncAction) {
     if (!canWrite || busy || !revision) return;
+    const request = ++activeRequest.current;
     setPending(input.action);
     setError(null);
     try {
       await mutateJson("/api/studio/syncs", { method: "POST", body: { ...input, id: sync.id } });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to update the sync.");
-    } finally {
-      setReview(null);
-      await Promise.all([refresh(), refreshOverview()]);
-      setPending(null);
+      if (request === activeRequest.current) {
+        setError(err instanceof Error ? err.message : "Unable to update the sync.");
+      }
     }
+    if (request !== activeRequest.current) return;
+    setReview(null);
+    await Promise.all([refresh(), refreshOverview()]);
+    if (request === activeRequest.current) setPending(null);
+  }
+
+  async function cancelRun(id: string) {
+    const request = activeRequest.current;
+    const run = await mutateJson<RetlRun>(
+      `/api/studio/syncs/${encodeURIComponent(sync.id)}/runs/${encodeURIComponent(id)}/cancel`,
+      { method: "POST", body: {} },
+    );
+    if (run.sync_id !== sync.id || run.id !== id || run.status !== "cancelled") {
+      throw new Error("Unconfirmed cancellation");
+    }
+    if (request === activeRequest.current) {
+      if (pending === "run" && run.trigger === "manual") {
+        activeRequest.current++;
+        setPending(null);
+      }
+      setReview(null);
+      setError(null);
+    }
+    void refresh();
+    return run;
   }
 
   return (
@@ -420,6 +447,7 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
           {error ? <p role="alert" className="text-ds-danger">{error}</p> : null}
         </>
       ) : null}
+      <RunHistory sync={sync} cancelRun={canWrite && revision ? cancelRun : undefined} />
     </div>
   );
 }

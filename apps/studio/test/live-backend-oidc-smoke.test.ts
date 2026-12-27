@@ -15,6 +15,9 @@ import { GET as getConnectors } from "../src/app/api/studio/connectors/route.ts"
 import { GET as getEventsStream } from "../src/app/api/studio/events/stream/route.ts";
 import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
+import { GET as getSyncRuns } from "../src/app/api/studio/syncs/[id]/runs/route.ts";
+import { GET as getSyncRun } from "../src/app/api/studio/syncs/[id]/runs/[runId]/route.ts";
+import { POST as cancelSyncRun } from "../src/app/api/studio/syncs/[id]/runs/[runId]/cancel/route.ts";
 import { clearCachedStudioVerifier } from "../src/lib/studio-backend.ts";
 
 const STORE_A = "11111111-1111-4111-8111-111111111111";
@@ -174,6 +177,34 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     if (jwksServer) {
       await new Promise<void>((resolve) => jwksServer!.close(() => resolve()));
     }
+  });
+
+  it("scopes warehouse history to the current workspace and protects cancellation", async () => {
+    const origin = "http://localhost:4450";
+    const runs = `${origin}/api/studio/syncs/${SRC_A}/runs`;
+    const token = (org_role: string) => signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role });
+    const headers = { Authorization: `Bearer ${token("owner")}` };
+    const cancel = (role: string, originHeader: string) => new Request(`${runs}/${WS_A}/cancel`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token(role)}`,
+        Origin: originHeader,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    const context = { params: Promise.resolve({ id: SRC_A, runId: WS_A }) };
+    const foreign = await getSyncRuns(new Request(`${runs}?workspace=${WS_B}`, { headers }), context);
+    assert.equal(foreign.status, 403);
+    assert.equal((await getSyncRun(new Request(runs), context)).status, 401);
+    assert.equal((await cancelSyncRun(cancel("member", origin), context)).status, 403);
+    assert.equal((await cancelSyncRun(cancel("owner", "https://example.com"), context)).status, 403);
+
+    const invalidSync = { params: Promise.resolve({ id: ".." }) };
+    const invalidRun = { params: Promise.resolve({ id: SRC_A, runId: "../other" }) };
+    assert.equal((await getSyncRuns(new Request(runs, { headers }), invalidSync)).status, 400);
+    assert.equal((await getSyncRun(new Request(runs, { headers }), invalidRun)).status, 400);
+    assert.equal((await cancelSyncRun(cancel("owner", origin), invalidRun)).status, 400);
   });
 
   it("authenticates Studio BFF routes end-to-end against live Connections server via RS256 Console OIDC JWTs", async () => {

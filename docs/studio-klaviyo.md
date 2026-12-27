@@ -75,6 +75,18 @@ Reload Studio and review the owner, enabled triggers, key columns and schedule. 
 
 After two successful runs, open **Compare last two runs** to see the counts, times and changes. A silent baseline does not count as a run for comparison. A failed attempt shows the last completed totals separately. After recovery the comparison uses the preceding successful run. A dash means that a count was unavailable. Check **Deliveries** to confirm the outcome of accepted events.
 
+### Find and cancel a run
+
+Open **Run history** on a sync to see its most recent attempts. Each page holds ten runs. Use **Older runs** and **Newer runs** to page through them. **Refresh history** returns to the newest page. **View details** shows the run ID, timing and, on success, row and event counts. A failed or expired attempt may already have committed changes. Its missing summary does not mean zero rows. Check the previous completion and delivery outcomes before retrying.
+
+History starts when the run history migration is installed. It excludes previews and silent baselines. It survives pause and resume. Deleting the sync also removes its attempt history.
+
+During **Reading**, writers can choose **Cancel run** on a test warehouse sync and then **Confirm cancellation**. A confirmed cancellation prevents the worker from applying rows even if the warehouse finishes the query. It cannot stop the warehouse job itself. The checkpoint and schedule stay in place. Use **Retry changes** to read the current model again, or **Pause sync** to stop future runs.
+
+Once **Applying** begins, cancellation is unavailable. If the state changes during confirmation, refresh the history and check the outcome. Scheduled polls count cancellations separately from failed runs. Downstream dependencies still wait for a successful sync.
+
+For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel-a-warehouse-run). The workspace Admin API lists attempts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/runs`. Set `limit` from 1 to 100. Pass the returned `next_cursor` as `cursor` for the next page. Append `/{runId}` for a single attempt. To cancel an eligible test run, send `POST` with an empty JSON object to `/{runId}/cancel` under that same collection. A repeat for the same cancelled run returns its receipt. HTTP 409 means the run cannot be cancelled.
+
 ## Repeat the browser proof
 
 Use Node 24 or 26, pnpm, a disposable PostgreSQL 18 cluster, a built Archway Pixel ESM directory and a local Playwright installation with Chromium. Run from the repository root. The test creates and removes only its generated databases and runs the Next.js development server on loopback. Next may generate its standard app guidance file on first launch.
@@ -96,6 +108,8 @@ The test uses real navigation, signed OIDC login, Studio’s backend proxy, Post
 The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
 The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. The BigQuery fixture returns boolean and integer cells as strings. The receiver checks that they arrive as a boolean and a number. Counts in each readback cover the identities queried at that step.
+
+A separate test holds a BigQuery fixture response while the operator cancels the run. The late worker must be refused. One retry, eight manual repeats and one scheduled run produce one profile. The browser verifies both pages and the cancelled attempt. The CLI and MCP read the same history as the owner API. The test saves the receiver checks under `history-`.
 
 Two isolated workspaces exercise pause and resume. Both change a value after review, reject the stale confirmation and verify that the original checkpoint survives a fresh confirmation. The PostgreSQL case resumes on a 15-minute schedule and the BigQuery fixture resumes manually. Each repeats the run, compares the results, pauses again and checks saved settings through the API, CLI and MCP. The BigQuery case then withdraws consent, resumes and verifies that **Replay all events** blocks the previously delivered update before another run. Their local receipts and readbacks use the prefixes `resume-postgres-` and `resume-bigquery-`.
 

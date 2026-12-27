@@ -21,6 +21,7 @@ import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
+import { RunHistory } from "./RunHistory.tsx";
 import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
 
 const comparisonMetrics = [
@@ -81,7 +82,12 @@ function RunComparison({ latest }: { latest: RetlRunSummary }) {
 }
 
 export default function SyncsPage() {
-  const { fetchJson, canWrite, activeWorkspaceId } = useStudio();
+  const { activeWorkspaceId } = useStudio();
+  return <WorkspaceSyncs key={activeWorkspaceId} />;
+}
+
+function WorkspaceSyncs() {
+  const { fetchJson, canWrite } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
   const defaultTabAppliedRef = useRef(false);
   const latestLoad = useRef(0);
@@ -155,7 +161,7 @@ export default function SyncsPage() {
       ) : null}
 
       <TabsContent value="retl" className="m-0 min-w-0 space-y-4">
-        {canWrite ? <KlaviyoSetup key={activeWorkspaceId} refresh={loadSyncs} /> : null}
+        {canWrite ? <KlaviyoSetup refresh={loadSyncs} /> : null}
         <Card>
           <CardHeader>
             <CardTitle>Reverse ETL warehouse syncs</CardTitle>
@@ -238,7 +244,7 @@ export default function SyncsPage() {
                           sync={sync}
                           refresh={loadSyncs}
                         />
-                      ) : null}
+                      ) : <RunHistory sync={sync} />}
 
                       {sync.last_run_error ? (
                         <p className="mt-2 text-xs text-ds-danger">{sync.last_run_error}</p>

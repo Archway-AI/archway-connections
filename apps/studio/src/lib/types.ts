@@ -569,6 +569,22 @@ export interface RetlRunSummary {
   readonly previous?: Omit<RetlRunSummary, "previous">;
 }
 
+export interface RetlRun {
+  readonly id: string;
+  readonly sync_id: string;
+  readonly status: "reading" | "applying" | "completed" | "failed" | "cancelled" | "expired";
+  readonly trigger: "manual" | "scheduled";
+  readonly started_at: string;
+  readonly finished_at: string | null;
+  readonly can_cancel: boolean;
+  readonly summary: (Omit<RetlRunSummary, "previous"> & { readonly duration_ms: number }) | null;
+}
+
+export interface RetlRunPage {
+  readonly runs: readonly RetlRun[];
+  readonly next_cursor: string | null;
+}
+
 export interface RetlSyncRecord {
   readonly klaviyo_test_revision?: string;
   readonly id: string;

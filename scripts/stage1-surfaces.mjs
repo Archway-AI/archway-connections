@@ -126,6 +126,48 @@ export async function verifyDiagnosis({ apiBaseUrl, viewerKey, readbackKey }, id
   assert.doesNotMatch(cli, /warehouse_profiles|test_warehouse|query_sql|example\.test/);
 }
 
+export async function verifyRunHistory({ apiBaseUrl, viewerKey }, syncId, cancelled, recovered) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const base = apiBaseUrl + "/admin/v1/workspaces/studio/retl/syncs/" + syncId + "/runs";
+  async function compare(path, args, tool, input) {
+    const [api, cli, mcp] = await Promise.all([
+      fetch(base + path, {
+        headers: { authorization: "Bearer " + viewerKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+      }),
+      run(env, "cli", ["retl", ...args, "--json"]),
+      readMcp(env, tool, { sync_id: syncId, ...input }),
+    ]);
+    assert.equal(api.status, 200);
+    const result = await api.json();
+    assert.ok(isDeepStrictEqual(result, parse(cli)) && isDeepStrictEqual(result, mcp), "Run history surfaces disagree");
+    assert.doesNotMatch(cli, /lease_token|running_token|warehouse_profiles|test_warehouse|query_sql|example\.test/);
+    return result;
+  }
+  const page = await compare("?limit=10", ["history", "studio", syncId, "--limit", "10"],
+    "connections_list_retl_runs", { limit: 10 });
+  assert.equal(page.runs.length, 10);
+  assert.ok(page.next_cursor);
+  const older = await compare("?limit=10&cursor=" + encodeURIComponent(page.next_cursor),
+    ["history", "studio", syncId, "--limit", "10", "--cursor", page.next_cursor],
+    "connections_list_retl_runs", { limit: 10, cursor: page.next_cursor });
+  assert.equal(older.next_cursor, null);
+  const attempts = [...page.runs, ...older.runs];
+  assert.equal(new Set(attempts.map(row => row.id)).size, attempts.length);
+  assert.deepEqual(attempts.map(row => row.status), [...Array(10).fill("completed"), "cancelled"]);
+  assert.equal(attempts[0].trigger, "scheduled");
+  assert.deepEqual(attempts.at(-1), cancelled);
+  assert.equal(attempts[9].summary.queued_for_test, recovered.queued_for_test);
+  assert.equal(attempts[9].summary.updated, 1);
+  const detail = await compare("/" + cancelled.id, ["status", "studio", syncId, cancelled.id],
+    "connections_get_retl_run", { run_id: cancelled.id });
+  assert.deepEqual(detail, cancelled);
+  const denied = await callMcp({ ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+    "connections_cancel_retl_run", { sync_id: syncId, run_id: cancelled.id, confirm: true });
+  assert.equal(denied?.isError, true);
+  assert.match(parse(denied.content[0].text).error, /Admin API HTTP 403/);
+}
+
 function verifySettings({ sources, destinations, retlSyncs }, phase) {
   const pixel = sources[0];
   assert.ok(sources.length === 1 && pixel.kind === "pixel" && pixel.name === "Storefront pixel" &&

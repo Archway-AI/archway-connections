@@ -157,6 +157,7 @@ async function warehouseFixture(cleanup) {
   await db.runtimePool.query(
     "insert into warehouse_profiles select 'wh-'||i, 'profile'||i||'@example.test', 'Initial', 'marketing' from generate_series(1,100) i",
   );
+  let pendingRead;
   const bigqueryRows = [["bq-1", "bq1@example.test", "Initial", "marketing", "false", "0"]];
   const origin = await listen(cleanup, async (req, res) => {
     const url = new URL(req.url, origin);
@@ -167,6 +168,12 @@ async function warehouseFixture(cleanup) {
     let body = "";
     for await (const chunk of req) body += chunk;
     if (!JSON.parse(body).query.includes("warehouse_profiles")) return res.writeHead(400).end();
+    if (pendingRead) {
+      const { started, release } = pendingRead;
+      pendingRead = undefined;
+      started.resolve();
+      await release.promise;
+    }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({
       jobComplete: true, totalRows: String(bigqueryRows.length),
@@ -184,7 +191,14 @@ async function warehouseFixture(cleanup) {
     privateKey: rsa().privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     privateKeyId: "fixture", maximumBytesBilled: 2048, timeoutMs: 7000,
   };
-  return { db, config, origin, bigqueryRows };
+  function holdNextRead() {
+    assert.equal(pendingRead, undefined);
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    pendingRead = { started, release };
+    return { started: started.promise, release: release.resolve };
+  }
+  return { db, config, origin, bigqueryRows, holdNextRead };
 }
 
 // Segment stays in memory. Every Klaviyo request goes to the same ephemeral
