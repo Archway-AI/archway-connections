@@ -24,5 +24,8 @@ export async function POST(request: Request, context: SyncContext): Promise<Resp
   if (!auth.ok) return studioErrorResponse(auth.error, auth.status, auth.detail);
   const id = normalizeUuidLower((await context.params).id);
   if (!id) return studioErrorResponse("invalid_sync_id", 400);
-  return proxyAuthorizedConnectionsMutation(auth, request, "POST", `/retl/syncs/${id}/drafts`);
+  const response = await proxyAuthorizedConnectionsMutation(auth, request, "POST", `/retl/syncs/${id}/drafts`, {
+    rejectDuplicateKeys: true,
+  });
+  return response.ok && response.status !== 200 ? studioErrorResponse("unconfirmed_draft", 502) : response;
 }

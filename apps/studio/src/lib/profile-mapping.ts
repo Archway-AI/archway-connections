@@ -20,7 +20,7 @@ export type MappingReview = {
   readonly current_hidden?: true;
 };
 
-function validColumn(column: string) {
+export function validColumn(column: string) {
   return /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(column) && !/^(prototype|constructor|__proto__)$/i.test(column);
 }
 

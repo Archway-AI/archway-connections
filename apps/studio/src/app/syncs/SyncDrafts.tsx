@@ -8,7 +8,9 @@ import {
   mappingIssue, matchesDraftChange, optionalColumns, type DraftProposal, type ProfileField,
 } from "../../lib/profile-mapping.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
+import { canExport, matchesExport, matchesReceipt, type Promotion } from "../../lib/sync-promotion.ts";
 import type { RetlSyncDraft as Draft, RetlSyncDraftPage, RetlSyncRecord } from "../../lib/types.ts";
+import { PromotionProposal, type ReviewedPromotion } from "./PromotionProposal.tsx";
 import { ScheduleOptions, scheduleLabel } from "./ScheduleOptions.tsx";
 
 type Decision = "approve" | "reject";
@@ -24,7 +26,7 @@ function draftPath(syncId: string) {
 type ProposalProps = {
   sync: RetlSyncRecord;
   disabled: boolean;
-  submit: (change: DraftProposal) => void;
+  submit: (change: DraftProposal | ReviewedPromotion) => void;
 };
 
 function Proposal(props: ProposalProps) {
@@ -37,9 +39,12 @@ function Proposal(props: ProposalProps) {
           onChange={event => setKind(event.target.value)}>
           <option value="schedule">Schedule</option>
           <option value="mapping">Profile mapping</option>
+          <option value="promotion">Import change</option>
         </select>
       </label>
-      {kind === "mapping" ? <MappingProposal {...props} /> : <ScheduleProposal {...props} />}
+      {kind === "mapping" && <MappingProposal {...props} />}
+      {kind === "schedule" && <ScheduleProposal {...props} />}
+      {kind === "promotion" && <PromotionProposal {...props} />}
     </div>
   );
 }
@@ -164,11 +169,12 @@ function confirmation(draft: Draft, decision: Decision) {
     : `Change the test schedule to “${scheduleLabel(draft.proposed_schedule_minutes)}”? An overdue run may start immediately.`;
 }
 
-function DraftReview({ review, disabled, choose, decide }: {
+function DraftReview({ review, disabled, choose, decide, download }: {
   review: Review;
   disabled: boolean;
   choose: (review: Review) => void;
   decide: (decision: Decision) => void;
+  download?: () => void;
 }) {
   const { canWrite } = useStudio();
   const { draft, decision } = review;
@@ -198,6 +204,12 @@ function DraftReview({ review, disabled, choose, decide }: {
       )}
       <p>Draft ID <span className="aui-mono break-all">{draft.id}</span></p>
       {draft.decided_at && <p className="aui-num">{labels[draft.status]} {formatTimestamp(draft.decided_at)}</p>}
+      {canWrite && download && canExport(draft) && (
+        <div className="space-y-2">
+          <p>Move just this change to another test sync. The file leaves out column names, connections and approvals.</p>
+          <Button size="sm" variant="secondary" disabled={disabled} onClick={download}>Export change</Button>
+        </div>
+      )}
       {pending && draft.stale && <p className="font-medium text-ds-foreground">This draft is out of date.</p>}
       {pending && draft.is_author && <p>Another operator must review your draft.</p>}
       {reviewer && !approve && !draft.stale && <p>Approval is unavailable. Refresh drafts to check again.</p>}
@@ -300,7 +312,28 @@ export function SyncDrafts({ sync, syncs, refresh }: {
     }
   }
 
-  async function write(action: DraftProposal | { draft: Draft; decision: Decision }) {
+  async function download(draft: Draft) {
+    if (busy || !canWrite || !canExport(draft)) return;
+    const request = ++latest.current;
+    setBusy(true);
+    setError(null);
+    try {
+      const change = await fetchJson<Promotion>(`${draftPath(draft.sync_id)}/${encodeURIComponent(draft.id)}/export`);
+      if (request !== latest.current) return;
+      if (!matchesExport(draft, change)) throw new Error("Unexpected sync change");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(change, null, 2)], { type: "application/json" }));
+      link.download = "sync-change.json";
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch {
+      if (request === latest.current) setError("Could not export this change. Refresh drafts and check that it is still in effect.");
+    } finally {
+      if (request === latest.current) setBusy(false);
+    }
+  }
+
+  async function write(action: DraftProposal | ReviewedPromotion | { draft: Draft; decision: Decision }) {
     if (busy || !canWrite) return;
     setBusy(true);
     setError(null);
@@ -324,6 +357,13 @@ export function SyncDrafts({ sync, syncs, refresh }: {
           throw new Error("Unconfirmed decision");
         }
         setReceipt(`${"mapping_change" in draft ? "Mapping" : "Schedule"} change ${expected}.`);
+      } else if ("preview" in action) {
+        if (!sync?.enabled || sync.id !== action.preview.sync_id) return;
+        const saved = await mutateJson<Draft>(draftPath(sync.id), {
+          method: "POST", body: { ...action.request, preview_version: action.preview.preview_version },
+        });
+        if (!matchesReceipt(saved, action.preview)) throw new Error("Unconfirmed promotion");
+        setReceipt("Imported change submitted for review.");
       } else {
         if (!sync?.enabled || !sync.klaviyo_test_revision) return;
         const saved = await mutateJson<Draft>(draftPath(sync.id), {
@@ -343,7 +383,8 @@ export function SyncDrafts({ sync, syncs, refresh }: {
         setError("Action Ledger requires a warrant. Complete this change through the owner API.");
       } else if (err instanceof StudioApiError && err.status === 403) {
         setError("You do not have permission to make this change.");
-      } else if ("mapping_change" in action && err instanceof StudioApiError && [400, 422].includes(err.status)) {
+      } else if (("mapping_change" in action || ("preview" in action && "mapping_change" in action.preview)) &&
+          err instanceof StudioApiError && [400, 422].includes(err.status)) {
         setError({ column: "Check that the saved query returns the column and its values fit the profile field." });
       } else {
         setError("Could not confirm this change. Refresh drafts to check the result.");
@@ -413,6 +454,8 @@ export function SyncDrafts({ sync, syncs, refresh }: {
                 </Button>
               </div>
               {open && <DraftReview review={review} disabled={busy} choose={setReview}
+                download={syncs.some(item => item.id === draft.sync_id && item.enabled && item.klaviyo_test_revision)
+                  ? () => void download(review.draft) : undefined}
                 decide={decision => void write({ draft: review.draft, decision })} />}
             </li>
           );

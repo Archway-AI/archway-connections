@@ -141,6 +141,17 @@ If Action Ledger requires a warrant, the owner API returns HTTP 428 until it rec
 
 [CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
 
+### Move one approved change to another test sync
+
+Sign in through Console as an owner or admin with operator access. Both syncs must be enabled, isolated Klaviyo test syncs. The target keeps its SQL, warehouse connection, credentials, destination and checkpoint.
+
+1. At the source, open **Draft history** and set **Draft status** to **Approved**. Choose **View draft** for a change that is still in effect, then **Export change**. Save `sync-change.json`.
+2. In the target environment, select the sync and open **Draft history**. Under **Draft type**, choose **Import change** and select the **Change file**. A new or replacement mapping requires a **Target warehouse column** from this sync's query. For a removal or a schedule, no column is needed.
+3. Choose **Preview change**. Compare **Current here** and **Proposed here**. This step reads the target configuration without querying warehouse rows or changing the sync. Changing the file or column requires a new preview.
+4. Choose **Submit for review**. Submission checks a new column against the target warehouse. A second operator in that environment must review the new draft and confirm the decision. If the target has changed, refresh drafts and preview again. Check the resulting setting before the next run.
+
+The file uses `archway.connections.sync-change/v1` and carries one interval, a switch to manual runs, or a field and an instruction to set or remove its mapping. It carries no column names, resource IDs or approval. Treat every file as an unverified proposal. To roll back, submit the previous target setting as a fresh draft and ask another operator to approve it. Removing a mapping leaves previously delivered profile values in place.
+
 ### Delete a paused warehouse sync
 
 Use **Pause sync** if you expect to resume from the same checkpoint. Deleting a sync permanently removes its model configuration, checkpoint rows, runs, sync drafts and custom run requests. It disables the source and leaves the dedicated test destination disabled. They remain tied to past events and deliveries. Existing consent decisions and Klaviyo profiles stay unchanged.

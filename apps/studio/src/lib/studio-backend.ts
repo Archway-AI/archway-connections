@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import {
   createConsoleOidcVerifier,
   createStaticOrgScopeAuthorizer,
@@ -773,6 +774,7 @@ export async function authorizeStudioMutationRequest(
 export async function readStudioMutationJsonBody(
   request: Request,
   options: {
+    readonly rejectDuplicateKeys?: boolean | undefined;
     readonly maxBytes?: number | undefined;
     readonly allowEmpty?: boolean | undefined;
   } = {},
@@ -808,7 +810,7 @@ export async function readStudioMutationJsonBody(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = options.rejectDuplicateKeys ? parseUniqueJson(rawText) : JSON.parse(rawText);
   } catch {
     return { ok: false, status: 400, error: "invalid_json" };
   }
@@ -827,6 +829,7 @@ export async function proxyAuthorizedConnectionsMutation(
   relativePath: string,
   options: {
     readonly allowEmptyBody?: boolean | undefined;
+    readonly rejectDuplicateKeys?: boolean | undefined;
     readonly maxRequestBytes?: number | undefined;
     readonly env?: EnvRecord | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
@@ -836,6 +839,7 @@ export async function proxyAuthorizedConnectionsMutation(
   const parsed = await readStudioMutationJsonBody(request, {
     maxBytes: options.maxRequestBytes,
     allowEmpty: options.allowEmptyBody,
+    rejectDuplicateKeys: options.rejectDuplicateKeys,
   });
   if (!parsed.ok) {
     return studioErrorResponse(parsed.error, parsed.status);

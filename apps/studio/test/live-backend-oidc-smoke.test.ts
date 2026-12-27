@@ -24,6 +24,8 @@ import { GET as getCustomRun, POST as queueCustomRun } from "../src/app/api/stud
 import { GET as reviewDeletion, DELETE as deleteSync } from "../src/app/api/studio/syncs/[id]/retirement/route.ts";
 import { GET as listDrafts, POST as submitDraft } from "../src/app/api/studio/syncs/[id]/drafts/route.ts";
 import { GET as inspectDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/route.ts";
+import { GET as exportDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/export/route.ts";
+import { POST as previewDraft } from "../src/app/api/studio/syncs/[id]/drafts/preview/route.ts";
 import { POST as decideDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/[decision]/route.ts";
 import { GET as getSyncRuns } from "../src/app/api/studio/syncs/[id]/runs/route.ts";
 import { GET as getSyncRun } from "../src/app/api/studio/syncs/[id]/runs/[runId]/route.ts";
@@ -342,6 +344,77 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     assert.deepEqual(await (await reviewDeletion(review(), context)).json(), blocked);
     result = Response.json({ ...preview, impact: { ...impact, runs: -1 } });
     assert.equal((await reviewDeletion(review(), context)).status, 502);
+  });
+
+  it("confines portable changes to approved fields and the operator's target workspace", async t => {
+    const origin = "http://localhost:4450";
+    const path = `/syncs/${SRC_A}/drafts`;
+    const url = origin + "/api/studio" + path;
+    const upstream = `${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl${path}`;
+    const context = { params: Promise.resolve({ id: SRC_A, draftId: WS_A }) };
+    const token = (org_role: string) => `Bearer ${signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role })}`;
+    const operator = token("owner");
+    const viewer = token("member");
+    const promotion = { schema: "archway.connections.sync-change/v1", mapping_change: { field: "first_name", operation: "set" } };
+    const body = { promotion, column: "target_name" };
+    const preview = { sync_id: SRC_A, preview_version: "b".repeat(64),
+      mapping_change: { field: "first_name", before: null, after: body.column } };
+    const download = (authorization = operator, query = "") => new Request(url + "/" + WS_A + "/export" + query,
+      { headers: { Authorization: authorization } });
+    const write = (payload: unknown = body, authorization = operator, from = origin) => new Request(url + "/preview", {
+      method: "POST", headers: { Authorization: authorization, Origin: from, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const calls: unknown[] = [];
+    let result = Response.json(promotion);
+    const original = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith(apiBaseUrl)) return original(input, init);
+      const headers = new Headers(init?.headers);
+      calls.push([String(input), init?.method, headers.get("Authorization") === operator, headers.get("X-Workspace-Id"), init?.body]);
+      return result.clone();
+    });
+    assert.equal((await exportDraft(download(viewer), context)).status, 403);
+    for (const handler of [previewDraft, submitDraft]) {
+      const ambiguous = new Request(url + (handler === previewDraft ? "/preview" : ""), {
+        method: "POST", headers: write().headers,
+        body: JSON.stringify(body).replace('"column":', '"column":"other","column":'),
+      });
+      assert.equal((await handler(ambiguous, context)).status, 400);
+    }
+    assert.equal(calls.length, 0);
+    assert.equal((await exportDraft(download(operator, "?workspace=" + WS_B), context)).status, 403);
+    assert.equal((await previewDraft(write(body, viewer), context)).status, 403);
+    assert.equal((await previewDraft(write(body, operator, "https://example.com"), context)).status, 403);
+    assert.equal((await previewDraft(write({ promotion }), context)).status, 400);
+    assert.equal((await previewDraft(write({ ...body, sync_id: WS_B }), context)).status, 400);
+    try {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "static";
+      assert.equal((await exportDraft(download(), context)).status, 403);
+      assert.equal((await previewDraft(write(), context)).status, 403);
+    } finally {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "oidc";
+    }
+    const file = await exportDraft(download(), context);
+    assert.match(file.headers.get("cache-control") ?? "", /no-store/);
+    assert.deepEqual(await file.json(), promotion);
+    result = Response.json(preview);
+    assert.deepEqual(await (await previewDraft(write(), context)).json(), preview);
+    assert.deepEqual(calls, [
+      [upstream + "/" + WS_A + "/export", "GET", true, WS_A, undefined],
+      [upstream + "/preview", "POST", true, WS_A, JSON.stringify(body)],
+    ]);
+    result = Response.json({ ...promotion, query_sql: "private context" });
+    assert.equal((await exportDraft(download(), context)).status, 502);
+    result = Response.json({ ...preview, sync_id: WS_B });
+    assert.equal((await previewDraft(write(), context)).status, 502);
+    result = Response.json(preview, { status: 202 });
+    assert.equal((await previewDraft(write(), context)).status, 502);
+    assert.equal((await submitDraft(write({ ...body, preview_version: preview.preview_version }), context)).status, 502);
+    result = Response.json({ error: "stale", detail: "private context" }, { status: 409 });
+    const stale = await previewDraft(write(), context);
+    assert.equal(stale.status, 409);
+    assert.doesNotMatch(await stale.text(), /private context/);
   });
 
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {
