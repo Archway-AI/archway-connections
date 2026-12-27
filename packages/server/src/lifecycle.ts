@@ -229,6 +229,19 @@ export async function hasAnyErasureTombstone(db: Deps["db"], workspaceId: string
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
+// A first warehouse snapshot can contain 10,000 profiles. Serialize that one
+// bulk checkpoint against erasure without taking tens of thousands of key locks.
+// Ordinary erasures share this workspace lock and still use their per-key locks.
+function baselineLock(workspaceId: string) {
+  return workspaceId.toLowerCase() + ":retl-initial-baseline";
+}
+
+export async function baselineIncludesErasedPerson(db: Deps["db"], workspaceId: string, keys: string[]) {
+  await acquireErasureLocks(db, [baselineLock(workspaceId)]);
+  const guards = erasureGuardsForKeys(workspaceId, keys);
+  return (await findErasureTombstones(db, workspaceId, guards.tombstoneHashes)).size > 0;
+}
+
 /** Matches all candidate hashes in one read after the caller has acquired the relevant locks. */
 export async function findErasureTombstones(db: Deps["db"], workspaceId: string, hashes: readonly string[]): Promise<Set<string>> {
   if (hashes.length === 0) return new Set();
@@ -564,6 +577,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
 
   const runErasureTx = async () =>
     inTransaction(deps, async (tx) => {
+      await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
       // One parameter for each list: a statement takes at most 65,535, and one person can have more events than that.
       const pgTextArray = (items: readonly string[]) => sql`${sql.param([...items])}::text[]`;
       const pgUuidArray = (items: readonly string[]) => sql`${sql.param([...items])}::uuid[]`;

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { sql } from "drizzle-orm";
 import { ADAPTERS } from "@archwayai/connections-destinations";
+import { personKeysOf } from "@archwayai/connections-spec";
+import { erasureHashOf } from "../src/lifecycle.ts";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { deliveries, destinations, events, retlSyncs } from "../src/db/schema.ts";
 import { runRetlSync } from "../src/retl/runner.ts";
@@ -61,6 +63,17 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   await wh.db.execute(sql`UPDATE warehouse_profiles SET name = 'Edited' WHERE id = 'u1'`);
   assert.equal((await start(first.json.revision)).status, 409);
   assert.deepEqual(await list(), []);
+  // Erasure can land after preview, before the first checkpoint.
+  await wh.db.execute(sql`INSERT INTO warehouse_profiles VALUES ('erased', 'erased@example.test', 'Gone', 'marketing')`);
+  const pending = await preview();
+  await t.pool.query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'removed')",
+    [workspace.json.id, erasureHashOf(personKeysOf({ email: "erased@example.test" })[0]!)]);
+  const refused = await start(pending.json.revision);
+  assert.equal(refused.status, 409);
+  assert.doesNotMatch(refused.text, /erased@example/);
+  assert.deepEqual(await list(), []);
+  assert.equal((await t.pool.query("SELECT 1 FROM retl_sync_state")).rowCount, 0);
+  await wh.db.execute(sql`DELETE FROM warehouse_profiles WHERE id = 'erased'`);
   const receipt = await preview();
   const started = await start(receipt.json.revision);
   assert.equal(started.status, 200, started.text);

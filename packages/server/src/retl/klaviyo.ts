@@ -6,7 +6,8 @@ import { changeDestinations } from "../admin/segment-bridge.ts";
 import { SUPPRESSION_TX_ENTRIES } from "../consent-withdrawal.ts";
 import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../db/schema.ts";
 import { nowOf, type Deps } from "../deps.ts";
-import { applyReviewedProfileConsent } from "../ingest.ts";
+import { applyReviewedProfileConsent, reviewedProfileKeys } from "../ingest.ts";
+import { baselineIncludesErasedPerson } from "../lifecycle.ts";
 import { sha256Hex } from "../secrets.ts";
 import { invalidatePendingRun } from "./history.ts";
 import {
@@ -243,6 +244,9 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
   return changeDestinations(deps, workspaceId, async tx => {
     await checkTestWarehouse(tx, workspaceId);
     await requireUniqueModel(tx, sync);
+    if (await baselineIncludesErasedPerson(tx.db, workspaceId, projected.flatMap(reviewedProfileKeys))) {
+      throw new RetlSafeError("The warehouse still includes erased profiles. Exclude them and preview again.");
+    }
     const [source] = await tx.db.insert(sources).values({
       id: sync.sourceId, workspaceId, kind: "reverse_etl", name: `retl:${sync.name}`, environment: "test",
     }).onConflictDoNothing().returning();

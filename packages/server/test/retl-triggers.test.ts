@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { personKeysOf } from "@archwayai/connections-spec";
 import { eq } from "drizzle-orm";
 import { destinations, retlSyncs, sources } from "../src/db/schema.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
@@ -238,11 +239,13 @@ test("a silent reset cannot recreate an erased user's checkpoint or consent hist
   const alias = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
   await t.pool.query(`
     INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id)
-    VALUES ($1, $2, 'erased'), ($1, $3, 'erased')
-  `, [workspaceId, erasureHashOf("uid:" + alias.toLowerCase()), erasureHashOf("uid:held")]);
+    VALUES ($1, $2, 'erased'), ($1, $3, 'erased'), ($1, $4, 'erased')
+  `, [workspaceId, erasureHashOf("uid:" + alias.toLowerCase()), erasureHashOf("uid:held"),
+    erasureHashOf(personKeysOf({ email: "erased@example.test" })[0]!)]);
+
   assert.equal((await queue(request("reset_cdc"))).status, 202);
   const poll = await runDueRetlSyncs(t.deps, { driver: { async query() {
-    return [{ ...marketing, id: alias }, denied, marketing];
+    return [{ ...marketing, id: alias }, denied, { ...marketing, id: "new", email: "ERASED@example.test" }, marketing];
   } } });
   assert.equal(poll.executed, 1);
   assert.deepEqual((await t.pool.query("SELECT row_key FROM retl_sync_state WHERE row_key <> 'private_customer'")).rows,
@@ -276,4 +279,21 @@ test("a blocked stale request cannot crowd out a ready sync at a poll limit of o
   const result = await runDueRetlSyncs(t.deps, { limit: 1, driver: { async query() { return [marketing]; } } });
   assert.equal(result.results[0]?.sync_id, ready);
   assert.equal((await t.pool.query("SELECT * FROM retl_sync_runs WHERE sync_id = $1", [id])).rowCount, 0);
+});
+
+test("an erased primary key blocks its checkpoint but not a separate external ID's withdrawal", async ctx => {
+  const { t, queue, request, read, id, workspaceId } = await manual(ctx);
+  await t.db.update(retlSyncs).set({
+    columnMapping: { email: "email", user_id: "external", consent_scope: "scope" },
+  }).where(eq(retlSyncs.id, id));
+  await t.pool.query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'removed')",
+    [workspaceId, erasureHashOf("uid:removed-key")]);
+  assert.equal((await queue({ ...request("reset_cdc"), revision: (await read()).json.revision })).status, 202);
+  const result = await runDueRetlSyncs(t.deps, { driver: { async query() {
+    return [{ ...denied, id: "removed-key", external: "still-live" }];
+  } } });
+  assert.equal(result.executed, 1);
+  assert.equal((await t.pool.query("SELECT 1 FROM retl_sync_state WHERE row_key = 'removed-key'")).rowCount, 0);
+  assert.equal((await t.pool.query("SELECT 1 FROM consent_withdrawals")).rowCount, 1);
+  assert.equal((await t.pool.query("SELECT 1 FROM deliveries")).rowCount, 0);
 });

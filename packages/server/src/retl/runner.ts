@@ -16,7 +16,7 @@ import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
-import { applyReviewedProfileConsent, defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
+import { applyReviewedProfileConsent, defaultsFor, reviewedProfileKeys, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
@@ -905,7 +905,7 @@ async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedR
       const slice = changes.slice(i, i + INGEST_CHUNK_SIZE);
       const parsedItems: { change: Change; event: ArchwayEvent; stated: boolean; blocked?: BlockedContract }[] = [];
       const eventlessUpserts: StateUpsert[] = [];
-      const baseline: { userId: string; scope: ConsentScopeValue; state: StateUpsert }[] = [];
+      const baseline: { userId: string; scope: ConsentScopeValue; checkpointKeys: string[]; state: StateUpsert }[] = [];
       let chunkEmitted = 0;
       let chunkRejected = 0;
 
@@ -921,7 +921,10 @@ async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedR
           continue;
         }
         if (request?.mode === "reset_cdc" && c.kind !== "removed") {
-          baseline.push({ userId: c.row.identity.user_id!, scope: c.row.effectiveConsentScope, state: toStateUpsert(c) });
+          baseline.push({
+            userId: c.row.identity.user_id!, scope: c.row.effectiveConsentScope,
+            checkpointKeys: reviewedProfileKeys(c.row), state: toStateUpsert(c),
+          });
           continue;
         }
         parsedItems.push({ change: c, event: p.event, stated: c.stated });

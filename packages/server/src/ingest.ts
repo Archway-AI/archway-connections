@@ -405,23 +405,44 @@ function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>)
   return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
 }
 
+// Match the stored warehouse key as well as the mapped external ID. Never
+// expand the scope of a withdrawal to a shared address or another row key.
+export function reviewedProfileKeys(row: {
+  rowKey: string; identity: { user_id?: string }; traits: Record<string, unknown>; effectiveConsentScope: ConsentScope;
+}) {
+  const traits = row.effectiveConsentScope === "marketing" ? row.traits : {};
+  const email = typeof traits.email === "string" ? traits.email : undefined;
+  const phone = typeof traits.phone === "string" ? traits.phone : undefined;
+  return withCanonicalUids([
+    ...personKeysOf({ user_id: row.rowKey }),
+    ...personKeysOf({ user_id: row.identity.user_id, email, phone }),
+    ...legacyPhonePersonKeys(phone),
+  ]);
+}
+
 // Silent checkpoints need the same erasure guards and withdrawals as event-backed
 // updates. Only the returned profiles can be checkpointed under these locks.
-export async function applyReviewedProfileConsent<T extends { userId: string; scope: ConsentScope }>(
+export async function applyReviewedProfileConsent<T extends { userId: string; scope: ConsentScope; checkpointKeys?: string[] }>(
   tx: Deps, workspaceId: string, dests: DestinationRow[], at: Date, changes: readonly T[],
 ): Promise<T[]> {
   if (!changes.length) return [];
   const entries = changes.map(change => {
     const keys = withCanonicalUids(personKeysOf({ user_id: change.userId }));
-    return { keys, scope: change.scope, at, guards: erasureGuardsForKeys(workspaceId, keys), change };
+    const guardKeys = change.checkpointKeys ?? keys;
+    const guards = erasureGuardsForKeys(workspaceId, guardKeys);
+    const withdrawal = change.scope !== "marketing" ? erasureGuardsForKeys(workspaceId, keys) : undefined;
+    return { keys, guardKeys, scope: change.scope, at, guards, withdrawal, change };
   });
   const locks = splitProfileLocks(workspaceId, entries.flatMap(entry => entry.guards.lockKeys));
   await acquireErasureLocks(tx.db, locks.nonProfileLocks);
-  const mapped = await resolveBatchCdpProfileIds(tx, workspaceId, entries.flatMap(entry => entry.keys));
+  const mapped = await resolveBatchCdpProfileIds(tx, workspaceId, entries.flatMap(entry => entry.guardKeys));
   await acquireErasureLocks(tx.db, [...locks.profileIds, ...mapped].map(id => profileLockKey(workspaceId, id)));
   const erased = await findErasureTombstones(tx.db, workspaceId, entries.flatMap(entry => entry.guards.tombstoneHashes));
   const live = entries.filter(entry => !entry.guards.tombstoneHashes.some(hash => erased.has(hash)));
-  const withdrawals = live.filter(entry => entry.scope !== "marketing");
+  // An erased warehouse key can block its checkpoint without blocking
+  // a withdrawal for a distinct, still-live external ID.
+  const withdrawals = entries.filter(entry => entry.withdrawal &&
+    !entry.withdrawal.tombstoneHashes.some(hash => erased.has(hash)));
   await recordWithdrawalsBatch(tx, workspaceId, withdrawals, dests);
   if (tx.cdpEnabled && withdrawals.length) {
     const keys = withdrawals.flatMap(entry => entry.keys);
