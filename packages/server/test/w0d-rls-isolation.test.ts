@@ -29,6 +29,7 @@ const W0D_TABLES = ["commerce_products", "commerce_product_variants", "cdp_custo
 const COMPLIANCE_TABLES = ["compliance_erasure_certificates", "compliance_erasure_fanout"] as const;
 const MIGRATION_0024_SQL = readFileSync(new URL("../migrations/0024_workspace_force_rls.sql", import.meta.url), "utf8");
 const MIGRATION_0026_SQL = readFileSync(new URL("../migrations/0026_compliance_certificates.sql", import.meta.url), "utf8");
+const SETUP_APP_ROLE_SQL = readFileSync(new URL("../../../deploy/single-host/setup-app-role.sql", import.meta.url), "utf8");
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 
 const sqlState = (error: unknown): string | undefined => {
@@ -37,34 +38,52 @@ const sqlState = (error: unknown): string | undefined => {
 };
 const isRlsViolation = (error: unknown) => sqlState(error) === "42501";
 
-/** A NOBYPASSRLS, non-owner login role with exactly the grants of setup-app-role.sql, and a pool connected as it. */
+/** Isolated NOBYPASSRLS runtime (non-worker) and worker (connections_worker member) logins with setup-app-role.sql grants. */
 async function createRuntimeRole(superPool: pg.Pool, databaseUrl: string) {
   const role = `connections_w0d_rls_${randomBytes(5).toString("hex")}`;
+  const workerRole = `connections_w0d_wk_${randomBytes(5).toString("hex")}`;
   const password = randomBytes(16).toString("hex");
-  await superPool.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
-  const dbName = (await superPool.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
-  await superPool.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${role}`);
-  await superPool.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
-  await superPool.query(`GRANT USAGE ON SCHEMA cdp_related TO ${role}`);
-  await superPool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`);
-  await superPool.query(`REVOKE ALL ON TABLE public.cdp_schema_migrations FROM ${role}`);
-  await superPool.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
-  await superPool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO ${role}`);
-  const url = new URL(databaseUrl);
-  url.username = role;
-  url.password = password;
-  const conn = createDb(url.toString(), { max: 4 });
+  const workerPassword = randomBytes(16).toString("hex");
+  await superPool.query(`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
+        CREATE ROLE connections_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+      END IF;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+    END $$
+  `);
+  await superPool.query(
+    SETUP_APP_ROLE_SQL
+      .replaceAll("connections_runtime", role)
+      .replaceAll("connections_worker", workerRole),
+  );
+  await superPool.query(`ALTER ROLE ${role} PASSWORD '${password}'`);
+  await superPool.query(`ALTER ROLE ${workerRole} PASSWORD '${workerPassword}'`);
+  await superPool.query(`GRANT connections_worker TO ${workerRole}`);
+  const rtUrl = new URL(databaseUrl);
+  rtUrl.username = role;
+  rtUrl.password = password;
+  const wkUrl = new URL(databaseUrl);
+  wkUrl.username = workerRole;
+  wkUrl.password = workerPassword;
+  const conn = createDb(rtUrl.toString(), { max: 4 });
+  const workerConn = createDb(wkUrl.toString(), { max: 4 });
   return {
     role,
+    workerRole,
     ...conn,
-    /** Closes the pool, drops the test database (which holds the role's grants), then drops the role. */
+    workerDb: workerConn.db,
+    workerPool: workerConn.pool,
+    /** Closes the pools, drops the test database (which holds the roles' grants), then drops both roles. */
     async dropWith(dropDatabase: () => Promise<void>) {
       await conn.pool.end().catch(() => {});
+      await workerConn.pool.end().catch(() => {});
       await dropDatabase();
       const admin = new pg.Client({ connectionString: ADMIN_URL });
       await admin.connect();
       try {
         await admin.query(`DROP ROLE IF EXISTS ${role}`);
+        await admin.query(`DROP ROLE IF EXISTS ${workerRole}`);
       } finally {
         await admin.end();
       }
@@ -228,8 +247,15 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
         for (const table of W0D_TABLES) {
           await assert.rejects(withWorkspaceScope(db, wsA, (tx) => tx.execute(insertFor(table, wsB, `${tag}-cross`))), isRlsViolation, `cross insert into ${table}`);
         }
-        const all = await withSystemScope(db, (tx) => tx.execute<{ n: number }>(sql`SELECT count(DISTINCT workspace_id)::int AS n FROM commerce_products`));
-        assert.equal(all.rows[0]!.n, 2, "system scope sees both workspaces");
+        if (as === "NOBYPASSRLS runtime role") {
+          const denied = await withSystemScope(db, (tx) => tx.execute<{ n: number }>(sql`SELECT count(DISTINCT workspace_id)::int AS n FROM commerce_products`));
+          assert.equal(denied.rows[0]!.n, 0, "connections_runtime must be denied system scope");
+          const all = await withSystemScope(runtime.workerDb, (tx) => tx.execute<{ n: number }>(sql`SELECT count(DISTINCT workspace_id)::int AS n FROM commerce_products`));
+          assert.equal(all.rows[0]!.n, 2, "connections_worker system scope sees both workspaces");
+        } else {
+          const all = await withSystemScope(db, (tx) => tx.execute<{ n: number }>(sql`SELECT count(DISTINCT workspace_id)::int AS n FROM commerce_products`));
+          assert.equal(all.rows[0]!.n, 2, "system scope sees both workspaces");
+        }
         const b = await t.pool.query("SELECT title FROM commerce_products WHERE workspace_id = $1", [wsB]);
         assert.deepEqual(b.rows, [{ title: "prod-b" }]);
         const bRecords = await t.pool.query("SELECT 1 FROM cdp_custom_object_records WHERE workspace_id = $1", [wsB]);
@@ -247,6 +273,8 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
     const roles = ["table owner (FORCE ROW LEVEL SECURITY)", "NOBYPASSRLS runtime role"] as const;
     const depsAs = (as: (typeof roles)[number]): Deps =>
       as === "NOBYPASSRLS runtime role" ? { ...t.deps, db: runtime.db, pool: runtime.pool } : t.deps;
+    const workerDepsAs = (as: (typeof roles)[number]): Deps =>
+      as === "NOBYPASSRLS runtime role" ? { ...t.deps, db: runtime.workerDb, pool: runtime.workerPool } : t.deps;
     let slugs = 0;
     const pair = async () => {
       const make = () => seedWorkspace(t, {
@@ -271,7 +299,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
 
     for (const as of roles) {
       it(`runs JourneyEngine SMS and in-app sends per workspace, as the ${as}`, async () => {
-        const deps = depsAs(as);
+        const deps = workerDepsAs(as);
         const [a, b] = await pair();
         const graph = (): JourneyGraph => ({
           journeyId: randomUUID(), versionId: randomUUID(), versionNum: 1, entryNodeId: "entry", exitRules: [],
@@ -323,7 +351,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
       });
 
       it(`runs the date-property sweep and enrolls each workspace's profiles only into its own journeys, as the ${as}`, async () => {
-        const deps = depsAs(as);
+        const deps = workerDepsAs(as);
         const [a, b] = await pair();
         const journeyIds: string[] = [];
         for (const w of [a, b]) {

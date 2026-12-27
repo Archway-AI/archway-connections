@@ -91,6 +91,19 @@ function stubDb(world: () => World): Deps["db"] {
     select: () => workspaceRows,
     execute: async (query: SQL) => {
       const { sql, params } = dialect.sqlToQuery(query);
+      if (sql.includes("archway_lookup_workspace")) {
+        return {
+          rows: [
+            {
+              id: WS.id,
+              slug: WS.slug,
+              name: WS.name,
+              shop_domain: null,
+              created_at: "2026-12-24T00:00:00.000Z",
+            },
+          ],
+        };
+      }
       if (!sql.includes("window_rows") || !sql.includes("d.created_at >= $3::timestamptz")) throw new Error("unexpected query");
       const [destinationId, workspaceId, sinceIso] = params as [string, string, string];
       const dest = world().dests.get(destinationId);

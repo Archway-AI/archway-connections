@@ -288,6 +288,13 @@
       "when": 1799812800000,
       "tag": "0046_deliveries_notify",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1799899200000,
+      "tag": "0047_rls_helpers_and_worker_role",
+      "breakpoints": true
     }
   ]
 }

@@ -2,7 +2,7 @@
 // canonical events, preview and replay planning. Everything here returns ids, hashes, counts and fixed reasons. Never a secret, never a trait value.
 import { allowsIdentityLinking, applyConsentGate, EventEnvelope } from "@archwayai/connections-spec";
 import type { ConsentScope } from "@archwayai/connections-spec";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   connectorEventIdempotencyKey, createInitialCursor, getSourceConnectorSpec, isSourceConnectorProvider, mapConnectorWebhook, planCursorReplay,
   verifyConnectorWebhook, verifyCursorCheckpoint, verifyMetaLeadAdsHandshake,
@@ -12,8 +12,9 @@ import type {
 } from "@archwayai/connections-sdk";
 import { projectEventToCdpAndJourneys } from "../cdp/bridge.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
-import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
-import { events as eventsTable, sources } from "../db/schema.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
+import { lookupSourceById } from "../db/preauth-lookups.ts";
+import { events as eventsTable } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction } from "../deps.ts";
 import { canonicalStoredPersonKeys, ingestRaw } from "../ingest.ts";
@@ -219,10 +220,7 @@ export async function reconcileStripeAfterIngest(deps: Deps, source: SourceRow, 
 export function dbConnectorStore(deps: Deps): ConnectorStore {
   return {
     async findSource(sourceId) {
-      const [row] = await runWithSystemScope(() =>
-        deps.db.select().from(sources).where(and(eq(sources.id, sourceId), isNull(sources.disabledAt))).limit(1),
-      );
-      return row;
+      return lookupSourceById(deps.db, sourceId);
     },
     async ingest(source, events) {
       return runWithWorkspaceScope(source.workspaceId, async () => {

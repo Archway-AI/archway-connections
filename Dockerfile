@@ -29,6 +29,7 @@ RUN pnpm install --frozen-lockfile --prod=false
 COPY packages packages
 COPY clickhouse clickhouse
 COPY scripts scripts
+COPY deploy/single-host/setup-app-role.sql deploy/single-host/setup-app-role.sql
 
 RUN chown -R node:node /app
 USER node

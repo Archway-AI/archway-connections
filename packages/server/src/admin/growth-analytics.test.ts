@@ -224,6 +224,19 @@ function createStubDb(opts: { includePgAnalytics?: boolean } = {}): Db {
         };
       }
     }
+    if (raw.includes("archway_lookup_workspace")) {
+      return {
+        rows: [
+          {
+            id: WORKSPACE_ID,
+            slug: WORKSPACE_SLUG,
+            name: WORKSPACE_NAME,
+            shop_domain: null,
+            created_at: FIXED_NOW.toISOString(),
+          },
+        ],
+      };
+    }
     return { rows: [] };
   };
 
