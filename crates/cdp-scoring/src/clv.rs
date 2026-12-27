@@ -464,35 +464,54 @@ fn fit_transactions(rows: &[ClvFeatures], model: Model) -> Model {
             log_ratio: 0.,
         })
         .collect();
+    // The optimizer changes model parameters but never the frequency groups.
+    let mut groups = histories
+        .chunk_by_mut(|l, r| l.row.frequency == r.row.frequency)
+        .collect::<Vec<_>>();
     let mut previous_alpha = None;
     optimize(model, 0..4, |m| {
         let baseline = m.r * m.alpha.ln() - log_gamma(m.r) - log_beta(m.a, m.b);
         let changed = previous_alpha.replace(m.alpha) != Some(m.alpha);
         let mut sum = 0.;
-        for group in histories.chunk_by_mut(|l, r| l.row.frequency == r.row.frequency) {
+        for group in &mut groups {
             let x = group[0].row.frequency;
             let shape = m.r + x;
             let common = baseline + log_gamma(shape) + log_beta(m.a, m.b + x);
-            let intercept = if x > 0. { dropout_intercept(x, m) } else { 0. };
-            for history in group {
-                if changed {
+            if changed {
+                for history in group.iter_mut() {
                     let row = history.row;
                     history.log_rate = (m.alpha + row.age).ln();
                     if x > 0. {
                         history.log_ratio = log_time_ratio(row.recency, row.age, m.alpha);
                     }
                 }
-                let survived = common - shape * history.log_rate;
-                let value = survived
-                    + if x > 0. {
-                        softplus(intercept + shape * history.log_ratio)
-                    } else {
-                        0.
-                    };
+            }
+            let mut add = |history: &PurchaseHistory, loss: f64| {
+                let value = common - shape * history.log_rate + loss;
                 // Multiplying by count would change rounding near the optimizer's threshold.
                 for _ in 0..history.count {
                     sum += value;
                 }
+            };
+            if x == 0. {
+                for history in group.iter() {
+                    add(history, 0.);
+                }
+                continue;
+            }
+            // Evaluate independent softplus calls together, then accumulate in sorted order.
+            let intercept = dropout_intercept(x, m);
+            let dropout =
+                |history: &PurchaseHistory| softplus(intercept + shape * history.log_ratio);
+            let (blocks, tail) = group.as_chunks::<8>();
+            for block in blocks {
+                let losses = block.each_ref().map(dropout);
+                for (history, loss) in block.iter().zip(losses) {
+                    add(history, loss);
+                }
+            }
+            for history in tail {
+                add(history, dropout(history));
             }
         }
         sum / rows.len() as f64
@@ -516,17 +535,20 @@ fn fit_spend(rows: &[&ClvFeatures], model: Model) -> Model {
             log_rate: 0.,
         })
         .collect();
+    let mut groups = spending
+        .chunk_by_mut(|l, r| l.frequency == r.frequency)
+        .collect::<Vec<_>>();
     let mut previous_gamma = None;
     optimize(model, 4..7, |m| {
         let baseline = m.q * m.gamma.ln() - log_gamma(m.q);
         let changed = previous_gamma.replace(m.gamma) != Some(m.gamma);
         let mut sum = 0.;
-        for group in spending.chunk_by_mut(|l, r| l.frequency == r.frequency) {
+        for group in &mut groups {
             let x = group[0].frequency;
             let px = m.p * x;
             let common = baseline + log_gamma(px + m.q) - log_gamma(px);
             let log_frequency = px * x.ln();
-            for row in group {
+            for row in group.iter_mut() {
                 if changed {
                     row.log_rate = (m.gamma + row.total).ln();
                 }
@@ -534,7 +556,7 @@ fn fit_spend(rows: &[&ClvFeatures], model: Model) -> Model {
                     common + (px - 1.) * row.log_mean + log_frequency - (px + m.q) * row.log_rate;
             }
         }
-        sum / spending.len() as f64
+        sum / rows.len() as f64
     })
 }
 

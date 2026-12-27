@@ -40,9 +40,16 @@ test("predicted_aov is the Gamma-Gamma expected spend per order in both engines"
 });
 
 test("compiled WASM and the independent TypeScript reference agree across synthetic cohorts", () => {
+  // Nine distinct repeat-purchase histories cover a full block and a tail.
+  // Duplicates in both must contribute once per profile to the likelihood.
+  const repeats = [8, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8].map((day) => ({
+    ...fixture(2),
+    clv: { frequency: 1, recency: day, age: 45 + day / 10, monetaryAvg: 20 + day },
+  }));
   const cohorts = [
     [],
     [fixture(0)],
+    repeats,
     Array.from({ length: 40 }, (_, i) => fixture(i)),
     [fixture(0), fixture(0), {
       rfm: { recencyDays: Infinity, frequencyCount: -1, monetaryNet: NaN },
