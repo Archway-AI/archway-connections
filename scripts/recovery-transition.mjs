@@ -1,0 +1,187 @@
+// Run on a disposable PostgreSQL cluster with three trusted, dependency-ready source trees.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+
+const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
+assert.ok(admin?.hostname === "127.0.0.1" && !admin.password && !admin.search && admin.pathname === "/postgres" && !process.env.TEST_DB_PREFIX,
+  "Use a disposable local PostgreSQL test cluster with no password");
+const roots = process.argv.slice(2);
+assert.equal(roots.length, 3, "Pass the private, upstream and proposed checkouts, in that order.");
+const [previous, upstream, next] = roots.map(root => file => import(resolve(root, "packages/server", file)));
+const { createTestApp } = await next("test/helpers.ts");
+const { createDb, runCdpMigrations, runMigrations } = await next("src/db/client.ts");
+const command = promisify(execFile);
+const folder = resolve(roots[2], "packages/server/migrations");
+const journal = JSON.parse(await readFile(resolve(folder, "meta/_journal.json"), "utf8"));
+const attribution = journal.entries.find(entry => entry.tag === "0031_attribution_links_key");
+assert.ok(attribution, "The target must include the upstream attribution migration.");
+const expected = await Promise.all(journal.entries.map(async entry => ({
+  created_at: String(entry.when),
+  hash: createHash("sha256").update(await readFile(resolve(folder, entry.tag + ".sql"))).digest("hex"),
+})));
+const history = async pool => (await pool.query("select created_at, hash from drizzle.__drizzle_migrations order by id")).rows;
+
+async function state(pool) {
+  const { rows } = await pool.query(`
+    SELECT quote_ident(relname) AS name FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
+      AND NOT relispartition AND relname <> 'cdp_schema_migrations'
+    ORDER BY relname`);
+  const result = {};
+  for (const { name } of rows) {
+    const records = await pool.query(`SELECT to_jsonb(t)::text AS record FROM public.${name} t ORDER BY to_jsonb(t)::text COLLATE "C"`);
+    const hash = createHash("sha256");
+    for (const { record } of records.rows) hash.update(record + "\n");
+    result[name] = { rows: records.rowCount, digest: hash.digest("hex") };
+  }
+  return result;
+}
+
+async function copyBusinessData(source, target) {
+  assert.notEqual(source.url, target.url);
+  const { stdout } = await command("pg_dump", [
+    "--format=custom", "--no-password", "--data-only", "--schema=public", "--exclude-table=public.cdp_schema_migrations",
+    "--no-owner", "--no-acl", source.url,
+  ], { encoding: "buffer", maxBuffer: 16 * 1024 * 1024 });
+  const restore = command("pg_restore", ["--no-password", "--single-transaction", "--exit-on-error", "--dbname", target.url]);
+  restore.child.stdin.end(stdout);
+  await restore;
+}
+
+async function verify(pool, cdp) {
+  assert.deepEqual(await history(pool), expected);
+  const index = await pool.query(`
+    SELECT indisvalid, indisready, pg_get_indexdef(indexrelid) AS definition
+    FROM pg_index WHERE indexrelid = 'public.attribution_links_key_ix'::regclass
+      AND indrelid = 'public.attribution_links'::regclass`);
+  assert.equal(index.rowCount, 1);
+  assert.ok(index.rows[0].indisvalid && index.rows[0].indisready);
+  assert.match(index.rows[0].definition, /USING btree \(workspace_id, key_hash\)$/);
+  const bindings = await pool.query(`
+    SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace
+      AND relname IN ('retl_sync_retirements', 'cdp_klaviyo_test_jobs') AND relrowsecurity AND relforcerowsecurity`);
+  assert.equal(bindings.rowCount, cdp ? 2 : 1);
+  const optional = await pool.query("SELECT to_regclass('public.cdp_custom_object_types') IS NOT NULL AS enabled");
+  assert.equal(optional.rows[0].enabled, cdp);
+}
+
+async function restart(url, cdp) {
+  const client = createDb(url);
+  try {
+    const roles = await client.pool.query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
+    assert.deepEqual(roles.rows, [{ rolsuper: false, rolbypassrls: false }]);
+    await runMigrations(client.db);
+    if (cdp) await runCdpMigrations(client.db);
+    await verify(client.pool, cdp);
+  } finally {
+    await client.pool.end();
+  }
+}
+
+for (const cdp of [false, true]) {
+  const mode = cdp ? "CDP" : "core";
+  test(mode + " starts empty and upgrades an upstream workspace twice", async ctx => {
+    const fresh = await createTestApp({ cdpEnabled: cdp });
+    ctx.after(() => fresh.drop());
+    await verify(fresh.pool, cdp);
+    const earlier = await upstream("test/helpers.ts");
+    const app = await earlier.createTestApp({ cdpEnabled: cdp });
+    ctx.after(() => app.drop());
+    const { workspaceId } = await earlier.seedWorkspace(app);
+    await restart(app.runtimeUrl, cdp);
+    const first = await state(app.pool);
+    await restart(app.runtimeUrl, cdp);
+    assert.deepEqual(await state(app.pool), first);
+    assert.deepEqual((await app.pool.query("select id from workspaces")).rows, [{ id: workspaceId }]);
+  });
+
+  test(mode + " restores a private workspace to a fresh target without importing its migration history", async ctx => {
+    const { setup } = await previous("test/retl-studio-fixture.ts");
+    const { t: source, id, workspaceId, call, sync, server, base, seed } = await setup(ctx);
+    const paused = await call("author", "/klaviyo", { action: "pause", id, revision: (await sync()).klaviyo_test_revision });
+    assert.equal(paused.status, 200);
+    const path = "/syncs/" + id + "/retirement";
+    const review = await call("author", path);
+    assert.equal(review.status, 200);
+    const deleted = await server().request(base + path, {
+      method: "DELETE", headers: { authorization: "Bearer author", "content-type": "application/json" },
+      body: JSON.stringify({ revision: review.json.revision, confirm: true }),
+    });
+    assert.equal(deleted.status, 200);
+    const receipt = await deleted.json();
+    const replacement = await seed("First");
+    const { recordWithdrawal } = await previous("src/consent-withdrawal.ts");
+    const { inTransaction } = await previous("src/deps.ts");
+    const { erasePerson } = await previous("src/lifecycle.ts");
+    const withdrawn = ["uid:withdrawn"];
+    const effective = new Date("2026-10-12T12:00:00Z");
+    const oldDb = await previous("src/db/client.ts");
+    await oldDb.runWithWorkspaceScope(workspaceId, () => inTransaction(source.deps,
+      tx => recordWithdrawal(tx, workspaceId, withdrawn, "denied", effective, [])));
+    await erasePerson(source.deps, workspaceId, { user_id: "erased" });
+    const target = await createTestApp();
+    ctx.after(() => target.drop());
+    if (cdp) {
+      await oldDb.runCdpMigrations(source.runtimeDb);
+      // Install the source version first. The new release must backfill links from the restored records.
+      const compatible = oldDb.createDb(target.runtimeUrl);
+      try {
+        await oldDb.runCdpMigrations(compatible.db);
+      } finally {
+        await compatible.pool.end();
+      }
+      const person = randomUUID();
+      await source.pool.query("insert into cdp_profiles(workspace_id,profile_id) values ($1,$2)", [workspaceId, person]);
+      await source.pool.query("insert into cdp_custom_object_types(workspace_id,slug,name) values ($1,'visits','Visits'), ($1,'times','Times')", [workspaceId]);
+      await source.pool.query(`insert into cdp_custom_object_records (workspace_id,object_type_id,record_id,profile_id)
+        select workspace_id,object_type_id,'linked',$2 from cdp_custom_object_types where workspace_id=$1 and slug='visits'`, [workspaceId, person]);
+    }
+    const original = await history(source.pool);
+    const canonical = await history(target.pool);
+    assert.deepEqual(canonical, expected);
+    assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when)));
+    const before = await state(source.pool);
+    await copyBusinessData(source, target);
+    assert.deepEqual(await state(target.pool), before);
+    await restart(target.runtimeUrl, cdp);
+    const restored = await state(target.pool);
+    for (const [table, fingerprint] of Object.entries(before)) {
+      if (cdp && table === "cdp_custom_object_types") continue;
+      assert.deepEqual(restored[table], fingerprint, table);
+    }
+    await restart(target.runtimeUrl, cdp);
+    assert.deepEqual(await state(target.pool), restored);
+    assert.deepEqual(await history(target.pool), canonical);
+    assert.deepEqual(await history(source.pool), original);
+    assert.deepEqual(await state(source.pool), before);
+    if (cdp) {
+      const types = await target.pool.query("select slug,has_profile_link from cdp_custom_object_types order by slug");
+      assert.deepEqual(types.rows, [{ slug: "times", has_profile_link: false }, { slug: "visits", has_profile_link: true }]);
+    }
+    const { withdrawalFor } = await next("src/consent-withdrawal.ts");
+    const { hasAnyErasureTombstone, erasureGuardsForKeys } = await next("src/lifecycle.ts");
+    const earlier = new Date(effective.getTime() - 1);
+    assert.equal(await withdrawalFor(target.deps, workspaceId, withdrawn, earlier), "denied");
+    assert.equal(await withdrawalFor(target.deps, workspaceId, ["uid:allowed"], earlier), undefined);
+    for (const [key, blocked] of [["uid:erased", true], ["uid:allowed", false]]) {
+      const { tombstoneHashes } = erasureGuardsForKeys(workspaceId, [key]);
+      assert.equal(await hasAnyErasureTombstone(target.runtimeDb, workspaceId, tombstoneHashes), blocked);
+    }
+    const retained = await target.pool.query(`
+      SELECT r.sync_id, r.revision, d.enabled, s.disabled_at IS NOT NULL AS disabled
+      FROM retl_sync_retirements r JOIN destinations d ON d.id=r.destination_id JOIN sources s ON s.id=r.source_id`);
+    assert.deepEqual(retained.rows, [{ sync_id: id, revision: receipt.revision, enabled: false, disabled: true }]);
+    const listing = await target.call("GET", base + "/syncs", { admin: true });
+    assert.equal(listing.status, 200);
+    assert.deepEqual(listing.json.map(row => row.id), [replacement]);
+    assert.equal((await target.pool.query("select count(*)::int as n from retl_sync_state where sync_id=$1", [replacement])).rows[0].n, 1);
+    assert.deepEqual((await call("author", "/syncs")).json.map(row => row.id), [replacement]);
+    ctx.diagnostic("Consent withdrawal and erasure still enforced. Unrelated identity unaffected. Both APIs agree.");
+    ctx.diagnostic(Object.keys(before).length + " tables matched before upgrade. Source unchanged. One receipt and one replacement, no reactivation.");
+  });
+}

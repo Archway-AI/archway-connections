@@ -22,3 +22,17 @@ Apply migration `0033_pruned_backfills.sql` before starting the new replay and c
 A normal failed-only replay uses the destination's cleanup timestamp. For an event outside that interval, cleanup also records the relevant destination ID on the retained event. This covers backfills, clock skew and a second source with the same delivery key. Expiring or erasing the event removes that evidence. Cleanup skips a locked destination or delivery for a later pass. A deliberate replay of all events can still cause a second effect.
 
 The change is prospective. For deliveries already removed before the upgrade, reconcile historical sends with receipts before retrying a date range that predates destination creation. A missing historical delivery row alone cannot prove that nothing was sent.
+
+## Rehearse the attribution and warehouse migration histories
+
+Use this drill when a warehouse build has migrations through sync retirement but lacks the earlier attribution index. The normal startup check must still reject a database with a missing migration. Keep the source available for rollback. Restore the application rows to a fresh database with the complete migration history.
+
+Use three trusted checkouts with dependencies installed. The first has the warehouse migrations through 0039, the second has the upstream attribution index and object feeds, and the proposal combines both histories. Run this command with `TEST_DATABASE_ADMIN_URL` pointing to a disposable PostgreSQL 18 cluster on 127.0.0.1. It must use the postgres database with no password or query string.
+
+```sh
+node scripts/recovery-transition.mjs /path/to/warehouse-build /path/to/attribution-build /path/to/proposal
+```
+
+The four cases cover core and CDP installations. They create synthetic databases and remove only their own fixtures. The upstream database follows the normal migration path. The warehouse database stays intact. The new database runs the complete core journal. For CDP, it first installs the warehouse build's optional tables. The drill copies application rows with a data-only dump and a single restore transaction. Neither migration journal is imported. The proposed build then backfills the profile links for existing object records. Running this step before copying the records can leave a linked object marked as public.
+
+Check the table fingerprints, journal timestamps and SQL hashes, row security, two restarts, consent, erasure and sync readback. The drill uses test-only credentials and an in-memory dump limited to 16 MiB. It does not switch traffic or handle writes arriving during a copy. Production cutover requires a separate plan for writer exclusion and recovery.
