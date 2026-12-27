@@ -142,6 +142,17 @@ it("keeps a local change during pagination, discards the obsolete comparison and
   assert.deepEqual((await read()).json, { error: "membership_unavailable" });
 });
 
+it("accepts omitted next on a terminal Klaviyo page with its matching self link", async ctx => {
+  const { read, calls, receiver } = await fixture(ctx);
+  receiver.answer = async url => url === first
+    ? page(first, ["UNRELATED"], second)
+    : { data: [profile("A")], links: { self: second } };
+  const response = await read();
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [first, second]);
+  assert.deepEqual([response.json.matched, response.json.other, response.json.pages], [1, 1, 2]);
+});
+
 it("refuses incomplete, redirected, filtered, repeated and malformed pages without returning provider details", async ctx => {
   const { read, calls, receiver } = await fixture(ctx);
   receiver.format = "text/html";
@@ -150,7 +161,7 @@ it("refuses incomplete, redirected, filtered, repeated and malformed pages witho
   for (const [status, result] of [
     [302, {}], [429, { detail: "sensitive" }], [206, page(first, [])],
     [200, { ...page(first, []), errors: [{ detail: "sensitive" }] }],
-    [200, { data: [], links: { self: first } }],
+    [200, { data: [], links: { self: first, next: "" } }],
     [200, { data: [] }], [200, { data: null, links: { self: first, next: null } }],
     [200, { ...page(first, []), data: [{ type: "list", id: "wrong" }] }],
     [200, page(first, ["foo@example.test"])], [200, page(first, ["A", "A"])],

@@ -173,7 +173,7 @@ const pageSize = 100;
 export const klaviyoProfileId = z.string().max(2048).regex(/^[a-zA-Z0-9_-]+$/);
 const relationshipPage = z.object({
   data: z.array(z.object({ type: z.literal("profile"), id: klaviyoProfileId })).max(pageSize),
-  links: z.object({ self: z.string(), next: z.string().nullable() }),
+  links: z.object({ self: z.string(), next: z.string().nullable().default(null) }),
   errors: z.never().optional(),
 });
 
