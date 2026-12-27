@@ -83,6 +83,17 @@ Use `retl reject` with the same arguments to decline a change. Each write comman
 
 MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until a different operator decides it.
 
+## Rehearse one Klaviyo subscription
+
+Only the [isolated Studio test fixture](../../docs/studio-klaviyo.md#rehearse-email-and-sms-subscriptions) exposes this API. Read both channel states using `cdp_klaviyo_subscriptions` or the first command below. Only a ready channel has an action. Use its revision to preview `cdp_test_klaviyo_subscription`.
+
+```sh
+archway-connections cdp klaviyo-subscriptions "$workspace" "$profile"
+archway-connections cdp test-klaviyo-subscription "$workspace" "$profile" email subscribe --revision "$revision"
+```
+
+Review the workspace, profile, channel and action. To confirm the same proposal, include `--approval-digest "$digest" --confirm` with the returned digest. MCP uses `approval_digest` and `confirm: true`. Confirmation requires mutation permission and an authenticated Console operator with owner or admin access. A static key cannot confirm a change. Re-read the channel after a pending or uncertain result. This test never updates saved consent or contacts live Klaviyo.
+
 ## Event fields and money
 
 Both tools run locally without credentials. They use the event specification bundled

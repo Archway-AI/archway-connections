@@ -59,6 +59,8 @@ Usage:
   archway-connections cdp put-data-graph <workspace> --graph-json JSON [--confirm]
   archway-connections cdp put-idr-policy <workspace> --policy-json JSON [--confirm]
   archway-connections cdp split-profile <workspace> <profileId> --id-type TYPE --id-value VALUE --reason REASON [--confirm]
+  archway-connections cdp klaviyo-subscriptions <workspace> <profile-id>
+  archway-connections cdp test-klaviyo-subscription <workspace> <profile-id> <email|sms> <subscribe|unsubscribe> --revision HEX [--confirm --approval-digest HEX]
   archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
   archway-connections cdp profile <workspace> <profileId>         Inspect complete Profile 360 view
   archway-connections cdp audiences <workspace>                   List saved CDP audiences
@@ -325,7 +327,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     const failed = isToolResultFailure(res);
     if (!tool.annotations.readOnlyHint && !failed && !effectiveDryRun) {
       const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
-      if (rec?.status === "executed" || rec?.applied === true) {
+      if (rec?.status === "executed" || rec?.applied === true ||
+          (toolName === "cdp_test_klaviyo_subscription" && rec?.result)) {
         mutated = true;
       }
     }
@@ -537,6 +540,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "put-data-graph") return await invoke("cdp_put_data_graph", { workspace: positionals[2], graph: parseJsonArg("--graph-json", values["graph-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "put-idr-policy") return await invoke("cdp_put_idr_policy", { workspace: positionals[2], policy: parseJsonArg("--policy-json", values["policy-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "split-profile") return await invoke("cdp_split_profile", { workspace: positionals[2], profile_id: positionals[3], id_type: values["id-type"], id_value_norm: values["id-value"], reason: values.reason, confirm: values.confirm, approval_digest: values["approval-digest"] });
+        if (sub === "klaviyo-subscriptions" || sub === "test-klaviyo-subscription") {
+          const target = { workspace: positionals[2], profile_id: positionals[3] };
+          if (sub === "klaviyo-subscriptions") return await invoke("cdp_klaviyo_subscriptions", target);
+          return await invoke("cdp_test_klaviyo_subscription", {
+            ...target, channel: positionals[4], action: positionals[5], revision: values.revision,
+            confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"],
+          });
+        }
         if (sub === "profiles") {
           return await invoke("cdp_list_profiles", {
             workspace: positionals[2],

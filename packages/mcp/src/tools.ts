@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import {
   AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
-  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions,
+  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, SubscriptionChange,
 } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
@@ -154,6 +154,8 @@ export function isToolResultFailure(res: unknown): boolean {
 }
 
 const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
+const SubscriptionRef = z.strictObject({ workspace: WorkspaceRef, profile_id: z.uuid() });
+const SubscriptionInput = SubscriptionRef.extend({ ...SubscriptionChange.shape, ...v11Confirmation });
 const v11Record = z.record(z.string(), z.unknown());
 const SummaryCount = z.number().int().nonnegative().optional().catch(undefined);
 const SyncSummary = z.object({ sync_id: z.uuid().optional().catch(undefined) });
@@ -875,6 +877,42 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       async execute(input, ctx) {
         const { workspace, ...query } = input;
         return requireClient(ctx).listCdpProfiles(workspace, query);
+      },
+    },
+    {
+      name: "cdp_klaviyo_subscriptions",
+      description: "Compare email and SMS marketing consent with an isolated Klaviyo test receiver. No live requests.",
+      inputSchema: SubscriptionRef,
+      annotations: READ_API,
+      async execute({ workspace, profile_id }: z.infer<typeof SubscriptionRef>, ctx) {
+        return requireClient(ctx).klaviyoSubscriptions(workspace, profile_id);
+      },
+    },
+    {
+      name: "cdp_test_klaviyo_subscription",
+      description: "Rehearse one reviewed change on a test receiver. Check status again after a pending or uncertain result.",
+      inputSchema: SubscriptionInput,
+      annotations: WRITE_API,
+      async execute(input: z.infer<typeof SubscriptionInput>, ctx) {
+        const client = requireClient(ctx);
+        const { workspace, profile_id, channel, action, revision } = input;
+        const name = "cdp_test_klaviyo_subscription";
+        const digest = client.approvalDigest(name, { workspace, profile_id, channel, action, revision });
+        const card = buildDecisionCard({
+          action: name, title: "Review a Klaviyo test subscription",
+          summary: `Rehearse ${action} for ${channel} marketing on an isolated receiver. Local consent stays unchanged.`,
+          risk: "medium", workspace,
+          impact: { test_only: true, profile_id, channel, action },
+          payload: { digest },
+        });
+        const blocked = gateComposableMutation(input, ctx, card);
+        if (blocked) return blocked;
+        const result = await client.klaviyoSubscriptions(workspace, profile_id, { channel, action, revision });
+        const selected = result.channels.find(row => row.channel === channel);
+        if (!selected || selected.state === "ready" || selected.action !== null) {
+          throw new Error("Test action not confirmed. Read the subscription status before continuing.");
+        }
+        return { status: selected.state, decision_id: card.id, result };
       },
     },
     {

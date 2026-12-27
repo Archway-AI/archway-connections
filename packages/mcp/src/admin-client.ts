@@ -15,6 +15,29 @@ type ListMetadata = { name: string; description?: string | null };
 /** The person an erasure removed. The server hashes these; they never appear in a certificate. */
 export type ErasureSubject = { email?: string; phone?: string; user_id?: string };
 
+const SubscriptionChannel = z.enum(["email", "sms"]);
+const SubscriptionAction = z.enum(["subscribe", "unsubscribe"]);
+const SubscriptionRevision = z.string().regex(/^[a-f0-9]{64}$/);
+export const SubscriptionChange = z.strictObject({
+  channel: SubscriptionChannel, action: SubscriptionAction, revision: SubscriptionRevision,
+});
+const SubscriptionComparison = z.object({
+  test_mode: z.literal(true),
+  channels: z.array(z.object({
+    channel: SubscriptionChannel,
+    consent: z.enum(["subscribed", "unsubscribed", "suppressed", "pending_double_opt_in", "not_subscribed", "unknown"]),
+    provider: z.enum(["subscribed", "unsubscribed", "never_subscribed", "suppressed", "unknown"]),
+    state: z.enum(["ready", "blocked", "matched", "pending", "uncertain"]),
+    action: SubscriptionAction.nullable(),
+    revision: SubscriptionRevision,
+    reason: z.enum([
+      "missing_endpoint", "ambiguous_endpoint", "invalid_endpoint", "suppressed", "no_consent",
+      "conflicting_consent", "pending_double_opt_in", "sms_proof_required", "provider_unavailable",
+      "provider_unsubscribed", "job_uncertain", "job_pending",
+    ]).nullable(),
+  })).length(2).refine(rows => new Set(rows.map(r => r.channel)).size === 2),
+});
+
 export const RetlCursor = z.string().regex(/^[A-Za-z0-9_-]{1,512}$/);
 const RunCount = z.int().nonnegative();
 const RetlRun = z.object({
@@ -432,6 +455,15 @@ export class ConnectionsAdminClient {
     query: { search?: string; audience_id?: string; limit?: number; offset?: number } = {},
   ): Promise<unknown> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles`, undefined, query);
+  }
+
+  async klaviyoSubscriptions(workspace: string, profileId: string, change?: z.infer<typeof SubscriptionChange>) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}/klaviyo-subscriptions`;
+    const body = change && { ...SubscriptionChange.parse(change), confirm: true };
+    const response = await this.call(body ? "POST" : "GET", path, body, undefined, true);
+    const comparison = SubscriptionComparison.safeParse(response);
+    if (!comparison.success) throw new Error("Unexpected Klaviyo test status. Check both channels before continuing.");
+    return comparison.data;
   }
 
   getCdpProfile(workspace: string, profileId: string): Promise<unknown> {
