@@ -5,7 +5,7 @@ import { sha256Hex } from "../secrets.ts";
 import { readProfileModel, requireSettled, requireUniqueModel, validateProfileModel } from "./klaviyo.ts";
 import { preservesModelInputs } from "./query-projection.ts";
 import { fail, type Routing } from "./review-target.ts";
-import { canonicalJson, RetlSafeError, testWarehouseRoute, type RetlSyncRow } from "./runner.ts";
+import { RetlSafeError, testWarehouseRoute, type RetlSyncRow } from "./runner.ts";
 
 async function checkTarget(deps: Deps, sync: RetlSyncRow, routes: Routing) {
   const direct = testWarehouseRoute(routes.routes, sync);
@@ -20,7 +20,8 @@ async function checkTarget(deps: Deps, sync: RetlSyncRow, routes: Routing) {
   const rows = await deps.db.select().from(retlSyncState)
     .where(eq(retlSyncState.syncId, sync.id)).orderBy(retlSyncState.rowKey);
   if (!rows.length) fail(409, "sync_changed_or_unavailable");
-  return { rows, version: sha256Hex(canonicalJson(rows)) };
+  // Only compared within one request. Both reads use this ordered projection.
+  return { rows, version: sha256Hex(JSON.stringify(rows)) };
 }
 
 // Execute each read against the same isolated test connection policy as baseline preview.
@@ -53,11 +54,11 @@ export async function reviewQuery(deps: Deps, sync: RetlSyncRow, routes: Routing
       }
       if (current.hash !== row.hash) queryChanged++;
       if (row.scope !== "marketing") queryHeld++;
-      snapshot.push(canonicalJson([key, current.hash, row.hash]));
+      snapshot.push(JSON.stringify([key, current.hash, row.hash]));
     }
     return {
       checkpointVersion: checkpoint.version,
-      summary: { queryRows: after.size, queryChanged, queryHeld, queryDigest: sha256Hex(canonicalJson(snapshot.sort())) },
+      summary: { queryRows: after.size, queryChanged, queryHeld, queryDigest: sha256Hex(JSON.stringify(snapshot.sort())) },
     };
   } catch {
     // Neither a driver's error text nor a failing row belongs in a review response.
