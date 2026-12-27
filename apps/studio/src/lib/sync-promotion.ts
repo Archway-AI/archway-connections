@@ -49,7 +49,7 @@ export function isPromotionRequest(value: unknown): value is PromotionRequest {
 }
 
 export function canExport(draft: RetlSyncDraft) {
-  if (draft.status !== "approved") return false;
+  if (draft.status !== "approved" || "query_change" in draft) return false;
   return "mapping_change" in draft
     ? !draft.mapping_change.current_hidden && draft.mapping_change.current === draft.mapping_change.after
     : draft.current_schedule_minutes === draft.proposed_schedule_minutes;
@@ -79,7 +79,7 @@ export function matchesPreview(value: unknown, id: string, request: PromotionReq
 }
 
 export function matchesReceipt(value: unknown, preview: PromotionPreview) {
-  if (!record(value) || value.sync_id !== preview.sync_id || value.status !== "pending" ||
+  if (!record(value) || "query_change" in value || value.sync_id !== preview.sync_id || value.status !== "pending" ||
       value.is_author !== true || value.stale !== false || value.can_approve !== false || value.can_reject !== false ||
       value.decided_at !== null || typeof value.created_at !== "string" || !Number.isFinite(Date.parse(value.created_at)) ||
       typeof value.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.id) ||

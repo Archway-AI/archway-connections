@@ -589,6 +589,14 @@ export interface RetlRunPage {
   readonly next_cursor: string | null;
 }
 
+export interface QueryChange {
+  readonly before_sha256: string;
+  readonly after_sha256: string;
+  readonly rows: number;
+  readonly changed: number;
+  readonly held: number;
+}
+
 export type RetlSyncDraft = {
   readonly id: string;
   readonly sync_id: string;
@@ -607,7 +615,7 @@ export type RetlSyncDraft = {
   readonly before_schedule_minutes: number | null;
   readonly proposed_schedule_minutes: number | null;
   readonly current_schedule_minutes: number | null;
-} | { readonly mapping_change: MappingReview });
+} | { readonly mapping_change: MappingReview } | { readonly query_change: QueryChange });
 
 export interface RetlSyncDraftPage {
   readonly drafts: readonly RetlSyncDraft[];

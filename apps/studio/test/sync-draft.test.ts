@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { draftActions, matchesDecision } from "../src/lib/sync-draft.ts";
+import { canExport, matchesReceipt } from "../src/lib/sync-promotion.ts";
 import type { RetlSyncDraft } from "../src/lib/types.ts";
 
 const pending = {
@@ -12,6 +13,23 @@ const schedule = {
   ...pending, before_schedule_minutes: 15, proposed_schedule_minutes: null, current_schedule_minutes: 15,
 } satisfies RetlSyncDraft;
 const withdrawn = { ...schedule, status: "withdrawn", decided_at: "2026-12-27T09:01:00Z" } as const;
+const query_change = { before_sha256: "c".repeat(64), after_sha256: "d".repeat(64), rows: 5, changed: 4, held: 1 };
+
+it("never treats an approved SQL change as an exportable schedule or a receipt for another query", () => {
+  const query = { ...pending, query_change, is_author: false, can_approve: true, can_reject: true };
+  const approved = { ...query, status: "approved", decided_at: withdrawn.decided_at, can_approve: false, can_reject: false } as const;
+  assert.equal(canExport(approved), false);
+  assert.equal(matchesDecision(approved, query, "approve"), true);
+  for (const mismatch of [
+    { after_sha256: "1".repeat(64) }, { before_sha256: "2".repeat(64) }, { rows: 6 }, { changed: 2 }, { held: 4 },
+  ]) assert.equal(matchesDecision({ ...approved, query_change: { ...query_change, ...mismatch } }, query, "approve"), false);
+  assert.equal(matchesDecision({ ...withdrawn, query_change }, schedule, "withdraw"), false);
+  assert.equal(matchesDecision({ ...approved, ...schedule, status: "approved" }, query, "approve"), false);
+  const sync_id = "00000000-0000-4000-8000-000000000001";
+  assert.equal(matchesReceipt({ ...schedule, id: sync_id, sync_id, query_change }, {
+    sync_id, preview_version: pending.draft_version, before_schedule_minutes: 15, proposed_schedule_minutes: null,
+  }), false);
+});
 
 it("requires an explicit author grant to withdraw and keeps review separate, even for stale drafts", () => {
   const none = { approve: false, reject: false, withdraw: false };

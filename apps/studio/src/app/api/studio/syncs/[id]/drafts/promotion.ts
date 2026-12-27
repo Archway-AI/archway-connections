@@ -4,17 +4,14 @@ import {
   readStudioMutationJsonBody, studioErrorResponse, studioJsonResponse,
 } from "../../../../../../lib/studio-backend.ts";
 import { isPromotion, isPromotionRequest, matchesPreview } from "../../../../../../lib/sync-promotion.ts";
+import { canManageDrafts } from "../../drafts/backend.ts";
 
 type Scope = { id: string; draftId?: string };
 
 export async function promote(request: Request, params: Scope, operation: "export" | "preview") {
   const auth = operation === "export" ? await authorizeStudioRequest(request) : await authorizeStudioMutationRequest(request);
   if (!auth.ok) return studioErrorResponse(auth.error, auth.status);
-  const { actorKind, localRole, orgRole } = auth.principal;
-  if (process.env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() !== "oidc" ||
-      actorKind !== "person" || localRole !== "operator" || (orgRole !== "owner" && orgRole !== "admin")) {
-    return studioErrorResponse("forbidden", 403);
-  }
+  if (!canManageDrafts(auth)) return studioErrorResponse("forbidden", 403);
   const id = normalizeUuidLower(params.id);
   if (!id) return studioErrorResponse("invalid_sync_id", 400);
   const query = new URL(request.url).searchParams;

@@ -52,6 +52,7 @@ export function matchesDraftChange(
   saved: { mapping_change: MappingReview } | { proposed_schedule_minutes: number | null },
   proposal: DraftProposal,
 ) {
+  if ("query_change" in saved) return false;
   if ("mapping_change" in proposal) {
     return "mapping_change" in saved && !("proposed_schedule_minutes" in saved) &&
       saved.mapping_change.field === proposal.mapping_change.field &&

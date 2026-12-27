@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign as signCrypto } from "node:crypto";
+import { createHash, generateKeyPairSync, sign as signCrypto } from "node:crypto";
 import { createServer as createHttpServer, type Server } from "node:http";
 import { after, before, describe, it } from "node:test";
 import {
@@ -24,6 +24,7 @@ import { GET as getCustomRun, POST as queueCustomRun } from "../src/app/api/stud
 import { GET as reviewDeletion, DELETE as deleteSync } from "../src/app/api/studio/syncs/[id]/retirement/route.ts";
 import { GET as listDrafts, POST as submitDraft } from "../src/app/api/studio/syncs/[id]/drafts/route.ts";
 import { GET as inspectDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/route.ts";
+import { GET as reviewSql } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/query/route.ts";
 import { GET as exportDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/export/route.ts";
 import { POST as previewDraft } from "../src/app/api/studio/syncs/[id]/drafts/preview/route.ts";
 import { POST as decideDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/[decision]/route.ts";
@@ -432,7 +433,12 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     });
     const original = globalThis.fetch;
     const calls: unknown[] = [];
-    let result = Response.json({ status: "withdrawn" });
+    const receipt = {
+      ...versions, id: WS_A, sync_id: SRC_A, status: "withdrawn", created_at: "2026-12-26T12:00:00.000Z",
+      decided_at: "2026-12-26T12:01:00.000Z", can_approve: false, can_reject: false, is_author: true, stale: false,
+      mapping_change: { field: "first_name", before: "first", after: null, current: "first" },
+    };
+    let result = Response.json(receipt);
     t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).startsWith(apiBaseUrl)) return original(input, init);
       const headers = new Headers(init?.headers);
@@ -445,13 +451,101 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     assert.equal(calls.length, 0);
     assert.equal((await decideDraft(write(), context)).status, 200);
     assert.deepEqual(calls, [[`${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl${path}`, "POST", true, WS_A, body]]);
-    result = Response.json({ status: "withdrawn" }, { status: 202 });
+    result = Response.json(receipt, { status: 202 });
     assert.equal((await decideDraft(write(), context)).status, 502);
     result = Response.json({ error: "draft_closed", detail: "private context" }, { status: 409 });
     const stale = await decideDraft(write(), context);
     assert.equal(stale.status, 409);
     assert.doesNotMatch(await stale.text(), /private context/);
     assert.equal(calls.length, 3);
+  });
+
+  it("exposes both queries only on explicit operator read with matching versions and digests", async t => {
+    const origin = "http://localhost:4450";
+    const path = `/syncs/${SRC_A}/drafts`;
+    const url = origin + "/api/studio" + path;
+    const upstream = `${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl${path}`;
+    const detail = upstream + "/" + WS_A;
+    const context = { params: Promise.resolve({ id: SRC_A, draftId: WS_A, decision: "approve" }) };
+    const token = (org_role: string) => `Bearer ${signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role })}`;
+    const owner = token("owner");
+    const viewer = token("member");
+    const text = {
+      id: WS_A, sync_id: SRC_A, draft_version: "b".repeat(64),
+      before_sql: "select a from sample", after_sql: "select b as a from sample -- café",
+    };
+    const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+    const change = {
+      before_sha256: sha(text.before_sql), after_sha256: sha(text.after_sql), rows: 10, changed: 8, held: 3,
+    };
+    const versions = { draft_version: text.draft_version, resource_version: "c".repeat(64) };
+    const summary = {
+      ...versions, id: WS_A, sync_id: SRC_A, status: "pending", created_at: "2026-12-26T12:00:00.000Z",
+      decided_at: null, can_approve: true, can_reject: true, is_author: false, stale: false, query_change: change,
+    };
+    const get = (authorization = owner, search = "") => new Request(url + "/" + WS_A + "/query" + search,
+      { headers: { Authorization: authorization } });
+    const post = (data: unknown, authorization = owner, from = origin) => new Request(url, {
+      method: "POST", headers: { Authorization: authorization, Origin: from, "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    const submission = { revision: "d".repeat(64), query_sql: text.after_sql };
+    const decision = { ...versions, query_sha256: change.after_sha256 };
+    const original = globalThis.fetch;
+    let metadata = Response.json(summary);
+    let queries = Response.json(text);
+    const calls: unknown[] = [];
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith(apiBaseUrl)) return original(input, init);
+      const headers = new Headers(init?.headers);
+      calls.push([String(input), init?.method, headers.get("Authorization") === owner, headers.get("X-Workspace-Id")]);
+      return (String(input) === detail + "/query" ? queries : metadata).clone();
+    });
+    assert.equal((await reviewSql(get(viewer), context)).status, 403);
+    assert.equal((await reviewSql(get(owner, "?workspace=" + WS_B), context)).status, 403);
+    assert.equal((await reviewSql(get(owner, "?sql=1"), context)).status, 400);
+    assert.equal((await submitDraft(post(submission, viewer), context)).status, 403);
+    assert.equal((await submitDraft(post(submission, owner, "https://example.com"), context)).status, 403);
+    assert.equal((await submitDraft(post({ ...submission, schedule_minutes: 1 }), context)).status, 400);
+    assert.equal((await decideDraft(post({ ...decision, mapping_change: null }), context)).status, 400);
+    assert.equal((await decideDraft(post({ ...decision, query_sql: text.after_sql }), context)).status, 400);
+    try {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "static";
+      assert.equal((await reviewSql(get(), context)).status, 403);
+      assert.equal((await submitDraft(post(submission), context)).status, 403);
+    } finally { process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "oidc"; }
+    assert.deepEqual(calls, []);
+    const read = await reviewSql(get(), context);
+    assert.equal(read.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await read.json(), text);
+    assert.deepEqual(calls, [[detail, "GET", true, WS_A], [detail + "/query", "GET", true, WS_A]]);
+    for (const mismatch of [
+      { sync_id: WS_B }, { id: WS_B }, { draft_version: "a".repeat(64) },
+      { before_sql: text.before_sql + " " }, { after_sql: text.after_sql + " " }, { debug: "details" },
+    ]) {
+      queries = Response.json({ ...text, ...mismatch });
+      const invalid = await reviewSql(get(), context);
+      assert.equal(invalid.status, 502);
+      assert.doesNotMatch(await invalid.text(), /select|sample|details/);
+    }
+    queries = Response.json({ error: text.after_sql }, { status: 403 });
+    assert.doesNotMatch(await (await reviewSql(get(), context)).text(), /sample/);
+    for (const invalid of [
+      { ...summary, query_sql: text.after_sql }, { ...summary, query_change: { ...change, changed: 11 } },
+      { ...summary, query_change: { ...change, held: -1 } }, { ...summary, proposed_schedule_minutes: null },
+    ]) {
+      metadata = Response.json(invalid);
+      assert.equal((await inspectDraft(get(), context)).status, 502);
+      assert.equal((await submitDraft(post(submission), context)).status, 502);
+      assert.equal((await decideDraft(post(decision), context)).status, 502);
+      metadata = Response.json({ drafts: [invalid], next_cursor: null });
+      assert.equal((await listDrafts(get(), context)).status, 502);
+      assert.equal((await listWorkspaceDrafts(get())).status, 502);
+    }
+    metadata = Response.json({ error: text.after_sql, detail: text.before_sql }, { status: 400 });
+    const failed = await submitDraft(post(submission), context);
+    assert.equal(failed.status, 400);
+    assert.doesNotMatch(await failed.text(), /sample/);
   });
 
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {

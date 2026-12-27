@@ -155,6 +155,26 @@ If Action Ledger requires a warrant, the owner API returns HTTP 428 until it rec
 
 [CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
 
+### Review model SQL
+
+On an enabled Klaviyo test sync, choose **Draft history**, then **Model SQL** under **Draft type**. Edit **Proposed SQL**. For example, if the model selects `first_name`, you can select `preferred_name AS first_name` to use a different source column for the same profile field.
+
+Only the inputs to optional profile fields and properties can change. Keep the table, output names, primary key, customer match, email and consent unchanged.
+
+- Select from one table with a one-, two- or three-part name. Use unquoted ASCII identifiers of up to 63 characters each.
+- Name every column explicitly. A column can have an `AS` alias. To change case or trim spaces, use `UPPER(column) AS output`, `LOWER(column) AS output` or `TRIM(column) AS output`.
+- An existing `WHERE sourceKey IN (...)` filter can stay unchanged. The list can contain nonnegative integers or single-quoted IDs made of letters, digits, dots, underscores and hyphens. You can keep `ORDER BY` on the key with optional `ASC` or `DESC`. Leave out joins, wildcards, comments and other filters.
+
+Leave secrets and personal data out of SQL. The owner API retains both versions in draft history, including closed requests. SQL changes cannot be exported for another sync.
+
+Choose **Submit draft**. The API reads both queries in the test warehouse. They must return the same 1 to 10,000 keys and preserve customer matches and permissions. **Changed** counts rows whose mapped profile differs between the two queries. **Held by consent** includes every row without marketing permission. Those counts can overlap. A proposal leaves the current query active and queues no deliveries.
+
+Another eligible operator opens **Sync drafts**, **Review draft** and **Review SQL**. Compare **Previous SQL** and **Proposed SQL** before selecting **Approve change** and **Confirm approval**. Studio checks both texts against the draft. Approval compares the results again. If they changed, reject or withdraw the request and submit a new draft. Refresh and check draft history after an interrupted reply.
+
+Approval keeps the schedule and checkpoint. The next run can send eligible changes. To roll back, open **Draft history** on the sync, filter by **Approved** and choose **View draft**, **Review SQL**, then **Propose previous SQL**. Check the prefilled text and submit a new draft for independent review. Restoring a query does not undo earlier deliveries.
+
+Upgrade readers to recognize SQL drafts and apply migration `0043_retl_query_drafts.sql` before enabling this workflow. Every API instance must support SQL decisions. Keep compatible readers and the schema during rollback.
+
 ### Move one approved change to another test sync
 
 Sign in through Console as an owner or admin with operator access. Both syncs must be enabled, isolated Klaviyo test syncs. The target keeps its SQL, warehouse connection, credentials, destination and checkpoint.
