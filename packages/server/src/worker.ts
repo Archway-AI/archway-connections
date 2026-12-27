@@ -40,6 +40,12 @@ export const backoffMs = (attempts: number, random: () => number = Math.random, 
 
 export type WorkerResult = { claimed: number; delivered: number; maybe_delivered: number; retried: number; dead: number; dropped: number; reauth: number; skipped: number; isolated: number; deferred: number };
 export type WorkerOptions = {
+  wakeup?: {
+    readonly generation?: number;
+    readonly connected?: boolean;
+    waitForWakeup(timeoutMs: number, signal?: AbortSignal): Promise<"notified" | "timeout" | "aborted">;
+  };
+  maxIdlePollMs?: number;
   /** Most rows one cycle claims for one destination. Default: concurrency times the adapter's batch size. */
   limit?: number;
   maxAttempts?: number;
@@ -377,7 +383,7 @@ export type CycleOutcome = { result: WorkerResult; waitMs?: number; gone?: boole
 
 type DestinationCycleSnapshot = {
   dest: DestinationRow;
-  hasDue: boolean;
+  dueInMs: number | null;
   bucketTokens: number | null;
   bucketElapsedSec: number | null;
   breakerState: RuntimeRow["breaker_state"] | null;
@@ -387,10 +393,16 @@ type DestinationCycleSnapshot = {
   pausedUntil: Date | null;
 };
 
-function destinationSnapshotSelect(lookedAtIso: string) {
+function destinationSnapshotSelect(lookedAtIso: string, includeFuture = false) {
   return {
     dest: destinations,
-    hasDue: sql<boolean>`exists (select 1 from deliveries q where q.destination_id = ${destinations.id} and q.status in ('pending', 'in_flight') and q.next_attempt_at <= ${lookedAtIso}::timestamptz)`,
+    dueInMs: sql<number | null>`(
+      select (extract(epoch from (q.next_attempt_at - ${lookedAtIso}::timestamptz)) * 1000)::float8
+      from deliveries q
+      where q.destination_id = ${destinations.id} and q.status in ('pending', 'in_flight')
+        ${includeFuture ? sql`` : sql`and q.next_attempt_at <= ${lookedAtIso}::timestamptz`}
+      order by q.next_attempt_at limit 1
+    )`,
     bucketTokens: rateBuckets.tokens,
     bucketElapsedSec: sql<number | null>`extract(epoch from (clock_timestamp() - ${rateBuckets.updatedAt}))::float8`,
     breakerState: destinationRuntime.breakerState,
@@ -418,8 +430,10 @@ async function runDestinationCycleWithSnapshot(
   const labels = { destination_id: dest.id, destination: dest.name, type: dest.type };
   if (dest.pausedReason) {
     if (!(await tryResume(deps, dest, adapter, nowFn()))) return { result, waitMs: PAUSE_LOOK_MS };
-  } else if (!destRow.hasDue) {
+  } else if (destRow.dueInMs === null) {
     return { result };
+  } else if (destRow.dueInMs > 0) {
+    return { result, waitMs: Math.ceil(destRow.dueInMs) };
   }
   if (adapter) {
     const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;
@@ -473,7 +487,7 @@ export async function runDestinationCycle(deps: Deps, destinationId: string, opt
   const lookedAt = nowOf(deps);
   const [destRow] = await runWithSystemScope(() =>
     deps.db
-      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .select(destinationSnapshotSelect(lookedAt.toISOString(), !!opts.wakeup))
       .from(destinations)
       .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
       .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
@@ -940,29 +954,70 @@ const sleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise<v
   signal?.addEventListener("abort", done, { once: true });
 });
 
+export function idlePollLimit(pollMs = 500, maxIdlePollMs = 10_000): number {
+  return Math.max(pollMs, Math.min(60_000, maxIdlePollMs));
+}
+
 /**
  * The long-running loop. One loop per enabled destination, so a destination whose vendor is slow or down never holds back another.
  * When the signal aborts: no new send starts, rows claimed but not yet sent go back to the queue, sends already running finish, then this returns.
  */
 export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: number; state?: WorkerState; onCycle?: (destinationId: string, r: WorkerResult) => void } = {}): Promise<void> {
   const poll = opts.pollMs ?? 500;
+  const { wakeup, signal } = opts;
+  const maxIdle = idlePollLimit(poll, opts.maxIdlePollMs);
   const state = opts.state ?? newWorkerState();
   const loops = new Map<string, Promise<void>>();
   const note = (e: unknown) => { state.lastError = errorLabel(e); state.lastErrorAt = new Date(); deps.log?.({ level: "error", msg: "worker cycle failed", ...errorFacts(e) }); };
 
+  const wait = async (idleMs: number, generation: number | undefined, lastCycleStartedAt: number, waitMs?: number) => {
+    if (!wakeup) {
+      await sleep(Math.min(Math.max(waitMs ?? poll, 5), poll), signal);
+      return poll;
+    }
+    const throttleNotified = async () => {
+      // Bound woken idle loops to at most one cycle per `poll` ms so a busy tenant's
+      // NOTIFY stream cannot multiply idle destination or discovery query rate.
+      // Truly idle loops (> poll ms since last cycle) still wake immediately.
+      const rem = poll - (performance.now() - lastCycleStartedAt);
+      if (rem > 0) await sleep(rem, signal);
+      return signal?.aborted ? undefined : poll;
+    };
+    // An insert can commit between starting the snapshot and registering the waiter.
+    if (generation !== wakeup.generation) return throttleNotified();
+    const next = wakeup.connected === false ? poll : Math.min(idleMs * 2, maxIdle);
+    const result = await wakeup.waitForWakeup(Math.min(Math.max(waitMs ?? next, 5), next), signal);
+    if (result === "aborted") return undefined;
+    if (result === "notified") return throttleNotified();
+    return next;
+  };
+
   const destinationLoop = async (id: string): Promise<void> => {
+    let currentIdleMs = poll;
     while (!opts.signal?.aborted) {
+      const cycleStartedAt = performance.now();
+      const generation = wakeup?.generation;
       let outcome: CycleOutcome | undefined;
       try { outcome = await runDestinationCycle(deps, id, opts); } catch (e) { note(e); await sleep(1000, opts.signal); continue; }
       state.cycles++;
       state.lastCycleAt = new Date();
       if (outcome.gone) return;
-      if (outcome.result.claimed > 0) { state.lastWorkAt = state.lastCycleAt; opts.onCycle?.(id, outcome.result); continue; }
-      await sleep(Math.min(Math.max(outcome.waitMs ?? poll, 5), poll), opts.signal);
+      if (outcome.result.claimed > 0) {
+        currentIdleMs = poll;
+        state.lastWorkAt = state.lastCycleAt;
+        opts.onCycle?.(id, outcome.result);
+        continue;
+      }
+      const next = await wait(currentIdleMs, generation, cycleStartedAt, outcome.waitMs);
+      if (next === undefined) return;
+      currentIdleMs = next;
     }
   };
 
+  let discoveryIdleMs = poll;
   while (!opts.signal?.aborted) {
+    const cycleStartedAt = performance.now();
+    const generation = wakeup?.generation;
     try {
       const enabled = await runWithSystemScope(() =>
         deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true)),
@@ -970,8 +1025,10 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
       for (const d of enabled) if (!loops.has(d.id)) loops.set(d.id, destinationLoop(d.id).finally(() => { loops.delete(d.id); state.activeDestinations = loops.size; }));
       state.activeDestinations = loops.size;
       state.lastCycleAt = new Date();
-    } catch (e) { note(e); }
-    await sleep(poll, opts.signal);
+    } catch (e) { note(e); await sleep(poll, signal); continue; }
+    const next = await wait(discoveryIdleMs, generation, cycleStartedAt);
+    if (next === undefined) break;
+    discoveryIdleMs = next;
   }
   state.stopping = true;
   await Promise.all(loops.values());

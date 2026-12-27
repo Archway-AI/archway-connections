@@ -455,6 +455,19 @@ END;
 $$;
 
 --
+-- Name: archway_notify_deliveries_enqueued(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_notify_deliveries_enqueued() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  PERFORM pg_notify('archway_connections_deliveries', '');
+  RETURN NULL;
+END;
+$$;
+
+--
 -- Name: attribution_reach(uuid, text[]); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4364,6 +4377,12 @@ CREATE TRIGGER cdp_person_edge AFTER INSERT OR UPDATE OF profile_id ON public.cd
 --
 
 CREATE TRIGGER compliance_erasure_certificates_no_update BEFORE UPDATE ON public.compliance_erasure_certificates FOR EACH ROW EXECUTE FUNCTION public.compliance_certificates_append_only();
+
+--
+-- Name: deliveries trg_deliveries_notify_enqueued; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_deliveries_notify_enqueued AFTER INSERT ON public.deliveries FOR EACH STATEMENT EXECUTE FUNCTION public.archway_notify_deliveries_enqueued();
 
 --
 -- Name: attribution_links attribution_links_workspace_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -

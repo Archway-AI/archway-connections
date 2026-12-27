@@ -16,6 +16,7 @@ import { pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import type { Deps } from "./deps.ts";
 import { errorFacts } from "./safe-error.ts";
 import { startOpsServer } from "./ops-server.ts";
+import { PgWakeupListener } from "./pg-wakeup.ts";
 import { newWorkerState, workerLoop } from "./worker.ts";
 
 export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, env: Record<string, string | undefined> = process.env): Promise<void> {
@@ -24,7 +25,10 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   const abort = new AbortController();
   const sendAbort = new AbortController();
   const graceMs = numFromEnv(env, "WORKER_SHUTDOWN_GRACE_MS") ?? 30_000;
-  const ops = await startOpsServer(deps, state, deps.metrics!, { port: numFromEnv(env, "WORKER_METRICS_PORT") ?? 9464, host: env.WORKER_METRICS_HOST, pollMs: opts.pollMs });
+  const ops = await startOpsServer(deps, state, deps.metrics!, {
+    port: numFromEnv(env, "WORKER_METRICS_PORT") ?? 9464, host: env.WORKER_METRICS_HOST,
+    pollMs: opts.pollMs, maxIdlePollMs: opts.maxIdlePollMs,
+  });
 
   // Alerts, retention, log export, rETL, and optional CDP loops run as non-overlapping timeout chains so slow cycles never stack up.
   const activeTimers = new Set<NodeJS.Timeout>();
@@ -123,11 +127,21 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   process.once("SIGTERM", () => stop("SIGTERM"));
   process.once("SIGINT", () => stop("SIGINT"));
   console.log(JSON.stringify({ msg: "archway-connections worker started", metrics_port: (ops.address() as { port: number }).port }));
-  await workerLoop(deps, { ...opts, state, signal: abort.signal, sendSignal: sendAbort.signal });
-  for (const t of activeTimers) clearTimeout(t);
-  activeTimers.clear();
-  await new Promise<void>((r) => ops.close(() => r()));
-  await close();
+  const wakeup = opts.maxIdlePollMs !== undefined && env.DATABASE_URL
+    ? new PgWakeupListener(env.DATABASE_URL, abort.signal, (e) =>
+        deps.log?.({ level: "warn", msg: "pg wakeup listener disconnected", ...errorFacts(e) }),
+      )
+    : undefined;
+  try {
+    await workerLoop(deps, { ...opts, wakeup, state, signal: abort.signal, sendSignal: sendAbort.signal });
+  } finally {
+    abort.abort();
+    await wakeup?.close();
+    for (const t of activeTimers) clearTimeout(t);
+    activeTimers.clear();
+    await new Promise<void>((r) => ops.close(() => r()));
+    await close();
+  }
   console.log(JSON.stringify({ msg: "worker stopped" }));
 }
 
