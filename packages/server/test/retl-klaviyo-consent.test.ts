@@ -161,7 +161,7 @@ it("requires approval for the reviewed resume and leaves preview read-only", asy
   });
   const preview = await post({ action: "preview_changes", id });
   assert.equal(preview.status, 200);
-  assert.deepEqual(proposals, []);
+  assert.equal(proposals.length, 0);
   const { revision } = await preview.json();
   const resume = { action: "resume", id, schedule_minutes: 15, revision };
   assert.equal((await post(resume)).status, 428);
