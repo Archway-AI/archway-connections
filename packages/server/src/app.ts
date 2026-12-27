@@ -29,6 +29,7 @@ import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, R
 import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { mountKlaviyoSubscriptionTest } from "./cdp/klaviyo-subscriptions.ts";
+import { registerRetlTriggerRoutes } from "./retl/triggers.ts";
 import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -2627,6 +2628,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     })));
   });
 
+  registerRetlTriggerRoutes(admin, deps, workspaceOf, principalByRequest);
   registerRetlDraftRoutes(admin, deps, workspaceOf, principalByRequest);
 
   const runPage = z.strictObject({

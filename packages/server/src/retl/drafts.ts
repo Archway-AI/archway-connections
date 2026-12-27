@@ -1,16 +1,17 @@
 import { and, desc, eq, gte, lt, or } from "drizzle-orm";
 import type { Context, Hono } from "hono";
-import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { lockDestinations } from "../admin/segment-bridge.ts";
 import type { ConnectionsAdminPrincipal } from "../console-oidc.ts";
-import { destinations, retlSyncDrafts as drafts, retlSyncs, sources } from "../db/schema.ts";
+import { retlSyncDrafts as drafts, retlSyncs, sources } from "../db/schema.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 import { sha256Hex } from "../secrets.ts";
-import { isIsolatedTestWorkspace } from "../test-workspace.ts";
-import { isKlaviyoProfileSync, nextRevisionTime, syncRevision } from "./klaviyo.ts";
-import { canonicalJson, testWarehouseRoute } from "./runner.ts";
+import { invalidatePendingRun } from "./history.ts";
+import { nextRevisionTime, syncRevision } from "./klaviyo.ts";
+import { canonicalJson } from "./runner.ts";
+import {
+  actorOf, fail, inspectProfile, resource, routing, sourceJoin, syncFields, type Actor, type Current, type Routing,
+} from "./review-target.ts";
 
 const version = z.string().regex(/^[a-f0-9]{64}$/);
 const proposal = z.strictObject({
@@ -26,72 +27,19 @@ const page = z.strictObject({
 });
 
 type Draft = typeof drafts.$inferSelect;
-type Actor = { hash: string | null; operator: boolean };
 type Target = { workspaceId: string; syncId: string };
 type Change =
   | { kind: "submit"; input: z.output<typeof proposal> }
   | { kind: "approve" | "reject"; id: string; input: z.output<typeof review> };
 
-function fail(status: 400 | 403 | 404 | 409, error: string): never {
-  throw new HTTPException(status, { res: Response.json({ error }, { status, headers: { "cache-control": "no-store" } }) });
-}
-
-function actorOf(principal: ConnectionsAdminPrincipal | undefined, workspaceId: string): Actor {
-  if (principal?.authSource !== "console_oidc" || principal.actorKind !== "person" || !principal.actor.trim()) {
-    return { hash: null, operator: false };
-  }
-  return {
-    hash: sha256Hex(canonicalJson(["schedule-review", workspaceId, principal.actor])),
-    operator: principal.localRole === "operator" && (principal.orgRole === "owner" || principal.orgRole === "admin"),
-  };
-}
-
 function scope(workspaceId: string, syncId?: string) {
   return and(eq(drafts.workspaceId, workspaceId), syncId ? eq(drafts.syncId, syncId) : undefined);
 }
-
-const syncFields = {
-  sync: retlSyncs,
-  environment: sources.environment,
-  kind: sources.kind,
-  consent: sources.defaultConsentScope,
-  disabled: sources.disabledAt,
-};
-const sourceJoin = and(eq(sources.id, retlSyncs.sourceId), eq(sources.workspaceId, retlSyncs.workspaceId));
 
 function records(deps: Deps) {
   return deps.db.select({ draft: drafts, ...syncFields }).from(drafts)
     .innerJoin(retlSyncs, and(eq(drafts.syncId, retlSyncs.id), eq(drafts.workspaceId, retlSyncs.workspaceId)))
     .innerJoin(sources, sourceJoin);
-}
-
-type RecordRow = Awaited<ReturnType<typeof records>>[number];
-type Current = Omit<RecordRow, "draft">;
-
-async function routing(deps: Deps, workspaceId: string, lock: boolean) {
-  const routes = lock ? await lockDestinations(deps, workspaceId)
-    : await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
-  const isolated = Boolean(deps.adapters.klaviyo) && await isIsolatedTestWorkspace(deps, workspaceId, routes);
-  return { routes, isolated };
-}
-
-type Routing = Awaited<ReturnType<typeof routing>>;
-
-function resource({ sync, environment, kind, disabled, consent }: Current, { routes, isolated }: Routing, now: Date) {
-  const direct = testWarehouseRoute(routes, sync);
-  const eligible = isolated && environment === "test" && kind === "reverse_etl" && !disabled && consent === "unknown" &&
-    sync.enabled && isKlaviyoProfileSync(sync) && direct && !direct.needsReauthAt && !direct.pausedAt;
-  // Routine runs refresh updatedAt and the last result. Neither changes the reviewed schedule or mapping.
-  const configuration = {
-    ...sync, updatedAt: undefined, runningToken: undefined, runningUntil: undefined,
-    lastRunAt: undefined, lastRunStatus: undefined, lastRunSummary: undefined, lastRunError: undefined,
-  };
-  const destination = direct && { ...direct, deliveriesPrunedThrough: undefined };
-  return {
-    version: sha256Hex(canonicalJson([configuration, environment, kind, disabled, consent, destination, isolated])),
-    eligible: Boolean(eligible),
-    busy: Boolean(sync.runningUntil && sync.runningUntil > now),
-  };
 }
 
 function view(draft: Draft, current: Current, routes: Routing, actor: Actor, now: Date) {
@@ -141,11 +89,8 @@ async function list(deps: Deps, workspaceId: string, syncId: string | undefined,
 // A matching retry is a read, so it cannot consume another warrant or reopen a closed draft.
 async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor, change: Change, lock: boolean) {
   if (!actor.operator || !actor.hash) fail(403, "forbidden");
-  const routes = await routing(deps, workspaceId, lock);
+  const { current, routes } = await inspectProfile(deps, workspaceId, syncId, lock);
   const target = and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, syncId));
-  const syncQuery = deps.db.select(syncFields).from(retlSyncs).innerJoin(sources, sourceJoin).where(target);
-  const [current] = await (lock ? syncQuery.for("update") : syncQuery);
-  if (!current) fail(404, "not_found");
   const query = deps.db.select().from(drafts).where(and(scope(workspaceId, syncId),
     change.kind === "submit" ? undefined : eq(drafts.id, change.id),
   )).orderBy(desc(drafts.position)).limit(1);
@@ -204,6 +149,7 @@ async function changeSchedule(
         scheduleMinutes: draft.proposedScheduleMinutes, updatedAt: nextRevisionTime(tx, current.sync),
       }).where(check.target).returning();
       current.sync = updated!;
+      await invalidatePendingRun(tx, current.sync);
     }
     const [decided] = await tx.db.update(drafts).set({
       status, reviewerHash: hash, reviewedVersion: version, decidedAt: now,

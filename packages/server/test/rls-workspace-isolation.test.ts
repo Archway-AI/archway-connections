@@ -461,6 +461,11 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         [wsA, syncA, wsB, syncB],
       );
       await t.pool.query(
+        `INSERT INTO retl_sync_triggers (workspace_id, sync_id, request_id, author_hash, revision, mode)
+         VALUES ($1, $2, uuidv7(), 'author', 'base', 'incremental'), ($3, $4, uuidv7(), 'other', 'base', 'reset_cdc')`,
+        [wsA, syncA, wsB, syncB],
+      );
+      await t.pool.query(
         "INSERT INTO retl_sync_state (sync_id, row_key, row_hash) VALUES ($1, 'k1', 'h1'), ($2, 'k2', 'h2')",
         [syncA, syncB],
       );
@@ -580,6 +585,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           "retl_sync_state",
           "retl_sync_runs",
           "retl_sync_drafts",
+          "retl_sync_triggers",
           "alert_state",
           "consent_withdrawals",
           "shopify_erasures",
@@ -727,6 +733,9 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         const retlDrafts = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_drafts`);
         assert.deepEqual(retlDrafts.rows.map(r => r.sync_id), [syncA]);
 
+        const retlTriggers = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_triggers`);
+        assert.deepEqual(retlTriggers.rows.map(r => r.sync_id), [syncA]);
+
         const retlStateRows = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_state`);
         assert.deepEqual(retlStateRows.rows.map((r) => r.sync_id), [syncA]);
 
@@ -820,6 +829,14 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           tx.transaction(async sp => {
             await sp.execute(sql`INSERT INTO retl_sync_drafts (workspace_id, sync_id, author_hash, base_version, proposed_schedule_minutes)
               VALUES (${wsB}, ${syncB}, 'foreign', 'base', 60)`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_triggers (workspace_id, sync_id, request_id, author_hash, revision, mode)
+              VALUES (${wsB}, ${syncB}, uuidv7(), 'foreign', 'base', 'incremental')`);
           }),
           isRlsViolation,
         );

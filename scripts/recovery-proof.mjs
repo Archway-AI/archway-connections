@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
 import test from "node:test";
 import { httpError, request } from "@archwayai/connections-sdk";
 import { createTestApp, evt, fakeAdapter, seedWorkspace } from "../packages/server/test/helpers.ts";
+import { setup as setupWarehouse } from "../packages/server/test/retl-studio-fixture.ts";
+import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { runWorkerOnce } from "../packages/server/src/worker.ts";
 
 const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
@@ -13,9 +16,9 @@ assert.ok(admin?.hostname === "127.0.0.1" && !admin.password && !admin.search &&
   "Use a disposable local PostgreSQL test cluster with no password");
 const command = promisify(execFile);
 
-// Restore only the delivery plane. The target gets its own migrations and fresh runtime credentials.
-async function copyData(origin, target) {
-  const tables = ["workspaces", "sources", "destinations", "events", "deliveries", "delivery_log"];
+// The target gets its own migrations and fresh runtime credentials.
+async function copyData(origin, target, records = ["events", "deliveries", "delivery_log"]) {
+  const tables = ["workspaces", "sources", "destinations", ...records];
   const { stdout } = await command("pg_dump", [
     "--data-only", "--format=custom", "--no-password", "--no-owner", "--no-acl", ...tables.map(t => "--table=public." + t), origin.url,
   ], { encoding: "buffer", maxBuffer: 8 * 1024 * 1024 });
@@ -243,4 +246,46 @@ test("restore a lost HTTP acknowledgement and settle only the verified unkeyed r
   assert.equal(attempts.length, 4);
   assert.equal(effects.length, 3);
   t.diagnostic("Four attempts, three effects. Delayed readback verified one unkeyed receipt. Settlement logged once. The other workspace retained its uncertain delivery.");
+});
+
+test("restore an acknowledged custom reset, execute once and retain the request order", async t => {
+  const { t: origin, id, call, server, now } = await setupWarehouse(t);
+  await origin.pool.query("update retl_syncs set schedule_minutes = null where id = $1", [id]);
+  const status = instance => call("author", "/triggers?sync_id=" + id, undefined, instance);
+  const { revision } = (await status()).json;
+  const reset = { sync_id: id, mode: "reset_cdc", revision, request_id: randomUUID(), confirm: true };
+  const original = await call("author", "/triggers", reset);
+  assert.equal(original.status, 202);
+  const replica = await createTestApp({ adapters: origin.deps.adapters, now: () => now });
+  t.after(() => replica.drop());
+  assert.notEqual(replica.url, origin.url);
+  await copyData(origin, replica, ["retl_syncs", "retl_sync_state", "retl_sync_runs", "retl_sync_triggers"]);
+  const standby = server(false, replica.deps);
+  assert.deepEqual((await status(standby)).json, original.json);
+  const replay = () => call("author", "/triggers", reset, standby);
+  assert.equal((await replay()).status, 200);
+  let queries = 0;
+  const poll = () => runDueRetlSyncs(replica.deps, {
+    driver: { async query() {
+      queries++;
+      return [{ id: "private_customer", email: "synthetic@example.test", scope: "marketing" }];
+    } },
+  });
+  const polls = await Promise.all([poll(), poll()]);
+  assert.equal(polls.reduce((sum, p) => sum + p.executed, 0), 1);
+  assert.equal(queries, 1);
+  const complete = (await status(standby)).json;
+  assert.equal(complete.request.status, "completed");
+  assert.deepEqual((await replay()).json, complete);
+  assert.equal((await poll()).checked, 0);
+  const next = { ...reset, request_id: randomUUID(), mode: "incremental" };
+  assert.equal((await call("author", "/triggers", next, standby)).status, 202);
+  assert.equal((await status(standby)).json.request.id, next.request_id);
+  const delta = await poll();
+  assert.equal(delta.results[0].unchanged, 1);
+  assert.equal(queries, 2);
+  assert.equal((await replica.pool.query("select 1 from deliveries")).rowCount, 0);
+  const order = await replica.pool.query("select request_id from retl_sync_triggers order by position");
+  assert.deepEqual(order.rows.map(row => row.request_id), [reset.request_id, next.request_id]);
+  t.diagnostic("Restored the queue, replayed before and after execution, then accepted a new request. Two reads, no deliveries.");
 });

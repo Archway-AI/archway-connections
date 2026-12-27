@@ -10,16 +10,17 @@ import { z } from "zod";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { RETL_DRIVERS, destinations, retlSyncRuns, retlSyncState, retlSyncs, sources, workspaces } from "../db/schema.ts";
+import { RETL_DRIVERS, destinations, retlSyncRuns, retlSyncState, retlSyncs, retlSyncTriggers as requests, sources, workspaces } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
 import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
-import { defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
+import { applyReviewedProfileConsent, defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
+import type { inspectProfile } from "./review-target.ts";
 import { dependencyBlock, RetlBlocked } from "./dependencies.ts";
 import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 
@@ -454,6 +455,8 @@ const safeErrorText = (err: unknown): string => {
   return `warehouse query failed (${errorLabel(err)})`;
 };
 
+export class RetlQueueConflict extends RetlSafeError {}
+
 export class RetlCancelled extends RetlSafeError {
   constructor() {
     super("Reverse ETL run cancelled before applying changes");
@@ -565,7 +568,26 @@ export function diagnoseRetlSync(sync: RetlSyncRow, revision: string) {
   };
 }
 
-export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptions = {}): Promise<RetlRunResult> {
+export function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptions = {}) {
+  return execute(deps, syncId, opts);
+}
+
+type QueuedRun = {
+  workspaceId: string;
+  requestId: string;
+  inspectProfile: typeof inspectProfile;
+};
+
+export async function runQueuedRetlSync(
+  deps: Deps, syncId: string,
+  opts: Pick<RetlRunOptions, "driver" | "maxRows" | "observedAt"> & { workspaceId: string }, requestId: string,
+) {
+  // The Klaviyo profile definition itself depends on the runner's column schema.
+  const { inspectProfile } = await import("./review-target.ts");
+  return execute(deps, syncId, { ...opts, testProfileOnly: true }, { workspaceId: opts.workspaceId, requestId, inspectProfile });
+}
+
+async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedRun?: QueuedRun): Promise<RetlRunResult> {
   const started = performance.now();
   const maxRows = opts.maxRows ?? DEFAULT_RETL_MAX_ROWS;
   const dryRun = opts.dryRun ?? false;
@@ -578,6 +600,14 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
   let sync: RetlSyncRow | undefined;
   const leaseToken = dryRun ? undefined : randomUUID();
   let runId: string | undefined;
+  let request: typeof requests.$inferSelect | undefined;
+
+  async function checkReview(tx: Deps) {
+    if (!queuedRun || !request) return;
+    const { state, routes } = await queuedRun.inspectProfile(tx, queuedRun.workspaceId, syncId, true);
+    if (!state.eligible || state.version !== request.revision) throw new RetlSafeError("The reviewed test sync changed.");
+    return routes.routes;
+  }
 
   if (!leaseToken) {
     [sync] = await runLookupScope(() =>
@@ -593,6 +623,19 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     const dueAt = opts.observedAt ?? now;
     const nowIso = dueAt.toISOString();
     sync = await runLookupScope(() => inTransaction(deps, async (tx) => {
+      if (queuedRun) {
+        // Lock the reviewed target before the request, in the same order as admission.
+        const { workspaceId, requestId } = queuedRun;
+        const { state } = await queuedRun.inspectProfile(tx, workspaceId, syncId, true);
+        const pending = and(eq(requests.workspaceId, workspaceId), eq(requests.syncId, syncId),
+          eq(requests.requestId, requestId), isNull(requests.runId), eq(requests.stale, false));
+        [request] = await tx.db.select().from(requests).where(pending).for("update");
+        if (!request) return;
+        if (!state.eligible || state.version !== request.revision) {
+          await tx.db.update(requests).set({ stale: true }).where(pending);
+          return;
+        }
+      }
       const [claimed] = await tx.db
         .update(retlSyncs)
         .set({ runningToken: leaseToken, runningUntil: until })
@@ -618,6 +661,15 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         .returning();
       if (!claimed) return undefined;
       const { workspaceId } = claimed;
+      if (!queuedRun) {
+        // Take a fresh snapshot after the lease UPDATE acquired the sync lock. A
+        // previously selected scheduled run must not overtake a committed reset.
+        const [pending] = await tx.db.select({ id: requests.requestId }).from(requests).where(and(
+          eq(requests.workspaceId, workspaceId), eq(requests.syncId, syncId),
+          isNull(requests.runId), eq(requests.stale, false),
+        ));
+        if (pending) throw new RetlQueueConflict("A custom run is queued. Check its status before running again.");
+      }
       await tx.db.update(retlSyncRuns).set({ status: "expired", finishedAt: now }).where(and(
         eq(retlSyncRuns.workspaceId, workspaceId), eq(retlSyncRuns.syncId, syncId), isNull(retlSyncRuns.finishedAt),
       ));
@@ -625,11 +677,17 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         workspaceId, syncId, leaseToken, startedAt: now,
         trigger: opts.requireScheduleDue ? "scheduled" : "manual", status: "reading",
       }).returning({ id: retlSyncRuns.id });
+      if (request) {
+        await tx.db.update(requests).set({ runId: attempt!.id }).where(and(
+          eq(requests.workspaceId, workspaceId), eq(requests.requestId, request.requestId),
+        ));
+      }
       checkDeadline(tx, until);
       runId = attempt!.id;
       return claimed;
     }));
     if (!sync) {
+      if (queuedRun) throw new RetlQueueConflict("Queued request is already running or no longer available");
       const [exists] = await runLookupScope(() =>
         deps.db
           .select({
@@ -680,6 +738,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     if (leaseToken) {
       await inTransaction(deps, async tx => {
+        await checkReview(tx);
         const deadline = await assertAndRenewLease(tx, activeSync, leaseToken);
         await recordRun(tx, activeSync, leaseToken, { status: "applying" });
         checkDeadline(tx, deadline);
@@ -714,7 +773,9 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     for (const [rowKey, p] of projected.entries()) {
       const prev = existing.get(rowKey);
-      const kind = retlRowChange(prev, p.rowHash, sync.syncMode);
+      const diff = retlRowChange(prev, p.rowHash, sync.syncMode);
+      const refresh = request?.mode === "full_resync" && p.effectiveConsentScope === "marketing";
+      const kind = refresh && diff === "unchanged" ? "updated" : diff;
       if (kind === "unchanged") {
         unchanged++;
         continue;
@@ -844,6 +905,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       const slice = changes.slice(i, i + INGEST_CHUNK_SIZE);
       const parsedItems: { change: Change; event: ArchwayEvent; stated: boolean; blocked?: BlockedContract }[] = [];
       const eventlessUpserts: StateUpsert[] = [];
+      const baseline: { userId: string; scope: ConsentScopeValue; state: StateUpsert }[] = [];
       let chunkEmitted = 0;
       let chunkRejected = 0;
 
@@ -852,10 +914,14 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
           eventlessUpserts.push(toStateUpsert(c));
           continue;
         }
-        chunkEmitted++;
+        if (request?.mode !== "reset_cdc") chunkEmitted++;
         const p = parseEvent(c.event, parseDefaults);
         if (!p.ok) {
           chunkRejected++;
+          continue;
+        }
+        if (request?.mode === "reset_cdc" && c.kind !== "removed") {
+          baseline.push({ userId: c.row.identity.user_id!, scope: c.row.effectiveConsentScope, state: toStateUpsert(c) });
           continue;
         }
         parsedItems.push({ change: c, event: p.event, stated: c.stated });
@@ -863,12 +929,22 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
       const chunk = await inTransaction(deps, async (tx) => {
         let testDestinationId: string | undefined;
-        if (testOnly) {
+        const reviewedRoutes = await checkReview(tx);
+        if (reviewedRoutes) {
+          testDestinationId = testWarehouseRoute(reviewedRoutes, sync)?.id;
+        } else if (testOnly) {
           // Serialize the route check and the outbox write with destination edits.
           await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, activeSync.workspaceId)).for("share");
           testDestinationId = (await checkTestWarehouse(tx, activeSync.workspaceId, activeSync))?.id;
         }
         const deadline = await assertAndRenewLease(tx, sync, leaseToken);
+        if (reviewedRoutes && baseline.length) {
+          const live = await applyReviewedProfileConsent(tx, sync.workspaceId, reviewedRoutes, now, baseline);
+          for (const row of live) {
+            if (row.scope !== "marketing") held++;
+            eventlessUpserts.push(row.state);
+          }
+        }
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
         const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
         const results =
@@ -922,7 +998,9 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     }
 
     if (projectionError) throw projectionError;
+    if (request && eventsRejected) throw new RetlSafeError("Some test rows were rejected. Review the profile mapping.");
     const summary: RetlRunSummaryRecord = {
+      ...(request?.mode === "reset_cdc" && { phase: "Silent baseline" }),
       as_of: now.toISOString(),
       dry_run: false,
       rows_scanned: projected.size,

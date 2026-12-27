@@ -405,16 +405,15 @@ function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>)
   return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
 }
 
-// A reviewed model can withdraw consent without emitting an event. Use the same
-// UID aliases, erasure guards and cohort rules as event-backed withdrawals.
-export async function applyReviewedWithdrawals(
-  tx: Deps, workspaceId: string, dests: DestinationRow[], at: Date,
-  changes: readonly { userId: string; scope: Exclude<ConsentScope, "marketing"> }[],
-) {
-  if (!changes.length) return;
-  const entries = changes.map(({ userId, scope }) => {
-    const keys = withCanonicalUids(personKeysOf({ user_id: userId }));
-    return { keys, scope, at, guards: erasureGuardsForKeys(workspaceId, keys) };
+// Silent checkpoints need the same erasure guards and withdrawals as event-backed
+// updates. Only the returned profiles can be checkpointed under these locks.
+export async function applyReviewedProfileConsent<T extends { userId: string; scope: ConsentScope }>(
+  tx: Deps, workspaceId: string, dests: DestinationRow[], at: Date, changes: readonly T[],
+): Promise<T[]> {
+  if (!changes.length) return [];
+  const entries = changes.map(change => {
+    const keys = withCanonicalUids(personKeysOf({ user_id: change.userId }));
+    return { keys, scope: change.scope, at, guards: erasureGuardsForKeys(workspaceId, keys), change };
   });
   const locks = splitProfileLocks(workspaceId, entries.flatMap(entry => entry.guards.lockKeys));
   await acquireErasureLocks(tx.db, locks.nonProfileLocks);
@@ -422,11 +421,13 @@ export async function applyReviewedWithdrawals(
   await acquireErasureLocks(tx.db, [...locks.profileIds, ...mapped].map(id => profileLockKey(workspaceId, id)));
   const erased = await findErasureTombstones(tx.db, workspaceId, entries.flatMap(entry => entry.guards.tombstoneHashes));
   const live = entries.filter(entry => !entry.guards.tombstoneHashes.some(hash => erased.has(hash)));
-  await recordWithdrawalsBatch(tx, workspaceId, live, dests);
-  if (tx.cdpEnabled) {
-    const keys = live.flatMap(entry => entry.keys);
+  const withdrawals = live.filter(entry => entry.scope !== "marketing");
+  await recordWithdrawalsBatch(tx, workspaceId, withdrawals, dests);
+  if (tx.cdpEnabled && withdrawals.length) {
+    const keys = withdrawals.flatMap(entry => entry.keys);
     await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, keys));
   }
+  return live.map(entry => entry.change);
 }
 
 async function applyEventWithdrawal(

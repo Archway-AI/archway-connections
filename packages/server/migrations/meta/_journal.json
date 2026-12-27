@@ -225,6 +225,13 @@
       "when": 1799035200000,
       "tag": "0036_retl_sync_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1799208000000,
+      "tag": "0038_retl_sync_triggers",
+      "breakpoints": true
     }
   ]
 }

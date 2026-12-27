@@ -1,9 +1,17 @@
-import { and, desc, eq, lt } from "drizzle-orm";
-import { retlSyncRuns, retlSyncs, sources } from "../db/schema.ts";
+import { and, desc, eq, isNull, lt } from "drizzle-orm";
+import { retlSyncRuns, retlSyncs, retlSyncTriggers as requests, sources } from "../db/schema.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import type { RetlSyncRow } from "./runner.ts";
 
 type Sync = Pick<RetlSyncRow, "id" | "workspaceId">;
+
+// Call under the sync lock. Restoring the old configuration must not revive a queued run.
+export async function invalidatePendingRun(tx: Deps, sync: Sync) {
+  await tx.db.update(requests).set({ stale: true }).where(and(
+    eq(requests.workspaceId, sync.workspaceId), eq(requests.syncId, sync.id),
+    isNull(requests.runId), eq(requests.stale, false),
+  ));
+}
 
 function scope(sync: Sync) {
   return and(eq(retlSyncRuns.workspaceId, sync.workspaceId), eq(retlSyncRuns.syncId, sync.id));

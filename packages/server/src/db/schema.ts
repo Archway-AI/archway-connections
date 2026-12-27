@@ -377,6 +377,7 @@ export const retlSyncRuns = pgTable("retl_sync_runs", {
 }, (t) => [
   foreignKey({ name: "retl_sync_runs_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
   uniqueIndex("retl_sync_runs_history_ix").on(t.workspaceId, t.syncId, t.position),
+  uniqueIndex("retl_sync_runs_target_ix").on(t.workspaceId, t.syncId, t.id),
   uniqueIndex("retl_sync_runs_open_ix").on(t.workspaceId, t.syncId).where(sql`${t.finishedAt} IS NULL`),
 ]);
 
@@ -399,6 +400,27 @@ export const retlSyncDrafts = pgTable("retl_sync_drafts", {
   uniqueIndex("retl_sync_drafts_pending_ix").on(t.workspaceId, t.syncId).where(sql`${t.status} = 'pending'`),
   uniqueIndex("retl_sync_drafts_inbox_ix").on(t.workspaceId, t.position),
   uniqueIndex("retl_sync_drafts_history_ix").on(t.workspaceId, t.syncId, t.position),
+]);
+
+export const RETL_TRIGGER_MODES = ["incremental", "full_resync", "reset_cdc"] as const;
+
+export const retlSyncTriggers = pgTable("retl_sync_triggers", {
+  workspaceId: uuid("workspace_id").notNull(),
+  requestId: uuid("request_id").notNull(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  syncId: uuid("sync_id").notNull(),
+  authorHash: text("author_hash").notNull(),
+  revision: text("revision").notNull(),
+  mode: text("mode", { enum: RETL_TRIGGER_MODES }).notNull(),
+  runId: uuid("run_id"),
+  stale: boolean("stale").notNull().default(false),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.requestId] }),
+  foreignKey({ name: "retl_sync_triggers_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  foreignKey({ name: "retl_sync_triggers_run_fk", columns: [t.workspaceId, t.syncId, t.runId], foreignColumns: [retlSyncRuns.workspaceId, retlSyncRuns.syncId, retlSyncRuns.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_triggers_pending_ix").on(t.workspaceId, t.syncId).where(sql`${t.runId} IS NULL AND NOT ${t.stale}`),
+  uniqueIndex("retl_sync_triggers_history_ix").on(t.workspaceId, t.syncId, t.position),
 ]);
 
 export type RetlRowIdentityRecord = {

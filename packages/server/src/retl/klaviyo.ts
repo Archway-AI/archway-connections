@@ -6,8 +6,9 @@ import { changeDestinations } from "../admin/segment-bridge.ts";
 import { SUPPRESSION_TX_ENTRIES } from "../consent-withdrawal.ts";
 import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../db/schema.ts";
 import { nowOf, type Deps } from "../deps.ts";
-import { applyReviewedWithdrawals } from "../ingest.ts";
+import { applyReviewedProfileConsent } from "../ingest.ts";
 import { sha256Hex } from "../secrets.ts";
+import { invalidatePendingRun } from "./history.ts";
 import {
   canonicalJson, checkTestWarehouse, OptionalProfileColumns, RetlColumnName, DEFAULT_RETL_MAX_ROWS, defaultRetlDriver,
   projectRetlRows, retlRowChange, RetlSafeError, type RetlSyncRow, runRetlSync,
@@ -149,6 +150,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
         enabled: false, runningToken: null, runningUntil: null, updatedAt,
       }).where(eq(retlSyncs.id, input.id));
       await tx.db.update(destinations).set({ enabled: false, updatedAt }).where(eq(destinations.id, direct.id));
+      await invalidatePendingRun(tx, current.sync);
       return { paused: true };
     });
   }
@@ -190,7 +192,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
       const updatedAt = nextRevisionTime(tx, sync);
       holdTime ??= updatedAt;
       const end = offset + SUPPRESSION_TX_ENTRIES;
-      await applyReviewedWithdrawals(tx, workspaceId, routes, holdTime, holds.slice(offset, end));
+      await applyReviewedProfileConsent(tx, workspaceId, routes, holdTime, holds.slice(offset, end));
       if (end < holds.length) return null;
       await tx.db.update(retlSyncs).set({
         enabled: true, scheduleMinutes, runningToken: null, runningUntil: null, updatedAt,
