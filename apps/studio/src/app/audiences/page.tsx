@@ -22,6 +22,7 @@ import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import type { AudiencesResponse } from "../../lib/types.ts";
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
+import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel } from "./CohortSyncsPanel.tsx";
 import { ErrorAlert, WriteButton } from "./write-ui.tsx";
 
@@ -305,7 +306,10 @@ export default function AudiencesPage() {
       </TabsContent>
 
       <TabsContent value="outbox" className="m-0 space-y-5">
-        <CohortSyncsPanel onChanged={() => void loadAudiences()} />
+        <CohortSyncsPanel
+          key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`}
+          onChanged={() => void loadAudiences()}
+        />
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <KpiCard

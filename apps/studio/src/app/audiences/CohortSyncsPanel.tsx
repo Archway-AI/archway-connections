@@ -25,6 +25,7 @@ import {
   StudioWriteError,
   useStudioWriteAccess,
 } from "../../lib/cdp-write-client.ts";
+import { KlaviyoListComparison } from "./KlaviyoListComparison.tsx";
 import { CohortSyncDialog } from "./CohortSyncDialog.tsx";
 import {
   ConfirmDialog,
@@ -186,6 +187,9 @@ export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => voi
                         <div className="aui-mono text-[0.6875rem] text-ds-muted">
                           {sync.sync_id.slice(0, 8)}…
                         </div>
+                        {sync.destination_type === "klaviyo_list" && (
+                          <KlaviyoListComparison sync={sync} disabled={busy || loading} />
+                        )}
                       </td>
                       <td className="py-2.5 pr-3 text-ds-foreground">{audienceName(sync.audience_id)}</td>
                       <td className="py-2.5 pr-3 text-ds-muted">

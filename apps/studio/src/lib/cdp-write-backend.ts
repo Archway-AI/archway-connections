@@ -12,6 +12,7 @@ import {
   STUDIO_CSRF_HEADER,
   STUDIO_IDEMPOTENCY_HEADER,
   type CohortSyncsResponse,
+  type KlaviyoMembership,
   type LiftSummary,
   type MetricSampleEvent,
   type ObjectTypesResponse,
@@ -663,6 +664,53 @@ export async function handleSyncsGet(request: Request, options: ReadOptions = {}
       : [],
   };
   return studioJsonResponse(body, 200);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isMembership(value: unknown, syncId: string): value is KlaviyoMembership {
+  if (!isPlainObject(value) || Object.keys(value).length !== 10) return false;
+  const { sync_id, checked_at, expected, observed, matched, missing, other, pages, pending, dead_letter } = value;
+  return sync_id === syncId && typeof checked_at === "string" && Number.isFinite(Date.parse(checked_at))
+    && new Date(checked_at).toISOString() === checked_at
+    && isCount(expected) && isCount(observed) && isCount(matched) && isCount(missing) && isCount(other)
+    && expected === matched + missing && observed === matched + other
+    && isCount(pages) && pages > 0 && isCount(pending) && isCount(dead_letter);
+}
+
+export async function handleKlaviyoMembershipGet(
+  request: Request,
+  routeContext: CdpRouteContext,
+  options: ReadOptions = {},
+): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const id = normalizeUuidLower((await routeContext.params)?.["syncId"] ?? "");
+  if (!id || request.method !== "GET" || new URL(request.url).search || request.body) {
+    return studioErrorResponse("invalid_request", 400);
+  }
+  const env = options.env ?? process.env;
+  if (env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() !== "oidc") {
+    return studioErrorResponse("operator_token_required", 403);
+  }
+  const res = await fetchConnectionsBackendJson<unknown>(
+    gate.auth,
+    `/cdp/audience-syncs/${id}/klaviyo-membership`,
+    { ...backendOptions(options), timeoutMs: 20_000 },
+  );
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) return studioErrorResponse("forbidden", res.status);
+    if (res.status === 404) return studioErrorResponse("not_found", 404);
+    if (res.status === 409 && (res.error === "membership_changed" || res.error === "membership_unavailable")) {
+      return studioErrorResponse(res.error, 409);
+    }
+    if (res.status === 422 && res.error === "membership_limit") return studioErrorResponse(res.error, 422);
+  }
+  return res.ok && res.status === 200 && isMembership(res.data, id)
+    ? studioJsonResponse(res.data)
+    : studioErrorResponse("membership_read_failed", 502);
 }
 
 export async function handleObjectTypesGet(request: Request, options: ReadOptions = {}): Promise<Response> {

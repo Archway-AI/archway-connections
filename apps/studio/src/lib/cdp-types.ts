@@ -67,6 +67,19 @@ export interface CohortSyncRecord {
   readonly last_generation: number;
 }
 
+export interface KlaviyoMembership {
+  readonly sync_id: string;
+  readonly checked_at: string;
+  readonly expected: number;
+  readonly observed: number;
+  readonly matched: number;
+  readonly missing: number;
+  readonly other: number;
+  readonly pages: number;
+  readonly pending: number;
+  readonly dead_letter: number;
+}
+
 export interface CohortOutboxSnapshot {
   readonly counts: {
     readonly pending: number;

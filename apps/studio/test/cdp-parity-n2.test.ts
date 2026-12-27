@@ -11,6 +11,7 @@ import {
   DELETE as deleteSync,
   PATCH as patchSync,
 } from "../src/app/api/studio/audience-syncs/[syncId]/route.ts";
+import { GET as getKlaviyoMembership } from "../src/app/api/studio/audience-syncs/[syncId]/klaviyo-membership/route.ts";
 import { POST as postSyncRun } from "../src/app/api/studio/audience-syncs/[syncId]/run/route.ts";
 import { GET as getCsrf } from "../src/app/api/studio/csrf/route.ts";
 import { GET as getMetrics } from "../src/app/api/studio/metrics/route.ts";
@@ -45,6 +46,7 @@ import {
   handleObjectRecordsGet,
   handleSuppressionsGet,
   handleSyncsGet,
+  handleKlaviyoMembershipGet,
   resolveProfileExportTarget,
   studioCsrfToken,
   type CdpWriteAction,
@@ -713,6 +715,69 @@ describe("read handlers", () => {
     });
   });
 
+  describe("Klaviyo membership", () => {
+    const path = `/api/studio/audience-syncs/${SYNC_ID}/klaviyo-membership`;
+    const context = { params: Promise.resolve({ syncId: SYNC_ID }) };
+    const env = { ...ENV, CONNECTIONS_BACKEND_AUTH_MODE: "oidc" };
+    const comparison = {
+      sync_id: SYNC_ID, checked_at: "2026-12-27T09:00:00.000Z", pages: 2,
+      expected: 102, observed: 103, matched: 101, missing: 1, other: 2, pending: 1, dead_letter: 2,
+    };
+
+    it("forwards the signed-in viewer and returns only this sync's counts without caching", async () => {
+      const req = getRequest(path, { org_role: "viewer" });
+      const stub = stubBackend(() => jsonRes(comparison, 200));
+      const res = await handleKlaviyoMembershipGet(req, context, { env, verifier, fetchImpl: stub.fetchImpl });
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get("cache-control") ?? "", /no-store/);
+      assert.deepEqual(await res.json(), comparison);
+      assert.equal(stub.calls.length, 1);
+      const [call] = stub.calls;
+      assert.ok(call);
+      assert.equal(call.method, "GET");
+      assert.equal(call.url, `${API}/admin/v1/workspaces/${WS_A}/cdp/audience-syncs/${SYNC_ID}/klaviyo-membership`);
+      assert.equal(call.headers["Authorization"], req.headers.get("authorization"));
+      assert.equal(call.body, undefined);
+    });
+
+    it("rejects an invalid target, extra parameters, HEAD, conflicting scope or a shared key before dispatch", async () => {
+      const stub = stubBackend();
+      const options = { env, verifier, fetchImpl: stub.fetchImpl };
+      const badId = { params: Promise.resolve({ syncId: "unknown" }) };
+      const head = new Request(getRequest(path), { method: "HEAD" });
+      assert.equal((await handleKlaviyoMembershipGet(getRequest(path), badId, options)).status, 400);
+      assert.equal((await handleKlaviyoMembershipGet(getRequest(path + "?page=2"), context, options)).status, 400);
+      assert.equal((await handleKlaviyoMembershipGet(head, context, options)).status, 400);
+      assert.equal((await handleKlaviyoMembershipGet(getRequest(path + "?workspace=" + WS_B), context, options)).status, 403);
+      assert.equal((await handleKlaviyoMembershipGet(getRequest(path), context, { ...options, env: ENV })).status, 403);
+      assert.equal(stub.calls.length, 0);
+    });
+
+    it("returns no totals when a response contradicts itself, contains identifiers or belongs to another sync", async () => {
+      for (const invalid of [
+        { sync_id: PROFILE_ID }, { checked_at: "not a time" }, { expected: 0 }, { other: 3 },
+        { pending: -1 }, { dead_letter: 1.5 }, { pages: 0 }, { profile_id: PROFILE_ID },
+      ]) {
+        const stub = stubBackend(() => jsonRes({ ...comparison, ...invalid }, 200));
+        const res = await handleKlaviyoMembershipGet(getRequest(path), context, { env, verifier, fetchImpl: stub.fetchImpl });
+        assert.equal(res.status, 502);
+        assert.deepEqual(await res.json(), { error: "membership_read_failed" });
+      }
+    });
+
+    it("keeps actionable error codes and drops provider details", async () => {
+      for (const [status, error] of [
+        [409, "membership_changed"], [409, "membership_unavailable"], [422, "membership_limit"],
+        [502, "membership_read_failed"], [502, "unknown details"],
+      ] as const) {
+        const stub = stubBackend(() => jsonRes({ error, detail: PROFILE_ID }, status));
+        const res = await handleKlaviyoMembershipGet(getRequest(path), context, { env, verifier, fetchImpl: stub.fetchImpl });
+        assert.equal(res.status, status);
+        assert.deepEqual(await res.json(), { error: status === 502 ? "membership_read_failed" : error });
+      }
+    });
+  });
+
   it("audience-syncs: all 404 means cdpDisabled", async () => {
     const stub = stubBackend(() => jsonRes({ error: "not_found" }, 404));
     const res = await handleSyncsGet(getRequest("/api/studio/audience-syncs"), { env: ENV, verifier, fetchImpl: stub.fetchImpl });
@@ -780,6 +845,7 @@ describe("route files are wired to the guard", () => {
     ["GET csrf", getCsrf],
     ["GET profiles/[profileId]/klaviyo-subscriptions", getKlaviyoSubscriptions],
     ["GET audience-syncs", getSyncs],
+    ["GET audience-syncs/[syncId]/klaviyo-membership", getKlaviyoMembership],
     ["GET objects", getObjects],
     ["GET objects/[slug]/records", getObjectRecords],
     ["GET suppressions", getSuppressions],
