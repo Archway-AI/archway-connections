@@ -758,12 +758,16 @@ describe("Profile & Decisioning API", () => {
     await t.pool.query(`REVOKE ALL ON TABLE public.cdp_schema_migrations FROM ${role}`);
     await t.pool.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
     await t.pool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO ${role}`);
+    await t.pool.query(`GRANT EXECUTE ON FUNCTION public.archway_lookup_workspace(text) TO ${role}`);
+    await t.pool.query(`GRANT EXECUTE ON FUNCTION public.archway_lookup_source_by_key_hash(text, boolean) TO ${role}`);
     const url = new URL(t.url);
     url.username = role;
     url.password = password;
     const runtime = createDb(url.toString(), { max: 4 });
     ctx.after(async () => {
       await runtime.pool.end();
+      await t.pool.query(`REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM ${role}`);
+      await t.pool.query(`REVOKE ALL ON FUNCTION public.archway_lookup_source_by_key_hash(text, boolean) FROM ${role}`);
       await t.pool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${role}`);
       await t.pool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA cdp_related FROM ${role}`);
       await t.pool.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${role}`);

@@ -13,8 +13,10 @@ export type Db = ReturnType<typeof createDb>["db"];
 export type DbTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type DbTransactionConfig = Parameters<Db["transaction"]>[1];
 
-export const WORKSPACE_ID_GUC = "archway.workspace_id" as const;
-export const SYSTEM_SCOPE_GUC = "archway.system_scope" as const;
+export const WORKSPACE_ID_GUC = "app.workspace_id" as const;
+export const SYSTEM_SCOPE_GUC = "app.system_scope" as const;
+export const LEGACY_WORKSPACE_ID_GUC = "archway.workspace_id" as const;
+export const LEGACY_SYSTEM_SCOPE_GUC = "archway.system_scope" as const;
 
 /**
  * Immutable PostgreSQL 18 Row Level Security scope carried across async execution via
@@ -27,6 +29,12 @@ export type RlsScope =
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const rlsScopeStorage = new AsyncLocalStorage<RlsScope>();
 const rootDbs = new WeakSet<object>();
+const txScopes = new WeakMap<object, RlsScope>();
+
+function sameScope(a: RlsScope | undefined, b: RlsScope): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  return a.kind === "system" || (b.kind === "workspace" && a.workspaceId === b.workspaceId);
+}
 
 function normalizeWorkspaceId(workspaceId: string): string {
   const normalized = workspaceId.trim().toLowerCase();
@@ -76,13 +84,24 @@ export function runWithSystemScope<T>(fn: () => T): T {
 /**
  * Returns the transaction-local `set_config(...)` SQL expression for `scope` (safe for embedding
  * in a simple-protocol `BEGIN; SELECT <rlsScopeSql>` preamble; workspaceId is strictly validated as lowercase UUID).
+ * Dual-writes canonical (`app.*`) and legacy (`archway.*`) GUCs identically during zero-downtime migration.
  */
 export function rlsScopeSql(scope: RlsScope): string {
   if (scope.kind === "system") {
-    return "set_config('archway.workspace_id', '', true), set_config('archway.system_scope', '1', true)";
+    return (
+      "set_config('app.workspace_id', '', true), " +
+      "set_config('archway.workspace_id', '', true), " +
+      "set_config('app.system_scope', '1', true), " +
+      "set_config('archway.system_scope', '1', true)"
+    );
   }
   const normalized = normalizeWorkspaceId(scope.workspaceId);
-  return `set_config('archway.system_scope', '0', true), set_config('archway.workspace_id', '${normalized}', true)`;
+  return (
+    "set_config('app.system_scope', '0', true), " +
+    "set_config('archway.system_scope', '0', true), " +
+    `set_config('app.workspace_id', '${normalized}', true), ` +
+    `set_config('archway.workspace_id', '${normalized}', true)`
+  );
 }
 
 function txConfigSql(config?: DbTransactionConfig): string {
@@ -96,10 +115,57 @@ function txConfigSql(config?: DbTransactionConfig): string {
   return chunks.length > 0 ? ` ${chunks.join(" ")}` : "";
 }
 
+type PriorGucs = {
+  prev_app_ws: string | null;
+  prev_app_sys: string | null;
+  prev_legacy_ws: string | null;
+  prev_legacy_sys: string | null;
+};
+
+async function readPriorGucs(tx: DbTx): Promise<PriorGucs> {
+  // Always read prior GUC values in a dedicated statement BEFORE mutating any setting
+  // (PostgreSQL does not guarantee evaluation order within a single SELECT target list).
+  const res = await tx.execute<PriorGucs>(sql`
+    SELECT
+      current_setting('app.workspace_id', true) AS prev_app_ws,
+      current_setting('app.system_scope', true) AS prev_app_sys,
+      current_setting('archway.workspace_id', true) AS prev_legacy_ws,
+      current_setting('archway.system_scope', true) AS prev_legacy_sys
+  `);
+  return (
+    res.rows[0] ?? {
+      prev_app_ws: null,
+      prev_app_sys: null,
+      prev_legacy_ws: null,
+      prev_legacy_sys: null,
+    }
+  );
+}
+
+async function restorePriorGucs(tx: DbTx, prior: PriorGucs): Promise<void> {
+  // Unconditionally restore ALL canonical and legacy GUC values (including empty strings '')
+  // before RELEASE SAVEPOINT so an initially unscoped outer transaction stays fail-closed.
+  await tx.execute(sql`
+    SELECT
+      set_config('app.workspace_id', ${prior.prev_app_ws ?? ""}, true),
+      set_config('app.system_scope', ${prior.prev_app_sys ?? ""}, true),
+      set_config('archway.workspace_id', ${prior.prev_legacy_ws ?? ""}, true),
+      set_config('archway.system_scope', ${prior.prev_legacy_sys ?? ""}, true)
+  `);
+}
+
 /**
  * Runs `fn` inside a transaction with strictly transaction-local RLS scope for `workspaceId`
- * (`archway.workspace_id = <uuid>`, `archway.system_scope = '0'`), synced with AsyncLocalStorage.
- * Settings revert automatically on commit or rollback, and restore any outer scope when nested.
+ * (`app.workspace_id` + `archway.workspace_id` = `<uuid>`, `app.system_scope` + `archway.system_scope` = `'0'`),
+ * synced with AsyncLocalStorage.
+ *
+ * Nesting contract:
+ * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT set_config(...)`), automatically reverted on commit/rollback.
+ * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
+ * - Different-workspace active `tx`: rejected (open a separate transaction on root `db` instead).
+ * - Unscoped or system-scoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE
+ *   mutating, and unconditionally restores ALL prior GUCs (including `''`) before `RELEASE SAVEPOINT` (rolling back
+ *   the savepoint automatically on error).
  */
 export async function withWorkspaceScope<T>(
   db: Pick<Db, "transaction">,
@@ -108,27 +174,32 @@ export async function withWorkspaceScope<T>(
   config?: DbTransactionConfig,
 ): Promise<T> {
   const normalized = normalizeWorkspaceId(workspaceId);
+  const target: RlsScope = { kind: "workspace", workspaceId: normalized };
   if (rootDbs.has(db)) {
     return runWithWorkspaceScope(normalized, () => db.transaction(fn, config));
   }
+  const activeTxScope = txScopes.get(db);
+  if (!config && sameScope(activeTxScope, target) && sameScope(currentRlsScope(), target)) {
+    return runWithWorkspaceScope(normalized, () => fn(db as unknown as DbTx));
+  }
+  if (activeTxScope?.kind === "workspace" && activeTxScope.workspaceId !== normalized) {
+    throw new Error(
+      "withWorkspaceScope: cannot switch to a different workspace inside an active workspace-scoped transaction; open a separate transaction instead",
+    );
+  }
   return runWithWorkspaceScope(normalized, () =>
     db.transaction(async (tx) => {
-      const prev = await tx.execute<{ prev_ws: string | null; prev_sys: string | null }>(sql`
+      const prior = await readPriorGucs(tx);
+      await tx.execute(sql`
         SELECT
-          current_setting('archway.workspace_id', true) AS prev_ws,
-          current_setting('archway.system_scope', true) AS prev_sys,
+          set_config('app.system_scope', '0', true),
           set_config('archway.system_scope', '0', true),
+          set_config('app.workspace_id', ${normalized}, true),
           set_config('archway.workspace_id', ${normalized}, true)
       `);
-      const prior = prev.rows[0];
+      txScopes.set(tx, target);
       const result = await fn(tx);
-      if (prior && (prior.prev_ws || prior.prev_sys)) {
-        await tx.execute(sql`
-          SELECT
-            set_config('archway.workspace_id', ${prior.prev_ws ?? ""}, true),
-            set_config('archway.system_scope', ${prior.prev_sys ?? ""}, true)
-        `);
-      }
+      await restorePriorGucs(tx, prior);
       return result;
     }, config),
   );
@@ -136,36 +207,47 @@ export async function withWorkspaceScope<T>(
 
 /**
  * Runs `fn` inside a transaction with strictly transaction-local system scope
- * (`archway.system_scope = '1'`, `archway.workspace_id = ''`) for cross-workspace
- * background workers, maintenance jobs, or migrations, synced with AsyncLocalStorage.
- * Settings revert automatically on commit or rollback, and restore any outer scope when nested.
+ * (`app.system_scope` + `archway.system_scope` = `'1'`, workspace GUCs = `''`) for authorized
+ * cross-workspace background workers, maintenance jobs, or migrations, synced with AsyncLocalStorage.
+ *
+ * Nesting contract:
+ * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT set_config(...)`), automatically reverted on commit/rollback.
+ * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
+ * - Workspace-scoped active `tx`: rejected (never escalate an active workspace transaction to system scope).
+ * - Unscoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE mutating, and
+ *   unconditionally restores ALL prior GUCs (including `''`) before `RELEASE SAVEPOINT`.
  */
 export async function withSystemScope<T>(
   db: Pick<Db, "transaction">,
   fn: (tx: DbTx) => Promise<T>,
   config?: DbTransactionConfig,
 ): Promise<T> {
+  const target: RlsScope = { kind: "system" };
   if (rootDbs.has(db)) {
     return runWithSystemScope(() => db.transaction(fn, config));
   }
+  const activeTxScope = txScopes.get(db);
+  if (!config && sameScope(activeTxScope, target) && sameScope(currentRlsScope(), target)) {
+    return runWithSystemScope(() => fn(db as unknown as DbTx));
+  }
+  if (activeTxScope?.kind === "workspace") {
+    throw new Error(
+      "withSystemScope: cannot escalate an active workspace-scoped transaction to system scope; open a separate transaction instead",
+    );
+  }
   return runWithSystemScope(() =>
     db.transaction(async (tx) => {
-      const prev = await tx.execute<{ prev_ws: string | null; prev_sys: string | null }>(sql`
+      const prior = await readPriorGucs(tx);
+      await tx.execute(sql`
         SELECT
-          current_setting('archway.workspace_id', true) AS prev_ws,
-          current_setting('archway.system_scope', true) AS prev_sys,
+          set_config('app.workspace_id', '', true),
           set_config('archway.workspace_id', '', true),
+          set_config('app.system_scope', '1', true),
           set_config('archway.system_scope', '1', true)
       `);
-      const prior = prev.rows[0];
+      txScopes.set(tx, target);
       const result = await fn(tx);
-      if (prior && (prior.prev_ws || prior.prev_sys)) {
-        await tx.execute(sql`
-          SELECT
-            set_config('archway.workspace_id', ${prior.prev_ws ?? ""}, true),
-            set_config('archway.system_scope', ${prior.prev_sys ?? ""}, true)
-        `);
-      }
+      await restorePriorGucs(tx, prior);
       return result;
     }, config),
   );
@@ -277,6 +359,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
         bound._.session as ConstructorParameters<typeof NodePgTransaction>[1],
         boundSession.schema,
       ) as unknown as DbTx;
+      txScopes.set(tx, scope);
       await client.query(`begin${txConfigSql(config)}; select ${rlsScopeSql(scope)}`);
       let result: Awaited<ReturnType<typeof run>>;
       try {
@@ -422,18 +505,169 @@ export async function runMigrations(db: Db, migrationsFolder = MIGRATIONS_DIR): 
   });
 }
 
+const DOLLAR_TAG_RE = /^\$(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$/;
+
+/**
+ * Splits a PostgreSQL SQL script into individual top-level statements safely,
+ * respecting `$$` / `$tag$` dollar-quoted blocks, single-quoted strings (including
+ * `''` and `E'\''` escapes), double-quoted identifiers, `--` line comments, and
+ * nested `/* ... *\/` block comments. Never splits inside procedural SQL bodies.
+ */
+export function splitSqlStatements(sqlText: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let hasCode = false;
+  let i = 0;
+  const len = sqlText.length;
+
+  while (i < len) {
+    const ch = sqlText[i]!;
+    const next = i + 1 < len ? sqlText[i + 1] : "";
+
+    // Line comment: -- ...\n
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && sqlText[i] !== "\n") i += 1;
+      continue;
+    }
+
+    // Nested block comment: /* ... /* ... */ ... */
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (sqlText[i] === "/" && sqlText[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sqlText[i] === "*" && sqlText[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Escape string literal: E'...' or e'...'
+    if (
+      (ch === "E" || ch === "e") &&
+      next === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(sqlText[i - 1]!))
+    ) {
+      hasCode = true;
+      i += 2;
+      while (i < len) {
+        if (sqlText[i] === "\\" && i + 1 < len) {
+          i += 2;
+        } else if (sqlText[i] === "'") {
+          if (sqlText[i + 1] === "'") {
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Standard single-quoted string: '...'
+    if (ch === "'") {
+      hasCode = true;
+      i += 1;
+      while (i < len) {
+        if (sqlText[i] === "'") {
+          if (sqlText[i + 1] === "'") {
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Double-quoted identifier: "..."
+    if (ch === '"') {
+      hasCode = true;
+      i += 1;
+      while (i < len) {
+        if (sqlText[i] === '"') {
+          if (sqlText[i + 1] === '"') {
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Dollar-quoted string: $$...$$ or $tag$...$tag$
+    if (ch === "$") {
+      const match = DOLLAR_TAG_RE.exec(sqlText.slice(i));
+      if (match) {
+        const tag = match[0];
+        hasCode = true;
+        i += tag.length;
+        const closeIdx = sqlText.indexOf(tag, i);
+        if (closeIdx === -1) {
+          i = len;
+        } else {
+          i = closeIdx + tag.length;
+        }
+        continue;
+      }
+    }
+
+    if (ch === ";") {
+      const piece = sqlText.slice(start, i).trim();
+      if (hasCode && piece.length > 0) {
+        statements.push(piece);
+      }
+      i += 1;
+      start = i;
+      hasCode = false;
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      hasCode = true;
+    }
+    i += 1;
+  }
+
+  const tail = sqlText.slice(start).trim();
+  if (hasCode && tail.length > 0) {
+    statements.push(tail);
+  }
+  return statements;
+}
+
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */
 export async function runCdpMigrations(db: Db): Promise<void> {
   await runWithSystemScope(() =>
     db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('connections:cdp:migrate', 0))`);
-      await tx.execute(sql`SELECT set_config('archway.system_scope', '1', true)`);
+      await tx.execute(sql.raw(`SELECT ${rlsScopeSql({ kind: "system" })}`));
       await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
         name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
       )`);
       await tx.execute(sql`DO $$ BEGIN
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_runtime') THEN
           REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_runtime;
+        END IF;
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
+          REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_worker;
         END IF;
       END $$`);
       // Keep `migration` values byte-identical to historical rows in `cdp_schema_migrations`
@@ -459,12 +693,32 @@ export async function runCdpMigrations(db: Db): Promise<void> {
         if (!claimed.rowCount) continue;
         applied += 1;
         if (ddl) {
-          const statements = ddl.split(/;\s*(?:\n|$)/).map(s => s.trim()).filter(Boolean);
-          for (const stmt of statements) await tx.execute(sql.raw(stmt));
+          for (const stmt of splitSqlStatements(ddl)) {
+            await tx.execute(sql.raw(stmt));
+          }
         }
         await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${file}`, import.meta.url), "utf8")));
       }
       if (applied > 0) {
+        // Guard against deferred CDP installation regressing `archway_apply_workspace_rls()` via historical `0027`:
+        // whenever core migration `0047` (canonical RLS helpers) is installed, re-apply it idempotently before
+        // running `archway_apply_workspace_rls()`, `archway_force_workspace_rls()`, and `archway_apply_table_comments()`.
+        const hasCanonicalRls = (
+          await tx.execute<{ ok: boolean }>(
+            sql`SELECT to_regprocedure('public.archway_workspace_id()') IS NOT NULL AS ok`,
+          )
+        ).rows[0]?.ok;
+        if (hasCanonicalRls) {
+          const canonicalSql = readFileSync(
+            new URL("../../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url),
+            "utf8",
+          );
+          for (const chunk of canonicalSql.split("--> statement-breakpoint")) {
+            for (const stmt of splitSqlStatements(chunk)) {
+              await tx.execute(sql.raw(stmt));
+            }
+          }
+        }
         await tx.execute(sql`DO $$ BEGIN
           IF to_regprocedure('public.archway_apply_workspace_rls()') IS NOT NULL THEN
             PERFORM public.archway_apply_workspace_rls();

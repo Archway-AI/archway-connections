@@ -141,12 +141,13 @@ $$;
 
 CREATE FUNCTION public.archway_apply_workspace_rls() RETURNS void
     LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   tbl text;
   vw text;
   direct_workspace_tables text[] := ARRAY[
-    -- Core routing, privacy, governance, links, config, and Shopify bridge tables
+    -- Core routing, privacy, governance, links, config, attribution, creators, rETL, and Shopify bridge tables
     'sources',
     'destinations',
     'events',
@@ -155,6 +156,11 @@ DECLARE
     'erasure_receipts',
     'consent_withdrawals',
     'retl_syncs',
+    'retl_sync_runs',
+    'retl_sync_drafts',
+    'retl_sync_triggers',
+    'retl_sync_retirements',
+    'source_partitions',
     'engine_rejections',
     'privacy_erasure_tombstones',
     'privacy_erasure_pending_sinks',
@@ -169,10 +175,11 @@ DECLARE
     'order_attribution',
     'attribution_refusals',
     'attribution_links',
-    -- Erasure certificate ledger and its fan-out (0026_compliance_certificates)
     'compliance_erasure_certificates',
     'compliance_erasure_fanout',
-    -- Optional CDP, JourneyEngine, In-App / Bell Inbox, and Lists tables
+    'creators',
+    'creator_codes',
+    -- Optional CDP, JourneyEngine, In-App / Bell Inbox, Lists, W0-D, Frequency Caps, and Klaviyo test jobs
     'cdp_profiles',
     'cdp_identities',
     'cdp_profile_merges',
@@ -207,11 +214,13 @@ DECLARE
     'cdp_profile_computed_traits',
     'cdp_audience_syncs',
     'cdp_sync_members',
-    -- W0-D CDP Campaigns parity: product catalog and merchant custom objects
     'commerce_products',
     'commerce_product_variants',
     'cdp_custom_object_types',
-    'cdp_custom_object_records'
+    'cdp_custom_object_records',
+    'cdp_frequency_cap_policies',
+    'cdp_frequency_sends',
+    'cdp_klaviyo_test_jobs'
   ];
   shop_workspace_tables text[] := ARRAY[
     'shopify_erasures',
@@ -231,30 +240,45 @@ DECLARE
   ];
 BEGIN
   -- 1. Root tenant table (`workspaces.id`).
-  IF to_regclass('public.workspaces') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.workspaces') IS NOT NULL THEN
     ALTER TABLE public.workspaces ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.workspaces;
     CREATE POLICY archway_workspace_isolation ON public.workspaces
       FOR ALL
       USING (
-        id::text = current_setting('archway.workspace_id', true)
-        OR current_setting('archway.system_scope', true) = '1'
+        id = (SELECT public.archway_workspace_id())
+        OR (SELECT public.archway_is_system_scope())
       )
       WITH CHECK (
-        id::text = current_setting('archway.workspace_id', true)
-        OR current_setting('archway.system_scope', true) = '1'
+        id = (SELECT public.archway_workspace_id())
+        OR (SELECT public.archway_is_system_scope())
       );
   END IF;
 
-  -- 2. Tables with a direct `workspace_id` column (core + optional CDP + W0-D).
-  FOREACH tbl IN ARRAY direct_workspace_tables LOOP
-    IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
-      EXECUTE format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
-      EXECUTE format(
+  -- 2. Tables with a direct `workspace_id` column (core + optional CDP + any newly added public table with workspace_id uuid).
+  FOR tbl IN
+    SELECT DISTINCT t.relname
+    FROM (
+      SELECT pg_catalog.unnest(direct_workspace_tables) AS relname
+      UNION
+      SELECT c.relname::text
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE n.nspname = 'public'
+        AND c.relkind IN ('r', 'p')
+        AND a.attname = 'workspace_id'
+        AND a.atttypid = 'pg_catalog.uuid'::regtype
+    ) t
+    ORDER BY t.relname
+  LOOP
+    IF pg_catalog.to_regclass(pg_catalog.format('public.%I', tbl)) IS NOT NULL THEN
+      EXECUTE pg_catalog.format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+      EXECUTE pg_catalog.format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
+      EXECUTE pg_catalog.format(
         'CREATE POLICY archway_workspace_isolation ON public.%I FOR ALL '
-        || 'USING (workspace_id::text = current_setting(''archway.workspace_id'', true) OR current_setting(''archway.system_scope'', true) = ''1'') '
-        || 'WITH CHECK (workspace_id::text = current_setting(''archway.workspace_id'', true) OR current_setting(''archway.system_scope'', true) = ''1'')',
+        || 'USING (workspace_id = (SELECT public.archway_workspace_id()) OR (SELECT public.archway_is_system_scope())) '
+        || 'WITH CHECK (workspace_id = (SELECT public.archway_workspace_id()) OR (SELECT public.archway_is_system_scope()))',
         tbl
       );
     END IF;
@@ -262,13 +286,13 @@ BEGIN
 
   -- 3. Tables scoped via `shop_workspace_id` (Shopify redaction queue and order body ownership).
   FOREACH tbl IN ARRAY shop_workspace_tables LOOP
-    IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
-      EXECUTE format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
-      EXECUTE format(
+    IF pg_catalog.to_regclass(pg_catalog.format('public.%I', tbl)) IS NOT NULL THEN
+      EXECUTE pg_catalog.format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+      EXECUTE pg_catalog.format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
+      EXECUTE pg_catalog.format(
         'CREATE POLICY archway_workspace_isolation ON public.%I FOR ALL '
-        || 'USING (shop_workspace_id::text = current_setting(''archway.workspace_id'', true) OR current_setting(''archway.system_scope'', true) = ''1'') '
-        || 'WITH CHECK (shop_workspace_id::text = current_setting(''archway.workspace_id'', true) OR current_setting(''archway.system_scope'', true) = ''1'')',
+        || 'USING (shop_workspace_id = (SELECT public.archway_workspace_id()) OR (SELECT public.archway_is_system_scope())) '
+        || 'WITH CHECK (shop_workspace_id = (SELECT public.archway_workspace_id()) OR (SELECT public.archway_is_system_scope()))',
         tbl
       );
     END IF;
@@ -276,143 +300,181 @@ BEGIN
 
   -- 4. Child tables referencing `public.destinations(id)` without a direct `workspace_id` column.
   FOREACH tbl IN ARRAY destination_child_tables LOOP
-    IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
-      EXECUTE format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
-      EXECUTE format(
+    IF pg_catalog.to_regclass(pg_catalog.format('public.%I', tbl)) IS NOT NULL THEN
+      EXECUTE pg_catalog.format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+      EXECUTE pg_catalog.format('DROP POLICY IF EXISTS archway_workspace_isolation ON public.%I', tbl);
+      EXECUTE pg_catalog.format(
         'CREATE POLICY archway_workspace_isolation ON public.%I FOR ALL '
-        || 'USING (current_setting(''archway.system_scope'', true) = ''1'' OR EXISTS (SELECT 1 FROM public.destinations d WHERE d.id = %I.destination_id AND d.workspace_id::text = current_setting(''archway.workspace_id'', true))) '
-        || 'WITH CHECK (current_setting(''archway.system_scope'', true) = ''1'' OR EXISTS (SELECT 1 FROM public.destinations d WHERE d.id = %I.destination_id AND d.workspace_id::text = current_setting(''archway.workspace_id'', true)))',
+        || 'USING ((SELECT public.archway_is_system_scope()) OR EXISTS (SELECT 1 FROM public.destinations d WHERE d.id = %I.destination_id AND d.workspace_id = (SELECT public.archway_workspace_id()))) '
+        || 'WITH CHECK ((SELECT public.archway_is_system_scope()) OR EXISTS (SELECT 1 FROM public.destinations d WHERE d.id = %I.destination_id AND d.workspace_id = (SELECT public.archway_workspace_id())))',
         tbl, tbl, tbl
       );
     END IF;
   END LOOP;
 
   -- 5. Child table referencing `public.sources(id)` (`source_rate_windows`).
-  IF to_regclass('public.source_rate_windows') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.source_rate_windows') IS NOT NULL THEN
     ALTER TABLE public.source_rate_windows ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.source_rate_windows;
     CREATE POLICY archway_workspace_isolation ON public.source_rate_windows
       FOR ALL
       USING (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.sources s
           WHERE s.id = source_rate_windows.source_id
-            AND s.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND s.workspace_id = (SELECT public.archway_workspace_id())
         )
       )
       WITH CHECK (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.sources s
           WHERE s.id = source_rate_windows.source_id
-            AND s.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND s.workspace_id = (SELECT public.archway_workspace_id())
         )
       );
   END IF;
 
   -- 6. Child table referencing `public.retl_syncs(id)` (`retl_sync_state`).
-  IF to_regclass('public.retl_sync_state') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.retl_sync_state') IS NOT NULL THEN
     ALTER TABLE public.retl_sync_state ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.retl_sync_state;
     CREATE POLICY archway_workspace_isolation ON public.retl_sync_state
       FOR ALL
       USING (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.retl_syncs r
           WHERE r.id = retl_sync_state.sync_id
-            AND r.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND r.workspace_id = (SELECT public.archway_workspace_id())
         )
       )
       WITH CHECK (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.retl_syncs r
           WHERE r.id = retl_sync_state.sync_id
-            AND r.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND r.workspace_id = (SELECT public.archway_workspace_id())
         )
       );
   END IF;
 
   -- 7. Operational alert cooldown state (`alert_state`, keyed by `<kind>:<destination_id>`).
-  IF to_regclass('public.alert_state') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.alert_state') IS NOT NULL THEN
     ALTER TABLE public.alert_state ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.alert_state;
     CREATE POLICY archway_workspace_isolation ON public.alert_state
       FOR ALL
       USING (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.destinations d
           WHERE alert_state.key IN ('breaker:' || d.id::text, 'dead:' || d.id::text, 'lag:' || d.id::text)
-            AND d.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND d.workspace_id = (SELECT public.archway_workspace_id())
         )
       )
       WITH CHECK (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.destinations d
           WHERE alert_state.key IN ('breaker:' || d.id::text, 'dead:' || d.id::text, 'lag:' || d.id::text)
-            AND d.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND d.workspace_id = (SELECT public.archway_workspace_id())
         )
       );
   END IF;
 
   -- 8. Optional CDP child tables referencing `public.cdp_consent_ledger` and `public.events`.
-  IF to_regclass('public.cdp_split_grants') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.cdp_split_grants') IS NOT NULL THEN
     ALTER TABLE public.cdp_split_grants ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.cdp_split_grants;
     CREATE POLICY archway_workspace_isolation ON public.cdp_split_grants
       FOR ALL
       USING (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.cdp_consent_ledger l
           WHERE l.consent_id = cdp_split_grants.consent_id
-            AND l.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND l.workspace_id = (SELECT public.archway_workspace_id())
         )
       )
       WITH CHECK (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.cdp_consent_ledger l
           WHERE l.consent_id = cdp_split_grants.consent_id
-            AND l.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND l.workspace_id = (SELECT public.archway_workspace_id())
         )
       );
   END IF;
 
-  IF to_regclass('public.cdp_split_event_grants') IS NOT NULL THEN
+  IF pg_catalog.to_regclass('public.cdp_split_event_grants') IS NOT NULL THEN
     ALTER TABLE public.cdp_split_event_grants ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS archway_workspace_isolation ON public.cdp_split_event_grants;
     CREATE POLICY archway_workspace_isolation ON public.cdp_split_event_grants
       FOR ALL
       USING (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.events e
           WHERE e.id = cdp_split_event_grants.event_row_id
-            AND e.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND e.workspace_id = (SELECT public.archway_workspace_id())
         )
       )
       WITH CHECK (
-        current_setting('archway.system_scope', true) = '1'
+        (SELECT public.archway_is_system_scope())
         OR EXISTS (
           SELECT 1 FROM public.events e
           WHERE e.id = cdp_split_event_grants.event_row_id
-            AND e.workspace_id::text = current_setting('archway.workspace_id', true)
+            AND e.workspace_id = (SELECT public.archway_workspace_id())
         )
       );
   END IF;
 
   -- 9. Ensure views evaluate RLS as the invoking runtime role rather than the view owner.
   FOREACH vw IN ARRAY invoker_views LOOP
-    IF to_regclass(vw) IS NOT NULL THEN
-      EXECUTE format('ALTER VIEW %s SET (security_invoker = true)', vw);
+    IF pg_catalog.to_regclass(vw) IS NOT NULL THEN
+      EXECUTE pg_catalog.format('ALTER VIEW %s SET (security_invoker = true)', vw);
     END IF;
   END LOOP;
+END;
+$$;
+
+--
+-- Name: archway_create_workspace(text, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_create_workspace(p_slug text, p_name text, p_shop_domain text DEFAULT NULL::text) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      INSERT INTO public.workspaces (slug, name, shop_domain)
+      VALUES (p_slug, p_name, p_shop_domain)
+      ON CONFLICT DO NOTHING
+      RETURNING workspaces.id, workspaces.slug, workspaces.name, workspaces.shop_domain, workspaces.created_at;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
 END;
 $$;
 
@@ -455,6 +517,505 @@ END;
 $$;
 
 --
+-- Name: archway_is_system_scope(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_is_system_scope() RETURNS boolean
+    LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.system_scope', true), ''));
+  v_legacy text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), ''));
+  b_app boolean;
+  b_legacy boolean;
+  requested boolean := false;
+  authorized boolean := false;
+BEGIN
+  IF v_app <> '' THEN
+    IF v_app = '1' THEN
+      b_app := true;
+    ELSIF v_app = '0' THEN
+      b_app := false;
+    ELSE
+      RAISE EXCEPTION 'invalid app.system_scope value'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  IF v_legacy <> '' THEN
+    IF v_legacy = '1' THEN
+      b_legacy := true;
+    ELSIF v_legacy = '0' THEN
+      b_legacy := false;
+    ELSE
+      RAISE EXCEPTION 'invalid archway.system_scope value'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  IF b_app IS NOT NULL AND b_legacy IS NOT NULL AND b_app <> b_legacy THEN
+    RAISE EXCEPTION 'conflicting system scope GUCs (app.system_scope vs archway.system_scope)'
+      USING ERRCODE = '22023';
+  END IF;
+
+  requested := COALESCE(b_app, b_legacy, false);
+  IF NOT requested THEN
+    RETURN false;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname = current_user
+      AND (
+        r.rolsuper
+        OR r.rolbypassrls
+        OR (
+          EXISTS (SELECT 1 FROM pg_catalog.pg_roles w WHERE w.rolname = 'connections_worker')
+          AND pg_catalog.pg_has_role(current_user, 'connections_worker', 'MEMBER')
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_database d
+          WHERE d.datname = current_database()
+            AND d.datdba = r.oid
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind IN ('r', 'p')
+            AND c.relowner = r.oid
+        )
+      )
+  ) INTO authorized;
+
+  RETURN authorized;
+END;
+$$;
+
+--
+-- Name: archway_list_workspaces(uuid[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_list_workspaces(p_ids uuid[] DEFAULT NULL::uuid[]) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      SELECT w.id, w.slug, w.name, w.shop_domain, w.created_at
+      FROM public.workspaces w
+      WHERE p_ids IS NULL OR w.id = ANY(p_ids);
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$$;
+
+--
+-- Name: archway_lookup_engine_source_by_shop(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_engine_source_by_shop(p_shop_domain text) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      SELECT
+        s.id,
+        s.workspace_id,
+        s.kind,
+        s.name,
+        s.key_prefix,
+        s.key_hash,
+        s.hmac_secret_sealed,
+        s.default_consent_scope,
+        s.environment,
+        s.rate_limit_per_minute,
+        s.disabled_at,
+        s.created_at
+      FROM public.sources s
+      INNER JOIN public.workspaces w ON w.id = s.workspace_id
+      WHERE w.shop_domain = pg_catalog.lower(p_shop_domain)
+        AND s.kind = 'engine'
+        AND s.disabled_at IS NULL
+        AND s.hmac_secret_sealed IS NOT NULL
+      LIMIT 1;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$$;
+
+--
+-- Name: archway_lookup_link_domain_config(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_link_domain_config(p_custom_domain text DEFAULT NULL::text, p_workspace_slug text DEFAULT NULL::text) RETURNS TABLE(workspace_id uuid, custom_domain text, brand_name text, apple_team_id text, apple_bundle_ids text[], apple_app_clip_ids text[], apple_paths text[], ios_app_store_url text, android_package_name text, android_sha256_fingerprints text[], default_fallback_url text, domain_verified_at timestamp with time zone, created_at timestamp with time zone, updated_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $_$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    IF p_custom_domain IS NOT NULL AND p_custom_domain <> '' THEN
+      RETURN QUERY
+        SELECT
+          c.workspace_id, c.custom_domain, c.brand_name, c.apple_team_id,
+          c.apple_bundle_ids, c.apple_app_clip_ids, c.apple_paths,
+          c.ios_app_store_url, c.android_package_name, c.android_sha256_fingerprints,
+          c.default_fallback_url, c.domain_verified_at, c.created_at, c.updated_at
+        FROM public.link_domain_configs c
+        WHERE c.custom_domain = p_custom_domain
+          AND c.domain_verified_at IS NOT NULL
+        LIMIT 1;
+      IF FOUND THEN
+        PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+        PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+        PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+        PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+        RETURN;
+      END IF;
+    END IF;
+
+    IF p_workspace_slug IS NOT NULL AND p_workspace_slug ~ '^[a-z0-9][a-z0-9-]{1,62}$' THEN
+      RETURN QUERY
+        SELECT
+          c.workspace_id, c.custom_domain, c.brand_name, c.apple_team_id,
+          c.apple_bundle_ids, c.apple_app_clip_ids, c.apple_paths,
+          c.ios_app_store_url, c.android_package_name, c.android_sha256_fingerprints,
+          c.default_fallback_url, c.domain_verified_at, c.created_at, c.updated_at
+        FROM public.link_domain_configs c
+        INNER JOIN public.workspaces w ON w.id = c.workspace_id
+        WHERE w.slug = p_workspace_slug
+        LIMIT 1;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$_$;
+
+--
+-- Name: archway_lookup_shopify_shop_workspace(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_shopify_shop_workspace(p_shop_id text) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  v_ws uuid;
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    SELECT s.workspace_id
+    INTO v_ws
+    FROM public.shopify_shops s
+    WHERE s.shop_id = p_shop_id
+    LIMIT 1;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+  RETURN v_ws;
+END;
+$$;
+
+--
+-- Name: archway_lookup_short_link(text, text, text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_short_link(p_code text, p_host text DEFAULT NULL::text, p_shared_host text DEFAULT NULL::text, p_now timestamp with time zone DEFAULT now()) RETURNS TABLE(link_id uuid, link_workspace_id uuid, link_code text, link_target_url text, link_app_route text, link_ios_fallback_url text, link_android_fallback_url text, link_campaign_id text, link_utm_params jsonb, link_metadata jsonb, link_click_count bigint, link_expires_at timestamp with time zone, link_disabled_at timestamp with time zone, link_created_at timestamp with time zone, link_updated_at timestamp with time zone, cfg_workspace_id uuid, cfg_custom_domain text, cfg_brand_name text, cfg_apple_team_id text, cfg_apple_bundle_ids text[], cfg_apple_app_clip_ids text[], cfg_apple_paths text[], cfg_ios_app_store_url text, cfg_android_package_name text, cfg_android_sha256_fingerprints text[], cfg_default_fallback_url text, cfg_domain_verified_at timestamp with time zone, cfg_created_at timestamp with time zone, cfg_updated_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      SELECT
+        l.id, l.workspace_id, l.code, l.target_url, l.app_route,
+        l.ios_fallback_url, l.android_fallback_url, l.campaign_id,
+        l.utm_params, l.metadata, l.click_count, l.expires_at,
+        l.disabled_at, l.created_at, l.updated_at,
+        c.workspace_id, c.custom_domain, c.brand_name, c.apple_team_id,
+        c.apple_bundle_ids, c.apple_app_clip_ids, c.apple_paths,
+        c.ios_app_store_url, c.android_package_name, c.android_sha256_fingerprints,
+        c.default_fallback_url, c.domain_verified_at, c.created_at, c.updated_at
+      FROM public.short_links l
+      LEFT JOIN public.link_domain_configs c ON c.workspace_id = l.workspace_id
+      WHERE l.code = p_code
+        AND l.disabled_at IS NULL
+        AND (l.expires_at IS NULL OR l.expires_at > p_now)
+        AND (
+          p_host IS NULL
+          OR p_host = ''
+          OR p_host = p_shared_host
+          OR (c.custom_domain = p_host AND c.domain_verified_at IS NOT NULL)
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.link_domain_configs d
+            WHERE d.custom_domain = p_host
+              AND d.domain_verified_at IS NOT NULL
+          )
+        )
+      LIMIT 1;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$$;
+
+--
+-- Name: archway_lookup_source_by_id(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_source_by_id(p_source_id uuid, p_kind text DEFAULT NULL::text) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      SELECT
+        s.id,
+        s.workspace_id,
+        s.kind,
+        s.name,
+        s.key_prefix,
+        s.key_hash,
+        s.hmac_secret_sealed,
+        s.default_consent_scope,
+        s.environment,
+        s.rate_limit_per_minute,
+        s.disabled_at,
+        s.created_at
+      FROM public.sources s
+      WHERE s.id = p_source_id
+        AND (p_kind IS NULL OR s.kind = p_kind)
+        AND s.disabled_at IS NULL
+      LIMIT 1;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$$;
+
+--
+-- Name: archway_lookup_source_by_key_hash(text, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_source_by_key_hash(p_key_hash text, p_include_active_plan boolean DEFAULT false) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone, plan_id uuid, plan_version integer, plan_mode text, plan_rules jsonb)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    RETURN QUERY
+      SELECT
+        s.id,
+        s.workspace_id,
+        s.kind,
+        s.name,
+        s.key_prefix,
+        s.key_hash,
+        s.hmac_secret_sealed,
+        s.default_consent_scope,
+        s.environment,
+        s.rate_limit_per_minute,
+        s.disabled_at,
+        s.created_at,
+        tp.id AS plan_id,
+        tp.version AS plan_version,
+        tp.enforcement_mode AS plan_mode,
+        tp.rules_json AS plan_rules
+      FROM public.sources s
+      LEFT JOIN public.tracking_plans tp
+        ON p_include_active_plan
+       AND tp.workspace_id = s.workspace_id
+       AND tp.status = 'active'
+      WHERE s.key_hash = p_key_hash
+        AND s.disabled_at IS NULL
+      LIMIT 1;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$$;
+
+--
+-- Name: archway_lookup_workspace(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_lookup_workspace(p_ref text) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog'
+    AS $_$
+DECLARE
+  v_ref text;
+  prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
+  prev_legacy_ws text := COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '');
+  prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
+  prev_legacy_sys text := COALESCE(pg_catalog.current_setting('archway.system_scope', true), '');
+BEGIN
+  IF p_ref IS NULL THEN
+    RETURN;
+  END IF;
+  PERFORM pg_catalog.set_config('app.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', '', true);
+  PERFORM pg_catalog.set_config('app.system_scope', '1', true);
+  PERFORM pg_catalog.set_config('archway.system_scope', '1', true);
+  BEGIN
+    IF p_ref ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+      v_ref := pg_catalog.lower(p_ref);
+      RETURN QUERY
+        SELECT w.id, w.slug, w.name, w.shop_domain, w.created_at
+        FROM public.workspaces w
+        WHERE w.id = v_ref::uuid OR w.slug = v_ref
+        LIMIT 2;
+    ELSIF p_ref ~ '^[a-z0-9][a-z0-9-]{1,62}$' THEN
+      RETURN QUERY
+        SELECT w.id, w.slug, w.name, w.shop_domain, w.created_at
+        FROM public.workspaces w
+        WHERE w.slug = p_ref
+        LIMIT 2;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+    PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+    PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+    PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+    RAISE;
+  END;
+  PERFORM pg_catalog.set_config('app.workspace_id', prev_app_ws, true);
+  PERFORM pg_catalog.set_config('archway.workspace_id', prev_legacy_ws, true);
+  PERFORM pg_catalog.set_config('app.system_scope', prev_app_sys, true);
+  PERFORM pg_catalog.set_config('archway.system_scope', prev_legacy_sys, true);
+END;
+$_$;
+
+--
 -- Name: archway_notify_deliveries_enqueued(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -464,6 +1025,34 @@ CREATE FUNCTION public.archway_notify_deliveries_enqueued() RETURNS trigger
 BEGIN
   PERFORM pg_notify('archway_connections_deliveries', '');
   RETURN NULL;
+END;
+$$;
+
+--
+-- Name: archway_workspace_id(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_workspace_id() RETURNS uuid
+    LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
+    SET search_path TO 'pg_catalog'
+    AS $$
+DECLARE
+  v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.workspace_id', true), ''));
+  v_legacy text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), ''));
+  u_app uuid;
+  u_legacy uuid;
+BEGIN
+  IF v_app <> '' THEN
+    u_app := v_app::uuid;
+  END IF;
+  IF v_legacy <> '' THEN
+    u_legacy := v_legacy::uuid;
+  END IF;
+  IF u_app IS NOT NULL AND u_legacy IS NOT NULL AND u_app <> u_legacy THEN
+    RAISE EXCEPTION 'conflicting workspace scope GUCs (app.workspace_id vs archway.workspace_id)'
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN COALESCE(u_app, u_legacy);
 END;
 $$;
 
@@ -4954,521 +5543,521 @@ ALTER TABLE public.alert_state ENABLE ROW LEVEL SECURITY;
 -- Name: alert_state archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.alert_state USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.alert_state USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((((alert_state.key = ('breaker:'::text || (d.id)::text)) OR (alert_state.key = ('dead:'::text || (d.id)::text))) OR (alert_state.key = ('lag:'::text || (d.id)::text))) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((((alert_state.key = ('breaker:'::text || (d.id)::text)) OR (alert_state.key = ('dead:'::text || (d.id)::text))) OR (alert_state.key = ('lag:'::text || (d.id)::text))) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((((alert_state.key = ('breaker:'::text || (d.id)::text)) OR (alert_state.key = ('dead:'::text || (d.id)::text))) OR (alert_state.key = ('lag:'::text || (d.id)::text))) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((((alert_state.key = ('breaker:'::text || (d.id)::text)) OR (alert_state.key = ('dead:'::text || (d.id)::text))) OR (alert_state.key = ('lag:'::text || (d.id)::text))) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: attribution_links archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.attribution_links USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.attribution_links USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: attribution_refusals archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.attribution_refusals USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.attribution_refusals USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_account_memberships archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_account_memberships USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_account_memberships USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_accounts archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_accounts USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_accounts USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_audience_syncs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_audience_syncs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_audience_syncs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_audiences archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_audiences USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_audiences USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_channel_endpoints archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_channel_endpoints USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_channel_endpoints USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_cohort_outbox archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_cohort_outbox USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_cohort_outbox USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_computed_traits archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_computed_traits USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_computed_traits USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_consent_ledger archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_consent_ledger USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_consent_ledger USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_custom_object_records archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_custom_object_records USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_custom_object_records USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_custom_object_types archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_custom_object_types USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_custom_object_types USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_data_graphs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_data_graphs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_data_graphs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_events archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_events USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_events USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_frequency_cap_policies archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_frequency_cap_policies USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_frequency_cap_policies USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_frequency_sends archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_frequency_sends USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_frequency_sends USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_holdout_logs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_holdout_logs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_holdout_logs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_household_memberships archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_household_memberships USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_household_memberships USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_households archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_households USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_households USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_identities archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_identities USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_identities USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_identity_edges archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_identity_edges USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_identity_edges USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_idr_conflicts archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_idr_conflicts USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_idr_conflicts USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_idr_policies archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_idr_policies USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_idr_policies USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_klaviyo_test_jobs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_klaviyo_test_jobs USING (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_klaviyo_test_jobs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_list_memberships archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_list_memberships USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_list_memberships USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_lists archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_lists USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_lists USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_managed_trait_keys archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_managed_trait_keys USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_managed_trait_keys USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_profile_computed_traits archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_profile_computed_traits USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_profile_computed_traits USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_profile_merges archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_profile_merges USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_profile_merges USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_profile_splits archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_profile_splits USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_profile_splits USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_profiles archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_profiles USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_profiles USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: cdp_split_event_grants archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_split_event_grants USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.cdp_split_event_grants USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.events e
-  WHERE ((e.id = cdp_split_event_grants.event_row_id) AND ((e.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((e.id = cdp_split_event_grants.event_row_id) AND (e.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.events e
-  WHERE ((e.id = cdp_split_event_grants.event_row_id) AND ((e.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((e.id = cdp_split_event_grants.event_row_id) AND (e.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: cdp_split_grants archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_split_grants USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.cdp_split_grants USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.cdp_consent_ledger l
-  WHERE ((l.consent_id = cdp_split_grants.consent_id) AND ((l.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((l.consent_id = cdp_split_grants.consent_id) AND (l.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.cdp_consent_ledger l
-  WHERE ((l.consent_id = cdp_split_grants.consent_id) AND ((l.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((l.consent_id = cdp_split_grants.consent_id) AND (l.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: cdp_sync_members archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.cdp_sync_members USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.cdp_sync_members USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: commerce_orders archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.commerce_orders USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.commerce_orders USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: commerce_product_variants archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.commerce_product_variants USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.commerce_product_variants USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: commerce_products archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.commerce_products USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.commerce_products USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: compliance_erasure_certificates archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.compliance_erasure_certificates USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.compliance_erasure_certificates USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: compliance_erasure_fanout archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.compliance_erasure_fanout USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.compliance_erasure_fanout USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: config_apply_receipts archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.config_apply_receipts USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.config_apply_receipts USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: consent_withdrawals archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.consent_withdrawals USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.consent_withdrawals USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: creator_codes archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.creator_codes USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.creator_codes USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: creators archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.creators USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.creators USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: deferred_link_intents archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.deferred_link_intents USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.deferred_link_intents USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: deliveries archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.deliveries USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.deliveries USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: delivery_log archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.delivery_log USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.delivery_log USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: destination_runtime archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.destination_runtime USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.destination_runtime USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((d.id = destination_runtime.destination_id) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((d.id = destination_runtime.destination_id) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((d.id = destination_runtime.destination_id) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((d.id = destination_runtime.destination_id) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: destinations archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.destinations USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.destinations USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: engine_rejections archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.engine_rejections USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.engine_rejections USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: erasure_receipts archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.erasure_receipts USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.erasure_receipts USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: events archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.events USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.events USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: in_app_campaigns archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.in_app_campaigns USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.in_app_campaigns USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: in_app_messages archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.in_app_messages USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.in_app_messages USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journey_exit_subscriptions archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journey_exit_subscriptions USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journey_exit_subscriptions USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journey_node_status archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journey_node_status USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journey_node_status USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journey_run_steps archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journey_run_steps USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journey_run_steps USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journey_runs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journey_runs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journey_runs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journey_versions archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journey_versions USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journey_versions USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: journeys archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.journeys USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.journeys USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: link_domain_configs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.link_domain_configs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.link_domain_configs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: order_attribution archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.order_attribution USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.order_attribution USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: privacy_erasure_pending_sinks archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.privacy_erasure_pending_sinks USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.privacy_erasure_pending_sinks USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: privacy_erasure_tombstones archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.privacy_erasure_tombstones USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.privacy_erasure_tombstones USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: rate_buckets archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.rate_buckets USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.rate_buckets USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((d.id = rate_buckets.destination_id) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((d.id = rate_buckets.destination_id) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.destinations d
-  WHERE ((d.id = rate_buckets.destination_id) AND ((d.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((d.id = rate_buckets.destination_id) AND (d.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: retl_sync_drafts archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_sync_drafts USING (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.retl_sync_drafts USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: retl_sync_retirements archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_sync_retirements USING (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.retl_sync_retirements USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: retl_sync_runs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_sync_runs USING (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.retl_sync_runs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: retl_sync_state archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_sync_state USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.retl_sync_state USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.retl_syncs r
-  WHERE ((r.id = retl_sync_state.sync_id) AND ((r.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((r.id = retl_sync_state.sync_id) AND (r.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.retl_syncs r
-  WHERE ((r.id = retl_sync_state.sync_id) AND ((r.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((r.id = retl_sync_state.sync_id) AND (r.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: retl_sync_triggers archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_sync_triggers USING (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK (((workspace_id = (NULLIF(current_setting('archway.workspace_id'::text, true), ''::text))::uuid) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.retl_sync_triggers USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: retl_syncs archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.retl_syncs USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.retl_syncs USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: shopify_erasures archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.shopify_erasures USING ((((shop_workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((shop_workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.shopify_erasures USING (((shop_workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((shop_workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: shopify_order_bodies archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.shopify_order_bodies USING ((((shop_workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((shop_workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.shopify_order_bodies USING (((shop_workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((shop_workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: shopify_shops archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.shopify_shops USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.shopify_shops USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: short_links archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.short_links USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.short_links USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: source_partitions archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.source_partitions USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.source_partitions USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: source_rate_windows archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.source_rate_windows USING (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+CREATE POLICY archway_workspace_isolation ON public.source_rate_windows USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.sources s
-  WHERE ((s.id = source_rate_windows.source_id) AND ((s.workspace_id)::text = current_setting('archway.workspace_id'::text, true))))))) WITH CHECK (((current_setting('archway.system_scope'::text, true) = '1'::text) OR (EXISTS ( SELECT 1
+  WHERE ((s.id = source_rate_windows.source_id) AND (s.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))))))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (EXISTS ( SELECT 1
    FROM public.sources s
-  WHERE ((s.id = source_rate_windows.source_id) AND ((s.workspace_id)::text = current_setting('archway.workspace_id'::text, true)))))));
+  WHERE ((s.id = source_rate_windows.source_id) AND (s.workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))))));
 
 --
 -- Name: sources archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.sources USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.sources USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: tracking_plan_violations archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.tracking_plan_violations USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.tracking_plan_violations USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: tracking_plan_windows archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.tracking_plan_windows USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.tracking_plan_windows USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: tracking_plans archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.tracking_plans USING ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((workspace_id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.tracking_plans USING (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((workspace_id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: workspaces archway_workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY archway_workspace_isolation ON public.workspaces USING ((((id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text))) WITH CHECK ((((id)::text = current_setting('archway.workspace_id'::text, true)) OR (current_setting('archway.system_scope'::text, true) = '1'::text)));
+CREATE POLICY archway_workspace_isolation ON public.workspaces USING (((id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))) WITH CHECK (((id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)) OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope)));
 
 --
 -- Name: attribution_links; Type: ROW SECURITY; Schema: public; Owner: -

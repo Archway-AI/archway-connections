@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { and, eq, isNull } from "drizzle-orm";
 import type { Context, Env, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
-import { sources } from "../db/schema.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
+import { lookupSourceByKeyHash } from "../db/preauth-lookups.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
@@ -83,13 +82,15 @@ export function mountPublicProfileDecisionRoute<E extends Env>(
     async (c) => {
       const key = writeKeyOf(c)?.trim();
       if (!key) return c.json({ error: "unauthorized" }, 401);
-      const [source] = await runWithSystemScope(() =>
-        deps.db
-          .select({ id: sources.id, workspaceId: sources.workspaceId, kind: sources.kind, limit: sources.rateLimitPerMinute })
-          .from(sources)
-          .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)))
-          .limit(1),
-      );
+      const lookedUp = await lookupSourceByKeyHash(deps.db, sha256Hex(key), false);
+      const source = lookedUp
+        ? {
+            id: lookedUp.source.id,
+            workspaceId: lookedUp.source.workspaceId,
+            kind: lookedUp.source.kind,
+            limit: lookedUp.source.rateLimitPerMinute,
+          }
+        : undefined;
       if (!source) return c.json({ error: "unauthorized" }, 401);
       if (source.kind === "pixel") {
         return c.json({ error: "pixel_key_not_allowed", message: "Decision API requires a server source key" }, 403);

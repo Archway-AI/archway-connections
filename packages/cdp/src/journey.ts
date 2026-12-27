@@ -863,13 +863,23 @@ type JourneyRlsScope =
 
 function journeyRlsScopeSql(scope: JourneyRlsScope): string {
   if (scope.kind === "system") {
-    return "set_config('archway.workspace_id', '', true), set_config('archway.system_scope', '1', true)";
+    return (
+      "set_config('app.workspace_id', '', true), " +
+      "set_config('archway.workspace_id', '', true), " +
+      "set_config('app.system_scope', '1', true), " +
+      "set_config('archway.system_scope', '1', true)"
+    );
   }
   const normalized = scope.workspaceId.trim().toLowerCase();
   if (!JOURNEY_UUID_RE.test(normalized)) {
     throw new Error("PostgresJourneyRunner: workspaceId must be a valid UUID");
   }
-  return `set_config('archway.system_scope', '0', true), set_config('archway.workspace_id', '${normalized}', true)`;
+  return (
+    "set_config('app.system_scope', '0', true), " +
+    "set_config('archway.system_scope', '0', true), " +
+    `set_config('app.workspace_id', '${normalized}', true), ` +
+    `set_config('archway.workspace_id', '${normalized}', true)`
+  );
 }
 
 /** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */

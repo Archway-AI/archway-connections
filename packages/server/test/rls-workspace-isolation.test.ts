@@ -233,6 +233,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       await client.query(SETUP_APP_ROLE_SQL);
 
       const roleRes = await client.query<{
+        rolname: string;
         rolcanlogin: boolean;
         rolsuper: boolean;
         rolbypassrls: boolean;
@@ -240,20 +241,39 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         rolcreaterole: boolean;
         rolinherit: boolean;
         rolreplication: boolean;
+        is_worker_member: boolean;
       }>(`
-        SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolinherit, rolreplication
+        SELECT
+          rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolinherit, rolreplication,
+          pg_has_role(rolname, 'connections_worker', 'MEMBER') AS is_worker_member
         FROM pg_roles
-        WHERE rolname = 'connections_runtime'
+        WHERE rolname IN ('connections_runtime', 'connections_worker')
+        ORDER BY rolname
       `);
-      assert.deepEqual(roleRes.rows[0], {
-        rolcanlogin: true,
-        rolsuper: false,
-        rolbypassrls: false,
-        rolcreatedb: false,
-        rolcreaterole: false,
-        rolinherit: false,
-        rolreplication: false,
-      });
+      assert.deepEqual(roleRes.rows, [
+        {
+          rolname: "connections_runtime",
+          rolcanlogin: true,
+          rolsuper: false,
+          rolbypassrls: false,
+          rolcreatedb: false,
+          rolcreaterole: false,
+          rolinherit: false,
+          rolreplication: false,
+          is_worker_member: false,
+        },
+        {
+          rolname: "connections_worker",
+          rolcanlogin: true,
+          rolsuper: false,
+          rolbypassrls: false,
+          rolcreatedb: false,
+          rolcreaterole: false,
+          rolinherit: false,
+          rolreplication: false,
+          is_worker_member: true,
+        },
+      ]);
 
       const privs = await client.query<{
         can_select: boolean;
@@ -360,7 +380,9 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
   describe("runtime NOBYPASSRLS enforcement across workspaces and single-connection pooling", () => {
     let t: Awaited<ReturnType<typeof createTestDb>>;
     let runtimeRole: string;
+    let workerRole: string;
     let runtimeConn: ReturnType<typeof createDb>;
+    let workerConn: ReturnType<typeof createDb>;
     let wsA: string;
     let wsB: string;
     let srcA: string;
@@ -379,20 +401,40 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     before(async () => {
       t = await createTestDb({ cdpEnabled: true });
       runtimeRole = `connections_rls_test_${randomBytes(5).toString("hex")}`;
+      workerRole = `connections_wk_test_${randomBytes(5).toString("hex")}`;
       const runtimePassword = randomBytes(16).toString("hex");
+      const workerPassword = randomBytes(16).toString("hex");
 
-      // Create an isolated NOBYPASSRLS runtime role with the exact privileges of setup-app-role.sql.
-      await t.pool.query(
-        `CREATE ROLE ${runtimeRole} LOGIN PASSWORD '${runtimePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`,
-      );
+      // Ensure the canonical `connections_worker` authorization group exists on the test cluster.
+      await t.pool.query(`
+        DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
+            CREATE ROLE connections_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          END IF;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END $$
+      `);
+
+      // Create isolated NOBYPASSRLS runtime (non-worker) and worker (connections_worker member) roles.
       const dbName = (await t.pool.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
-      await t.pool.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${runtimeRole}`);
-      await t.pool.query(`GRANT USAGE ON SCHEMA public TO ${runtimeRole}`);
-      await t.pool.query(`GRANT USAGE ON SCHEMA cdp_related TO ${runtimeRole}`);
-      await t.pool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${runtimeRole}`);
-      await t.pool.query(`REVOKE ALL ON TABLE public.cdp_schema_migrations FROM ${runtimeRole}`);
-      await t.pool.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${runtimeRole}`);
-      await t.pool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO ${runtimeRole}`);
+      for (const [role, password, isWorker] of [
+        [runtimeRole, runtimePassword, false],
+        [workerRole, workerPassword, true],
+      ] as const) {
+        await t.pool.query(
+          `CREATE ROLE ${role} LOGIN PASSWORD '${password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`,
+        );
+        if (isWorker) {
+          await t.pool.query(`GRANT connections_worker TO ${role}`);
+        }
+        await t.pool.query(`GRANT CONNECT ON DATABASE "${dbName}" TO ${role}`);
+        await t.pool.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
+        await t.pool.query(`GRANT USAGE ON SCHEMA cdp_related TO ${role}`);
+        await t.pool.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role}`);
+        await t.pool.query(`REVOKE ALL ON TABLE public.cdp_schema_migrations FROM ${role}`);
+        await t.pool.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
+        await t.pool.query(`GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO ${role}`);
+      }
 
       // Seed Workspace A and Workspace B fixtures across direct, shop_workspace_id, child, and CDP tables.
       wsA = randomUUID();
@@ -559,12 +601,14 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       const certB = await issueErasureCertificate(preDeps(t.db), wsB, receiptB);
       assert.equal(certB.kind, "issued");
 
-      // Single-connection pool as the NOBYPASSRLS runtime role so transaction-local cleanup is proven on the same PG backend.
+      // Single-connection pools so transaction-local cleanup is proven on the exact same PG backend.
       runtimeConn = createDb(roleUrl(t.url, runtimeRole, runtimePassword), { max: 1 });
+      workerConn = createDb(roleUrl(t.url, workerRole, workerPassword), { max: 1 });
     });
 
     after(async () => {
       if (runtimeConn) await runtimeConn.pool.end().catch(() => {});
+      if (workerConn) await workerConn.pool.end().catch(() => {});
       if (t) {
         const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
         await t.drop();
@@ -572,6 +616,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         await admin.connect();
         try {
           await admin.query(`DROP ROLE IF EXISTS ${runtimeRole}`);
+          await admin.query(`DROP ROLE IF EXISTS ${workerRole}`);
         } finally {
           await admin.end();
         }
@@ -879,9 +924,11 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       const backendPid = async (exec: { execute: typeof runtimeConn.db.execute }) =>
         Number((await exec.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`)).rows[0]!.pid);
 
-      const readSettings = async () =>
-        (await runtimeConn.db.execute<{ ws: string | null; sys: string | null; count: number; pid: number }>(sql`
+      const readSettings = async (conn: ReturnType<typeof createDb>) =>
+        (await conn.db.execute<{ app_ws: string | null; app_sys: string | null; ws: string | null; sys: string | null; count: number; pid: number }>(sql`
           SELECT
+            current_setting('app.workspace_id', true) AS app_ws,
+            current_setting('app.system_scope', true) AS app_sys,
             current_setting('archway.workspace_id', true) AS ws,
             current_setting('archway.system_scope', true) AS sys,
             (SELECT count(*)::int FROM sources) AS count,
@@ -894,8 +941,10 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         assert.deepEqual(res.rows.map((r) => r.id), [srcA]);
         return backendPid(tx);
       });
-      const afterWsCommit = await readSettings();
+      const afterWsCommit = await readSettings(runtimeConn);
       assert.equal(afterWsCommit.pid, wsCommitPid);
+      assert.ok(!afterWsCommit.app_ws, `expected app.workspace_id cleared after commit, got ${afterWsCommit.app_ws}`);
+      assert.ok(!afterWsCommit.app_sys || afterWsCommit.app_sys === "", `expected app.system_scope cleared after commit, got ${afterWsCommit.app_sys}`);
       assert.ok(!afterWsCommit.ws, `expected archway.workspace_id cleared after commit, got ${afterWsCommit.ws}`);
       assert.ok(!afterWsCommit.sys || afterWsCommit.sys === "", `expected archway.system_scope cleared after commit, got ${afterWsCommit.sys}`);
       assert.equal(afterWsCommit.count, 0);
@@ -909,13 +958,21 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         }),
         /intentional rollback/,
       );
-      const afterWsRollback = await readSettings();
+      const afterWsRollback = await readSettings(runtimeConn);
       assert.equal(afterWsRollback.pid, wsCommitPid);
+      assert.ok(!afterWsRollback.app_ws);
       assert.ok(!afterWsRollback.ws);
       assert.equal(afterWsRollback.count, 0);
 
-      // 3. withSystemScope commit sees all workspaces, then reverts cleanly on the same connection.
-      const sysCommitPid = await withSystemScope(runtimeConn.db, async (tx) => {
+      // 2b. Ordinary runtime role (NOT a member of connections_worker) is DENIED system scope even via withSystemScope.
+      const deniedSystemRows = await withSystemScope(runtimeConn.db, async (tx) => {
+        const res = await tx.execute<{ id: string }>(sql`SELECT id FROM sources`);
+        return res.rows;
+      });
+      assert.deepEqual(deniedSystemRows, [], "connections_runtime must be denied cross-workspace system scope");
+
+      // 3. Authorized worker role withSystemScope commit sees all workspaces, then reverts cleanly on the same connection.
+      const sysCommitPid = await withSystemScope(workerConn.db, async (tx) => {
         const res = await tx.execute<{ id: string }>(sql`SELECT id FROM sources ORDER BY name`);
         assert.deepEqual(res.rows.map((r) => r.id), [srcA, srcB]);
         // Nested workspace scope inside system scope narrows strictly, then restores outer system scope.
@@ -927,23 +984,24 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         assert.deepEqual(afterInner.rows.map((r) => r.id), [srcA, srcB]);
         return backendPid(tx);
       });
-      assert.equal(sysCommitPid, wsCommitPid);
-      const afterSysCommit = await readSettings();
-      assert.equal(afterSysCommit.pid, wsCommitPid);
+      const afterSysCommit = await readSettings(workerConn);
+      assert.equal(afterSysCommit.pid, sysCommitPid);
+      assert.notEqual(afterSysCommit.app_sys, "1");
       assert.notEqual(afterSysCommit.sys, "1");
       assert.equal(afterSysCommit.count, 0);
 
       // 4. withSystemScope rollback reverts cleanly on the same connection.
       await assert.rejects(
-        withSystemScope(runtimeConn.db, async (tx) => {
+        withSystemScope(workerConn.db, async (tx) => {
           const res = await tx.execute<{ id: string }>(sql`SELECT id FROM sources`);
           assert.equal(res.rows.length, 2);
           throw new Error("system rollback");
         }),
         /system rollback/,
       );
-      const afterSysRollback = await readSettings();
-      assert.equal(afterSysRollback.pid, wsCommitPid);
+      const afterSysRollback = await readSettings(workerConn);
+      assert.equal(afterSysRollback.pid, sysCommitPid);
+      assert.notEqual(afterSysRollback.app_sys, "1");
       assert.notEqual(afterSysRollback.sys, "1");
       assert.equal(afterSysRollback.count, 0);
     });
@@ -1134,24 +1192,43 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       }
     });
 
-    it("serves end-to-end HTTP, worker delivery, and Shopify bridge traffic under least-privilege connections_runtime role", async (ctx) => {
+    it("serves end-to-end HTTP and Shopify bridge traffic under least-privilege connections_runtime and worker delivery under connections_worker", async (ctx) => {
       const db = await createTestDb({ cdpEnabled: true });
       const runtimeRole = `connections_rt_e2e_${randomBytes(5).toString("hex")}`;
+      const workerRole = `connections_wk_e2e_${randomBytes(5).toString("hex")}`;
       const runtimePassword = randomBytes(16).toString("hex");
+      const workerPassword = randomBytes(16).toString("hex");
       const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 
-      // Apply the exact setup-app-role.sql script against an isolated role name so global pg_roles stays clean.
-      await db.pool.query(SETUP_APP_ROLE_SQL.replaceAll("connections_runtime", runtimeRole));
+      // Ensure canonical `connections_worker` role exists, then provision isolated runtime & worker test logins via setup-app-role.sql.
+      await db.pool.query(`
+        DO $$ BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
+            CREATE ROLE connections_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          END IF;
+        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+        END $$
+      `);
+      await db.pool.query(
+        SETUP_APP_ROLE_SQL
+          .replaceAll("connections_runtime", runtimeRole)
+          .replaceAll("connections_worker", workerRole),
+      );
       await db.pool.query(`ALTER ROLE ${runtimeRole} PASSWORD '${runtimePassword}'`);
+      await db.pool.query(`ALTER ROLE ${workerRole} PASSWORD '${workerPassword}'`);
+      await db.pool.query(`GRANT connections_worker TO ${workerRole}`);
 
       const rt = createDb(roleUrl(db.url, runtimeRole, runtimePassword), { max: 8 });
+      const wk = createDb(roleUrl(db.url, workerRole, workerPassword), { max: 4 });
       ctx.after(async () => {
         await rt.pool.end().catch(() => {});
+        await wk.pool.end().catch(() => {});
         await db.drop();
         const admin = new pg.Client({ connectionString: adminUrl });
         await admin.connect();
         try {
           await admin.query(`DROP ROLE IF EXISTS ${runtimeRole}`);
+          await admin.query(`DROP ROLE IF EXISTS ${workerRole}`);
         } finally {
           await admin.end();
         }
@@ -1171,6 +1248,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         shopifyShellSecret: bridgeSecret,
         shopifyAppProfiles: true,
       };
+      const workerDeps = { ...runtimeDeps, db: wk.db, pool: wk.pool };
       const app = createApp(runtimeDeps);
 
       const call = async (method: string, path: string, opts: { admin?: boolean; key?: string; body?: unknown } = {}) => {
@@ -1241,7 +1319,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       assert.equal(batchRes.status, 202, batchRes.text);
       assert.equal(batchRes.json.accepted, 2, batchRes.text);
 
-      const delivered = await runWorkerOnce(runtimeDeps);
+      const delivered = await runWorkerOnce(workerDeps);
       assert.equal(delivered.delivered, 3);
       assert.equal(vendor.received.get("rt_track_001"), 1);
       assert.equal(vendor.received.get("rt_batch_001"), 1);

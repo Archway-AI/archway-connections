@@ -137,9 +137,25 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
           }),
         }),
       }),
-      execute: async () => ({
-        rows: [{ source_id: SRC_A, total_24h: 300, hourly_24h: hourly24h }],
-      }),
+      execute: async (query: { queryChunks?: unknown[] }) => {
+        const text = JSON.stringify(query?.queryChunks ?? []);
+        if (text.includes("archway_lookup_workspace")) {
+          return {
+            rows: [
+              {
+                id: WS_A,
+                slug: "fieldwork-goods",
+                name: "Fieldwork Goods",
+                shop_domain: null,
+                created_at: "2026-12-24T00:00:00.000Z",
+              },
+            ],
+          };
+        }
+        return {
+          rows: [{ source_id: SRC_A, total_24h: 300, hourly_24h: hourly24h }],
+        };
+      },
     } as unknown as Db;
 
     // 2. Real hardened @archwayai/connections-server (OIDC-only, zero static adminKey).
