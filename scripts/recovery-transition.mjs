@@ -22,8 +22,11 @@ const attribution = journal.entries.find(entry => entry.tag === "0031_attributio
 assert.ok(attribution, "The target must include the upstream attribution migration.");
 const stop = journal.entries.find(entry => entry.tag === "0040_retl_warehouse_stop");
 assert.ok(stop, "The target must store warehouse cancellation receipts.");
+const mappings = journal.entries.find(entry => entry.tag === "0041_retl_profile_mapping_drafts");
+assert.ok(mappings, "The target must support reviewed profile mappings.");
 const sourceJournal = JSON.parse(await readFile(resolve(roots[0], "packages/server/migrations/meta/_journal.json"), "utf8"));
 const hasReceipts = sourceJournal.entries.some(entry => entry.tag === stop.tag);
+const hasMappings = sourceJournal.entries.some(entry => entry.tag === mappings.tag);
 const expected = await Promise.all(journal.entries.map(async entry => ({
   created_at: String(entry.when),
   hash: createHash("sha256").update(await readFile(resolve(folder, entry.tag + ".sql"))).digest("hex"),
@@ -38,8 +41,12 @@ async function state(pool) {
     ORDER BY relname`);
   const result = {};
   for (const { name } of rows) {
-    // A legacy cancellation has no evidence. Preserve every field, including any existing non-null receipt.
-    const row = name === "retl_sync_runs" ? `'{"warehouse_stop":null}'::jsonb || to_jsonb(t)` : "to_jsonb(t)";
+    // Supply only missing columns on legacy rows. A restored value always takes precedence.
+    let row = "to_jsonb(t)";
+    if (name === "retl_sync_runs") row = `'{"warehouse_stop":null}'::jsonb || to_jsonb(t)`;
+    if (name === "retl_sync_drafts") {
+      row = `'{"mapping_field":null,"before_column":null,"proposed_column":null}'::jsonb || to_jsonb(t)`;
+    }
     const records = await pool.query(`SELECT (${row})::text AS record FROM public.${name} t ORDER BY (${row})::text COLLATE "C"`);
     const hash = createHash("sha256");
     for (const { record } of records.rows) hash.update(record + "\n");
@@ -126,6 +133,20 @@ for (const cdp of [false, true]) {
     assert.equal(deleted.status, 200);
     const receipt = await deleted.json();
     const replacement = await seed("First");
+    if (hasMappings) {
+      await source.pool.query(`UPDATE retl_syncs SET query_sql = 'SELECT id, email, scope, given_name FROM private_profiles',
+        column_mapping = column_mapping || '{"first_name":"given_name"}'::jsonb WHERE id = $1`, [replacement]);
+    }
+    const drafts = "/syncs/" + replacement + "/drafts";
+    const [current] = (await call("author", "/syncs")).json;
+    const proposal = hasMappings ? { mapping_change: { field: "first_name", column: null } } : { schedule_minutes: 60 };
+    const submitted = await call("author", drafts, { revision: current.klaviyo_test_revision, ...proposal });
+    assert.equal(submitted.status, 200);
+    const detail = drafts + "/" + submitted.json.id;
+    const originalDraft = await call("viewer", detail);
+    assert.equal(originalDraft.status, 200);
+    assert.equal(originalDraft.json.status, "pending");
+    assert.equal(originalDraft.json.stale, false);
     const runId = randomUUID();
     await source.pool.query(`insert into retl_sync_runs
       (id, workspace_id, sync_id, lease_token, status, trigger, started_at, finished_at)
@@ -164,7 +185,7 @@ for (const cdp of [false, true]) {
     const canonical = await history(target.pool);
     assert.deepEqual(canonical, expected);
     assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when) &&
-      (hasReceipts || row.created_at !== String(stop.when))));
+      (hasReceipts || row.created_at !== String(stop.when)) && (hasMappings || row.created_at !== String(mappings.when))));
     const before = await state(source.pool);
     await copyBusinessData(source, target);
     assert.deepEqual(await state(target.pool), before);
@@ -204,6 +225,10 @@ for (const cdp of [false, true]) {
     const listing = await target.call("GET", base + "/syncs", { admin: true });
     assert.equal(listing.status, 200);
     assert.deepEqual(listing.json.map(row => row.id), [replacement]);
+    const restoredDraft = await target.call("GET", base + detail, { admin: true });
+    assert.equal(restoredDraft.status, 200);
+    assert.deepEqual(restoredDraft.json, originalDraft.json);
+    ctx.diagnostic("Pending " + (hasMappings ? "mapping" : "schedule") + " draft and both review versions survived two restarts.");
     const run = await target.call("GET", base + "/syncs/" + replacement + "/runs/" + runId, { admin: true });
     assert.equal(run.status, 200);
     assert.equal(run.json.status, "cancelled");

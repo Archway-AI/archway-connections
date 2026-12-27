@@ -14,7 +14,7 @@ import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyConnectRuns } from "./stage1-connect.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { compareTrigger, queueTrigger, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
+import { compareTrigger, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1236,6 +1236,128 @@ async function writeReceipts({ requests, checkpoints }, prefix = "") {
   await writeFile(resolve(output, prefix + "readback.json"), JSON.stringify(readback, null, 2) + "\n");
 }
 
+test("Review a profile mapping, deliver changes and roll back independently", { timeout: 300_000 }, t =>
+  withWebsite(t, async (author, browser, _source, fixture) => {
+    const { appOrigin, apiBaseUrl, db, drain, readbackKey, vendor, warehouse } = fixture;
+    const sync = (name, action) => post(author, name, "/api/studio/syncs", action);
+    await warehouse.db.runtimePool.query(`UPDATE warehouse_profiles SET surname = 'Revised',
+      consent_scope = CASE WHEN user_id = 'wh-1' THEN 'marketing' ELSE 'denied' END`);
+    await author.locator('a[href="/syncs"]:visible').first().click();
+    await click(author, "New Klaviyo sync");
+    await author.getByLabel("Warehouse driver").selectOption("postgres");
+    await author.getByLabel("Model SQL").fill(
+      "SELECT user_id, email, first_name, surname AS given_name, consent_scope FROM warehouse_profiles WHERE user_id IN ('wh-1', 'wh-2')");
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    await visible(author, "Silent baseline saved.");
+    const config = async () => (await verifyConfigAccess(apiBaseUrl, readbackKey)).config;
+    const original = await config();
+    const baseline = original.resources.retlSyncs[0];
+    assert.equal(baseline.columnMapping.first_name, "first_name");
+    const snapshot = async () => {
+      await drain();
+      const rows = await db.pool.query(
+        "SELECT row_key, row_hash, version FROM retl_sync_state WHERE sync_id = $1 ORDER BY row_key", [id]);
+      const runs = await db.pool.query("SELECT id FROM retl_sync_runs WHERE sync_id = $1 ORDER BY id", [id]);
+      return { rows: rows.rows, runs: runs.rows, sent: vendor.requests.length };
+    };
+    const initial = await snapshot();
+    assert.equal(initial.rows.length, 2);
+    assert.equal(initial.sent, 0);
+    const reviewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    reviewer.setDefaultTimeout(45_000);
+    const errors = [];
+    reviewer.on("pageerror", error => errors.push(error.name));
+    fixture.nextReviewerLogin();
+    await reviewer.goto(appOrigin + "/syncs");
+    await button(reviewer, "Sync drafts").waitFor();
+
+    async function submit(column, correctMissing = false) {
+      await author.reload();
+      await click(author, "Draft history");
+      await author.getByRole("combobox", { name: "Draft type" }).selectOption("mapping");
+      await author.getByRole("combobox", { name: "Profile field" }).selectOption("first_name");
+      const input = author.getByRole("textbox", { name: "Warehouse column", exact: true });
+      if (correctMissing) {
+        await input.fill("missing_column");
+        await post(author, "Submit for review", "/drafts", undefined, 400);
+        await visible(author, "Check that the saved query returns the column");
+        assert.equal(await input.inputValue(), "missing_column");
+        await screenshot(author, "mapping-correction");
+      }
+      if (column === null) await author.getByRole("checkbox", { name: "Remove mapping" }).check();
+      else await input.fill(column);
+      const draft = await post(author, "Submit for review", "/drafts");
+      await visible(author, "Mapping submitted for review.");
+      assert.deepEqual([draft.sync_id, draft.status, draft.is_author, draft.can_approve], [id, "pending", true, false]);
+      assert.equal(draft.mapping_change.after, column);
+      return draft;
+    }
+    async function decide(draft, approve) {
+      await reviewer.reload();
+      await button(reviewer, "Draft history").waitFor();
+      await click(reviewer, "Sync drafts");
+      const response = reviewer.waitForResponse(r => new URL(r.url()).pathname.endsWith("/drafts/" + draft.id));
+      await click(reviewer, "Review draft");
+      const review = await (await response).json();
+      assert.ok(review.can_approve && !review.is_author);
+      assert.deepEqual(review.mapping_change, draft.mapping_change);
+      await click(reviewer, approve ? "Approve change" : "Reject change");
+      if (approve) await screenshot(reviewer, draft.mapping_change.after ? "mapping-review-mobile" : "mapping-remove-mobile");
+      const action = approve ? "approve" : "reject";
+      const result = await post(reviewer, approve ? "Confirm approval" : "Confirm rejection", "/" + draft.id + "/" + action);
+      await visible(reviewer, approve ? "Mapping change approved." : "Mapping change rejected.");
+      assert.equal(result.status, approve ? "approved" : "rejected");
+      return result;
+    }
+    async function run(label, sent, name, saved) {
+      await author.reload();
+      await sync("Run changes", "run");
+      await drain();
+      assert.equal(vendor.requests.length, sent);
+      const { path, body } = vendor.requests.at(-1);
+      assert.equal(path, "profile");
+      const attrs = body.data.attributes;
+      assert.equal(attrs.external_id, "wh-1");
+      assert.equal(attrs.first_name, name);
+      assert.ok(!("subscriptions" in attrs));
+      await vendor.check(label, [{ externalId: "wh-1", firstName: saved, events: [] }], ["wh-2"]);
+    }
+
+    const first = await submit("given_name", true);
+    await author.reload();
+    await click(author, "Draft history");
+    await click(author, "Review draft");
+    await visible(author, "Another operator must review your draft.");
+    assert.equal(await button(author, "Approve change").count(), 0);
+    await screenshot(author, "mapping-pending");
+    const rejected = await decide(first, false);
+    assert.equal((await config()).content_sha256, original.content_sha256);
+    const changed = await decide(await submit("given_name"), true);
+    const next = (await config()).resources.retlSyncs[0];
+    assert.deepEqual(next, { ...baseline, columnMapping: { ...baseline.columnMapping, first_name: "given_name" } });
+    assert.deepEqual(await snapshot(), initial);
+    await run("Replacement", 1, "Revised", "Revised");
+    const applied = await snapshot();
+    const removed = await decide(await submit(null), true);
+    assert.deepEqual(await snapshot(), applied);
+    assert.ok(!("first_name" in (await config()).resources.retlSyncs[0].columnMapping));
+    await run("Omission keeps the previous value", 2, undefined, "Revised");
+    const omitted = await snapshot();
+    const restored = await restoreFirstName(fixture, id);
+    assert.equal((await config()).content_sha256, original.content_sha256);
+    assert.deepEqual(await snapshot(), omitted);
+    await run("Rollback", 3, "Initial", "Initial");
+    await sync("Run changes", "run");
+    await drain();
+    assert.equal(vendor.requests.length, 3);
+    await verifySyncDrafts(fixture, id, [restored, removed, changed, rejected]);
+    assert.deepEqual(errors, []);
+    t.diagnostic("Missing source rejected. Independent review changed only first_name. CLI and MCP restored the baseline configuration digest.");
+    t.diagnostic("Three eligible writes. Omitting first_name kept the existing receiver value. Denied profile and repeat produced no writes.");
+    if (output) await writeReceipts(vendor, "mapping-");
+  }));
+
 test("Review a warehouse schedule with a second Studio operator", { timeout: 300_000 }, t =>
   withWebsite(t, async (author, browser, _source, fixture) => {
     const { appOrigin, apiBaseUrl, db, drain, readbackKey, vendor } = fixture;
@@ -1276,7 +1398,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     reviewer.on("pageerror", e => errors.push(e.name));
     fixture.nextReviewerLogin();
     await reviewer.goto(appOrigin + "/syncs");
-    await button(reviewer, "Schedule drafts").waitFor();
+    await button(reviewer, "Sync drafts").waitFor();
     const submit = async minutes => {
       await author.reload();
       await click(author, "Draft history");
@@ -1290,7 +1412,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
       await reviewer.reload();
       // The workspace toggle is visible before the client has loaded this sync.
       await button(reviewer, "Draft history").waitFor();
-      await click(reviewer, "Schedule drafts");
+      await click(reviewer, "Sync drafts");
       await button(reviewer, "Review draft").waitFor();
       const [detail] = await Promise.all([
         reviewer.waitForResponse(r => r.request().method() === "GET" &&
@@ -1322,7 +1444,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     assert.equal(await check("Pending after reload", true, 60), original);
     await author.reload();
     await button(author, "Draft history").waitFor();
-    await click(author, "Schedule drafts");
+    await click(author, "Sync drafts");
     await button(author, "Review draft").waitFor();
     await review(first);
     const rejected = await decide(first, false);
@@ -1363,7 +1485,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     await screenshot(reviewer, "draft-stale-mobile");
     const closed = await decide(last, false);
     await check("Stale approval refused and closed", false, 60);
-    await verifyScheduleDrafts(fixture, id, [closed, restored, approved, rejected]);
+    await verifySyncDrafts(fixture, id, [closed, restored, approved, rejected]);
     assert.deepEqual(errors, []);
     assert.equal((await db.pool.query("SELECT id FROM retl_sync_runs WHERE sync_id = $1", [id])).rowCount, 0);
     t.diagnostic("Two distinct Console operators rejected, approved and rolled back a schedule. A pause blocked stale approval.");

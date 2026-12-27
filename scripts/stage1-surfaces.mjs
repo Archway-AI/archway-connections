@@ -202,7 +202,44 @@ export async function restoreSchedule({ apiBaseUrl, operatorKey, readbackKey }, 
   return saved;
 }
 
-export async function verifyScheduleDrafts({ apiBaseUrl, viewerKey }, syncId, outcomes) {
+export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey }, syncId) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && readbackKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const author = { ...env, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const reviewer = { ...env, CONNECTIONS_ADMIN_KEY: readbackKey };
+  const res = await fetch(apiBaseUrl + "/admin/v1/workspaces/studio/retl/syncs", {
+    headers: { authorization: "Bearer " + operatorKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+  });
+  assert.equal(res.status, 200);
+  const sync = (await res.json()).find(s => s.id === syncId);
+  assert.ok(!("first_name" in sync.column_mapping));
+  const args = ["retl", "propose-mapping", "studio", syncId, "--revision", sync.klaviyo_test_revision,
+    "--field", "first_name", "--column", "first_name", "--json"];
+  assert.equal(parse(await run(author, "cli", args)).status, "proposal_required");
+  const submitted = parse(await run(author, "cli", [...args, "--confirm"]));
+  assert.equal(submitted.status, "executed");
+  const target = { sync_id: syncId, draft_id: submitted.draft.id };
+  const read = () => readMcp(reviewer, "connections_get_retl_draft", target);
+  const draft = await read();
+  assert.ok(draft.can_approve && draft.status === "pending");
+  assert.deepEqual(draft.mapping_change, { field: "first_name", before: null, after: "first_name", current: null });
+  const versions = { ...target, draft_version: draft.draft_version, resource_version: draft.resource_version };
+  const action = "connections_approve_retl_draft";
+  const denied = await callMcp(reviewer, action, { ...versions, confirm: true });
+  assert.equal(denied?.isError, true, "A schedule-only client must not approve a mapping");
+  const input = { ...versions, mapping_change: { field: "first_name", column: "first_name" } };
+  const card = await callMcp(reviewer, action, input);
+  assert.equal(card.structuredContent.status, "proposal_required");
+  assert.equal((await read()).status, "pending");
+  const approved = await callMcp(reviewer, action, { ...input, confirm: true });
+  assert.equal(approved.structuredContent.status, "executed");
+  const saved = await read();
+  assert.deepEqual(approved.structuredContent.draft, saved);
+  assert.equal(saved.mapping_change.current, "first_name");
+  return saved;
+}
+
+export async function verifySyncDrafts({ apiBaseUrl, viewerKey }, syncId, outcomes) {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
   const base = apiBaseUrl + "/admin/v1/workspaces/studio/retl";
@@ -218,7 +255,7 @@ export async function verifyScheduleDrafts({ apiBaseUrl, viewerKey }, syncId, ou
     ]);
     assert.equal(res.status, 200);
     const saved = await res.json();
-    assert.ok(isDeepStrictEqual(saved, parse(cli)) && isDeepStrictEqual(saved, mcp), "Schedule draft surfaces disagree");
+    assert.ok(isDeepStrictEqual(saved, parse(cli)) && isDeepStrictEqual(saved, mcp), "Sync draft surfaces disagree");
     assert.doesNotMatch(cli, /usr_stage1|console:|query_sql|lease_token|running_token|example\.test|test_warehouse/);
     return saved;
   }
@@ -233,7 +270,9 @@ export async function verifyScheduleDrafts({ apiBaseUrl, viewerKey }, syncId, ou
     { sync_id: syncId, limit: 2, cursor: first.next_cursor });
   assert.equal(second.next_cursor, null);
   const rows = [...first.drafts, ...second.drafts];
-  const decision = d => [d.id, d.sync_id, d.status, d.before_schedule_minutes, d.proposed_schedule_minutes];
+  const decision = d => [d.id, d.sync_id, d.status, ...(d.mapping_change
+    ? [d.mapping_change.field, d.mapping_change.before, d.mapping_change.after]
+    : [d.before_schedule_minutes, d.proposed_schedule_minutes])];
   assert.deepEqual(rows.map(decision), outcomes.map(decision));
   assert.ok(rows.every(d => !d.can_approve && !d.can_reject && !d.is_author && d.decided_at));
   const detail = await compare(path + "/" + rows[0].id, ["draft", "studio", syncId, rows[0].id],
