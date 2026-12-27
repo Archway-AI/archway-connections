@@ -178,7 +178,7 @@ pub extern "C" fn calibrate_from_sample() -> *const f64 {
         cohort.fitting_rows as f64,
         cohort.calibration_rows as f64,
     ]);
-    state.session = Session::Ready(cohort, clv::ForecastCache::new());
+    state.session = Session::Ready(cohort, clv::ForecastCache::default());
     state.output.as_ptr()
 }
 
@@ -334,4 +334,43 @@ pub extern "C" fn compute_holdout_lift_v2() -> *const f64 {
         sr.map_or(f64::NAN, |x| flag(x.significant)),
     ];
     state.lift_v2_output.as_ptr()
+}
+
+#[test]
+fn recalibration_discards_both_grids_and_forecast_pairs() {
+    for (a, second_age) in [(0.5, 60.), (3., 55.)] {
+        let model = Model {
+            a,
+            ..Model::default()
+        };
+        assert_eq!(cohort_begin(), 1);
+        assert!(!scoring_input(2).is_null());
+        {
+            let mut state = STATE.lock().unwrap();
+            state.input[0] = 1.;
+            state.input[1..IN_HEADER].copy_from_slice(&model.as_array());
+            state.input[IN_HEADER + 5] = 45.;
+            state.input[IN_HEADER + IN_WIDTH + 5] = second_age;
+        }
+        assert_eq!(cohort_push(2), 1);
+        assert!(!calibrate_from_sample().is_null());
+
+        // A new age at the same frequency exercises the grid independently of a pair hit.
+        for age in [45., second_age] {
+            assert!(!scoring_input(1).is_null());
+            STATE.lock().unwrap().input[IN_HEADER + 5] = age;
+            assert!(!score_profiles_with_model(1).is_null());
+            let orders = STATE.lock().unwrap().output[OUT_HEADER + 5];
+            let row = ClvFeatures {
+                frequency: 0.,
+                recency: 0.,
+                age,
+                monetary_avg: 0.,
+            };
+            assert_eq!(
+                orders,
+                score_clv_bgnbd_batch(&[row], model)[0].predicted_orders_90d
+            );
+        }
+    }
 }

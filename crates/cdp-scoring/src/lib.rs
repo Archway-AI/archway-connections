@@ -13,7 +13,7 @@ pub use lift::{
     compute_srm,
 };
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod wasm;
 
 fn bounded_positive(value: f64, max: f64) -> f64 {

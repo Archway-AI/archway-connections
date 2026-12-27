@@ -129,7 +129,14 @@ pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore
 // Only a calibrated session can share forecasts. The limit covers five
 // purchase frequencies over a year without growing with unique timestamps.
 const MAX_FORECASTS: usize = 2_048;
-pub(super) type ForecastCache = BTreeMap<(u64, u64), [f64; 2]>;
+// 32 grids of 1,024 (probability, weight) pairs retain at most 512 KiB of nodes.
+const MAX_GRIDS: usize = 32;
+
+#[derive(Default)]
+pub(super) struct ForecastCache {
+    pairs: BTreeMap<(u64, u64), [f64; 2]>,
+    grids: Vec<(u64, Grid)>,
+}
 
 fn forecast_key(row: ClvFeatures) -> (u64, u64) {
     (row.frequency.to_bits(), row.age.to_bits())
@@ -178,12 +185,15 @@ pub(super) fn score_page(
         .collect()
 }
 
-// The dropout distribution depends on frequency and the current model. Reuse one grid
-// for all ages of that frequency, then overwrite it for the next frequency.
 #[derive(Default)]
-struct Quadrature {
+struct Grid {
     nodes: Vec<(f64, f64)>,
     denominator: f64,
+}
+
+#[derive(Default)]
+struct Quadrature {
+    scratch: Grid,
     #[cfg(test)]
     grids: usize,
     #[cfg(test)]
@@ -195,11 +205,15 @@ impl Quadrature {
         &mut self,
         rows: &[ClvFeatures],
         model: Model,
-        mut cache: Option<&mut ForecastCache>,
+        cache: Option<&mut ForecastCache>,
     ) -> Vec<[f64; 2]> {
+        let (mut pairs, mut grids) = match cache {
+            Some(saved) => (Some(&mut saved.pairs), Some(&mut saved.grids)),
+            None => (None, None),
+        };
         let mut forecasts = vec![[0.; 2]; rows.len()];
         let mut order: Vec<_> = (0..rows.len()).collect();
-        if let Some(saved) = cache.as_deref() {
+        if let Some(saved) = pairs.as_deref() {
             order.retain(|&i| {
                 if let Some(&pair) = saved.get(&forecast_key(rows[i])) {
                     forecasts[i] = pair;
@@ -216,11 +230,28 @@ impl Quadrature {
         });
         for group in order.chunk_by(|&i, &j| rows[i].frequency == rows[j].frequency) {
             let frequency = rows[group[0]].frequency;
-            self.prepare(model.a, model.b + frequency);
+            let key = frequency.to_bits();
+            let saved = grids
+                .as_deref()
+                .and_then(|entries| entries.iter().find(|(k, _)| *k == key));
+            let grid = if let Some((_, grid)) = saved {
+                grid
+            } else {
+                self.scratch.prepare(model.a, model.b + frequency);
+                #[cfg(test)]
+                {
+                    self.grids += 1;
+                }
+                &self.scratch
+            };
             for same_age in group.chunk_by(|&i, &j| rows[i].age == rows[j].age) {
                 let rate = model.alpha + rows[same_age[0]].age;
-                let expected = self.integrate(model.r + frequency, rate);
-                if let Some(saved) = cache.as_deref_mut()
+                let expected = grid.integrate(model.r + frequency, rate);
+                #[cfg(test)]
+                {
+                    self.integrations += 1;
+                }
+                if let Some(saved) = pairs.as_deref_mut()
                     && saved.len() < MAX_FORECASTS
                 {
                     saved.insert(forecast_key(rows[same_age[0]]), expected);
@@ -229,16 +260,20 @@ impl Quadrature {
                     forecasts[i] = expected;
                 }
             }
+            if saved.is_none()
+                && let Some(entries) = grids.as_deref_mut()
+                && entries.len() < MAX_GRIDS
+            {
+                entries.push((key, std::mem::take(&mut self.scratch)));
+            }
         }
         forecasts
     }
+}
 
+impl Grid {
     // Logit-space Gauss-Legendre quadrature avoids the a=1 singularity.
     fn prepare(&mut self, a: f64, b: f64) {
-        #[cfg(test)]
-        {
-            self.grids += 1;
-        }
         const NODES: [f64; 8] = [
             -0.9602898564975363,
             -0.7966664774136267,
@@ -288,11 +323,7 @@ impl Quadrature {
         }
     }
 
-    fn integrate(&mut self, shape: f64, rate: f64) -> [f64; 2] {
-        #[cfg(test)]
-        {
-            self.integrations += 1;
-        }
+    fn integrate(&self, shape: f64, rate: f64) -> [f64; 2] {
         let horizons = [90. / rate, 365. / rate];
         let mut integrals = [0.; 2];
         // Stage independent logarithms and exponentials together, but add each
@@ -563,7 +594,7 @@ mod tests {
     #[test]
     fn pages_skip_integrations_for_exactly_repeated_forecast_inputs() {
         let model = Model::default();
-        let mut cache = ForecastCache::new();
+        let mut cache = ForecastCache::default();
         let mut grid = Quadrature::default();
         for page in 0..10 {
             let rows: Vec<_> = (page * 500..(page + 1) * 500)
@@ -586,8 +617,31 @@ mod tests {
     }
 
     #[test]
+    fn pages_with_distinct_ages_only_build_each_frequency_grid_once() {
+        let mut cache = ForecastCache::default();
+        let mut work = Quadrature::default();
+        let model = Model::default();
+        for page in 0..80 {
+            let rows: Vec<_> = (page * 25..(page + 1) * 25)
+                .map(|i| ClvFeatures {
+                    frequency: (i % 20) as f64,
+                    age: 45. + i as f64 / 2001.,
+                    recency: 0.,
+                    monetary_avg: 0.,
+                })
+                .collect();
+            assert_eq!(
+                work.forecast(&rows, model, Some(&mut cache)),
+                Quadrature::default().forecast(&rows, model, None)
+            );
+        }
+        assert_eq!(work.integrations, 2_000);
+        assert_eq!(work.grids, 20);
+    }
+
+    #[test]
     fn normalized_keys_do_not_round_age_or_reuse_individual_scores() {
-        let mut cache = ForecastCache::new();
+        let mut cache = ForecastCache::default();
         let model = Model::default();
         let original = ClvFeatures {
             frequency: 2.8,
@@ -603,7 +657,7 @@ mod tests {
             ..original
         };
         let second = score_page(&[other], model, Some(&mut cache))[0];
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.pairs.len(), 1);
         assert_ne!(first.p_alive, second.p_alive);
         assert_ne!(first.predicted_aov, second.predicted_aov);
         let fresh = score_clv_bgnbd_batch(&[other], model)[0];
@@ -613,12 +667,12 @@ mod tests {
             ..other
         };
         score_page(&[next], model, Some(&mut cache));
-        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.pairs.len(), 2);
     }
 
     #[test]
     fn a_full_cache_computes_new_pairs_without_growing() {
-        let mut cache = ForecastCache::new();
+        let mut cache = ForecastCache::default();
         let mut grid = Quadrature::default();
         let model = Model::default();
         let input: Vec<_> = (0..=MAX_FORECASTS)
@@ -630,17 +684,42 @@ mod tests {
             })
             .collect();
         let first = grid.forecast(&input, model, Some(&mut cache));
-        assert_eq!(cache.len(), MAX_FORECASTS);
+        assert_eq!(cache.pairs.len(), MAX_FORECASTS);
         let last_pair = [input[0], input[MAX_FORECASTS]];
         let next = grid.forecast(&last_pair, model, Some(&mut cache));
-        assert_eq!(cache.len(), MAX_FORECASTS);
+        assert_eq!(cache.pairs.len(), MAX_FORECASTS);
         assert_eq!(grid.integrations, input.len() + 1);
         assert_eq!(next, [first[0], first[MAX_FORECASTS]]);
     }
 
     #[test]
+    fn excess_frequencies_use_scratch_without_displacing_prepared_grids() {
+        let mut cache = ForecastCache::default();
+        let mut work = Quadrature::default();
+        let model = Model::default();
+        let frequencies = 2 * MAX_GRIDS;
+        for age in [45.5, 60.5] {
+            let rows: Vec<_> = (0..frequencies)
+                .map(|i| ClvFeatures {
+                    frequency: 1e6 - i as f64,
+                    age,
+                    recency: 0.,
+                    monetary_avg: 0.,
+                })
+                .collect();
+            assert_eq!(
+                work.forecast(&rows, model, Some(&mut cache)),
+                Quadrature::default().forecast(&rows, model, None)
+            );
+            assert_eq!(cache.grids.len(), MAX_GRIDS);
+        }
+        assert_eq!(work.grids, 2 * frequencies - MAX_GRIDS);
+        assert_eq!(work.integrations, 2 * frequencies);
+    }
+
+    #[test]
     fn forecasts_match_scalar_sums_for_full_and_partial_blocks() {
-        let mut grid = Quadrature::default();
+        let mut grid = Grid::default();
         for i in 1..=17 {
             let weight = 1. / i as f64;
             grid.nodes.push((i as f64 / 20., weight));
