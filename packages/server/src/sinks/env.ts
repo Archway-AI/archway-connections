@@ -1,10 +1,8 @@
 // What the sink commands read from the environment: DATABASE_URL, CLICKHOUSE_URL, and optionally CLICKHOUSE_USER, CLICKHOUSE_PASSWORD, CLICKHOUSE_DATABASE.
 import { parseArgs } from "node:util";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
-import { eq } from "drizzle-orm";
-import { runWithSystemScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
-import { workspaces } from "../db/schema.ts";
+import { lookupWorkspacesByRef } from "../db/preauth-lookups.ts";
 
 export function clickHouseFromEnv(env: Record<string, string | undefined> = process.env): ClickHouseTarget {
   if (!env.CLICKHOUSE_URL) throw new Error("CLICKHOUSE_URL is required");
@@ -53,7 +51,8 @@ export function parsePositive(name: string, value: string | undefined): number |
 export async function resolveWorkspace(db: Db, value: string | undefined): Promise<string | undefined> {
   if (!value) return undefined;
   if (/^[0-9a-f-]{36}$/i.test(value)) return value;
-  const [row] = await runWithSystemScope(() => db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.slug, value)));
+  const matches = await lookupWorkspacesByRef(db, value);
+  const row = matches.length === 1 ? matches[0] : undefined;
   if (!row) throw new Error(`no workspace with slug ${value}`);
   return row.id;
 }

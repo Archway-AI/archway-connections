@@ -217,7 +217,8 @@ async function writeLinks(tx: Deps, workspaceId: string, links: readonly Link[])
           SELECT 1 FROM order_attribution a JOIN attribution_refusals s ON s.workspace_id = ${ws} AND s.kind IN ('order', 'checkout', 'visitor') AND s.subject_hash = ANY (c.hashes) AND a.ordered_at <= s.covers_until
           WHERE a.workspace_id = ${ws} AND (a.order_hash = ANY (c.hashes) OR a.checkout_hash = ANY (c.hashes)) AND (s.scope = 'analytics' OR a.click_ids <> '{}'::jsonb)) AS covered,
         ${keep ? sql`false` : sql`m.orders > 0 AND m.orders = (SELECT count(DISTINCT s.subject_hash) FROM attribution_refusals s WHERE s.workspace_id = ${ws} AND s.kind = 'closed' AND s.subject_hash = ANY (m.order_hashes))
-          AND NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws} AND (a.order_hash = ANY (c.hashes) OR a.checkout_hash = ANY (c.hashes)))`} AS closed
+          AND NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws} AND a.order_hash = ANY (c.hashes))
+          AND NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws} AND a.checkout_hash = ANY (c.hashes))`} AS closed
       FROM (SELECT message, count(DISTINCT anchor) FILTER (WHERE kind = 'order') AS orders, array_agg(DISTINCT anchor) FILTER (WHERE kind = 'order') AS order_hashes FROM named GROUP BY message) m
       CROSS JOIN LATERAL (SELECT ARRAY(
         SELECT x.hash FROM attribution_reach(${ws}, ARRAY(SELECT DISTINCT n.anchor FROM named n WHERE n.message = m.message)) x UNION SELECT n.key FROM named n WHERE n.message = m.message) AS hashes OFFSET 0) c),
@@ -319,7 +320,8 @@ const dropClosedLinks = (deps: Deps, orders: SQL): Promise<number> => deleteLink
         SELECT DISTINCT o.workspace_id, x.hash FROM (${orders}) o
         CROSS JOIN LATERAL (SELECT ARRAY(SELECT r.hash FROM attribution_reach(o.workspace_id, ARRAY[o.hash]) r) AS hashes OFFSET 0) c
         CROSS JOIN LATERAL unnest(c.hashes) AS x(hash)
-        WHERE NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = o.workspace_id AND (a.order_hash = ANY (c.hashes) OR a.checkout_hash = ANY (c.hashes)) OFFSET 0)) c
+        WHERE NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = o.workspace_id AND a.order_hash = ANY (c.hashes) OFFSET 0)
+          AND NOT EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = o.workspace_id AND a.checkout_hash = ANY (c.hashes) OFFSET 0)) c
       CROSS JOIN LATERAL (SELECT * FROM attribution_links k WHERE k.workspace_id = c.workspace_id AND k.anchor_hash = c.hash OFFSET 0) l
       WHERE NOT ${leadsToRefusal(sql`l.workspace_id`, sql`l.key_hash`)}`);
 

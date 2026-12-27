@@ -1,19 +1,24 @@
--- Least-privilege PostgreSQL 18 runtime role for Archway Connections.
+-- Least-privilege PostgreSQL 18 runtime & worker roles for Archway Connections.
 --
 -- Purpose:
---   Separate schema ownership/migrations (owner role) from application runtime
---   traffic (`connections_runtime` with NOBYPASSRLS). Because migration 0024
---   enables Row Level Security on all workspace-scoped tables (with optional
---   `public.archway_force_workspace_rls()` to enforce RLS on the table owner
---   once all routes are scoped), `connections_runtime` fails closed unless a
---   transaction sets `archway.workspace_id` or `archway.system_scope = '1'`.
+--   Separate schema ownership/migrations (owner role) from:
+--     1. `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`): ordinary workspace-scoped HTTP API
+--        traffic. Fails closed unless a transaction binds `app.workspace_id` / `archway.workspace_id`.
+--        EXPLICITLY DENIED cross-workspace system scope (`public.archway_is_system_scope()` returns
+--        `false` even if `connections_runtime` executes `SET LOCAL app.system_scope = '1'`).
+--        Pre-auth lookups run strictly through narrow `SECURITY DEFINER` lookup functions.
+--     2. `connections_worker` (`NOSUPERUSER NOBYPASSRLS`): background delivery, retention,
+--        cohort, rETL, erasure, and JourneyEngine worker processes. Fails closed when unscoped
+--        and is explicitly authorized for `public.archway_is_system_scope()` when opting in
+--        transaction-locally via `app.system_scope = '1'`.
 --
 -- Usage (run as the database owner or a superuser after applying migrations):
 --   psql -v ON_ERROR_STOP=1 -d connections -f deploy/single-host/setup-app-role.sql
 --
 -- Password setup (never commit passwords into SQL or git):
---   After running this script, set a strong generated password interactively in psql:
+--   After running this script, set strong generated passwords interactively in psql:
 --     \password connections_runtime
+--     \password connections_worker
 --   or authenticate over Unix socket peer / client TLS certificates.
 
 DO $$
@@ -22,113 +27,148 @@ DECLARE
   invoker_role text := current_user;
   db_owner text;
   priv_role text;
+  target_role text;
+  fn_sig text;
+  preauth_functions text[] := ARRAY[
+    'public.archway_lookup_workspace(text)',
+    'public.archway_list_workspaces(uuid[])',
+    'public.archway_create_workspace(text,text,text)',
+    'public.archway_lookup_source_by_key_hash(text,boolean)',
+    'public.archway_lookup_engine_source_by_shop(text)',
+    'public.archway_lookup_source_by_id(uuid,text)',
+    'public.archway_lookup_link_domain_config(text,text)',
+    'public.archway_lookup_short_link(text,text,text,timestamptz)',
+    'public.archway_lookup_shopify_shop_workspace(text)'
+  ];
+  admin_functions text[] := ARRAY[
+    'public.archway_apply_workspace_rls()',
+    'public.archway_force_workspace_rls()',
+    'public.archway_apply_table_comments()'
+  ];
 BEGIN
   SELECT pg_get_userbyid(datdba) INTO db_owner FROM pg_database WHERE datname = current_database();
 
-  -- 1. Create or harden the least-privilege NOBYPASSRLS runtime role.
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_runtime') THEN
-    CREATE ROLE connections_runtime
-      LOGIN
-      NOSUPERUSER
-      NOCREATEDB
-      NOCREATEROLE
-      NOINHERIT
-      NOREPLICATION
-      NOBYPASSRLS;
-  ELSE
-    ALTER ROLE connections_runtime WITH
-      LOGIN
-      NOSUPERUSER
-      NOCREATEDB
-      NOCREATEROLE
-      NOINHERIT
-      NOREPLICATION
-      NOBYPASSRLS;
-  END IF;
-
-  -- 2. Database and schema access (USAGE only; never CREATE or DDL).
-  EXECUTE format('GRANT CONNECT ON DATABASE %I TO connections_runtime', current_database());
-  GRANT USAGE ON SCHEMA public TO connections_runtime;
-  REVOKE CREATE ON SCHEMA public FROM connections_runtime;
-
-  -- 3. Minimal DML (SELECT, INSERT, UPDATE, DELETE) on application base tables only.
-  --    Explicitly exclude migration bookkeeping tables (`cdp_schema_migrations`, `drizzle.*`).
-  FOR rec IN
-    SELECT tablename
-    FROM pg_tables
-    WHERE schemaname = 'public'
-      AND tablename <> 'cdp_schema_migrations'
-  LOOP
-    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM connections_runtime', rec.tablename);
-    EXECUTE format(
-      'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO connections_runtime',
-      rec.tablename
-    );
-  END LOOP;
-
-  IF to_regclass('public.cdp_schema_migrations') IS NOT NULL THEN
-    REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_runtime;
-  END IF;
-
-  -- 4. Read access on public views (configured with security_invoker = true by migration 0024).
-  FOR rec IN
-    SELECT viewname
-    FROM pg_views
-    WHERE schemaname = 'public'
-  LOOP
-    EXECUTE format('GRANT SELECT ON public.%I TO connections_runtime', rec.viewname);
-  END LOOP;
-
-  IF to_regprocedure('public.attribution_reach(uuid,text[])') IS NOT NULL THEN
-    GRANT EXECUTE ON FUNCTION public.attribution_reach(uuid, text[]) TO connections_runtime;
-  END IF;
-
-  -- 5. Minimal sequence access required by IDENTITY / BIGSERIAL inserts.
-  GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO connections_runtime;
-
-  -- 6. Optional CDP related-entity schema (`cdp_related`) when CDP is enabled.
-  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'cdp_related') THEN
-    GRANT USAGE ON SCHEMA cdp_related TO connections_runtime;
-    GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO connections_runtime;
-  END IF;
-
-  -- 7. Never grant migration or RLS administration helpers to the runtime role.
-  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'drizzle') THEN
-    REVOKE ALL ON SCHEMA drizzle FROM connections_runtime;
-  END IF;
-
-  IF to_regprocedure('public.archway_apply_workspace_rls()') IS NOT NULL THEN
-    REVOKE ALL ON FUNCTION public.archway_apply_workspace_rls() FROM connections_runtime;
-  END IF;
-
-  IF to_regprocedure('public.archway_force_workspace_rls()') IS NOT NULL THEN
-    REVOKE ALL ON FUNCTION public.archway_force_workspace_rls() FROM connections_runtime;
-  END IF;
-
-  IF to_regprocedure('public.archway_apply_table_comments()') IS NOT NULL THEN
-    REVOKE ALL ON FUNCTION public.archway_apply_table_comments() FROM connections_runtime;
-  END IF;
-
-  -- 8. Default privileges for future tables/sequences created by the migration owner role
-  --    (resolved via pg_database.datdba so running this script as `postgres` still grants
-  --    default privileges for future tables created by the database owner role, e.g. `connections`).
-  FOREACH priv_role IN ARRAY ARRAY[db_owner, invoker_role] LOOP
-    CONTINUE WHEN priv_role IS NULL;
-    EXECUTE format(
-      'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO connections_runtime',
-      priv_role
-    );
-    EXECUTE format(
-      'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO connections_runtime',
-      priv_role
-    );
-    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'cdp_related') THEN
+  -- 1. Create or harden BOTH least-privilege NOBYPASSRLS login roles.
+  FOREACH target_role IN ARRAY ARRAY['connections_runtime', 'connections_worker'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = target_role) THEN
       EXECUTE format(
-        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA cdp_related GRANT SELECT ON TABLES TO connections_runtime',
-        priv_role
+        'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS',
+        target_role
+      );
+    ELSE
+      EXECUTE format(
+        'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS',
+        target_role
       );
     END IF;
-    EXIT WHEN db_owner = invoker_role;
+  END LOOP;
+
+  -- Strictly prohibit privilege escalation between the ordinary API role and the worker role.
+  IF pg_has_role('connections_runtime', 'connections_worker', 'MEMBER') THEN
+    REVOKE connections_worker FROM connections_runtime;
+  END IF;
+  IF pg_has_role('connections_worker', 'connections_runtime', 'MEMBER') THEN
+    REVOKE connections_runtime FROM connections_worker;
+  END IF;
+
+  FOREACH target_role IN ARRAY ARRAY['connections_runtime', 'connections_worker'] LOOP
+    -- 2. Database and schema access (USAGE only; never CREATE or DDL).
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), target_role);
+    EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', target_role);
+    EXECUTE format('REVOKE CREATE ON SCHEMA public FROM %I', target_role);
+
+    -- 3. Minimal DML (SELECT, INSERT, UPDATE, DELETE; never TRUNCATE) on application base tables only.
+    --    Explicitly exclude migration bookkeeping tables (`cdp_schema_migrations`, `drizzle.*`).
+    FOR rec IN
+      SELECT tablename
+      FROM pg_tables
+      WHERE schemaname = 'public'
+        AND tablename <> 'cdp_schema_migrations'
+    LOOP
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', rec.tablename, target_role);
+      EXECUTE format(
+        'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I',
+        rec.tablename,
+        target_role
+      );
+    END LOOP;
+
+    IF to_regclass('public.cdp_schema_migrations') IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.cdp_schema_migrations FROM %I', target_role);
+    END IF;
+
+    -- 4. Read access on public views (configured with security_invoker = true).
+    FOR rec IN
+      SELECT viewname
+      FROM pg_views
+      WHERE schemaname = 'public'
+    LOOP
+      EXECUTE format('GRANT SELECT ON public.%I TO %I', rec.viewname, target_role);
+    END LOOP;
+
+    IF to_regprocedure('public.attribution_reach(uuid,text[])') IS NOT NULL THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.attribution_reach(uuid, text[]) TO %I', target_role);
+    END IF;
+
+    -- RLS context helpers (SECURITY INVOKER).
+    IF to_regprocedure('public.archway_workspace_id()') IS NOT NULL THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.archway_workspace_id() TO %I', target_role);
+    END IF;
+    IF to_regprocedure('public.archway_is_system_scope()') IS NOT NULL THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.archway_is_system_scope() TO %I', target_role);
+    END IF;
+
+    -- Narrow SECURITY DEFINER pre-auth lookup functions (never granted to PUBLIC).
+    FOREACH fn_sig IN ARRAY preauth_functions LOOP
+      IF to_regprocedure(fn_sig) IS NOT NULL THEN
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', fn_sig, target_role);
+      END IF;
+    END LOOP;
+
+    -- 5. Minimal sequence access required by IDENTITY / BIGSERIAL inserts.
+    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', target_role);
+
+    -- 6. Optional CDP related-entity schema (`cdp_related`) when CDP is enabled.
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'cdp_related') THEN
+      EXECUTE format('GRANT USAGE ON SCHEMA cdp_related TO %I', target_role);
+      EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA cdp_related TO %I', target_role);
+    END IF;
+
+    -- 7. Never grant migration or RLS/comment administration helpers to runtime or worker roles.
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'drizzle') THEN
+      EXECUTE format('REVOKE ALL ON SCHEMA drizzle FROM %I', target_role);
+    END IF;
+
+    FOREACH fn_sig IN ARRAY admin_functions LOOP
+      IF to_regprocedure(fn_sig) IS NOT NULL THEN
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', fn_sig, target_role);
+      END IF;
+    END LOOP;
+
+    -- 8. Default privileges for future tables/sequences created by the migration owner role
+    --    (resolved via pg_database.datdba so running this script as `postgres` still grants
+    --    default privileges for future tables created by the database owner role, e.g. `connections`).
+    FOREACH priv_role IN ARRAY ARRAY[db_owner, invoker_role] LOOP
+      CONTINUE WHEN priv_role IS NULL;
+      EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I',
+        priv_role,
+        target_role
+      );
+      EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %I',
+        priv_role,
+        target_role
+      );
+      IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'cdp_related') THEN
+        EXECUTE format(
+          'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA cdp_related GRANT SELECT ON TABLES TO %I',
+          priv_role,
+          target_role
+        );
+      END IF;
+      EXIT WHEN db_owner = invoker_role;
+    END LOOP;
   END LOOP;
 END;
 $$;

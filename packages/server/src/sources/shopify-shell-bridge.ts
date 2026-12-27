@@ -9,7 +9,9 @@ import type { Context, Env } from "hono";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
+import { runWithWorkspaceScope, withWorkspaceScope } from "../db/client.ts";
+import type { Db } from "../db/client.ts";
+import { createWorkspaceRecord, lookupShopifyShopWorkspace } from "../db/preauth-lookups.ts";
 import { destinations, events, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
@@ -91,10 +93,11 @@ async function bindingFor(deps: Deps, shopId: string) {
   return row;
 }
 
-/**
- * Creates or enables the shop's web pixel source and returns its publishable key. The caller holds the shop lock, so two
- * calls at once create one source.
- */
+async function bindingForShop(deps: Deps, shopId: string) {
+  const wsId = await lookupShopifyShopWorkspace(deps.db, shopId);
+  if (!wsId) return undefined;
+  return runWithWorkspaceScope(wsId, () => bindingFor(deps, shopId));
+}
 async function ensurePixel(tx: Deps, shopRow: typeof shopifyShops.$inferSelect): Promise<{ publishableKey: string; enabledAt: Date }> {
   const aad = `shopify-pixel-key:${shopRow.workspaceId}`;
   const [existing] = shopRow.pixelSourceId ? await tx.db.select().from(sources).where(eq(sources.id, shopRow.pixelSourceId)) : [];
@@ -142,53 +145,63 @@ const disableSources = (tx: Deps, shopRow: typeof shopifyShops.$inferSelect) =>
 async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
   const conflict = () => new Refusal(409, "workspace_conflict");
   try {
-    return await runWithSystemScope(() => inTransaction(deps, async (tx) => {
-      await lockShop(tx, input.shopId);
-      const bound = await bindingFor(tx, input.shopId);
+    return await inTransaction(deps, async (outerTx) => {
+      await lockShop(outerTx, input.shopId);
+      const existingWsId = await lookupShopifyShopWorkspace(outerTx.db, input.shopId);
       const generation = input.installationGeneration;
-      const answer = async (status: "active" | "created", shopRow: typeof shopifyShops.$inferSelect) => {
+      const answer = async (tx: Deps, status: "active" | "created", shopRow: typeof shopifyShops.$inferSelect) => {
         const pixel = await ensurePixel(tx, shopRow);
         const [current] = await tx.db.select({ pixelSourceId: shopifyShops.pixelSourceId }).from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId));
         const lastEventAt = await lastPixelEventAt(tx, shopRow.workspaceId, current!.pixelSourceId!, pixel.enabledAt);
         return { status, workspaceId: shopRow.workspaceId, sourceId: shopRow.sourceId, pixel: { publishableKey: pixel.publishableKey, lastEventAt } };
       };
-      if (bound) {
-        if (bound.shop.erasingAt) throw erasing();
-        // Only a newer installation may enable a source again after its uninstall.
-        const known = bound.shop.installationGeneration;
-        if (generation < known || (bound.source.disabledAt && generation === known)) {
-          throw new Refusal(409, "stale_installation");
-        }
-        if (known < generation) {
-          await tx.db.update(shopifyShops).set({ installationGeneration: generation }).where(eq(shopifyShops.shopId, input.shopId));
-        }
-        if (bound.workspace.shopDomain !== input.shopDomain) {
-          await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
-        }
-        if (bound.source.disabledAt) {
-          // Drain all pages of orphaned facts and fallback links left behind by an interrupted deactivation cleanup before reactivating.
-          for (;;) {
-            const drained = await reconcileDeactivatedShopAttribution(tx, bound.workspace.id, bound.source.disabledAt);
-            if (drained.facts === 0 && drained.links === 0) break;
+      if (existingWsId) {
+        return withWorkspaceScope(outerTx.db, existingWsId, async (wsDb) => {
+          const tx: Deps = { ...outerTx, db: wsDb as unknown as Db };
+          const bound = await bindingFor(tx, input.shopId);
+          if (!bound) throw conflict();
+          if (bound.shop.erasingAt) throw erasing();
+          // Only a newer installation may enable a source again after its uninstall.
+          const known = bound.shop.installationGeneration;
+          if (generation < known || (bound.source.disabledAt && generation === known)) {
+            throw new Refusal(409, "stale_installation");
           }
-        }
-        await tx.db.update(sources).set({ disabledAt: null }).where(eq(sources.id, bound.source.id));
-        return answer("active", bound.shop);
+          if (known < generation) {
+            await tx.db.update(shopifyShops).set({ installationGeneration: generation }).where(eq(shopifyShops.shopId, input.shopId));
+          }
+          if (bound.workspace.shopDomain !== input.shopDomain) {
+            await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
+          }
+          if (bound.source.disabledAt) {
+            // Drain all pages of orphaned facts and fallback links left behind by an interrupted deactivation cleanup before reactivating.
+            for (;;) {
+              const drained = await reconcileDeactivatedShopAttribution(tx, bound.workspace.id, bound.source.disabledAt);
+              if (drained.facts === 0 && drained.links === 0) break;
+            }
+          }
+          await tx.db.update(sources).set({ disabledAt: null }).where(eq(sources.id, bound.source.id));
+          return answer(tx, "active", bound.shop);
+        });
       }
-      const [workspace] = await tx.db.insert(workspaces)
-        .values({ slug: `shopify-${input.shopId}`, name: input.shopDomain, shopDomain: input.shopDomain })
-        .onConflictDoNothing().returning();
+      const workspace = await createWorkspaceRecord(outerTx.db, {
+        slug: `shopify-${input.shopId}`,
+        name: input.shopDomain,
+        shopDomain: input.shopDomain,
+      });
       if (!workspace) throw conflict();
-      const [source] = await tx.db.insert(sources).values({
-        id: randomUUID(), workspaceId: workspace.id, kind: "engine", name: SHOPIFY_SHELL_SOURCE_NAME,
-        // Never disclosed. A sealed secret makes this an active engine source, which pairs browser and server purchases.
-        hmacSecretSealed: seal(randomBytes(32).toString("base64"), deps.secretKey),
-        defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
-      }).returning();
-      const [shopRow] = await tx.db.insert(shopifyShops)
-        .values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation }).returning();
-      return answer("created", shopRow!);
-    }));
+      return withWorkspaceScope(outerTx.db, workspace.id, async (wsDb) => {
+        const tx: Deps = { ...outerTx, db: wsDb as unknown as Db };
+        const [source] = await tx.db.insert(sources).values({
+          id: randomUUID(), workspaceId: workspace.id, kind: "engine", name: SHOPIFY_SHELL_SOURCE_NAME,
+          // Never disclosed. A sealed secret makes this an active engine source, which pairs browser and server purchases.
+          hmacSecretSealed: seal(randomBytes(32).toString("base64"), deps.secretKey),
+          defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
+        }).returning();
+        const [shopRow] = await tx.db.insert(shopifyShops)
+          .values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation }).returning();
+        return answer(tx, "created", shopRow!);
+      });
+    });
   } catch (err) {
     const facts = errorFacts(err);
     if ((facts.code ?? facts.cause_code) === "23505") throw conflict();
@@ -252,7 +265,7 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
 }
 
 async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
-  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
+  const bound = await bindingForShop(deps, input.shopId);
   // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
   if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installationGeneration < input.installationGeneration) {
     if (bound?.shop.erasingAt) throw erasing();
@@ -367,48 +380,63 @@ async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer
 }
 
 async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
-    await lockShop(tx, input.shopId);
-    const bound = await bindingFor(tx, input.shopId);
-    if (!bound) return { status: "skipped_unknown_shop" };
-    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
-    // The uninstalled installation may be one no provision announced: record it, so it cannot enable the source later.
-    await tx.db.update(shopifyShops).set({ installationGeneration: input.installationGeneration }).where(eq(shopifyShops.shopId, input.shopId));
-    await disableSources(tx, bound.shop);
-    return { status: "uninstalled" };
-  }));
+  return inTransaction(deps, async (outerTx) => {
+    await lockShop(outerTx, input.shopId);
+    const wsId = await lookupShopifyShopWorkspace(outerTx.db, input.shopId);
+    if (!wsId) return { status: "skipped_unknown_shop" };
+    return withWorkspaceScope(outerTx.db, wsId, async (wsDb) => {
+      const tx: Deps = { ...outerTx, db: wsDb as unknown as Db };
+      const bound = await bindingFor(tx, input.shopId);
+      if (!bound) return { status: "skipped_unknown_shop" };
+      if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
+      // The uninstalled installation may be one no provision announced: record it, so it cannot enable the source later.
+      await tx.db.update(shopifyShops).set({ installationGeneration: input.installationGeneration }).where(eq(shopifyShops.shopId, input.shopId));
+      await disableSources(tx, bound.shop);
+      return { status: "uninstalled" };
+    });
+  });
 }
 
 /** The owner turned tracking off in the app. The pixel key stops working until the next provision. Orders are not sent. */
 async function disablePixel(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
-    await lockShop(tx, input.shopId);
-    const bound = await bindingFor(tx, input.shopId);
-    if (!bound) return { status: "skipped_unknown_shop" };
-    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
-    if (bound.shop.pixelSourceId) {
-      await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.shop.pixelSourceId), isNull(sources.disabledAt)));
-    }
-    return { status: "pixel_disabled" };
-  }));
+  return inTransaction(deps, async (outerTx) => {
+    await lockShop(outerTx, input.shopId);
+    const wsId = await lookupShopifyShopWorkspace(outerTx.db, input.shopId);
+    if (!wsId) return { status: "skipped_unknown_shop" };
+    return withWorkspaceScope(outerTx.db, wsId, async (wsDb) => {
+      const tx: Deps = { ...outerTx, db: wsDb as unknown as Db };
+      const bound = await bindingFor(tx, input.shopId);
+      if (!bound) return { status: "skipped_unknown_shop" };
+      if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
+      if (bound.shop.pixelSourceId) {
+        await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.shop.pixelSourceId), isNull(sources.disabledAt)));
+      }
+      return { status: "pixel_disabled" };
+    });
+  });
 }
 
 /** Commits the erasing state and the request together, before anything is deleted. The runner does the deleting. */
 async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
-    await lockShop(tx, input.shopId);
-    const bound = await bindingFor(tx, input.shopId);
-    if (!bound) return { status: "skipped_unknown_shop" };
-    if (bound.shop.erasingAt) return { status: "accepted" };
-    // A delayed shop/redact must never purge a shop that has since been installed again.
-    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
-    await tx.db.update(shopifyShops).set({ erasingAt: nowOf(tx) }).where(eq(shopifyShops.shopId, input.shopId));
-    await disableSources(tx, bound.shop);
-    // Queued deliveries must not copy events out again while the erasure runs.
-    await tx.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, bound.workspace.id));
-    await tx.db.insert(shopifyErasures).values({ shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "shop", runAfter: nowOf(tx) });
-    return { status: "accepted" };
-  }));
+  return inTransaction(deps, async (outerTx) => {
+    await lockShop(outerTx, input.shopId);
+    const wsId = await lookupShopifyShopWorkspace(outerTx.db, input.shopId);
+    if (!wsId) return { status: "skipped_unknown_shop" };
+    return withWorkspaceScope(outerTx.db, wsId, async (wsDb) => {
+      const tx: Deps = { ...outerTx, db: wsDb as unknown as Db };
+      const bound = await bindingFor(tx, input.shopId);
+      if (!bound) return { status: "skipped_unknown_shop" };
+      if (bound.shop.erasingAt) return { status: "accepted" };
+      // A delayed shop/redact must never purge a shop that has since been installed again.
+      if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
+      await tx.db.update(shopifyShops).set({ erasingAt: nowOf(tx) }).where(eq(shopifyShops.shopId, input.shopId));
+      await disableSources(tx, bound.shop);
+      // Queued deliveries must not copy events out again while the erasure runs.
+      await tx.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, bound.workspace.id));
+      await tx.db.insert(shopifyErasures).values({ shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "shop", runAfter: nowOf(tx) });
+      return { status: "accepted" };
+    });
+  });
 }
 
 /** Stores the request, sealed because it names a buyer, and answers. A large history outlasts the caller's time limit. */
@@ -421,7 +449,7 @@ async function redactCustomer(deps: Deps, input: z.infer<typeof RedactCustomerBo
     orderIds: (Array.isArray(payload.orders_to_redact) ? payload.orders_to_redact : []).flatMap((id) => scalar(id) ?? []),
   };
   if (request.orderIds.length > 10_000) throw new Refusal(400, "invalid_redaction_body");
-  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
+  const bound = await bindingForShop(deps, input.shopId);
   if (!bound) return { status: "skipped_unknown_shop" };
   await runWithWorkspaceScope(bound.workspace.id, () =>
     deps.db.insert(shopifyErasures).values({
@@ -444,7 +472,7 @@ async function dataRequest(deps: Deps, input: z.infer<typeof DataRequestBody>) {
   };
   const orderIds = (Array.isArray(payload.orders_requested) ? payload.orders_requested : []).flatMap((id) => scalar(id) ?? []);
   if (orderIds.length > 10_000) throw new Refusal(400, "invalid_data_request_body");
-  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
+  const bound = await bindingForShop(deps, input.shopId);
   if (!bound) return { status: "skipped_unknown_shop", events: [], truncated: false };
   const exported = await runWithWorkspaceScope(bound.workspace.id, () =>
     exportCustomerData(deps, bound.workspace.id, subject, orderIds),

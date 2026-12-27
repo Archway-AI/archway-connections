@@ -16,19 +16,19 @@ import {
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
 import { isPoisonIdentityId, parseEvent } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
+import { lookupLinkDomainConfig, lookupShortLink } from "../db/preauth-lookups.ts";
 import {
   DEFERRED_LINK_MECHANISMS,
   deferredLinkIntents,
   linkDomainConfigs,
   shortLinks,
   sources,
-  workspaces,
 } from "../db/schema.ts";
-import type { DeferredLinkMechanism } from "../db/schema.ts";
+import type { DeferredLinkMechanism, workspaces } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { bindInstanceToProfile, instanceBindPersonKeys, resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/bridge.ts";
@@ -160,26 +160,12 @@ async function resolveDomainConfigForWellKnown(
   deps: Deps,
   c: Context,
 ): Promise<LinkDomainConfigRow | undefined> {
-  return runWithSystemScope(async () => {
-    const host = requestHostname(c);
-    if (host && host !== deps.linksSharedHost) {
-      const [byHost] = await deps.db
-        .select()
-        .from(linkDomainConfigs)
-        .where(and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)))
-        .limit(1);
-      if (byHost) return byHost;
-    }
-    const wsParam = c.req.query("workspace")?.trim();
-    if (!wsParam || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(wsParam)) return undefined;
-    const [row] = await deps.db
-      .select({ cfg: linkDomainConfigs })
-      .from(linkDomainConfigs)
-      .innerJoin(workspaces, eq(workspaces.id, linkDomainConfigs.workspaceId))
-      .where(eq(workspaces.slug, wsParam))
-      .limit(1);
-    return row?.cfg;
-  });
+  const host = requestHostname(c);
+  const customDomain = host && host !== deps.linksSharedHost ? host : null;
+  const wsParam = c.req.query("workspace")?.trim();
+  const slug = wsParam && /^[a-z0-9][a-z0-9-]{1,62}$/.test(wsParam) ? wsParam : null;
+  if (!customDomain && !slug) return undefined;
+  return lookupLinkDomainConfig(deps.db, customDomain, slug);
 }
 
 function configView(row: LinkDomainConfigRow) {
@@ -419,28 +405,12 @@ export function mountPublicLinkRoutes(
     const now = nowOf(deps);
     const host = requestHostname(c);
 
-    const [resolved] = await runWithSystemScope(() =>
-      deps.db
-        .select({ link: shortLinks, cfg: linkDomainConfigs })
-        .from(shortLinks)
-        .leftJoin(linkDomainConfigs, eq(linkDomainConfigs.workspaceId, shortLinks.workspaceId))
-        .where(
-          and(
-            eq(shortLinks.code, code),
-            isNull(shortLinks.disabledAt),
-            or(isNull(shortLinks.expiresAt), gt(shortLinks.expiresAt, now)),
-            ...(host && host !== deps.linksSharedHost
-              ? [
-                  or(
-                    and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)),
-                    sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host} AND d.domain_verified_at IS NOT NULL)`,
-                  ),
-                ]
-              : []),
-          ),
-        )
-        .limit(1),
-    );
+    const resolved = await lookupShortLink(deps.db, {
+      code,
+      host: host || null,
+      sharedHost: deps.linksSharedHost ?? null,
+      now,
+    });
     if (!resolved) return c.json({ error: "not_found" }, 404);
     const { link, cfg } = resolved;
 

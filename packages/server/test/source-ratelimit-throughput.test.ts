@@ -333,7 +333,7 @@ describe("source rate limits at high throughput", () => {
     const watch = watchRateWindowSql(t.deps.db.$client);
     try {
       now = new Date(start + 1_000);
-      const held = holdSql(t.deps.db.$client, '"sources"."kind" = $2', "before");
+      const held = holdSql(t.deps.db.$client, "archway_lookup_source_by_id", "before");
       const late = webhook();
       await held.reached;
       now = new Date(start + 1_005);
@@ -346,7 +346,7 @@ describe("source rate limits at high throughput", () => {
       assert.equal(await windowCount(hookId), 400);
 
       now = new Date(start + 2_000);
-      const capturedEarly = holdSql(t.deps.db.$client, '"sources"."kind" = $2', "before");
+      const capturedEarly = holdSql(t.deps.db.$client, "archway_lookup_source_by_id", "before");
       const refused = webhook();
       await capturedEarly.reached;
       now = new Date(start + 50_000);

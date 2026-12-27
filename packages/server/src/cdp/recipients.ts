@@ -1,7 +1,8 @@
 import { filterRowByPrivacy, filterTraitsByPrivacy } from "@archwayai/connections-cdp";
 import { sql, type SQL } from "drizzle-orm";
-import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
+import { lookupWorkspacesByRef } from "../db/preauth-lookups.ts";
 import { COOKIE_CONSENT_SOURCE, isMessagingChannel } from "./consent-channels.ts";
 import { readDataGraphRow } from "./data-graph.ts";
 
@@ -87,10 +88,15 @@ export async function lookupRecipients(
   const messaging = isMessagingChannel(channel);
   const followsCookies = sql`(NOT ${messaging}::boolean OR c.source = ${COOKIE_CONSENT_SOURCE})`;
   const ledgerRow = effectiveLedgerRow(messaging);
-  const isUuid = UUID_RE.test(workspace);
-  const candidateWorkspace = isUuid
-    ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
-    : sql`SELECT id FROM workspaces WHERE slug = ${workspace}`;
+  let workspaceId: string;
+  if (UUID_RE.test(workspace)) {
+    workspaceId = workspace.toLowerCase();
+  } else {
+    const matches = await lookupWorkspacesByRef(db, workspace);
+    if (matches.length !== 1) return [];
+    workspaceId = matches[0]!.id.toLowerCase();
+  }
+  const candidateWorkspace = sql`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid`;
   const runQuery = () => db.execute<LookupRow>(sql`
     WITH candidates AS (
       ${candidateWorkspace}
@@ -244,7 +250,7 @@ export async function lookupRecipients(
     LEFT JOIN cdp_data_graphs g ON r.ord = 1 AND g.workspace_id = r.ws
     ORDER BY r.ord
   `);
-  const result = await (isUuid ? runWithWorkspaceScope(workspace, runQuery) : runWithSystemScope(runQuery));
+  const result = await runWithWorkspaceScope(workspaceId, runQuery);
   const first = result.rows[0];
   if (!first) return [];
   const { graph, isDefault } = readDataGraphRow(first.graph_version === null ? undefined : { version: first.graph_version, graph_json: first.graph_json });

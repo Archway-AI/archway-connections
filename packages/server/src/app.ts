@@ -7,7 +7,7 @@ import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, person
 import { buildConnectionsMcpManifest, canonicalJsonV1, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
 import { createStudioRouter } from "@archwayai/connections-studio";
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
@@ -23,8 +23,15 @@ import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
-import { destinations, retlSyncRetirements, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
+import { runWithWorkspaceScope } from "./db/client.ts";
+import {
+  createWorkspaceRecord,
+  listWorkspacesMetadata,
+  lookupEngineSourceByShop,
+  lookupSourceByKeyHash,
+  lookupWorkspacesByRef,
+} from "./db/preauth-lookups.ts";
+import { destinations, retlSyncRetirements, retlSyncs, sources, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { cancelRetlRun, findRetlSyncs, getRetlRun, listRetlRuns } from "./retl/history.ts";
@@ -310,14 +317,8 @@ function hasV1ApplySignals(c: Context, body: unknown): boolean {
 async function resolveWorkspaceById(deps: Deps, idLower: string) {
   const normalized = normalizeUuidLower(idLower);
   if (!normalized) return undefined;
-  const [ws] = await runWithSystemScope(() =>
-    deps.db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.id, normalized))
-      .limit(1),
-  );
-  return ws && ws.id.toLowerCase() === normalized ? ws : undefined;
+  const matches = await lookupWorkspacesByRef(deps.db, normalized);
+  return matches.find((ws) => ws.id.toLowerCase() === normalized);
 }
 
 async function resolveWorkspaceByRef(
@@ -333,25 +334,13 @@ async function resolveWorkspaceByRef(
     }
     // Preserve 404 on ambiguous UUID/slug collision in static admin-key mode,
     // while never falling back to a slug-only row whose id !== normalizedRef.
-    const matches = await runWithSystemScope(() =>
-      deps.db
-        .select()
-        .from(workspaces)
-        .where(or(eq(workspaces.id, normalizedRef), eq(workspaces.slug, normalizedRef)))
-        .limit(2),
-    );
+    const matches = await lookupWorkspacesByRef(deps.db, normalizedRef);
     return matches.length === 1 && matches[0]!.id.toLowerCase() === normalizedRef
       ? matches[0]
       : undefined;
   }
   if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(normalizedRef)) return undefined;
-  const matches = await runWithSystemScope(() =>
-    deps.db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.slug, normalizedRef))
-      .limit(2),
-  );
+  const matches = await lookupWorkspacesByRef(deps.db, normalizedRef);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -1148,13 +1137,8 @@ export function createApp(deps: Deps) {
     c: Context,
     key: string,
   ): Promise<{ readonly ok: true; readonly workspaceId: string } | { readonly ok: false; readonly response: Response }> => {
-    const [source] = await runWithSystemScope(() =>
-      deps.db
-        .select()
-        .from(sources)
-        .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)))
-        .limit(1),
-    );
+    const lookedUp = await lookupSourceByKeyHash(deps.db, sha256Hex(key), false);
+    const source = lookedUp?.source;
     if (!source || source.kind !== "http") {
       return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
     }
@@ -1395,22 +1379,7 @@ export function createApp(deps: Deps) {
     let source: SourceRow | undefined;
     let preloadedPlan: PreloadedTrackingPlan | undefined;
     if (!deps.ingressGuard && c.req.method === "POST") {
-      const [authRow] = await runWithSystemScope(() =>
-        deps.db
-          .select({
-            source: sources,
-            planId: trackingPlans.id,
-            planVersion: trackingPlans.version,
-            planMode: trackingPlans.enforcementMode,
-            planRules: trackingPlans.rulesJson,
-          })
-          .from(sources)
-          .leftJoin(
-            trackingPlans,
-            and(eq(trackingPlans.workspaceId, sources.workspaceId), sql`${trackingPlans.status} = 'active'`),
-          )
-          .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt))),
-      );
+      const authRow = await lookupSourceByKeyHash(deps.db, sha256Hex(key), true);
       source = authRow?.source;
       if (authRow) {
         preloadedPlan = {
@@ -1421,10 +1390,8 @@ export function createApp(deps: Deps) {
         };
       }
     } else {
-      const [row] = await runWithSystemScope(() =>
-        deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt))),
-      );
-      source = row;
+      const authRow = await lookupSourceByKeyHash(deps.db, sha256Hex(key), false);
+      source = authRow?.source;
     }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
     if (source.name === SHOPIFY_PIXEL_SOURCE_NAME) {
@@ -1682,12 +1649,9 @@ export function createApp(deps: Deps) {
     const topic = c.req.header("x-shopify-topic")?.toLowerCase() ?? "";
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
     if (!shop) return unauthorized();
-    const [row] = await runWithSystemScope(() =>
-      deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
-        .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1),
-    );
-    if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
-    const source = row.source;
+    const engineSource = await lookupEngineSourceByShop(deps.db, shop);
+    if (!engineSource?.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(engineSource.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
+    const source = engineSource;
     const now = nowOf(deps);
     return runWithWorkspaceScope(source.workspaceId, async () => {
       // The slot of the shop is taken here, directly after the authentication, where main takes it: two posts that overlap at the limit take their slots in the order in which they were authenticated, and the step
@@ -1738,10 +1702,10 @@ export function createApp(deps: Deps) {
   app.get(settingsPath, async (c) => {
     c.header("cache-control", "no-store");
     const apiKey = c.req.param("writeKey");
-    const [source] = await runWithSystemScope(() =>
-      deps.db.select({ id: sources.id, workspaceId: sources.workspaceId, limit: sources.rateLimitPerMinute }).from(sources)
-        .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt))),
-    );
+    const lookedUp = await lookupSourceByKeyHash(deps.db, sha256Hex(apiKey), false);
+    const source = lookedUp?.source.kind === "pixel"
+      ? { id: lookedUp.source.id, workspaceId: lookedUp.source.workspaceId, limit: lookedUp.source.rateLimitPerMinute }
+      : undefined;
     if (!source) return c.json({ error: "unauthorized" }, 401);
     const gate = await runWithWorkspaceScope(source.workspaceId, () =>
       sourceLimiter.take(deps.db, source.id, source.limit, nowOf(deps)),
@@ -2043,9 +2007,11 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     }
     const b = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/), name: z.string().min(1), shop_domain: z.string().optional() }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const [w] = await runWithSystemScope(() =>
-      deps.db.insert(workspaces).values({ slug: b.data.slug, name: b.data.name, shopDomain: b.data.shop_domain?.toLowerCase() ?? null }).onConflictDoNothing().returning(),
-    );
+    const w = await createWorkspaceRecord(deps.db, {
+      slug: b.data.slug,
+      name: b.data.name,
+      shopDomain: b.data.shop_domain?.toLowerCase() ?? null,
+    });
     return w ? c.json(w, 201) : c.json({ error: "conflict" }, 409);
   });
   admin.get("/workspaces", async (c) => {
@@ -2053,13 +2019,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!principal) return c.json({ error: "unauthorized" }, 401);
     if (principal.allowedTenantIds !== "all") {
       if (principal.allowedTenantIds.length === 0) return c.json([]);
-      return c.json(
-        await runWithSystemScope(() =>
-          deps.db.select().from(workspaces).where(inArray(workspaces.id, [...principal.allowedTenantIds])),
-        ),
-      );
+      return c.json(await listWorkspacesMetadata(deps.db, [...principal.allowedTenantIds]));
     }
-    return c.json(await runWithSystemScope(() => deps.db.select().from(workspaces)));
+    return c.json(await listWorkspacesMetadata(deps.db));
   });
 
   admin.get("/workspaces/:ws/tracking-plans", async (c) => {
