@@ -15,6 +15,34 @@ type ListMetadata = { name: string; description?: string | null };
 /** The person an erasure removed. The server hashes these; they never appear in a certificate. */
 export type ErasureSubject = { email?: string; phone?: string; user_id?: string };
 
+export const RetlCursor = z.string().regex(/^[A-Za-z0-9_-]{1,512}$/);
+const RunCount = z.int().nonnegative();
+const RetlRun = z.object({
+  id: z.uuid(),
+  sync_id: z.uuid(),
+  status: z.enum(["reading", "applying", "completed", "failed", "cancelled", "expired"]),
+  trigger: z.enum(["manual", "scheduled"]),
+  started_at: z.iso.datetime(),
+  finished_at: z.iso.datetime().nullable(),
+  can_cancel: z.boolean(),
+  summary: z.object({
+    as_of: z.iso.datetime().optional(),
+    dry_run: z.literal(false),
+    rows_scanned: RunCount,
+    added: RunCount,
+    updated: RunCount,
+    removed: RunCount,
+    unchanged: RunCount,
+    events_emitted: RunCount,
+    events_accepted: RunCount,
+    events_rejected: RunCount,
+    queued_for_test: RunCount.optional(),
+    held_by_consent: RunCount.optional(),
+    duration_ms: RunCount,
+  }).nullable(),
+}).refine(run => (run.status === "completed") === (run.summary !== null) && (!run.can_cancel || run.status === "reading"));
+const RetlHistory = z.object({ runs: z.array(RetlRun).max(100), next_cursor: RetlCursor.nullable() });
+
 export const DestinationMoneyRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const DestinationMoneyResponse = z.object({
   destination_id: z.string(),
@@ -274,6 +302,34 @@ export class ConnectionsAdminClient {
 
   listRetlSyncs(workspace: string): Promise<unknown[]> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/retl/syncs`);
+  }
+
+  async listRetlRuns(workspace: string, syncId: string, page: { limit?: number; cursor?: string } = {}) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs`;
+    const result = RetlHistory.safeParse(await this.call("GET", path, undefined, page, true));
+    if (!result.success || result.data.runs.some(run => run.sync_id !== syncId.toLowerCase())) {
+      throw new Error("Unexpected sync history response.");
+    }
+    return result.data;
+  }
+
+  async getRetlRun(workspace: string, syncId: string, runId: string) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs/${seg(runId)}`;
+    const result = RetlRun.safeParse(await this.call("GET", path, undefined, undefined, true));
+    if (!result.success || result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
+      throw new Error("Unexpected sync run response.");
+    }
+    return result.data;
+  }
+
+  async cancelRetlRun(workspace: string, syncId: string, runId: string) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(syncId)}/runs/${seg(runId)}/cancel`;
+    const result = RetlRun.safeParse(await this.call("POST", path, {}, undefined, true));
+    if (!result.success || result.data.id !== runId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
+        result.data.status !== "cancelled" || !result.data.finished_at) {
+      throw new Error("Cancellation not confirmed. Check the run status before retrying.");
+    }
+    return result.data;
   }
 
   createRetlSync(workspace: string, body: Record<string, unknown>): Promise<unknown> {

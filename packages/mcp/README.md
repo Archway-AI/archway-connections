@@ -40,10 +40,21 @@ archway-connections verify-webhook --signature "$SIG" --secret-env WEBHOOK_SECRE
 archway-connections catalog --pretty
 archway-connections health my-shop <destination-id>
 archway-connections retl preview my-shop <sync-id>
+archway-connections retl history my-shop <sync-id> --limit 10
+archway-connections retl status my-shop <sync-id> <run-id>
 
 # Approval-gated execution (prints Decision Card proposal unless --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
 archway-connections retl run my-shop <sync-id>
+archway-connections retl cancel my-shop <sync-id> <run-id>
 ```
+
+## Review and cancel a warehouse run
+
+1. Use `connections_list_retl_runs` with `workspace` and `sync_id`. History lists the newest attempts first. The default page holds 10 attempts. Pass the returned `next_cursor` as `cursor` (CLI `--cursor`) for older runs. Stop at `null`.
+2. Use `connections_get_retl_run` with the same scope and a specific `run_id`. Only completed runs have summary counts. An accepted event may still be awaiting delivery.
+3. If `can_cancel` is true, review the Decision Card from `connections_cancel_retl_run` with that exact workspace, sync and run. The proposal sends no request. To proceed after approval, supply `confirm: true` (CLI `--confirm`) with mutations enabled. The owner API checks the run again.
+
+Cancellation discards the selected test run's results before changes start applying. The warehouse query may finish. The saved checkpoint and schedule stay in place. Refresh the run status if you receive an error or the request times out.
 
 ## Event fields and money
 

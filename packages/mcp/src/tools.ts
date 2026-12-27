@@ -13,7 +13,7 @@ import {
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
+import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
@@ -69,6 +69,10 @@ const WorkspaceRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid workspace refere
 const UuidRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid resource ID").describe("Resource UUID");
 const TraitKey = z.string().refine(isCdpTraitKey, "Invalid trait key");
 const RetlDriver = z.enum(["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]);
+const RetlSyncRef = z.strictObject({ workspace: WorkspaceRef, sync_id: z.uuid() });
+const RetlRunRef = RetlSyncRef.extend({ run_id: z.uuid() });
+const RetlRunPage = RetlSyncRef.extend({ limit: z.int().min(1).max(100).optional(), cursor: RetlCursor.optional() });
+const RetlCancel = RetlRunRef.extend({ confirm: z.boolean().default(false) });
 
 function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
   return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
@@ -466,6 +470,24 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_list_retl_runs",
+      description: "List Reverse ETL attempts, newest first. Pass next_cursor as cursor to read older attempts. Completed counts do not prove delivery.",
+      inputSchema: RetlRunPage,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, limit, cursor }: z.infer<typeof RetlRunPage>, ctx) {
+        return requireClient(ctx).listRetlRuns(workspace, sync_id, { limit, cursor });
+      },
+    },
+    {
+      name: "connections_get_retl_run",
+      description: "Inspect one Reverse ETL attempt, its trigger, times, cancellation eligibility and completed counts. A missing summary is not a zero.",
+      inputSchema: RetlRunRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, run_id }: z.infer<typeof RetlRunRef>, ctx) {
+        return requireClient(ctx).getRetlRun(workspace, sync_id, run_id);
+      },
+    },
+    {
       name: "connections_explain_retl_sync",
       description: "Compare recorded sync attempts and completed row, consent and event counts. Cite the source and as-of times. A mapping_draft proposes removing optional profile fields for operator review only. Null is unknown. Event acceptance does not prove delivery. Never infer causality or approve a send.",
       inputSchema: z.strictObject({ workspace: WorkspaceRef, sync_id: UuidRef }),
@@ -660,6 +682,27 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         if (blocked) return blocked;
         const created = await requireClient(ctx).createRetlSync(workspace, payload);
         return { status: "executed", decision_id: card.id, sync: created };
+      },
+    },
+    {
+      name: "connections_cancel_retl_run",
+      description: "Propose cancelling a specific test sync run during the warehouse read. Execution requires confirmation and mutation permission. The warehouse query may continue.",
+      inputSchema: RetlCancel,
+      annotations: { ...WRITE_API, idempotentHint: true },
+      async execute({ workspace, sync_id, run_id, confirm }: z.infer<typeof RetlCancel>, ctx) {
+        const card = buildDecisionCard({
+          action: "cancel_retl_run",
+          title: "Cancel this test warehouse run",
+          summary: "Discard this read before changes apply. The warehouse query may finish. The sync schedule and checkpoint stay in place.",
+          risk: "medium",
+          workspace,
+          impact: { required_phase: "reading", test_only: true },
+          payload: { sync_id, run_id },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const run = await requireClient(ctx).cancelRetlRun(workspace, sync_id, run_id);
+        return { status: "executed", decision_id: card.id, run };
       },
     },
     {
