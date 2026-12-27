@@ -25,6 +25,7 @@ function fixture(response: "normal" | "forbidden" | "no-deletions" = "normal") {
     ok: true, applied: true, previous_revision: revision, revision: next, plan_hash: plan,
     dry_run: false, idempotent_replay: false, rollback_snapshot: { hidden: "private-marker" },
     config: { hidden: "private-marker" }, plan: diff,
+    applied_counts: { pruned: 1, destinations: 0 }, warnings: [] as string[],
   };
   const env = { CONNECTIONS_URL: "https://api.example.com", CONNECTIONS_ADMIN_KEY: "admin-test-only", CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
   const fetch: typeof globalThis.fetch = async (url, init) => {
@@ -129,7 +130,7 @@ test("ordinary prune does not imply deletion authority, and an error cannot expo
   const args = { workspace: "shop", config, prune: true, dry_run: false, confirm: true, plan_hash: plan };
   assert.equal((await mcp(args)).isError, true);
   assert.equal(calls[0]?.body.prune, true);
-  assert.ok(!Object.hasOwn(calls[0]!.body, "authorize_destructive"));
+  assert.equal(calls[0]!.body.authorize_destructive, false);
 
   const { digest } = (await cli(prune)).decision_card.payload;
   const approve = [...prune, ...flags, "--approval-digest", digest];
@@ -158,5 +159,32 @@ test("a nondeleting prune still executes with the regular reviewed plan", async 
   const { cli, calls } = fixture("no-deletions");
   assert.equal((await cli([...scope, "--prune", "--confirm", "--plan-hash", plan])).status, "executed");
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0]?.body, { config, prune: true, dry_run: false, plan_hash: plan });
+  assert.deepEqual(calls[0]?.body, { config, prune: true, dry_run: false, plan_hash: plan, authorize_destructive: false });
+});
+
+test("a partially applied prune and its replay report counts without exposing server warnings", async () => {
+  const { cli, receipt, diff } = fixture();
+  diff.summary.create = 1;
+  const { digest } = (await cli(prune)).decision_card.payload;
+  const approve = [...prune, ...flags, "--approval-digest", digest];
+  receipt.warnings.push("private-marker");
+  for (const replay of [false, true]) {
+    receipt.idempotent_replay = replay;
+    const result = await cli(approve, 1);
+    assert.equal(result.status, "partial");
+    assert.equal(result.ok, false);
+    assert.equal(result.idempotent_replay, replay);
+    assert.equal(result.warning_count, 1);
+    assert.equal(result.pruned, 1);
+    assert.equal(result.expected_deletions, 1);
+    assert.match(result.message, /diff/);
+  }
+  receipt.applied_counts.destinations = 1;
+  receipt.applied_counts.pruned = 0;
+  assert.equal((await cli(approve, 1)).status, "partial");
+  receipt.applied_counts.pruned = 1;
+  const complete = await cli(approve);
+  assert.equal(complete.status, "executed");
+  assert.equal(complete.warning_count, 1);
+  assert.match(complete.message, /diff/);
 });

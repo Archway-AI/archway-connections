@@ -912,7 +912,8 @@ export class ConnectionsAdminClient {
       {
         config,
         dry_run: opts.dryRun !== false,
-        ...(destructive ? { authorize_destructive: true } : {}),
+        // Older strict servers must reject a live prune instead of deleting without review.
+        ...(opts.prune && opts.dryRun === false ? { authorize_destructive: destructive } : {}),
         ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}),
         ...(opts.prune !== undefined ? { prune: opts.prune } : {}),
         ...(opts.expectedRevision !== undefined ? { expected_revision: opts.expectedRevision } : {}),
@@ -933,8 +934,33 @@ export class ConnectionsAdminClient {
       ok: z.literal(true), applied: z.literal(true), dry_run: z.literal(false), idempotent_replay: z.boolean(),
       previous_revision: z.literal(opts.expectedRevision!), plan_hash: z.literal(opts.expectedPlanHash!),
       revision: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+      plan: z.object({
+        plan_hash: z.literal(opts.expectedPlanHash!),
+        current_revision: z.literal(opts.expectedRevision!),
+        prune: z.literal(true),
+        summary: z.object({ create: z.int().nonnegative(), update: z.int().nonnegative(), delete: z.int().positive() }),
+      }),
+      applied_counts: z.record(z.string(), z.int().nonnegative()),
+      warnings: z.array(z.string()),
     }).safeParse(result);
-    if (!receipt.success) throw new Error("Config deletion not confirmed. Verify the workspace before retrying.");
-    return receipt.data;
+    if (!receipt.success) {
+      throw new Error("Config deletion not confirmed. Verify the workspace before retrying.");
+    }
+    const { plan, applied_counts, warnings, ...verified } = receipt.data;
+    const pruned = applied_counts.pruned;
+    if (pruned === undefined) throw new Error("Missing deletion count. Verify the workspace before retrying.");
+    const written = Object.values(applied_counts).reduce((sum, count) => sum + count, 0) - pruned;
+    const complete = pruned === plan.summary.delete && written === plan.summary.create + plan.summary.update;
+    return {
+      ...verified,
+      ok: complete,
+      status: complete ? "executed" : "partial",
+      pruned,
+      expected_deletions: plan.summary.delete,
+      written,
+      expected_writes: plan.summary.create + plan.summary.update,
+      warning_count: warnings.length,
+      ...(!complete || warnings.length ? { message: "Check the workspace export and run a fresh diff before retrying." } : {}),
+    };
   }
 }

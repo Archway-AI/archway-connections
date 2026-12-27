@@ -353,11 +353,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     }
     const res = await tool.execute(check.data, ctx);
     const failed = isToolResultFailure(res);
-    if (!tool.annotations.readOnlyHint && !failed && !effectiveDryRun) {
+    if (!tool.annotations.readOnlyHint && !effectiveDryRun) {
       const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
-      if (rec?.status === "executed" || rec?.applied === true ||
+      if (toolName === "connections_config_apply" && rec?.applied === true) {
+        mutated = rec.idempotent_replay !== true;
+      } else if (!failed && (rec?.status === "executed" || rec?.applied === true ||
           (toolName === "cdp_test_klaviyo_subscription" && rec?.result) ||
-          (toolName === "connections_trigger_retl_sync" && rec?.accepted === true)) {
+          (toolName === "connections_trigger_retl_sync" && rec?.accepted === true))) {
         mutated = true;
       }
     }

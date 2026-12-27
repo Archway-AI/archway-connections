@@ -316,11 +316,10 @@ async function reviewedConfigPrune(input: z.output<typeof ConfigApply>, ctx: Too
   if (!plan_hash || !expected_revision || input.approval_digest !== client.approvalDigest(action, { ...request, plan_hash, expected_revision })) {
     return { status: "approval_mismatch", message: "Supply the reviewed plan hash, revision and approval digest for this prune." };
   }
-  const receipt = await client.applyWorkspaceConfigV1(workspace, config, {
+  return client.applyWorkspaceConfigV1(workspace, config, {
     overlay, prune: true, authorizeDestructive: true, dryRun: false,
     expectedRevision: expected_revision, expectedPlanHash: plan_hash, idempotencyKey: idempotency_key,
   });
-  return { status: "executed", ...(receipt as Record<string, unknown>) };
 }
 
 export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
