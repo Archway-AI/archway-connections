@@ -1,0 +1,191 @@
+{
+  "schema": "archway.connections.config.v1",
+  "schema_version": "1",
+  "content_sha256": "9eae4f55fd75559bbaa18fd02436b1bc0157bed6e622b06f53617be91065ced8",
+  "resources": {
+    "sources": [
+      { "kind": "pixel", "name": "Checkout Pixel", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 600, "disabled": false },
+      { "kind": "http", "name": "Storefront Web", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 1200, "disabled": false },
+      { "kind": "engine", "name": "Commerce Engine", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 600, "disabled": false }
+    ],
+    "destinations": [
+      {
+        "type": "meta",
+        "name": "Meta Conversions API",
+        "enabled": false,
+        "config": {
+          "pixelId": "100000000000001",
+          "actionSource": "website",
+          "money": { "purchase": "revenue", "refund": "refund" }
+        },
+        "eventFilter": { "include": ["page_view", "product_view", "product_added", "checkout_started", "purchase", "refund"] },
+        "consentCategory": "marketing",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:dtc_meta_capi" },
+        "retryWindowHours": 24
+      },
+      {
+        "type": "ga4",
+        "name": "GA4",
+        "enabled": false,
+        "config": {
+          "measurementId": "G-XXXXXXXXXX",
+          "money": { "purchase": "revenue", "refund": "refund" }
+        },
+        "eventFilter": { "include": ["page_view", "product_view", "product_added", "checkout_started", "purchase", "refund"] },
+        "consentCategory": "analytics",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:dtc_ga4_measurement" },
+        "retryWindowHours": 24
+      },
+      {
+        "type": "google_ads_data_manager",
+        "name": "Google Ads Data Manager",
+        "enabled": false,
+        "config": {
+          "customerId": "1234567890",
+          "conversionActions": { "purchase": "1000000001" },
+          "eventSource": "WEB",
+          "money": { "purchase": "revenue", "refund": "refund" }
+        },
+        "eventFilter": { "include": ["purchase"] },
+        "consentCategory": "marketing",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:dtc_google_ads_dm" },
+        "retryWindowHours": 72
+      },
+      {
+        "type": "klaviyo",
+        "name": "Klaviyo",
+        "enabled": false,
+        "config": {
+          "defaultCountry": "US",
+          "money": { "purchase": "revenue", "refund": "refund" }
+        },
+        "eventFilter": { "include": ["product_view", "product_added", "checkout_started", "purchase", "refund"] },
+        "consentCategory": "marketing",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:dtc_klaviyo" },
+        "retryWindowHours": 24
+      }
+    ],
+    "trackingPlans": [
+      {
+        "name": "DTC Storefront v1",
+        "status": "active",
+        "enforcementMode": "observe",
+        "rules": {
+          "allow_unlisted_events": true,
+          "events": {
+            "page_view": { "strip_unknown_properties": false, "properties": {} },
+            "product_view": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "product_id": { "type": "string", "required": true },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            },
+            "product_added": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "product_id": { "type": "string", "required": true },
+                "quantity": { "type": "integer" },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            },
+            "checkout_started": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "checkout_id": { "type": "string", "required": true },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            },
+            "purchase": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "order_id": { "type": "string", "required": true },
+                "currency": { "type": "string", "required": true },
+                "value_minor": { "type": "integer", "required": true },
+                "checkout_id": { "type": "string" }
+              }
+            },
+            "refund": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "order_id": { "type": "string", "required": true },
+                "refund_id": { "type": "string" },
+                "currency": { "type": "string", "required": true },
+                "value_minor": { "type": "integer" },
+                "refund_minor": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    ],
+    "cdp": {
+      "audiences": [
+        {
+          "name": "VIP Customers",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": { "kind": "event", "eventName": "purchase", "quantifier": { "op": ">=", "value": 3 }, "window": { "kind": "last_days", "days": 365 } }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        },
+        {
+          "name": "At-Risk Customers",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": {
+              "kind": "group",
+              "op": "and",
+              "children": [
+                { "kind": "event", "eventName": "purchase", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 365 } },
+                { "kind": "event", "eventName": "purchase", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 90 } }
+              ]
+            }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        },
+        {
+          "name": "Abandoned Cart",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": {
+              "kind": "group",
+              "op": "and",
+              "children": [
+                { "kind": "event", "eventName": "checkout_started", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 7 } },
+                { "kind": "event", "eventName": "purchase", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 7 } }
+              ]
+            }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        }
+      ],
+      "journeys": [
+        {
+          "name": "Abandoned Cart Recovery",
+          "graph": {
+            "entryNodeId": "entry",
+            "nodes": [
+              { "id": "entry", "type": "entry", "triggerKind": "event", "eventName": "checkout_started", "correlationField": "properties.checkout_id", "next": "wait_first" },
+              { "id": "wait_first", "type": "hold_until", "branches": [{ "eventName": "purchase", "next": null }], "timeoutSec": 3600, "timeoutNext": "reminder_first" },
+              { "id": "reminder_first", "type": "send_message", "channel": "email", "templateVersionId": "template:abandoned-cart-reminder", "next": "wait_last" },
+              { "id": "wait_last", "type": "hold_until", "branches": [{ "eventName": "purchase", "next": null }], "timeoutSec": 82800, "timeoutNext": "reminder_last" },
+              { "id": "reminder_last", "type": "send_message", "channel": "email", "templateVersionId": "template:abandoned-cart-last-call", "next": null }
+            ],
+            "exitRules": [{ "eventName": "purchase", "matchCorrelationKey": false, "reason": "purchase_retraction" }]
+          }
+        }
+      ]
+    }
+  }
+}

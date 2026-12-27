@@ -24,7 +24,7 @@ Replacing the calculation, disabling the definition, or deleting it clears
 the old values immediately. Run `POST /compute` after creating, replacing,
 or re-enabling a definition to populate its values. A newly managed key
 becomes available to audience compilation after its first successful
-computation. While the definition is disabled, deleted, or awaiting
+full computation. While the definition is disabled, deleted, or awaiting
 computation, dependent audiences stay unavailable, including rules that
 test for a missing value. Unmanaged Data Graph traits keep their declared
 behavior.
@@ -48,6 +48,40 @@ in the home goods category.
   }
 }
 ```
+
+## Refresh selected profiles
+
+After the initial full computation, send `profileIds` to `POST /compute` to
+refresh only profiles affected by a change, such as a late refund.
+
+```json
+{
+  "asOf": "2026-11-03T12:00:00Z",
+  "profileIds": ["019f1123-c450-7a00-8000-000000000001"]
+}
+```
+
+Supply 1 to 1,000 UUIDs. Repeated IDs count once. Unknown profiles and IDs
+outside the workspace have no effect. Omit `profileIds` for a full refresh.
+An empty array returns HTTP 400.
+
+Profile 360 shows the last successful computation beside each visible trait.
+The profile detail API returns these UTC timestamps in `trait_computed_at`.
+The time describes when the calculation ran. Use the compute response's
+`as_of` for the input cutoff, which may be earlier. The API omits timestamps
+for hidden keys and for cached values that differ from the computed result.
+
+Each selected profile gets a fresh calculation over the whole applicable
+window. Suppression, expiration or missing values can clear the stored
+result and cache. Other profiles keep their values and computation times.
+Include profiles whose events aged out of the window even if no new event
+arrived. Use a full computation when you cannot identify everyone affected.
+A database time zone change leaves the fixed 24-hour windows unchanged.
+
+Selected runs include `requires_full_refresh`, the subset of `skipped` keys
+awaiting a full computation. Other ready keys can still refresh. If an
+enabled definition fails validation against the graph, its values and
+dependent memberships are invalidated throughout the workspace.
 
 ## Data and aggregation
 
@@ -81,8 +115,8 @@ in the home goods category.
 Value aggregations ignore missing and incompatible values. An aggregate
 without a value is absent from the profile. Suppressed profiles and profiles
 created after `asOf` receive no values. Compute returns `persisted`, the
-number of profile-trait values written, and `skipped`, the keys whose enabled
-stored definitions failed validation against the current graph.
+number of profile-trait values written, and `skipped`, the enabled keys that
+failed validation or still require a full computation.
 
 ## Privacy and audience use
 

@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "repository": "Archway-AI/archway-connections",
+  "description": "Grandfathered implementation-source and unresolved-read baseline for Archway-AI/archway-connections. Monotonic ratchet: counts and target sets may only decrease.",
+  "maxTotalFiles": 13,
+  "maxTotalLeads": 100,
+  "maxEstateAuditInlineFiles": 0,
+  "files": {
+    "packages/destinations/src/clickhouse/adapter.test.ts": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:helper-call:applySchema",
+        "unresolved-read:helper-call:applySchema#2",
+        "unresolved-read:join(SCHEMA_DIR, `${table}.sql`)"
+      ]
+    },
+    "packages/destinations/src/money.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:helper-escape:ADAPTERS"
+      ]
+    },
+    "packages/destinations/src/route-parity.test.ts": {
+      "count": 6,
+      "targets": [
+        "unresolved-read:helper-escape:ga4Adapter",
+        "unresolved-read:helper-escape:googleAdsAdapter",
+        "unresolved-read:helper-escape:googleAdsDataManagerAdapter",
+        "unresolved-read:helper-escape:metaAdapter",
+        "unresolved-read:helper-escape:redditAdsAdapter",
+        "unresolved-read:helper-escape:xAdsAdapter"
+      ]
+    },
+    "packages/destinations/src/segment/adapter.test.ts": {
+      "count": 17,
+      "targets": [
+        "unresolved-read:helper-escape:ADAPTERS",
+        "unresolved-read:helper-escape:adapter",
+        "unresolved-read:helper-escape:adapter#10",
+        "unresolved-read:helper-escape:adapter#11",
+        "unresolved-read:helper-escape:adapter#12",
+        "unresolved-read:helper-escape:adapter#13",
+        "unresolved-read:helper-escape:adapter#14",
+        "unresolved-read:helper-escape:adapter#15",
+        "unresolved-read:helper-escape:adapter#16",
+        "unresolved-read:helper-escape:adapter#2",
+        "unresolved-read:helper-escape:adapter#3",
+        "unresolved-read:helper-escape:adapter#4",
+        "unresolved-read:helper-escape:adapter#5",
+        "unresolved-read:helper-escape:adapter#6",
+        "unresolved-read:helper-escape:adapter#7",
+        "unresolved-read:helper-escape:adapter#8",
+        "unresolved-read:helper-escape:adapter#9"
+      ]
+    },
+    "packages/mcp/src/cdp-lists.test.ts": {
+      "count": 5,
+      "targets": [
+        "unresolved-read:file",
+        "unresolved-read:file#2",
+        "unresolved-read:file#3",
+        "unresolved-read:file#4",
+        "unresolved-read:original"
+      ]
+    },
+    "packages/mcp/src/mcp.test.ts": {
+      "count": 24,
+      "targets": [
+        "unresolved-read:helper-call:auditConnectionsPermissions",
+        "unresolved-read:helper-call:auditConnectionsPermissions#2",
+        "unresolved-read:helper-call:auditConnectionsPermissions#3",
+        "unresolved-read:helper-call:auditConnectionsPermissions#4",
+        "unresolved-read:helper-call:auditConnectionsPermissions#5",
+        "unresolved-read:helper-call:auditConnectionsPermissions#6",
+        "unresolved-read:helper-call:auditConnectionsPermissions#7",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#2",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#3",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#4",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#5",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#6",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#7",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#8",
+        "unresolved-read:helper-call:verifyConnectionsAgentPack#9",
+        "unresolved-read:join(leak, \"AGENTS.md\")",
+        "unresolved-read:join(tampered, \"AGENTS.md\")",
+        "unresolved-read:join(ungatedMut, \"permissions.json\")",
+        "unresolved-read:join(wild, \"permissions.json\")",
+        "unresolved-read:logPath",
+        "unresolved-read:logPath#2",
+        "unresolved-read:logPath#3",
+        "unresolved-read:skillPath"
+      ]
+    },
+    "packages/mcp/src/tenx-tools.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:join(AGENT_PACK, p.file)"
+      ]
+    },
+    "packages/server/test/backup-script.test.ts": {
+      "count": 10,
+      "targets": [
+        "unresolved-read:join(dir, \"tmp_dump.path\")",
+        "unresolved-read:join(dir, f)",
+        "unresolved-read:join(dir, f)#2",
+        "unresolved-read:join(dir, f)#3",
+        "unresolved-read:join(dir, f)#4",
+        "unresolved-read:join(dir, f)#5",
+        "unresolved-read:join(dir, f)#6",
+        "unresolved-read:join(dir, f)#7",
+        "unresolved-read:join(dir, f)#8",
+        "unresolved-read:join(dir, f)#9"
+      ]
+    },
+    "packages/server/test/migration-order.test.ts": {
+      "count": 8,
+      "targets": [
+        "unresolved-read:MIGRATIONS_DIR",
+        "unresolved-read:MIGRATIONS_DIR#2",
+        "unresolved-read:MIGRATIONS_DIR#3",
+        "unresolved-read:MIGRATIONS_DIR#4",
+        "unresolved-read:MIGRATIONS_DIR#5",
+        "unresolved-read:MIGRATIONS_DIR#6",
+        "unresolved-read:MIGRATIONS_DIR#7",
+        "unresolved-read:join(MIGRATIONS_DIR, \"meta/_journal.json\")"
+      ]
+    },
+    "packages/server/test/offbox-backup-script.test.ts": {
+      "count": 13,
+      "targets": [
+        "unresolved-read:join(dir, f)",
+        "unresolved-read:join(dir, f)#10",
+        "unresolved-read:join(dir, f)#2",
+        "unresolved-read:join(dir, f)#3",
+        "unresolved-read:join(dir, f)#4",
+        "unresolved-read:join(dir, f)#5",
+        "unresolved-read:join(dir, f)#6",
+        "unresolved-read:join(dir, f)#7",
+        "unresolved-read:join(dir, f)#8",
+        "unresolved-read:join(dir, f)#9",
+        "unresolved-read:manifestPath",
+        "unresolved-read:p",
+        "unresolved-read:p#2"
+      ]
+    },
+    "packages/studio/src/render.test.ts": {
+      "count": 2,
+      "targets": [
+        "packages/studio/src/client-bundle.generated.ts",
+        "unresolved-read:file"
+      ]
+    },
+    "packages/web/src/web-sdk.test.ts": {
+      "count": 1,
+      "targets": [
+        "unresolved-read:new URL(`./${name}.ts`, import.meta.url)"
+      ]
+    },
+    "scripts/check-source-grep-tests.test.mjs": {
+      "count": 9,
+      "targets": [
+        "scripts/check-source-grep-tests.mjs",
+        "unresolved-read:HOST_TS_PATH",
+        "unresolved-read:bPath",
+        "unresolved-read:bPath#2",
+        "unresolved-read:helper-call:loadBaseline",
+        "unresolved-read:helper-call:loadBaseline#2",
+        "unresolved-read:invFile",
+        "unresolved-read:trustedBasePath",
+        "unresolved-read:trustedBasePath#2"
+      ]
+    }
+  }
+}

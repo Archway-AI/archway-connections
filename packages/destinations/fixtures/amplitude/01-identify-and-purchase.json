@@ -1,0 +1,84 @@
+{
+  "name": "01-identify-and-purchase",
+  "description": "An identify becomes a $identify event with user_properties.$set; a purchase carries insert_id, price, quantity, revenue and revenueType. Two requests, one per action. Response bodies are synthetic, shaped like the documented 200 answer.",
+  "sources": [
+    {
+      "url": "https://amplitude.com/docs/apis/analytics/http-v2",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://api2.amplitude.com/2/httpapi, body {api_key, events:[{user_id, device_id, event_type, time, insert_id, event_properties, user_properties, price, quantity, revenue, revenueType}]}; 200 {code:200, events_ingested}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {},
+  "credentials": { "api_key": "amp_fake_project_api_key_0001" },
+  "events": [
+    {
+      "event_id": "identify_evt_0001",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "identity": { "user_id": "customer12345", "instance_id": "device-0001" },
+      "traits": { "email": "Alice@Example.com", "first_name": "Alice", "extra": { "plan": "pro" } }
+    },
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "customer12345", "instance_id": "device-0001" },
+      "properties": { "order_id": "1001", "currency": "USD", "value_minor": 12345, "items": [{ "item_id": "product123", "quantity": 1 }] }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "$identify", "matchInputs": ["user_id", "device_id"] },
+      { "kind": "item", "vendorEventName": "purchase", "matchInputs": ["user_id", "device_id"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api2.amplitude.com/2/httpapi",
+        "headers": { "content-type": "application/json" },
+        "body": {
+          "api_key": "amp_fake_project_api_key_0001",
+          "events": [
+            {
+              "user_id": "customer12345",
+              "device_id": "device-0001",
+              "event_type": "$identify",
+              "time": 1796558280000,
+              "insert_id": "identify_evt_0001",
+              "user_properties": { "$set": { "email": "alice@example.com", "first_name": "Alice", "plan": "pro" } }
+            }
+          ]
+        }
+      },
+      {
+        "method": "POST",
+        "url": "https://api2.amplitude.com/2/httpapi",
+        "body": {
+          "api_key": "amp_fake_project_api_key_0001",
+          "events": [
+            {
+              "user_id": "customer12345",
+              "device_id": "device-0001",
+              "event_type": "purchase",
+              "time": 1796558340000,
+              "insert_id": "purchase_1001",
+              "event_properties": { "order_id": "1001", "currency": "USD", "value_minor": 12345, "item_ids": "product123" },
+              "price": 123.45,
+              "quantity": 1,
+              "revenue": 123.45,
+              "revenueType": "purchase"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    { "status": 200, "body": { "code": 200, "events_ingested": 1, "payload_size_bytes": 220, "server_upload_time": 1796558400000 } },
+    { "status": 200, "body": { "code": 200, "events_ingested": 1, "payload_size_bytes": 310, "server_upload_time": 1796558400001 } }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": true }]
+}

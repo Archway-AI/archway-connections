@@ -8,7 +8,6 @@ import {
   AudienceIRSchema,
   classifyPortabilityTier,
   evaluateColumnAccess,
-  extractNormalizedIdentities,
   filterRowByPrivacy,
   filterTraitsByPrivacy,
   JourneyGraphSchema,
@@ -19,21 +18,34 @@ import {
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
+import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { decodeCursor, encodeCursor, MAX_CURSOR_LENGTH } from "./keyset-cursor.ts";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import { matchesJourneyReview, ReviewBinding } from "./review-context.ts";
 import type { ConfigAuditActor } from "../config-as-code.ts";
+import { withScopedClient } from "../db/client.ts";
+import { governAdminMutation } from "../governance/routes.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
-import { moveMemberships, poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
+import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend, reserveFrequencyCapSend } from "./frequency-cap-runtime.ts";
+import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
+import { liveJourneysStartingOn } from "./journey-enroll.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
+import { subscriptionTestReceiver } from "./klaviyo-subscriptions.ts";
+import { mountProfileRoutesExt } from "./profile-routes-ext.ts";
+import { CONSENT_CHANNELS, ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
+import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
 
 // Read the publication flag and the cache in the same PostgreSQL snapshot. Legacy
 // workspaces without a saved graph have no rebuild barrier.
@@ -41,6 +53,27 @@ const membershipsReady = (workspaceId: string) =>
   sql`NOT EXISTS (SELECT 1 FROM cdp_data_graphs WHERE workspace_id=${workspaceId}::uuid AND NOT audiences_ready)`;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Cover policy changes as well as the definition. xmin also detects a replacement
+// with identical fields and timestamp (including a change followed by a revert).
+const AUDIENCE_REVISION_SQL = `encode(sha256(convert_to(jsonb_build_array(
+  workspace_id, audience_id, name, portability_tier, ir_json, priority_list_id,
+  priority_rank, holdout_pct, holdout_salt, graph_usable, xmin::text
+)::text, 'UTF8')), 'hex')`;
+
+const revisionDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const revisionRequest = z.strictObject({
+  action: z.enum(["preview", "apply"]),
+  expected_revision: revisionDigest,
+  preview_id: revisionDigest.optional(),
+  name: z.string().trim().min(1).max(200),
+  ir: AudienceIRSchema,
+});
+
+function editableRules(node: AudienceCondition): boolean {
+  if (node.kind === "group") return node.children.every(editableRules);
+  return ["object", "event", "property", "trait", "consent", "list_ref"].includes(node.kind);
+}
+
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_RUN_STATUSES = new Set([
@@ -95,6 +128,10 @@ function describeNode(node: AudienceCondition): string {
       return `audience:${node.audienceId} (${node.member ? "member" : "not_member"})`;
     case "consent":
       return `consent:${node.channel}:${node.purpose ?? "*"} == ${node.status}`;
+    case "list_ref":
+      return `list:${node.listId} (${node.member ? "member" : "not_member"})`;
+    case "object":
+      return `object:${node.slug} (${node.exists ? "exists" : "not_exists"})`;
   }
 }
 
@@ -159,6 +196,7 @@ export function mountAdminCdpCrudRoutes(
       return result.rows[0]!.version;
     });
     if (version === undefined) return c.json({ error: "invalid_data_graph_storage" }, 400);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ graph, version, isDefault });
   });
 
@@ -266,6 +304,7 @@ export function mountAdminCdpCrudRoutes(
       collection: string;
       attributes: Record<string, unknown> | null;
       traits_cache: Record<string, unknown> | null;
+      trait_computed_at: Record<string, string>;
       audiences_cache: Record<string, unknown> | null;
       suppressed_at: string | null;
       created_at: string;
@@ -288,6 +327,12 @@ export function mountAdminCdpCrudRoutes(
               ) AS tombstoned,
               (SELECT row_to_json(pr) FROM (
                 SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+                       coalesce((
+                         SELECT jsonb_object_agg(t.trait_key, t.computed_at)
+                         FROM cdp_profile_computed_traits t
+                         WHERE t.workspace_id = p.workspace_id AND t.profile_id = p.profile_id
+                           AND t.value_json = (p.traits_cache -> t.trait_key)
+                       ), '{}'::jsonb) AS trait_computed_at,
                        CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
                        p.suppressed_at, p.created_at, p.updated_at,
                        coalesce((SELECT jsonb_agg(r) FROM (
@@ -347,13 +392,19 @@ export function mountAdminCdpCrudRoutes(
     }));
 
     const { graph, isDefault } = graphSnapshot;
+    const traits = isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization");
+    const computed = Object.entries(prof.trait_computed_at)
+      .filter(([key]) => Object.hasOwn(traits, key))
+      .map(([key, timestamp]) => [key, new Date(timestamp).toISOString()]);
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
+      ...(deps.klaviyoSubscriptionTest && await subscriptionTestReceiver(deps, w.id) && { klaviyo_subscription_test: true }),
       as_of: nowIso,
       suppressed: prof.suppressed_at !== null,
       attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
-      traits: isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization"),
+      traits,
+      trait_computed_at: Object.fromEntries(computed),
       audiences: prof.audiences_cache ?? {},
       identities: prof.identities,
       endpoints: prof.endpoints,
@@ -373,129 +424,11 @@ export function mountAdminCdpCrudRoutes(
   admin.post("/workspaces/:ws/cdp/profiles", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const body = z
-      .object({
-        profile_id: z.string().uuid().optional(),
-        customer_id: z.string().min(1).max(128).optional(),
-        email: z.string().email().max(320).optional(),
-        phone: z.string().min(7).max(40).optional(),
-        external_id: z.string().min(1).max(128).optional(),
-        instance_id: z.string().min(1).max(128).optional(),
-        attributes: z.record(z.string(), z.unknown()).default({}),
-        consent: z
-          .array(
-            z.object({
-              channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
-              purpose: z.string().min(1).max(64).default("marketing"),
-              status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
-              source: z.string().min(1).max(64).default("admin_api"),
-              effective_at: z.iso.datetime({ offset: true }).optional(),
-            }),
-          )
-          .max(20)
-          .optional(),
-      })
-      .safeParse(await c.req.json().catch(() => null));
+    const body = ProfileUpsertSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-
-    const profileId = canonicalUuid(body.data.profile_id ?? randomUUID());
-    const nowIso = nowOf(deps).toISOString();
-    const safeAttrs: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(body.data.attributes)) {
-      if (!FORBIDDEN_KEYS.has(k)) safeAttrs[k] = v;
-    }
-    const ids = extractNormalizedIdentities({
-      customerId: body.data.customer_id ?? null,
-      email: body.data.email ?? null,
-      phone: body.data.phone ?? null,
-      externalId: body.data.external_id ?? null,
-      instanceId: body.data.instance_id ?? null,
-    });
-    const subjectKeys: string[] = [];
-    for (const id of ids) {
-      if (id.idType === "email_hash") subjectKeys.push(`em:${id.idValueNorm}`);
-      else if (id.idType === "phone_hash") subjectKeys.push(`ph:${id.idValueNorm}`);
-      else if (id.idType === "instance_id") subjectKeys.push(`iid:${id.idValueNorm}`);
-      else subjectKeys.push(`uid:${id.idValueNorm}`);
-    }
-    const guards = erasureGuardsForKeys(w.id, subjectKeys);
-    const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(w.id, profileId)])];
-
-    let result: { erased: boolean } | { conflict: true };
-    try {
-      result = await inTransaction(deps, async (tx) => {
-        await acquireErasureLocks(tx.db, lockKeys);
-        if (
-          (await isProfileTombstoned(tx.db, w.id, profileId)) ||
-          (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes))
-        ) {
-          return { erased: true as const };
-        }
-        if (await refuseUnsafeLink(tx, w.id, [profileId], ids, { poison: poisonIdentityFromRaw(body.data) })) {
-          return { conflict: true as const };
-        }
-        await tx.db.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-              VALUES (${w.id}::uuid, ${profileId}::uuid, ${JSON.stringify(safeAttrs)}::jsonb, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO UPDATE
-              SET attributes = cdp_profiles.attributes || EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
-        );
-        for (const id of ids) {
-          const idRes = await tx.db.execute<{ profile_id: string }>(
-            sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
-                VALUES (${w.id}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_identities.profile_id = ${profileId}::uuid
-                RETURNING profile_id`,
-          );
-          if (!idRes.rows[0]) {
-            throw new OwnershipConflictError("identity_owned_by_another_profile");
-          }
-        }
-        if (body.data.email) {
-          const lower = body.data.email.trim().toLowerCase();
-          const epRes = await tx.db.execute<{ endpoint_id: string }>(
-            sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-                VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${lower}, ${sha256Hex(lower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-                RETURNING endpoint_id`,
-          );
-          if (!epRes.rows[0]) {
-            throw new OwnershipConflictError("endpoint_owned_by_another_profile");
-          }
-        }
-        if (body.data.phone) {
-          const digits = body.data.phone.replace(/\D/g, "");
-          if (digits.length >= 7) {
-            const epRes = await tx.db.execute<{ endpoint_id: string }>(
-              sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-                  VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${body.data.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-                  RETURNING endpoint_id`,
-            );
-            if (!epRes.rows[0]) {
-              throw new OwnershipConflictError("endpoint_owned_by_another_profile");
-            }
-          }
-        }
-        for (const entry of body.data.consent ?? []) {
-          await tx.db.execute(
-            sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-                VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
-          );
-        }
-        if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
-          && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
-          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
-        }
-        return { erased: false as const };
-      });
-    } catch (err) {
-      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
-      throw err;
-    }
-    if ("conflict" in result) return c.json({ error: "identity_policy_conflict" }, 409);
-    if (result.erased) return c.json({ error: "profile_erased" }, 409);
-    return c.json({ profile_id: profileId }, 201);
+    const result = await upsertProfile(deps, w.id, body.data);
+    if (result.status === 409) return c.json({ error: result.error }, 409);
+    return c.json({ profile_id: result.profile_id }, 201);
   });
 
   admin.patch("/workspaces/:ws/cdp/profiles/:profileId", async (c) => {
@@ -539,6 +472,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 404);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     const { graph } = await loadDataGraph(deps.db, w.id);
     return c.json({
       profile_id: profileId,
@@ -610,6 +544,12 @@ export function mountAdminCdpCrudRoutes(
       await tx.db.execute(sql`UPDATE cdp_consent_ledger SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE cdp_channel_endpoints SET profile_id = ${toId}::uuid, last_seen_at = ${nowIso}::timestamptz WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE in_app_messages SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
+      const hasFreqSends = await tx.db.execute<{ exists: boolean }>(
+        sql`SELECT to_regclass('public.cdp_frequency_sends') IS NOT NULL AS exists`,
+      );
+      if (hasFreqSends.rows[0]?.exists) {
+        await tx.db.execute(sql`UPDATE cdp_frequency_sends SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
+      }
       await tx.db.execute(
         sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
             SELECT workspace_id, audience_id, ${toId}::uuid, arm, bucket, assigned_at
@@ -627,8 +567,7 @@ export function mountAdminCdpCrudRoutes(
                 WHERE t.workspace_id = f.workspace_id
                   AND t.journey_id = f.journey_id
                   AND t.profile_id = ${toId}::uuid
-                  AND t.correlation_key = f.correlation_key
-                  AND t.entry_seq = f.entry_seq
+                  AND ((t.correlation_key = f.correlation_key AND t.entry_seq = f.entry_seq) OR t.enrollment_key = f.enrollment_key)
               )`,
       );
       await tx.db.execute(
@@ -649,6 +588,7 @@ export function mountAdminCdpCrudRoutes(
       return { ok: true as const, mergeId };
     });
     if (!mergeRes.ok) return c.json({ error: mergeRes.error }, mergeRes.status);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ merge_id: mergeRes.mergeId, from_profile_id: fromId, to_profile_id: toId, merged_at: nowIso }, 201);
   });
 
@@ -660,16 +600,19 @@ export function mountAdminCdpCrudRoutes(
     const profileId = canonicalUuid(rawPid);
     const body = z
       .object({
-        channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
+        channel: z.enum(CONSENT_CHANNELS),
         purpose: z.string().min(1).max(64).default("marketing"),
         status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
         source: z.string().min(1).max(64).default("admin_api"),
         endpoint_id: z.string().uuid().optional(),
         evidence: z.record(z.string(), z.unknown()).default({}),
         effective_at: z.iso.datetime({ offset: true }).optional(),
+        tcpa_evidence: TcpaEvidenceSchema.optional(),
       })
+      .superRefine(requireTcpaEvidence)
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const evidence = body.data.tcpa_evidence ? { ...body.data.evidence, tcpa: body.data.tcpa_evidence } : body.data.evidence;
 
     const consentId = randomUUID();
     const effectiveAt = body.data.effective_at ?? nowOf(deps).toISOString();
@@ -682,7 +625,7 @@ export function mountAdminCdpCrudRoutes(
       if (exists.rows.length === 0) return "not_found" as const;
       await tx.db.execute(
         sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
-            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(body.data.evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
+            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
       );
       if (body.data.purpose === "marketing" && body.data.status !== "subscribed" && Date.parse(effectiveAt) <= nowOf(tx).getTime()) {
         await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowOf(tx).toISOString()}::timestamptz)`);
@@ -691,6 +634,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (out === "erased") return c.json({ error: "profile_erased" }, 409);
     if (out === "not_found") return c.json({ error: "not_found" }, 404);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ consent_id: consentId, profile_id: profileId, channel: body.data.channel, purpose: body.data.purpose, status: body.data.status, effective_at: effectiveAt }, 201);
   });
 
@@ -714,12 +658,13 @@ export function mountAdminCdpCrudRoutes(
     const addrNorm = body.data.channel === "email"
       ? body.data.address_or_token.trim().toLowerCase()
       : body.data.channel === "sms"
-        ? body.data.address_or_token.replace(/\D/g, "")
+        ? canonicalPhoneDigits(body.data.address_or_token) ?? body.data.address_or_token.replace(/\D/g, "")
         : body.data.address_or_token.trim();
     const addrHash = sha256Hex(addrNorm);
     const keyGuards = erasureGuardsForKeys(
       w.id,
-      body.data.channel === "email" ? [`em:${addrHash}`] : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`] : [],
+      body.data.channel === "email" ? [`em:${addrHash}`]
+        : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`, ...legacyPhonePersonKeys(body.data.address_or_token)] : [],
     );
     const lockKeys = [...new Set([...keyGuards.lockKeys, profileLockKey(w.id, profileId)])];
     const endpointId = randomUUID();
@@ -784,17 +729,43 @@ export function mountAdminCdpCrudRoutes(
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 409);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
     if (out.status === "conflict") return c.json({ error: "endpoint_owned_by_another_profile" }, 409);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ endpoint_id: out.endpointId, profile_id: profileId, channel: body.data.channel, status: body.data.status }, 201);
   });
 
   const listFields = sql`list_id, name, description, created_at, updated_at`;
+  // Use the database timestamp at full precision. A JavaScript Date truncates microseconds.
+  const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string) => {
+    const id = kind === "lists" ? sql`list_id` : sql`audience_id`;
+    const columns = kind === "lists" ? listFields : sql`audience_id, name, portability_tier, ir_json, priority_list_id,
+      priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable, ${sql.raw(AUDIENCE_REVISION_SQL)} AS revision`;
+    const table = kind === "lists" ? sql`cdp_lists` : sql`cdp_audiences`;
+    let after = sql``;
+    if (cursor !== undefined) {
+      if (cursor.length > MAX_CURSOR_LENGTH) return null;
+      const parts = decodeCursor(cursor)?.split("|");
+      if (!parts || parts.length !== 4 || parts[0] !== workspaceId || parts[1] !== kind ||
+          !z.iso.datetime().safeParse(parts[2]).success || !UUID_RE.test(parts[3]!)) return null;
+      after = sql`AND (updated_at < ${parts[2]}::timestamptz OR
+        (updated_at = ${parts[2]}::timestamptz AND ${id} > ${parts[3]}::uuid))`;
+    }
+    const { rows } = await deps.db.execute<{ page_time: string } & Record<string, unknown>>(sql`
+      SELECT ${columns}, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS page_time
+      FROM ${table} WHERE workspace_id = ${workspaceId}::uuid ${after}
+      ORDER BY updated_at DESC, ${id} ASC LIMIT 201`);
+    const last = rows[199];
+    const next = rows.length > 200 && last ? encodeCursor([
+      workspaceId, kind, last.page_time, kind === "lists" ? last.list_id : last.audience_id,
+    ].join("|")) : undefined;
+    return { workspace_id: workspaceId, [kind]: rows.slice(0, 200).map(({ page_time: _, ...row }) => row),
+      ...(next ? { next_cursor: next } : {}) };
+  };
+
   admin.get("/workspaces/:ws/cdp/lists", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const { rows } = await deps.db.execute(sql`
-      SELECT ${listFields} FROM cdp_lists WHERE workspace_id = ${w.id}::uuid
-      ORDER BY updated_at DESC, list_id LIMIT 200`);
-    return c.json({ workspace_id: w.id, lists: rows });
+    const page = await catalogPage(w.id, "lists", c.req.query("cursor"));
+    return page ? c.json(page) : c.json({ error: "invalid_query" }, 400);
   });
 
   admin.post("/workspaces/:ws/cdp/lists", async (c) => {
@@ -855,7 +826,10 @@ export function mountAdminCdpCrudRoutes(
     return c.json({ list_id: canonicalUuid(id), deleted: true });
   });
 
-  const listMembers = z.strictObject({ profile_ids: z.array(z.string().uuid()).min(1).max(1000) });
+  const listMembers = z.strictObject({
+    profile_ids: z.array(z.string().uuid()).min(1).max(1000),
+    require_change: z.boolean().optional(),
+  });
   for (const operation of ["add", "remove"] as const) {
     admin.post(`/workspaces/:ws/cdp/lists/:listId/members/${operation}`, async (c) => {
       const w = await workspaceOf(c.req.param("ws"));
@@ -869,21 +843,33 @@ export function mountAdminCdpCrudRoutes(
       return inTransaction(deps, async tx => {
         await acquireErasureLocks(tx.db, guards.lockKeys);
         const list = await tx.db.execute(sql`
-          SELECT 1 FROM cdp_lists WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid FOR KEY SHARE`);
+          SELECT 1 FROM cdp_lists WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid FOR NO KEY UPDATE`);
         if (!list.rowCount) return c.json({ error: "list_not_found" }, 404);
+        if (operation === "add" || body.data.require_change) {
+          if (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes)) {
+            return c.json({ error: "profile_erased" }, 409);
+          }
+          const profiles = await tx.db.execute<{ suppressed: boolean }>(sql`
+            SELECT suppressed_at IS NOT NULL AS suppressed FROM cdp_profiles
+            WHERE workspace_id = ${w.id}::uuid AND profile_id = ANY(${sql.param(ids)}::uuid[]) ORDER BY profile_id FOR SHARE`);
+          if (profiles.rowCount !== ids.length) return c.json({ error: "profile_not_found" }, 404);
+          if (profiles.rows.some(p => p.suppressed)) return c.json({ error: "profile_suppressed" }, 409);
+        }
+        if (body.data.require_change) {
+          const present = await tx.db.execute(sql`
+            SELECT profile_id FROM cdp_list_memberships
+            WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid
+              AND profile_id = ANY(${sql.param(ids)}::uuid[]) FOR UPDATE`);
+          if (present.rowCount !== (operation === "add" ? 0 : ids.length)) {
+            return c.json({ error: "membership_changed" }, 409);
+          }
+        }
         if (operation === "remove") {
           const deleted = await tx.db.execute(sql`
             DELETE FROM cdp_list_memberships WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid
             AND profile_id = ANY(${sql.param(ids)}::uuid[])`);
           return c.json({ list_id: listId, removed: deleted.rowCount });
         }
-        if (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes)) {
-          return c.json({ error: "profile_erased" }, 409);
-        }
-        const profiles = await tx.db.execute(sql`
-          SELECT profile_id FROM cdp_profiles
-          WHERE workspace_id = ${w.id}::uuid AND profile_id = ANY(${sql.param(ids)}::uuid[]) FOR KEY SHARE`);
-        if (profiles.rowCount !== ids.length) return c.json({ error: "profile_not_found" }, 404);
         const inserted = await tx.db.execute(sql`
           INSERT INTO cdp_list_memberships (workspace_id, list_id, profile_id, linked_at)
           SELECT ${w.id}::uuid, ${listId}::uuid, pid, ${nowOf(deps).toISOString()}::timestamptz
@@ -901,14 +887,8 @@ export function mountAdminCdpCrudRoutes(
   admin.get("/workspaces/:ws/cdp/audiences", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const res = await deps.db.execute<Record<string, unknown>>(
-      sql`SELECT audience_id, name, portability_tier, ir_json, priority_list_id, priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable
-          FROM cdp_audiences
-          WHERE workspace_id = ${w.id}::uuid
-          ORDER BY updated_at DESC, audience_id ASC
-          LIMIT 200`,
-    );
-    return c.json({ workspace_id: w.id, audiences: res.rows });
+    const page = await catalogPage(w.id, "audiences", c.req.query("cursor"));
+    return page ? c.json(page) : c.json({ error: "invalid_query" }, 400);
   });
 
   admin.post("/workspaces/:ws/cdp/audiences", async (c) => {
@@ -959,6 +939,7 @@ export function mountAdminCdpCrudRoutes(
       if (pgCode === "22P02") return c.json({ error: "invalid_audience_input" }, 400);
       throw err;
     }
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ audience_id: audienceId, name: body.data.name.trim(), portability_tier: tier, ir: irWithWs }, 201);
   });
 
@@ -968,11 +949,126 @@ export function mountAdminCdpCrudRoutes(
     const rawAid = c.req.param("audienceId");
     if (!UUID_RE.test(rawAid)) return c.json({ error: "not_found" }, 404);
     const res = await deps.db.execute<Record<string, unknown>>(
-      sql`SELECT audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at, graph_usable
+      sql`SELECT audience_id, name, portability_tier, ir_json, priority_list_id, priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable, ${sql.raw(AUDIENCE_REVISION_SQL)} AS revision
           FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${canonicalUuid(rawAid)}::uuid LIMIT 1`,
     );
     if (!res.rows[0]) return c.json({ error: "not_found" }, 404);
     return c.json(res.rows[0]);
+  });
+
+  admin.patch("/workspaces/:ws/cdp/audiences/:audienceId", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const rawId = c.req.param("audienceId");
+    if (!w || !UUID_RE.test(rawId)) return c.json({ error: "not_found" }, 404);
+    const id = canonicalUuid(rawId);
+    const raw = await c.req.json().catch(() => null);
+    try {
+      assertAudienceIrBounds(raw?.ir);
+    } catch {
+      return c.json({ error: "invalid_audience_ir" }, 400);
+    }
+    const body = revisionRequest.safeParse(raw);
+    if (!body.success) return c.json({ error: "invalid_body" }, 400);
+    const input = body.data;
+    const apply = input.action === "apply";
+    if (apply !== (input.preview_id !== undefined) ||
+        ![w.id, "current"].includes(input.ir.workspaceId) || input.ir.parentModel !== "customers" ||
+        canonicalJson(raw.ir) !== canonicalJson(input.ir) || !editableRules(input.ir.root)) {
+      return c.json({ error: "invalid_revision" }, 400);
+    }
+    const ir = { ...input.ir, workspaceId: w.id };
+    try {
+      const response = await withScopedClient(deps.db, { kind: "workspace", workspaceId: w.id }, async (client) => {
+        if (apply) {
+          await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(w.id)]);
+        }
+        const saved = await client.query(
+          `SELECT ${AUDIENCE_REVISION_SQL} AS revision, ir_json, priority_list_id, priority_rank, holdout_pct,
+                  holdout_salt, graph_usable
+             FROM cdp_audiences WHERE workspace_id=$1 AND audience_id=$2 ${apply ? "FOR UPDATE" : ""}`,
+          [w.id, id],
+        );
+        const row = saved.rows[0];
+        if (!row) return c.json({ error: "not_found" }, 404);
+        if (row.revision !== input.expected_revision) return c.json({ error: "revision_conflict" }, 409);
+        try {
+          assertAudienceIrBounds(row.ir_json);
+        } catch {
+          return c.json({ error: "protected_audience" }, 409);
+        }
+        const prior = AudienceIRSchema.safeParse(row.ir_json);
+        if (!row.graph_usable || row.priority_list_id != null || row.priority_rank != null ||
+            row.holdout_pct !== 0 || row.holdout_salt != null || !prior.success ||
+            prior.data.workspaceId !== w.id || prior.data.parentModel !== "customers" ||
+            canonicalJson(row.ir_json) !== canonicalJson(prior.data) || !editableRules(prior.data.root)) {
+          return c.json({ error: "protected_audience" }, 409);
+        }
+
+        const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+        const driver = new PostgresWarehouseDriver();
+        const nowIso = nowOf(deps).toISOString();
+        const compile = (definition: AudienceIR) => driver.compileAudience(definition, graph, {
+          context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true,
+          audienceMemberships: version > 0 ? "published" : undefined, omitOrderBy: true,
+        });
+        const before = compile(prior.data);
+        const after = compile(ir);
+        // Both compilers start bind parameters at $1. Keep all values bound.
+        const shifted = after.sql.replace(/\$(\d+)/g, (_, n) => "$" + (Number(n) + before.params.length));
+        const delta = await client.query(`
+          WITH saved AS (${before.sql}), proposed AS (${shifted})
+          SELECT count(a.profile_id)::int AS before_count, count(b.profile_id)::int AS after_count,
+                 count(*) FILTER (WHERE a.profile_id IS NULL)::int AS added,
+                 count(*) FILTER (WHERE b.profile_id IS NULL)::int AS removed,
+                 bit_xor(hashtextextended(a.profile_id::text, 0)) AS prior_set,
+                 bit_xor(hashtextextended(b.profile_id::text, 0)) AS proposed_set
+            FROM saved a FULL JOIN proposed b USING (profile_id)`, [...before.params, ...after.params]);
+        // Select live versions and entry nodes exactly as enrollment does.
+        const journeys = (await liveJourneysStartingOn(drizzle(client), w.id, ["audience_enter", "audience_exit"]))
+          .filter(({ entry }) => entry.audienceId === id);
+        const syncs = await client.query<{ id: string }>(
+          "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND audience_id=$2 AND enabled ORDER BY id", [w.id, id],
+        );
+        const usage = {
+          entry_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_enter").length,
+          exit_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_exit").length,
+          active_syncs: syncs.rows.length,
+        };
+        // Bind the review to the proposal and its impact, including same-sized
+        // changes in membership. Return counts only, never profile identifiers.
+        const { prior_set, proposed_set, ...counts } = delta.rows[0];
+        const journeyVersions = journeys.map(({ graph }) => graph.versionId).sort();
+        const preview_id = sha256Hex(canonicalJson({
+          id, version, revision: row.revision, name: input.name, ir, counts, usage,
+          prior_set, proposed_set, journeyVersions, syncs: syncs.rows,
+        }));
+        const impact = { audience_id: id, preview_id, ...counts, ...usage };
+        if (!apply) return c.json({ ...impact, revision: row.revision });
+        if (preview_id !== input.preview_id) return c.json({ error: "review_changed" }, 409);
+        const changed = await client.query(`
+          UPDATE cdp_audiences SET name=$3, portability_tier=$4, ir_json=$5::jsonb, updated_at=$6::timestamptz
+           WHERE workspace_id=$1 AND audience_id=$2 RETURNING ${AUDIENCE_REVISION_SQL} AS revision`,
+          [w.id, id, input.name, classifyPortabilityTier(ir), JSON.stringify(ir), nowIso]);
+        if (version > 0) {
+          await client.query("UPDATE cdp_data_graphs SET audiences_ready=false WHERE workspace_id=$1 AND audiences_ready", [w.id]);
+        }
+        return c.json({ ...impact, revision: changed.rows[0].revision });
+      }, {
+        beginSql: apply ? "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ" : "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
+      });
+      if (apply && response.ok) invalidateProfileDecisionCache(w.id, { settle: false });
+      return response;
+    } catch (err) {
+      const facts = errorFacts(err);
+      const code = facts.code ?? facts.cause_code;
+      if (code === "40001" || code === "55P03") return c.json({ error: "revision_conflict" }, 409);
+      if (code === "23505") return c.json({ error: "audience_name_exists" }, 409);
+      if (err instanceof AudienceCompileError || code === "22P02" || code === "22007" || code === "57014") {
+        return c.json({ error: "revision_refused" }, 400);
+      }
+      throw err;
+    }
   });
 
   admin.delete("/workspaces/:ws/cdp/audiences/:audienceId", async (c) => {
@@ -1001,6 +1097,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (!deleted) return c.json({ error: "not_found" }, 404);
     if (deleted === "in_use") return c.json({ error: "audience_in_use" }, 409);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ deleted: true, audience_id: deleted });
   });
 
@@ -1048,59 +1145,57 @@ export function mountAdminCdpCrudRoutes(
     const suppressed = pre.suppressed;
     const nowIso = nowOf(deps).toISOString();
     const driver = new PostgresWarehouseDriver();
-    type PgClientLike = {
-      query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-      release: () => void;
-    };
-    const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
-    const client = await pool.connect();
-    let inReadTx = false;
     try {
-      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      inReadTx = true;
-      await client.query("SELECT set_config('statement_timeout', '5000', true), set_config('lock_timeout', '2000', true)");
-      const { graph, version } = await loadDataGraphSnapshot(client, w.id);
-      const audience = await client.query<{ graph_usable: boolean }>(
-        "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
-      );
-      if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
-      const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
-      const compiledExplain = driver.compileAudienceExplain({ ...parsedIr.data, workspaceId: w.id }, graph, profileId, options);
+      const payload = await withScopedClient(
+        deps.db,
+        { kind: "workspace", workspaceId: w.id },
+        async (client) => {
+          const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+          const audience = await client.query<{ graph_usable: boolean }>(
+            "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
+          );
+          if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
+          const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
+          const compiledExplain = driver.compileAudienceExplain({ ...parsedIr.data, workspaceId: w.id }, graph, profileId, options);
 
-      const root = parsedIr.data.root;
-      const topClauses: AudienceCondition[] = root.kind === "group" ? [...root.children] : [root];
-      let matched = false;
-      let clauseMatches: boolean[] = topClauses.map(() => false);
-      if (!suppressed) {
-        const res = await client.query<{ root_matched: boolean; clause_matches: boolean[] }>(
-          compiledExplain.sql,
-          [...compiledExplain.params],
-        );
-        const row = res.rows[0];
-        if (row) {
-          matched = Boolean(row.root_matched);
-          clauseMatches = topClauses.map((_, idx) => Boolean(row.clause_matches?.[idx]));
-        }
-      }
-      const clauses = topClauses.map((clause, idx) => ({
-        kind: clause.kind,
-        description: describeNode(clause),
-        matched: clauseMatches[idx] ?? false,
-      }));
-      await client.query("COMMIT");
-      inReadTx = false;
-      return c.json({
-        audience_id: audienceId,
-        audience_name: pre.aud_name,
-        profile_id: profileId,
-        as_of: nowIso,
-        suppressed,
-        matched,
-        logic: root.kind === "group" ? root.op : "single",
-        clauses,
-      });
+          const root = parsedIr.data.root;
+          const topClauses: AudienceCondition[] = root.kind === "group" ? [...root.children] : [root];
+          let matched = false;
+          let clauseMatches: boolean[] = topClauses.map(() => false);
+          if (!suppressed) {
+            const res = await client.query<{ root_matched: boolean; clause_matches: boolean[] }>(
+              compiledExplain.sql,
+              [...compiledExplain.params],
+            );
+            const row = res.rows[0];
+            if (row) {
+              matched = Boolean(row.root_matched);
+              clauseMatches = topClauses.map((_, idx) => Boolean(row.clause_matches?.[idx]));
+            }
+          }
+          const clauses = topClauses.map((clause, idx) => ({
+            kind: clause.kind,
+            description: describeNode(clause),
+            matched: clauseMatches[idx] ?? false,
+          }));
+          return {
+            audience_id: audienceId,
+            audience_name: pre.aud_name,
+            profile_id: profileId,
+            as_of: nowIso,
+            suppressed,
+            matched,
+            logic: root.kind === "group" ? root.op : "single",
+            clauses,
+          };
+        },
+        {
+          beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          setupSql: ["SELECT set_config('statement_timeout', '5000', true), set_config('lock_timeout', '2000', true)"],
+        },
+      );
+      return c.json(payload);
     } catch (err) {
-      if (inReadTx) await client.query("ROLLBACK").catch(() => {});
       if (err instanceof AudienceCompileError) {
         return c.json({ error: "explain_refused", detail: err.message }, 400);
       }
@@ -1108,8 +1203,6 @@ export function mountAdminCdpCrudRoutes(
       if (pgCode === "57014") return c.json({ error: "explain_refused", detail: "query_timeout" }, 400);
       if (pgCode === "22P02" || pgCode === "22007") return c.json({ error: "explain_refused", detail: "invalid_query_value" }, 400);
       throw err;
-    } finally {
-      client.release();
     }
   });
 
@@ -1120,16 +1213,32 @@ export function mountAdminCdpCrudRoutes(
   admin.get("/workspaces/:ws/cdp/journeys", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
+    const query = z.object({
+      journey_id: z.uuid().optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(200),
+      offset: z.coerce.number().int().min(0).max(2147483647).default(0),
+    }).safeParse(c.req.query());
+    if (!query.success) return c.json({ error: "invalid_query" }, 400);
+    const { journey_id, limit, offset } = query.data;
+    const filter = journey_id ? sql`AND j.journey_id = ${journey_id}::uuid` : sql``;
     const res = await deps.db.execute<Record<string, unknown>>(
       sql`SELECT j.journey_id, j.name, j.status, j.updated_at,
                  (SELECT max(v.version_num) FROM journey_versions v WHERE v.workspace_id = j.workspace_id AND v.journey_id = j.journey_id) AS latest_version_num,
-                 (SELECT count(*)::int FROM journey_runs r WHERE r.workspace_id = j.workspace_id AND r.journey_id = j.journey_id AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery')) AS active_runs
+                 counts.active_runs, counts.awaiting_review
           FROM journeys j
-          WHERE j.workspace_id = ${w.id}::uuid
-          ORDER BY j.updated_at DESC
-          LIMIT 200`,
+          CROSS JOIN LATERAL (
+            SELECT count(*) FILTER (WHERE r.status <> 'awaiting_review')::int AS active_runs,
+                   count(*) FILTER (WHERE r.status = 'awaiting_review')::int AS awaiting_review
+            FROM journey_runs r
+            WHERE r.workspace_id = j.workspace_id AND r.journey_id = j.journey_id
+              AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
+          ) counts
+          WHERE j.workspace_id = ${w.id}::uuid ${filter}
+          ORDER BY j.updated_at DESC, j.journey_id ASC
+          LIMIT ${limit + 1} OFFSET ${offset}`,
     );
-    return c.json({ workspace_id: w.id, journeys: res.rows });
+    return c.json({ workspace_id: w.id, journeys: res.rows.slice(0, limit), offset,
+      next_offset: res.rows.length > limit ? offset + limit : null });
   });
 
   admin.post("/workspaces/:ws/cdp/journeys", async (c) => {
@@ -1149,94 +1258,156 @@ export function mountAdminCdpCrudRoutes(
     const journeyId = canonicalUuid(body.data.journey_id ?? body.data.graph?.journeyId ?? randomUUID());
     const nowIso = nowOf(deps).toISOString();
     const nodeStatuses = Object.entries(body.data.node_statuses ?? {}).filter(([k]) => !FORBIDDEN_KEYS.has(k));
-    let versionId: string | null = null;
-    try {
-      if (body.data.graph) {
-        const normalizedGraph = { ...body.data.graph, journeyId };
-        try {
-          validateJourneyGraph(normalizedGraph);
-        } catch (err) {
-          return c.json({ error: "invalid_graph", detail: err instanceof Error ? err.message : "invalid graph" }, 400);
-        }
-        versionId = canonicalUuid(normalizedGraph.versionId);
-        await inTransaction(deps, async (tx) => {
-          const existingVer = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
-            sql`SELECT journey_id, graph_json FROM journey_versions
-                WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
-                LIMIT 1`,
-          );
-          if (existingVer.rows[0]) {
-            const existingJid = canonicalUuid(String(existingVer.rows[0].journey_id));
-            if (
-              existingJid !== journeyId ||
-              canonicalJson(existingVer.rows[0].graph_json) !== canonicalJson(normalizedGraph)
-            ) {
-              throw new OwnershipConflictError("version_id_conflict");
-            }
-          }
-          await tx.db.execute(
-            sql`INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
-                VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
-          );
-          if (!existingVer.rows[0]) {
-            const auditActor = getAuditActor?.(c);
-            const actorKind = auditActor?.actorKind ?? "person";
-            const actorId = auditActor?.actorId ?? null;
-            const verIns = await tx.db.execute<{ version_id: string }>(
-              sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
-                  VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${actorKind}, ${actorId}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, version_id) DO NOTHING
-                  RETURNING version_id`,
+    const hasLiveNode = nodeStatuses.some(([, st]) => st === "live");
+    let normalizedGraph: (typeof body.data.graph & { journeyId: string }) | undefined;
+    if (body.data.graph) {
+      normalizedGraph = { ...body.data.graph, journeyId };
+      try {
+        validateJourneyGraph(normalizedGraph);
+      } catch (err) {
+        return c.json({ error: "invalid_graph", detail: err instanceof Error ? err.message : "invalid graph" }, 400);
+      }
+    }
+    let modifiesActiveOrLive = body.data.status === "active" || hasLiveNode;
+    if (!modifiesActiveOrLive) {
+      const existing = await deps.db.execute<{ status: string; has_live: boolean }>(
+        sql`SELECT j.status,
+                   EXISTS (
+                     SELECT 1 FROM journey_node_status n
+                     WHERE n.workspace_id = j.workspace_id AND n.journey_id = j.journey_id AND n.status = 'live'
+                   ) AS has_live
+            FROM journeys j
+            WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+            LIMIT 1`,
+      );
+      const row = existing.rows[0];
+      if (row && (row.status === "active" || (Boolean(row.has_live) && normalizedGraph !== undefined))) {
+        modifiesActiveOrLive = true;
+      }
+    }
+    const journeyLockKey = `cdp:journey:${w.id}:${journeyId}`;
+    const lockAndGuardJourney = async (tx: Deps, checkGraph: boolean) => {
+      // Serialize all creates, activations, draft saves, and node-status promotions on this journey ID even before the row exists.
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${journeyLockKey}, 0))`);
+      if (modifiesActiveOrLive) return;
+      const locked = await tx.db.execute<{ status: string; has_live: boolean }>(
+        sql`SELECT j.status,
+                   EXISTS (
+                     SELECT 1 FROM journey_node_status n
+                     WHERE n.workspace_id = j.workspace_id AND n.journey_id = j.journey_id AND n.status = 'live'
+                   ) AS has_live
+            FROM journeys j
+            WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+            LIMIT 1`,
+      );
+      const row = locked.rows[0];
+      if (row && (row.status === "active" || (checkGraph && Boolean(row.has_live)))) {
+        throw new OwnershipConflictError("journey_active_requires_governance");
+      }
+    };
+    const upsertJourneyNodeStatuses = async (tx: Deps) => {
+      if (nodeStatuses.length === 0) return;
+      // Deduplicate by nodeId (last entry wins, matching sequential upsert semantics) to avoid PG 21000 conflict errors.
+      const deduped = new Map<string, string>();
+      for (const [nodeId, st] of nodeStatuses) deduped.set(nodeId, st);
+      const nodeIds = [...deduped.keys()];
+      const statuses = [...deduped.values()];
+      await tx.db.execute(
+        sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+            SELECT ${w.id}::uuid, ${journeyId}::uuid, u.node_id, u.status, ${nowIso}::timestamptz
+            FROM unnest(${sql.param(nodeIds)}::text[], ${sql.param(statuses)}::text[]) AS u(node_id, status)
+            ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+      );
+    };
+    const runCreate = async () => {
+      let versionId: string | null = null;
+      try {
+        if (normalizedGraph) {
+          versionId = canonicalUuid(normalizedGraph.versionId);
+          await inTransaction(deps, async (tx) => {
+            await lockAndGuardJourney(tx, true);
+            const existingVer = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+              sql`SELECT journey_id, graph_json FROM journey_versions
+                  WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                  LIMIT 1`,
             );
-            if (!verIns.rows[0]) {
-              // Concurrent insert raced on version_id: re-verify ownership & immutable graph match.
-              const raced = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
-                sql`SELECT journey_id, graph_json FROM journey_versions
-                    WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
-                    LIMIT 1`,
-              );
+            if (existingVer.rows[0]) {
+              const existingJid = canonicalUuid(String(existingVer.rows[0].journey_id));
               if (
-                !raced.rows[0] ||
-                canonicalUuid(String(raced.rows[0].journey_id)) !== journeyId ||
-                canonicalJson(raced.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+                existingJid !== journeyId ||
+                canonicalJson(existingVer.rows[0].graph_json) !== canonicalJson(normalizedGraph)
               ) {
                 throw new OwnershipConflictError("version_id_conflict");
               }
             }
-          }
-          for (const [nodeId, st] of nodeStatuses) {
             await tx.db.execute(
-              sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              sql`INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
+                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
             );
-          }
-        });
-      } else {
-        await inTransaction(deps, async (tx) => {
-          await tx.db.execute(
-            sql`INSERT INTO journeys (workspace_id, journey_id, name, status, created_at, updated_at)
-                VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-          );
-          for (const [nodeId, st] of nodeStatuses) {
+            if (!existingVer.rows[0]) {
+              const auditActor = getAuditActor?.(c);
+              const actorKind = auditActor?.actorKind ?? "person";
+              const actorId = auditActor?.actorId ?? null;
+              const verIns = await tx.db.execute<{ version_id: string }>(
+                sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
+                    VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${actorKind}, ${actorId}, ${nowIso}::timestamptz)
+                    ON CONFLICT (workspace_id, version_id) DO NOTHING
+                    RETURNING version_id`,
+              );
+              if (!verIns.rows[0]) {
+                // Concurrent insert raced on version_id: re-verify ownership & immutable graph match.
+                const raced = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+                  sql`SELECT journey_id, graph_json FROM journey_versions
+                      WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                      LIMIT 1`,
+                );
+                if (
+                  !raced.rows[0] ||
+                  canonicalUuid(String(raced.rows[0].journey_id)) !== journeyId ||
+                  canonicalJson(raced.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+                ) {
+                  throw new OwnershipConflictError("version_id_conflict");
+                }
+              }
+            }
+            await upsertJourneyNodeStatuses(tx);
+          });
+        } else {
+          await inTransaction(deps, async (tx) => {
+            await lockAndGuardJourney(tx, false);
             await tx.db.execute(
-              sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              sql`INSERT INTO journeys (workspace_id, journey_id, name, status, created_at, updated_at)
+                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
             );
-          }
-        });
+            await upsertJourneyNodeStatuses(tx);
+          });
+        }
+      } catch (err) {
+        if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
+        const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
+        if (pgCode === "23505") return c.json({ error: "journey_conflict" }, 409);
+        if (pgCode === "22P02") return c.json({ error: "invalid_journey_input" }, 400);
+        throw err;
       }
-    } catch (err) {
-      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
-      const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
-      if (pgCode === "23505") return c.json({ error: "journey_conflict" }, 409);
-      if (pgCode === "22P02") return c.json({ error: "invalid_journey_input" }, 400);
-      throw err;
+      return c.json({ journey_id: journeyId, name: body.data.name.trim(), status: body.data.status, version_id: versionId }, 201);
+    };
+    if (modifiesActiveOrLive) {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Create or publish live journey ${journeyId}`,
+          impactPreview: { journey_id: journeyId, status: body.data.status, has_live_node: hasLiveNode },
+        },
+        runCreate,
+      );
     }
-    return c.json({ journey_id: journeyId, name: body.data.name.trim(), status: body.data.status, version_id: versionId }, 201);
+    return runCreate();
   });
 
   admin.patch("/workspaces/:ws/cdp/journeys/:journeyId", async (c) => {
@@ -1252,17 +1423,38 @@ export function mountAdminCdpCrudRoutes(
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-    const nowIso = nowOf(deps).toISOString();
-    const res = await deps.db.execute<{ journey_id: string; name: string; status: string }>(
-      sql`UPDATE journeys
-          SET name = COALESCE(${body.data.name ?? null}, name),
-              status = COALESCE(${body.data.status ?? null}, status),
-              updated_at = ${nowIso}::timestamptz
-          WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
-          RETURNING journey_id, name, status`,
-    );
-    if (!res.rows[0]) return c.json({ error: "not_found" }, 404);
-    return c.json(res.rows[0]);
+    const runUpdate = async () => {
+      const nowIso = nowOf(deps).toISOString();
+      const updated = await inTransaction(deps, async (tx) => {
+        await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`cdp:journey:${w.id}:${journeyId}`}, 0))`);
+        const res = await tx.db.execute<{ journey_id: string; name: string; status: string }>(
+          sql`UPDATE journeys
+              SET name = COALESCE(${body.data.name ?? null}, name),
+                  status = COALESCE(${body.data.status ?? null}, status),
+                  updated_at = ${nowIso}::timestamptz
+              WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
+              RETURNING journey_id, name, status`,
+        );
+        return res.rows[0] ?? null;
+      });
+      if (!updated) return c.json({ error: "not_found" }, 404);
+      return c.json(updated);
+    };
+    if (body.data.status === "active") {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Activate journey ${journeyId}`,
+          impactPreview: { journey_id: journeyId, status: "active" },
+        },
+        runUpdate,
+      );
+    }
+    return runUpdate();
   });
 
   admin.patch("/workspaces/:ws/cdp/journeys/:journeyId/nodes/:nodeId/status", async (c) => {
@@ -1276,17 +1468,39 @@ export function mountAdminCdpCrudRoutes(
       .object({ status: z.enum(["draft", "live", "manual", "disabled"]) })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-    const exists = await deps.db.execute<{ hit: number }>(
-      sql`SELECT 1 AS hit FROM journeys WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid LIMIT 1`,
-    );
-    if (exists.rows.length === 0) return c.json({ error: "not_found" }, 404);
-    const nowIso = nowOf(deps).toISOString();
-    await deps.db.execute(
-      sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-          VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${body.data.status}, ${nowIso}::timestamptz)
-          ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-    );
-    return c.json({ journey_id: journeyId, node_id: nodeId, status: body.data.status });
+    const runStatus = async () => {
+      const nowIso = nowOf(deps).toISOString();
+      const found = await inTransaction(deps, async (tx) => {
+        await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`cdp:journey:${w.id}:${journeyId}`}, 0))`);
+        const exists = await tx.db.execute<{ hit: number }>(
+          sql`SELECT 1 AS hit FROM journeys WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid LIMIT 1`,
+        );
+        if (exists.rows.length === 0) return false;
+        await tx.db.execute(
+          sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+              VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${body.data.status}, ${nowIso}::timestamptz)
+              ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+        );
+        return true;
+      });
+      if (!found) return c.json({ error: "not_found" }, 404);
+      return c.json({ journey_id: journeyId, node_id: nodeId, status: body.data.status });
+    };
+    if (body.data.status === "live") {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Promote journey ${journeyId} node ${nodeId} to live`,
+          impactPreview: { journey_id: journeyId, node_id: nodeId, status: "live" },
+        },
+        runStatus,
+      );
+    }
+    return runStatus();
   });
 
   admin.post("/workspaces/:ws/cdp/journeys/:journeyId/enroll", async (c) => {
@@ -1305,8 +1519,8 @@ export function mountAdminCdpCrudRoutes(
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
-    const verRes = await deps.db.execute<{ graph_json: unknown }>(
-      sql`SELECT jv.graph_json
+    const verRes = await deps.db.execute<{ status: string; graph_json: unknown }>(
+      sql`SELECT j.status, jv.graph_json
           FROM journeys j
           JOIN LATERAL (
             SELECT graph_json
@@ -1321,6 +1535,7 @@ export function mountAdminCdpCrudRoutes(
           LIMIT 1`,
     );
     if (!verRes.rows[0]) return c.json({ error: "journey_version_not_found" }, 404);
+    if (verRes.rows[0].status !== "active") return c.json({ error: "journey_not_active" }, 409);
     const parsedGraph = JourneyGraphSchema.safeParse(verRes.rows[0].graph_json);
     if (!parsedGraph.success) return c.json({ error: "invalid_graph" }, 400);
 
@@ -1393,10 +1608,11 @@ export function mountAdminCdpCrudRoutes(
     const runId = canonicalUuid(rawRid);
     const body = z
       .object({
-        action: z.enum(["approve", "reject"]).default("approve"),
+        action: z.enum(["approve", "reject"]),
+        review: ReviewBinding.optional(),
         reason: z.string().max(200).optional(),
       })
-      .safeParse(await c.req.json().catch(() => ({})));
+      .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const nowIso = nowOf(deps).toISOString();
@@ -1415,10 +1631,25 @@ export function mountAdminCdpCrudRoutes(
       );
       const run = runRes.rows[0];
       if (!run) return { kind: "not_found" as const };
+      const review = body.data.review;
+      if (review && review.profile_id === run.profile_id && review.version_id === run.journey_version_id) {
+        const previous = await tx.db.execute(sql`
+          SELECT 1 FROM journey_run_steps
+          WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid AND node_id = ${review.node_id}
+            AND outcome = ${body.data.action === "approve" ? "review_approved" : "review_rejected"}
+            AND detail->>'queue_id' = ${review.queue_id} AND detail->>'channel' = ${review.channel}
+          LIMIT 1`);
+        if (previous.rows.length) {
+          return { kind: "ok" as const, status: run.status, currentNodeId: run.current_node_id, releasedInAppCount: 0 };
+        }
+      }
       if (run.status !== "awaiting_review") {
         return { kind: "not_awaiting_review" as const, status: run.status };
       }
 
+      if (review && !await matchesJourneyReview(tx.db, w.id, journeyId, runId, review)) {
+        return { kind: "review_mismatch" as const };
+      }
       const profileId = canonicalUuid(String(run.profile_id));
       const lockKeys = [
         ...new Set([
@@ -1456,7 +1687,7 @@ export function mountAdminCdpCrudRoutes(
         );
         await tx.db.execute(
           sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
-              VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_rejected', ${JSON.stringify({ reason: rejectReason })}::jsonb, ${nowIso}::timestamptz)`,
+              VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_rejected', ${JSON.stringify({ reason: rejectReason, queue_id: review?.queue_id, channel: review?.channel })}::jsonb, ${nowIso}::timestamptz)`,
         );
         return { kind: "ok" as const, status: "exited", currentNodeId: run.current_node_id, releasedInAppCount: 0 };
       }
@@ -1471,11 +1702,47 @@ export function mountAdminCdpCrudRoutes(
       const curNode = parsedGraph.data.nodes.find((n) => n.id === run.current_node_id);
       const nextNodeId = curNode && "next" in curNode ? curNode.next : null;
 
+      const queued = sql`workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid
+          AND delivery_status = 'queued' AND retracted_at IS NULL`;
+      if (curNode?.type === "send_message") {
+        const capChannel = mapJourneyChannelToCapChannel(curNode.channel);
+        if (capChannel === "in_app") {
+          const pending = await tx.db.execute(sql`SELECT message_id FROM in_app_messages WHERE ${queued} FOR UPDATE`);
+          const policy = pending.rows.length > 0 ? await loadWorkspaceFrequencyCapPolicy(tx.db, w.id) : null;
+          if (policy) {
+            const { verdict } = await reserveFrequencyCapSend(tx.db, {
+              workspaceId: w.id,
+              profileId,
+              channel: "in_app",
+              transactional: Boolean(curNode.transactional),
+              journeyRunId: runId,
+              nodeId: run.current_node_id,
+              idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
+              at: new Date(nowIso),
+              policy,
+            });
+            if (!verdict.allowed) return { kind: "frequency_cap" as const, verdict };
+          }
+        } else if (review && capChannel) {
+          const capPolicy = await loadWorkspaceFrequencyCapPolicy(tx.db, w.id);
+          if (capPolicy) {
+            const freqLockKey = `freqcap:${w.id.toLowerCase()}:${profileId.toLowerCase()}`;
+            await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${freqLockKey}, 0))`);
+            await recordFrequencyCapSend(tx.db, {
+              workspaceId: w.id,
+              profileId,
+              channel: capChannel,
+              transactional: Boolean(curNode.transactional),
+              journeyRunId: runId,
+              nodeId: run.current_node_id,
+              idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
+              sentAt: new Date(nowIso),
+            });
+          }
+        }
+      }
       const releasedRes = await tx.db.execute<{ message_id: string }>(
-        sql`UPDATE in_app_messages
-            SET delivery_status = 'delivered'
-            WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL
-            RETURNING message_id`,
+        sql`UPDATE in_app_messages SET delivery_status = 'delivered' WHERE ${queued} RETURNING message_id`,
       );
       const nextStatus = nextNodeId ? "waiting_time" : "completed";
       await tx.db.execute(
@@ -1495,7 +1762,7 @@ export function mountAdminCdpCrudRoutes(
       }
       await tx.db.execute(
         sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
-            VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_approved', ${JSON.stringify({ next_node_id: nextNodeId, released_in_app_count: releasedRes.rows.length })}::jsonb, ${nowIso}::timestamptz)`,
+            VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_approved', ${JSON.stringify({ next_node_id: nextNodeId, released_in_app_count: releasedRes.rows.length, queue_id: review?.queue_id, channel: review?.channel })}::jsonb, ${nowIso}::timestamptz)`,
       );
       return {
         kind: "ok" as const,
@@ -1506,6 +1773,10 @@ export function mountAdminCdpCrudRoutes(
     });
 
     if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
+    if (outcome.kind === "frequency_cap") {
+      return c.json({ error: "frequency_cap", reason: outcome.verdict.reason, retry_after_sec: outcome.verdict.retryAfterSec }, 409);
+    }
+    if (outcome.kind === "review_mismatch") return c.json({ error: "review_not_pending" }, 409);
     if (outcome.kind === "not_awaiting_review") return c.json({ error: "run_not_awaiting_review", status: outcome.status }, 409);
     if (outcome.kind === "erased") return c.json({ error: "profile_erased" }, 409);
     if (outcome.kind === "invalid_graph") return c.json({ error: "invalid_graph" }, 400);
@@ -1532,4 +1803,6 @@ export function mountAdminCdpCrudRoutes(
     const result = await materializeWorkspaceCdp(deps, w.id, { emitCohortEvents: body.data.emit_cohort_events });
     return c.json(result);
   });
+
+  mountProfileRoutesExt(admin, deps, workspaceOf);
 }

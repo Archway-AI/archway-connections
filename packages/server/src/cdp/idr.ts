@@ -6,6 +6,7 @@ import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { cdpIdrConflicts } from "../db/cdp-schema.ts";
+import { currentRlsScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 
 export type PoisonIdentity = Pick<NormalizedIdentityKey, "idType" | "idValueNorm">;
@@ -33,23 +34,48 @@ export function poisonIdentityFromRaw(raw: unknown): PoisonIdentity | undefined 
 }
 
 export async function loadPolicy(tx: Deps, workspaceId: string): Promise<IdentityPolicy> {
-  const { rows } = await tx.db.execute<IdentityPolicy & Record<string, unknown>>(sql`
-    SELECT strict_auth, max_instance_ids, max_email_hashes, max_phone_hashes, denylist_values,
-           enable_account_graph, enable_household_graph
-    FROM cdp_idr_policies WHERE workspace_id = ${workspaceId}::uuid`);
-  return rows[0] ?? DEFAULT_IDENTITY_POLICY;
+  const exec = async (): Promise<IdentityPolicy> => {
+    const { rows } = await tx.db.execute<IdentityPolicy & Record<string, unknown>>(sql`
+      SELECT strict_auth, max_instance_ids, max_email_hashes, max_phone_hashes, denylist_values,
+             enable_account_graph, enable_household_graph
+      FROM cdp_idr_policies WHERE workspace_id = ${workspaceId}::uuid`);
+    return rows[0] ?? DEFAULT_IDENTITY_POLICY;
+  };
+  return currentRlsScope() ? exec() : runWithWorkspaceScope(workspaceId, exec);
+}
+
+const conflictDigest = (secretKey: string, workspaceId: string, value: string): string =>
+  createHmac("sha256", secretKey).update(workspaceId).update("\0").update(value).digest("hex");
+
+/**
+ * The conflict log's rows that name these identity values or event IDs, whichever profile they were logged against. It
+ * holds only keyed digests, so a row is found by making them again, with each key in use.
+ */
+export async function deleteConflicts(tx: Deps, workspaceId: string, values: readonly string[], eventIds: readonly string[]): Promise<void> {
+  const exec = async (): Promise<void> => {
+    const exists = await tx.db.execute(sql`SELECT 1 WHERE to_regclass('cdp_idr_conflicts') IS NOT NULL`);
+    if (!exists.rowCount || (!values.length && !eventIds.length)) return;
+    const keys = [tx.secretKey, ...(tx.previousSecretKeys ?? [])];
+    const digests = (list: readonly string[]) => sql`${sql.param(keys.flatMap((key) => list.map((v) => conflictDigest(key, workspaceId, v))))}::text[]`;
+    await tx.db.execute(sql`DELETE FROM cdp_idr_conflicts WHERE workspace_id = ${workspaceId}::uuid AND graph_type = 'person'
+      AND (id_value_hash = ANY(${digests(values)}) OR incoming_event_id = ANY(${digests(eventIds)}))`);
+  };
+  return currentRlsScope() ? exec() : runWithWorkspaceScope(workspaceId, exec);
 }
 
 export async function logConflict(
   tx: Deps, workspaceId: string, conflict: Conflict, eventId?: string, profileId?: string, graph: GraphType = "person",
 ) {
-  const digest = (value: string) => createHmac("sha256", tx.secretKey).update(workspaceId).update("\0").update(value).digest("hex");
-  // Even an event ID is producer-controlled and may contain an address or another personal identifier.
-  await tx.db.insert(cdpIdrConflicts).values({
-    workspaceId, graphType: graph, reason: conflict.reason, idType: conflict.idType,
-    idValueHash: digest(conflict.idValueNorm), existingProfileId: profileId,
-    incomingEventId: eventId ? digest(eventId) : null,
-  });
+  const exec = async () => {
+    const digest = (value: string) => conflictDigest(tx.secretKey, workspaceId, value);
+    // Even an event ID is producer-controlled and may contain an address or another personal identifier.
+    await tx.db.insert(cdpIdrConflicts).values({
+      workspaceId, graphType: graph, reason: conflict.reason, idType: conflict.idType,
+      idValueHash: digest(conflict.idValueNorm), existingProfileId: profileId,
+      incomingEventId: eventId ? digest(eventId) : null,
+    });
+  };
+  return currentRlsScope() ? exec() : runWithWorkspaceScope(workspaceId, exec);
 }
 
 /** Both sides of an operator split are excluded from automatic absorption. */
@@ -121,6 +147,9 @@ export async function moveMemberships(tx: Deps, workspaceId: string, from: strin
       SELECT workspace_id, ${sql.identifier(key)}, ${to}::uuid, linked_at FROM ${sql.identifier(table)}
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid ON CONFLICT DO NOTHING`);
   }
+  // Custom-object records are keyed by record, not by profile, so they move rather than copy.
+  await tx.db.execute(sql`UPDATE cdp_custom_object_records SET profile_id=${to}::uuid
+    WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid`);
 }
 
 function groupIdentifiers(event: ArchwayEvent) {

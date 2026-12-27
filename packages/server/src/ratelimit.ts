@@ -1,6 +1,10 @@
 // Per-destination rate limit shared by every worker process: a token bucket in Postgres (capacity = one second of the vendor's limit).
 import { sql } from "drizzle-orm";
+import { currentRlsScope, runWithSystemScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
+
+const withActiveOrSystemScope = <T>(fn: () => Promise<T>): Promise<T> =>
+  currentRlsScope() ? fn() : runWithSystemScope(fn);
 
 const MAX_PG_INT4 = 2_147_483_647;
 
@@ -10,7 +14,7 @@ export async function takeTokens(db: Db, destinationId: string, requestsPerSecon
   const want = Math.min(MAX_PG_INT4, Math.floor(maxCount));
   const rps = Number.isFinite(requestsPerSecond) && requestsPerSecond > 0 ? requestsPerSecond : 1;
   const cap = Math.max(1, rps);
-  const res = await db.execute<{ granted: number; rem: number }>(sql`
+  const res = await withActiveOrSystemScope(() => db.execute<{ granted: number; rem: number }>(sql`
     with ts as (select clock_timestamp() as now)
     insert into rate_buckets as r (destination_id, tokens, updated_at)
     select ${destinationId}, ${cap}::float8 - greatest(0::float8, least(${want}::float8, floor(${cap}::float8))), ts.now from ts
@@ -23,7 +27,7 @@ export async function takeTokens(db: Db, destinationId: string, requestsPerSecon
         when old.destination_id is null then greatest(0::float8, least(${want}::float8, floor(${cap}::float8)))::int
         else greatest(0::float8, least(${want}::float8, floor(least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${rps}::float8))))::int
       end as granted,
-      new.tokens as rem`);
+      new.tokens as rem`));
   const row = res.rows[0];
   if (!row) return { granted: want, waitMs: 0 };
   const granted = Number(row.granted);
@@ -41,7 +45,7 @@ export async function takeToken(db: Db, destinationId: string, requestsPerSecond
 /** How many tokens the bucket holds now, without taking any. Used to size a claim so a worker does not claim rows it cannot send. A guess: another worker may take them first. */
 export async function peekTokens(db: Db, destinationId: string, requestsPerSecond: number): Promise<number> {
   const cap = Math.max(1, requestsPerSecond);
-  const res = await db.execute<{ t: number }>(sql`select least(${cap}::float8, tokens + extract(epoch from (clock_timestamp() - updated_at)) * ${requestsPerSecond}::float8) as t from rate_buckets where destination_id = ${destinationId}`);
+  const res = await withActiveOrSystemScope(() => db.execute<{ t: number }>(sql`select least(${cap}::float8, tokens + extract(epoch from (clock_timestamp() - updated_at)) * ${requestsPerSecond}::float8) as t from rate_buckets where destination_id = ${destinationId}`));
   return res.rows[0]?.t ?? cap;
 }
 
@@ -60,7 +64,7 @@ export async function leaseSourceSlots(db: Db, sourceId: string, limitPerMinute:
   const limit = Math.max(1, Math.floor(limitPerMinute));
   const want = Math.max(1, Math.min(limit, Math.floor(batchSize)));
   const at = now.toISOString();
-  const res = await db.execute<{ granted: number; window_start: Date | string }>(sql`
+  const res = await withActiveOrSystemScope(() => db.execute<{ granted: number; window_start: Date | string }>(sql`
     insert into source_rate_windows as w (source_id, window_start, count) values (${sourceId}, ${at}::timestamptz, ${want}::int)
     on conflict (source_id) do update set
       window_start = case when w.window_start <= ${at}::timestamptz - interval '60 seconds' then ${at}::timestamptz else w.window_start end,
@@ -71,7 +75,7 @@ export async function leaseSourceSlots(db: Db, sourceId: string, limitPerMinute:
       end
     returning
       case when old.source_id is null or old.window_start <= ${at}::timestamptz - interval '60 seconds' then new.count else new.count - old.count end as granted,
-      new.window_start as window_start`);
+      new.window_start as window_start`));
   const row = res.rows[0]!;
   return { granted: row.granted, windowStart: new Date(row.window_start) };
 }
@@ -83,7 +87,7 @@ export async function leaseSourceSlots(db: Db, sourceId: string, limitPerMinute:
  */
 export async function leaseLiveSourceSlots(db: Db, sourceId: string, now: Date): Promise<{ disabled: boolean; granted: number; effectiveLimit: number; windowStart: Date }> {
   const at = now.toISOString();
-  const res = await db.execute<{ granted: number; window_start: Date | string; effective_limit: number }>(sql`
+  const res = await withActiveOrSystemScope(() => db.execute<{ granted: number; window_start: Date | string; effective_limit: number }>(sql`
     with src as (
       select greatest(1, rate_limit_per_minute) as lim,
         case when rate_limit_per_minute < 200 then 1 else least(1024, rate_limit_per_minute / 200) end as want
@@ -102,7 +106,7 @@ export async function leaseLiveSourceSlots(db: Db, sourceId: string, now: Date):
     returning
       case when old.source_id is null or old.window_start <= ${at}::timestamptz - interval '60 seconds' then new.count else new.count - old.count end as granted,
       new.window_start as window_start,
-      (select lim from src) as effective_limit`);
+      (select lim from src) as effective_limit`));
   const row = res.rows[0];
   if (!row) return { disabled: true, granted: 0, effectiveLimit: 0, windowStart: now };
   return { disabled: false, granted: row.granted, effectiveLimit: row.effective_limit, windowStart: new Date(row.window_start) };

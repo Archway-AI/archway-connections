@@ -3,9 +3,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
-import { deferredLinkIntents, events, shortLinks } from "../src/db/schema.ts";
+import { deferredLinkIntents, deliveries, events, shortLinks, sources } from "../src/db/schema.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const SAMPLE_FP = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
@@ -26,7 +26,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
   });
 
   it("runs completely on core Connections migrations with ZERO cdp_* tables when CDP=0", async () => {
-    const res = await t.deps.db.execute<{ tablename: string }>(
+    const res = await t.db.execute<{ tablename: string }>(
       sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'cdp_%'`,
     );
     assert.equal(res.rows.length, 0, `expected 0 cdp_* tables when CDP=0, got ${res.rows.map((r) => r.tablename).join(", ")}`);
@@ -275,7 +275,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     });
     assert.equal(webClick.status, 302);
     assert.equal(webClick.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(webClick.headers.get("cache-control"), "no-store");
+    assert.equal(webClick.headers.get("cache-control"), "private, max-age=60");
     const webLoc = new URL(webClick.headers.get("location")!);
     assert.equal(webLoc.origin, "https://shop-a.example");
     assert.equal(webLoc.searchParams.get("utm_source"), "qr_insert");
@@ -283,12 +283,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
     await t.app.flushLinks();
 
-    const storedClicks = await t.deps.db
+    const storedClicks = await t.db
       .select()
       .from(events)
       .where(and(eq(events.workspaceId, wsA.workspaceId), eq(events.eventName, "link_clicked")));
     assert.equal(storedClicks.length, 1);
-    const [linkAfterClick] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    const [linkAfterClick] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
     assert.equal(linkAfterClick?.clickCount, 1);
     const payload = storedClicks[0]!.payload as {
       identity?: { instance_id?: string };
@@ -387,7 +387,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(expiring.status, 201);
     clockMs += 120_000;
     await pruneOnce(t.deps);
-    const remaining = await t.deps.db
+    const remaining = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(eq(deferredLinkIntents.id, String(expiring.json.id)));
@@ -418,16 +418,185 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
     await t.app.flushLinks();
 
-    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, hotLinkId)).limit(1);
+    const [linkRow] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, hotLinkId)).limit(1);
     assert.equal(linkRow?.clickCount, 50, "coalesced batch update must record all 50 concurrent clicks");
 
-    const clickEvents = await t.deps.db.execute<{ n: number }>(
+    const clickEvents = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM events
           WHERE workspace_id = ${wsA.workspaceId}::uuid
             AND event_name = 'link_clicked'
             AND payload -> 'properties' ->> 'link_id' = ${hotLinkId}`,
     );
     assert.equal(clickEvents.rows[0]?.n, 50, "all 50 link_clicked analytics events must be persisted");
+  });
+});
+
+describe("Archway Links public redirect — ad click IDs, counted clicks, cache and consent (real Postgres 18)", () => {
+  let t: TestApp;
+  let ws: Awaited<ReturnType<typeof seedWorkspace>>;
+
+  before(async () => {
+    t = await createTestApp({ cdpEnabled: false, adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics") } });
+    ws = await seedWorkspace(t, {
+      slug: "links-track",
+      destinations: [{ type: "fake_analytics", name: "analytics-sink", credentialRef: "CONNECTIONS_FAKE_ANALYTICS_TOKEN" }],
+    });
+    const put = await t.call("PUT", `/admin/v1/workspaces/${ws.slug}/links/config`, {
+      admin: true,
+      body: {
+        android_package_name: "com.shop.app",
+        android_sha256_fingerprints: [SAMPLE_FP],
+        ios_app_store_url: "https://apps.apple.com/us/app/id1234567890",
+      },
+    });
+    assert.equal(put.status, 200, put.text);
+  });
+  after(async () => {
+    await t.drop();
+  });
+
+  const createLink = async (body: Record<string, unknown>): Promise<string> => {
+    const res = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links`, { admin: true, body });
+    assert.equal(res.status, 201, res.text);
+    return String(res.json.id);
+  };
+  const open = async (path: string, init?: RequestInit) => t.app.request(`http://localhost${path}`, init);
+  const clicksOf = async (linkId: string) => {
+    await t.app.flushLinks();
+    const [link] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, linkId));
+    const stored = await t.db
+      .select()
+      .from(events)
+      .where(and(eq(events.workspaceId, ws.workspaceId), sql`${events.payload} -> 'properties' ->> 'link_id' = ${linkId}`));
+    return { count: link!.clickCount, events: stored };
+  };
+  const intentsOf = async (linkId: string) => t.db.select().from(deferredLinkIntents).where(eq(deferredLinkIntents.linkId, linkId));
+
+  it("adds the UTM values and leaves every other part of the target's query as written", async () => {
+    const cases = [
+      ["https://shop.example/discount/SAVE10?redirect=/collections/sale", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/s?q=rain%20jacket&sizes=s,m&options[prefix]=last&ref=me@shop", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://cdn.example/f?Expires=1&Signature=a%2fB%3D+~*!&empty=&flag", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/p?utm_source=own&a=/b", "&utm_campaign=winter+sale"],
+      ["https://shop.example/p?utm_source=own&utm_campaign=&a=/b", ""],
+      ["https://shop.example/p", "?utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/p??a=/b", "&utm_source=sms&utm_campaign=winter+sale"],
+    ] as const;
+    for (const [i, [target, added]] of cases.entries()) {
+      await createLink({ code: `keepquery${i}`, target_url: `${target}#top`, utm_params: { utm_source: "sms", utm_campaign: "winter sale" } });
+      const res = await open(`/l/keepquery${i}`);
+      assert.equal(res.headers.get("location"), `${target}${added}#top`);
+    }
+  });
+
+  it("passes ad click IDs to the web destination and stores none of them", async () => {
+    const id = await createLink({ code: "adclick", target_url: "https://shop.example/p", utm_params: { utm_source: "qr" } });
+    const res = await open("/l/adclick?fbclid=FbNew1&ScCid=Snap-1&coupon=secret&platform=web");
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get("location"), "https://shop.example/p?utm_source=qr&fbclid=FbNew1&ScCid=Snap-1");
+
+    const withToken = await open("/l/adclick?gclid=G1&stitch_token=customer-token-value");
+    assert.equal(withToken.headers.get("location"), "https://shop.example/p?utm_source=qr&gclid=G1");
+
+    const { events: stored } = await clicksOf(id);
+    assert.equal(stored.length, 2);
+    assert.doesNotMatch(JSON.stringify(stored.map((e) => e.payload)), /FbNew1|Snap-1|G1|fbclid|sccid|gclid/i);
+  });
+
+  it("replaces a stale stored click ID and leaves a signed query byte for byte", async () => {
+    await createLink({ code: "stale1", target_url: "https://shop.example/p?fbclid=stale&a=1" });
+    const stale = await open("/l/stale1?fbclid=fresh");
+    assert.equal(stale.headers.get("location"), "https://shop.example/p?a=1&fbclid=fresh");
+
+    const signed = "https://cdn.example/f%20g?Expires=1&Signature=a%2fB%3D+~*&flag#part";
+    await createLink({ code: "signed1", target_url: signed });
+    assert.equal((await open("/l/signed1")).headers.get("location"), signed);
+    assert.equal((await open("/l/signed1?gclid=G1")).headers.get("location"), signed.replace("#part", "&gclid=G1#part"));
+  });
+
+  it("puts click IDs on the iOS page's web link only, and on no store redirect or deferred intent", async () => {
+    const id = await createLink({ code: "apps1", target_url: "https://shop.example/p", utm_params: { utm_source: "qr" } });
+
+    const ios = await open("/l/apps1?platform=ios&fbclid=FbIos1");
+    assert.equal(ios.status, 200);
+    assert.equal(ios.headers.get("cache-control"), "no-store");
+    assert.match(await ios.text(), /href="https:\/\/shop\.example\/p\?utm_source=qr&amp;fbclid=FbIos1"/);
+
+    const hostile = await open(`/l/apps1?platform=ios&fbclid=${encodeURIComponent('"><script>alert(1)</script>')}`);
+    assert.equal(hostile.status, 200);
+    const hostileHtml = await hostile.text();
+    assert.match(hostileHtml, /fbclid=%22%3E%3Cscript%3Ealert\(1\)/);
+    assert.doesNotMatch(hostileHtml, /<script>alert/);
+
+    const long = await open(`/l/apps1?platform=ios&fbclid=${"a".repeat(2100)}`);
+    assert.equal(long.status, 200);
+    assert.match(await long.text(), /href="https:\/\/shop\.example\/p\?utm_source=qr"/);
+
+    const play = await open("/l/apps1?platform=android&fbclid=FbPlay1");
+    assert.equal(new URL(play.headers.get("location")!).hostname, "play.google.com");
+    assert.doesNotMatch(play.headers.get("location")!, /FbPlay1/);
+    assert.equal(play.headers.get("cache-control"), "no-store");
+
+    const intents = await intentsOf(id);
+    assert.equal(intents.length, 4);
+    for (const intent of intents) assert.equal(intent.targetUrl, "https://shop.example/p?utm_source=qr");
+    const { events: stored } = await clicksOf(id);
+    assert.doesNotMatch(JSON.stringify(stored.map((e) => e.payload)), /FbIos1|FbPlay1|fbclid/);
+
+    await createLink({ code: "apk01", target_url: "https://shop.example/p", android_fallback_url: "https://shop.example/android" });
+    const apk = await open("/l/apk01?platform=android&fbclid=FbApk1");
+    assert.equal(apk.headers.get("location"), "https://shop.example/android");
+    assert.equal(apk.headers.get("cache-control"), "no-store");
+  });
+
+  it("redirects HEAD, speculative loads and preview fetchers without counting them", async () => {
+    const id = await createLink({ code: "quiet1", target_url: "https://shop.example/q" });
+    const requests: Array<[string, RequestInit]> = [
+      ["HEAD", { method: "HEAD" }],
+      ["prefetch", { headers: { "sec-purpose": "prefetch;prerender" } }],
+      ["preview", { headers: { "x-purpose": "preview" } }],
+      ["crawler", { headers: { "user-agent": "facebookexternalhit/1.1" } }],
+      ["chat preview", { headers: { "user-agent": "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)" } }],
+    ];
+    for (const [name, init] of requests) {
+      const res = await open("/l/quiet1?fbclid=F1", init);
+      assert.equal(res.status, 302, name);
+      assert.equal(res.headers.get("location"), "https://shop.example/q?fbclid=F1", name);
+      assert.equal(res.headers.get("cache-control"), "no-store", name);
+    }
+    const ios = await open("/l/quiet1?platform=ios", { headers: { purpose: "prefetch" } });
+    assert.equal(ios.status, 200);
+    assert.equal((await intentsOf(id)).length, 1, "a deferred intent is still created");
+
+    const { count, events: stored } = await clicksOf(id);
+    assert.equal(count, 0);
+    assert.equal(stored.length, 0);
+  });
+
+  it("lets the browser reuse only a counted plain web redirect for a minute", async () => {
+    const id = await createLink({ code: "cache1", target_url: "https://shop.example/c" });
+    const header = async (path: string) => (await open(path)).headers.get("cache-control");
+    assert.equal(await header("/l/cache1"), "private, max-age=60");
+    assert.equal(await header("/l/cache1?fallback=web&platform=ios"), "private, max-age=60");
+    assert.equal(await header("/l/cache1?stitch_token=customer-token-value"), "no-store");
+    assert.equal(await header("/l/cache1?stitch_token="), "no-store");
+    assert.equal((await clicksOf(id)).count, 4);
+  });
+
+  it("records a click with consent unknown, which an analytics destination does not receive", async () => {
+    const id = await createLink({ code: "consent1", target_url: "https://shop.example/u" });
+    assert.equal((await open("/l/consent1")).status, 302);
+    const { count, events: stored } = await clicksOf(id);
+    assert.equal(count, 1);
+    assert.equal(stored[0]?.consentScope, "unknown");
+    assert.equal((stored[0]?.payload as { consent?: { scope?: string } }).consent?.scope, "unknown");
+    const [delivery] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, stored[0]!.eventId));
+    assert.equal(delivery?.status, "blocked_consent");
+    const [system] = await t.db
+      .select()
+      .from(sources)
+      .where(and(eq(sources.workspaceId, ws.workspaceId), eq(sources.name, "__archway_links_system")));
+    assert.equal(system?.defaultConsentScope, "unknown");
   });
 });
 
@@ -454,7 +623,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     });
     assert.equal(idRes.status, 202, idRes.text);
 
-    const profRes = await t.deps.db.execute<{ profile_id: string }>(
+    const profRes = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm = 'shopper_stitch_1' LIMIT 1`,
     );
     const profileId = String(profRes.rows[0]!.profile_id);
@@ -488,7 +657,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       },
     });
     assert.equal(anonStartup.status, 202, anonStartup.text);
-    const beforeOwner = await t.deps.db.execute<{ profile_id: string }>(
+    const beforeOwner = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
     );
     assert.equal(beforeOwner.rows.length, 1);
@@ -512,7 +681,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(stitched.json.app_route, "/drops/vip");
     assert.equal(stitched.json.campaign_id, "cmp_vip_drop");
 
-    const afterOwner = await t.deps.db.execute<{ profile_id: string }>(
+    const afterOwner = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
     );
     assert.equal(
@@ -535,7 +704,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
 
     await erasePerson(t.deps, ws.workspaceId, { email: "stitch@example.com" }, "gdpr-links-test");
 
-    const rowsAfterErase = await t.deps.db
+    const rowsAfterErase = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
@@ -552,7 +721,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       `http://localhost/l/vipstitch?stitch_token=${encodeURIComponent(customerToken)}`,
     );
     assert.equal(clickAfterErase.status, 302);
-    const rowsAfterClick = await t.deps.db
+    const rowsAfterClick = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
@@ -567,7 +736,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(linkRes.status, 201, linkRes.text);
     const linkId = String(linkRes.json.id);
 
-    const beforeProfiles = await t.deps.db.execute<{ n: number }>(
+    const beforeProfiles = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
     );
 
@@ -577,7 +746,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     for (const r of clicks) assert.equal(r.status, 302);
     await t.app.flushLinks();
 
-    const afterProfiles = await t.deps.db.execute<{ n: number }>(
+    const afterProfiles = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
     );
     assert.equal(
@@ -586,15 +755,15 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       "un-stitched link clicks must create 0 throwaway cdp_profiles rows",
     );
 
-    const clickIdentities = await t.deps.db.execute<{ n: number }>(
+    const clickIdentities = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_identities
           WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm LIKE 'lnk_clk_%'`,
     );
     assert.equal(clickIdentities.rows[0]?.n, 0, "un-stitched link clicks must create 0 throwaway cdp_identities rows");
 
-    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    const [linkRow] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
     assert.equal(linkRow?.clickCount, 20);
-    const clickEvents = await t.deps.db.execute<{ n: number }>(
+    const clickEvents = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM events
           WHERE workspace_id = ${ws.workspaceId}::uuid
             AND event_name = 'link_clicked'

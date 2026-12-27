@@ -136,8 +136,8 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 83);
-    assert.equal(new Set(tools.map(t => t.name)).size, 83);
+    assert.equal(tools.length, 133);
+    assert.equal(new Set(tools.map(t => t.name)).size, tools.length);
     assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
     for (const name of [
       "connections_validate_config",
@@ -149,11 +149,38 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       "connections_config_diff",
       "connections_permissions_audit",
       "connections_pack_verify",
+      "connections_list_retl_runs",
+      "connections_get_retl_trigger",
+      "connections_review_retl_deletion",
+      "connections_get_retl_run",
+      "connections_list_retl_drafts",
+      "connections_get_retl_draft",
+      "connections_get_retl_draft_query",
+      "connections_export_retl_draft",
+      "connections_preview_retl_promotion",
+      "cdp_klaviyo_subscriptions",
+      "cdp_klaviyo_membership",
+      "connections_import_segment_plan",
+      "connections_import_rudderstack_config",
+      "connections_import_elevar_config",
+      "connections_shadow_parity_report",
+      "connections_dual_run_parity_diff",
+      "connections_synthesize_cutover",
     ]) {
       assert.equal(tools.find(t => t.name === name)?.annotations.readOnlyHint, true, name);
     }
+    assert.equal(tools.find(t => t.name === "connections_trigger_retl_sync")?.annotations.readOnlyHint, false);
+    assert.equal(tools.find(t => t.name === "connections_submit_retl_promotion")?.annotations.readOnlyHint, false);
+    assert.equal(tools.find(t => t.name === "connections_withdraw_retl_draft")?.annotations.readOnlyHint, false);
+    assert.deepEqual(tools.find(t => t.name === "connections_delete_retl_sync")?.annotations, {
+      readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true,
+    });
+    assert.equal(tools.find(t => t.name === "cdp_test_klaviyo_subscription")?.annotations.readOnlyHint, false);
     assert.equal(tools.find(t => t.name === "connections_apply_config")?.annotations.readOnlyHint, false);
     assert.equal(tools.find(t => t.name === "connections_config_apply")?.annotations.readOnlyHint, false);
+    assert.deepEqual(tools.find(t => t.name === "connections_cancel_retl_run")?.annotations, {
+      readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true,
+    });
     assert.equal(tools.find((t) => t.name === "connections_update_destination_money")?.annotations.readOnlyHint, false);
     for (const name of ["connections_describe_fields", "connections_money"]) {
       assert.deepEqual(tools.find((t) => t.name === name)?.annotations, {
@@ -481,7 +508,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
   it("exposes Estate Config-as-Code v1 MCP tools, resource URI, CLI commands, drift exit codes, and invocation logging", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "connections-mcp-v1-"));
     try {
-      assert.equal(createConnectionsTools().size, 83);
+      assert.equal(createConnectionsTools().size, KNOWN_CONNECTIONS_MCP_TOOLS.size);
       const packDir = resolve(import.meta.dirname, "..", "..", "..", "agent-pack");
       const configPath = join(packDir, "config.json");
       const stagingPath = join(packDir, "overlays", "staging.json");

@@ -9,25 +9,29 @@
 import { randomUUID } from "node:crypto";
 import { applyConsentGate } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
-import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
+import { compileTransformPipeline, MissingCredentials, makeScrubber, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/schema.ts";
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
-import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
-import { storedEvent } from "./router.ts";
+import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
+import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
+import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
 
 export const BACKOFF_BASE_MS = 30_000;
 export const BACKOFF_CAP_MS = 60 * 60_000;
 export const MAX_ATTEMPTS = 12;
 export const REAUTH_PARK_MS = 15 * 60_000;
 export const LEASE_MS = 5 * 60_000;
+/** How long after a redaction the copies outside Postgres are erased again. A worker lease must be shorter. */
+export const ERASURE_SWEEP_DELAY_MS = 30 * 60_000;
 export const DEFAULT_CONCURRENCY = 4;
 
 /** Wait after the nth failed attempt: 30 s, 1 min, 2 min ... capped at an hour, with jitter in [50%, 100%] so retries spread out. */
@@ -36,6 +40,12 @@ export const backoffMs = (attempts: number, random: () => number = Math.random, 
 
 export type WorkerResult = { claimed: number; delivered: number; maybe_delivered: number; retried: number; dead: number; dropped: number; reauth: number; skipped: number; isolated: number; deferred: number };
 export type WorkerOptions = {
+  wakeup?: {
+    readonly generation?: number;
+    readonly connected?: boolean;
+    waitForWakeup(timeoutMs: number, signal?: AbortSignal): Promise<"notified" | "timeout" | "aborted">;
+  };
+  maxIdlePollMs?: number;
   /** Most rows one cycle claims for one destination. Default: concurrency times the adapter's batch size. */
   limit?: number;
   maxAttempts?: number;
@@ -52,7 +62,7 @@ export type WorkerOptions = {
   sendSignal?: AbortSignal;
 };
 
-type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; sendStartedAt: Date | null };
+type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null };
 type OutcomeLog = (typeof LOG_OUTCOMES)[number];
 type Counter = Exclude<keyof WorkerResult, "claimed">;
 
@@ -228,30 +238,52 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
  * Erasure, a consent withdrawal, a cancel and a re-claim after lease expiry all change the row, so a row they touched is not returned and is not sent. Because the check and the marker are one
  * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
  */
-async function markSending(deps: Deps, rows: Claimed[], now: Date): Promise<Set<string>> {
+async function markSending(deps: Deps, rows: Claimed[], now: Date, opts: { setSendStarted?: boolean } = {}): Promise<Set<string>> {
   if (rows.length === 0) return new Set();
   const ids = rows.map((r) => r.id);
   const token = rows[0]!.leaseToken;
   const destId = rows[0]!.destinationId;
   const nowIso = now.toISOString();
+  const setSendStarted = opts.setSendStarted ?? true;
   // A source may have been disconnected after the claim. Check the current list in the same statement as the send marker.
-  const res = await retryTransient(() => deps.db.execute<{ id: string }>(sql`
-    with dest_filter as (
-      select event_filter -> 'source_ids' as allowed
-      from destinations
-      where id = ${destId}::uuid
-    )
-    update deliveries
-    set send_started_at = ${nowIso}::timestamptz
-    where id = any(${sql.param(ids)}::uuid[])
-      and lease_token = ${token}::uuid
-      and status = 'in_flight'
-      and exists (
-        select 1 from dest_filter df
-        where df.allowed is null
-           or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
-      )
-    returning id`));
+  // Shadow-fenced waves run the same lease and source-filter check without writing send_started_at so an interrupted shadow
+  // attempt never poisons a later real delivery as maybe_delivered.
+  const res = await retryTransient(() => deps.db.execute<{ id: string }>(
+    setSendStarted
+      ? sql`
+        with dest_filter as (
+          select event_filter -> 'source_ids' as allowed
+          from destinations
+          where id = ${destId}::uuid
+        )
+        update deliveries
+        set send_started_at = ${nowIso}::timestamptz
+        where id = any(${sql.param(ids)}::uuid[])
+          and lease_token = ${token}::uuid
+          and status = 'in_flight'
+          and exists (
+            select 1 from dest_filter df
+            where df.allowed is null
+               or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
+          )
+        returning id`
+      : sql`
+        with dest_filter as (
+          select event_filter -> 'source_ids' as allowed
+          from destinations
+          where id = ${destId}::uuid
+        )
+        select d.id
+        from deliveries d
+        where d.id = any(${sql.param(ids)}::uuid[])
+          and d.lease_token = ${token}::uuid
+          and d.status = 'in_flight'
+          and exists (
+            select 1 from dest_filter df
+            where df.allowed is null
+               or df.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id)
+          )`,
+  ));
   return new Set(res.rows.map((d) => d.id));
 }
 
@@ -318,19 +350,26 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
     const ordered = adapter.ordering === "person"
       ? sql`and (${deliveries.orderingKey} is null or not exists (select 1 from deliveries p where p.destination_id = ${deliveries.destinationId} and p.ordering_key = ${deliveries.orderingKey} and p.seq < ${deliveries.seq} and p.status in ('pending', 'in_flight')))`
       : sql``;
-    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null }>(sql`
-      with claimed as (
-        update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
-        where id in (
-          select id from deliveries where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
-          order by next_attempt_at, id limit ${limit} for update skip locked)
-        returning id, workspace_id, event_id, attempts, isolate, created_at, event_row_id, send_started_at
+    // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
+    // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
+    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null }>(sql`
+      with picked as materialized (
+        select id from deliveries
+        where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
+        order by next_attempt_at, id limit ${limit} for update skip locked
+      ),
+      claimed as (
+        update deliveries d
+        set status = 'in_flight', attempts = d.attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
+        from picked
+        where d.id = picked.id
+        returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at, d.event_row_id, d.send_started_at
       )
-      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload
+      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust
       from claimed c
       left join events e on e.id = c.event_row_id`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
-    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null })) };
+    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null })) };
   });
 }
 
@@ -344,7 +383,7 @@ export type CycleOutcome = { result: WorkerResult; waitMs?: number; gone?: boole
 
 type DestinationCycleSnapshot = {
   dest: DestinationRow;
-  hasDue: boolean;
+  dueInMs: number | null;
   bucketTokens: number | null;
   bucketElapsedSec: number | null;
   breakerState: RuntimeRow["breaker_state"] | null;
@@ -354,10 +393,16 @@ type DestinationCycleSnapshot = {
   pausedUntil: Date | null;
 };
 
-function destinationSnapshotSelect(lookedAtIso: string) {
+function destinationSnapshotSelect(lookedAtIso: string, includeFuture = false) {
   return {
     dest: destinations,
-    hasDue: sql<boolean>`exists (select 1 from deliveries q where q.destination_id = ${destinations.id} and q.status in ('pending', 'in_flight') and q.next_attempt_at <= ${lookedAtIso}::timestamptz)`,
+    dueInMs: sql<number | null>`(
+      select (extract(epoch from (q.next_attempt_at - ${lookedAtIso}::timestamptz)) * 1000)::float8
+      from deliveries q
+      where q.destination_id = ${destinations.id} and q.status in ('pending', 'in_flight')
+        ${includeFuture ? sql`` : sql`and q.next_attempt_at <= ${lookedAtIso}::timestamptz`}
+      order by q.next_attempt_at limit 1
+    )`,
     bucketTokens: rateBuckets.tokens,
     bucketElapsedSec: sql<number | null>`extract(epoch from (clock_timestamp() - ${rateBuckets.updatedAt}))::float8`,
     breakerState: destinationRuntime.breakerState,
@@ -385,8 +430,10 @@ async function runDestinationCycleWithSnapshot(
   const labels = { destination_id: dest.id, destination: dest.name, type: dest.type };
   if (dest.pausedReason) {
     if (!(await tryResume(deps, dest, adapter, nowFn()))) return { result, waitMs: PAUSE_LOOK_MS };
-  } else if (!destRow.hasDue) {
+  } else if (destRow.dueInMs === null) {
     return { result };
+  } else if (destRow.dueInMs > 0) {
+    return { result, waitMs: Math.ceil(destRow.dueInMs) };
   }
   if (adapter) {
     const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;
@@ -422,7 +469,9 @@ async function runDestinationCycleWithSnapshot(
   const renew = setInterval(() => {
     const t = nowFn();
     const until = new Date(t.getTime() + s.leaseMs);
-    deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))).then(
+    runWithWorkspaceScope(dest.workspaceId, () =>
+      deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))),
+    ).then(
       (r) => { m?.inc("connections_lease_renewals_total", "Lease renewals for rows whose send was still running.", labels, r.rowCount ?? 0); },
       (e: unknown) => deps.log?.({ level: "warn", msg: "lease renewal failed", ...errorFacts(e) }));
   }, Math.max(10, Math.floor(s.leaseMs / 3)));
@@ -436,13 +485,18 @@ async function runDestinationCycleWithSnapshot(
 /** One cycle for one destination. Returns what it did and, when it did nothing, how long to wait before looking again. */
 export async function runDestinationCycle(deps: Deps, destinationId: string, opts: WorkerOptions = {}): Promise<CycleOutcome> {
   const lookedAt = nowOf(deps);
-  const [destRow] = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.id, destinationId));
-  return runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts);
+  const [destRow] = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString(), !!opts.wakeup))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.id, destinationId)),
+  );
+  if (!destRow) return runDestinationCycleWithSnapshot(deps, undefined, lookedAt, opts);
+  return runWithWorkspaceScope(destRow.dest.workspaceId, () =>
+    runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts),
+  );
 }
 
 /** How often a paused destination looks again for its credentials. */
@@ -455,6 +509,11 @@ const lastLook = new Map<string, number>();
  */
 async function tryResume(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, now: Date): Promise<boolean> {
   if (!adapter) return true;
+  if (isDestinationFenced(dest.type, resolveShadowFence(deps.shadowFence))) {
+    await deps.db.update(destinations).set({ pausedReason: null, pausedAt: null }).where(eq(destinations.id, dest.id));
+    lastLook.delete(dest.id);
+    return true;
+  }
   const last = lastLook.get(dest.id);
   if (last !== undefined && now.getTime() - last < PAUSE_LOOK_MS) return false;
   lastLook.set(dest.id, now.getTime());
@@ -476,10 +535,17 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
   const token = randomUUID();
   const until = new Date(now.getTime() + s.leaseMs);
   const res = await deps.db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date }>(sql`
-    update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${until}, next_attempt_at = ${until}, updated_at = ${now}
-    where id in (select id from deliveries where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${now} order by next_attempt_at, id limit 100 for update skip locked)
-    returning id, workspace_id, event_id, attempts, isolate, created_at`);
-  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, sendStartedAt: null })) };
+    with picked as materialized (
+      select id from deliveries
+      where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${now}
+      order by next_attempt_at, id limit 100 for update skip locked
+    )
+    update deliveries d
+    set status = 'in_flight', attempts = d.attempts + 1, lease_token = ${token}, locked_until = ${until}, next_attempt_at = ${until}, updated_at = ${now}
+    from picked
+    where d.id = picked.id
+    returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at`);
+  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null })) };
 }
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {
@@ -554,14 +620,38 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 
   const plain = (x: string) => x;
   if (!adapter) { await flush(rows.map((r) => failFin(r, { message: `no adapter for destination type ${dest.type}` }, "drop", plain))); return; }
-  const config = adapter.configSchema.safeParse(dest.config);
+  const rawDestConfig = (dest.config && typeof dest.config === "object" && !Array.isArray(dest.config) ? dest.config : {}) as Record<string, unknown>;
+  const { transform: rawTransform, ...adapterConfigRaw } = rawDestConfig;
+  const config = adapter.configSchema.safeParse(adapterConfigRaw);
   if (!config.success) { await flush(rows.map((r) => failFin(r, { message: "invalid destination config" }, "drop", plain))); return; }
+  let transformPipeline: CompiledTransformPipeline | undefined;
+  if (rawTransform !== undefined) {
+    try {
+      transformPipeline = compileTransformPipeline(rawTransform, { wasmModules: deps.transformWasmModules });
+    } catch (e) {
+      const msg = e instanceof TransformSpecError ? "invalid destination transform config" : `transform compile failed: ${errorLabel(e)}`;
+      await flush(rows.map((r) => failFin(r, { message: msg }, "drop", plain)));
+      return;
+    }
+  }
 
+  const fence = resolveShadowFence(deps.shadowFence);
+  const fenced = isDestinationFenced(dest.type, fence);
+
+  // These built-in adapters have no network step in test mode. Rehearsals
+  // must never resolve a provider key or be converted into a live send.
+  const rehearsal = dest.eventFilter.rehearsal;
+  if (rehearsal && (!dest.testMode || (dest.type !== "segment" && dest.type !== "klaviyo"))) {
+    await flush(rows.map(r => failFin(r, { message: "invalid rehearsal route" }, "drop", plain)));
+    return;
+  }
   let credentials: Record<string, string>;
   try {
-    credentials = await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
+    credentials = rehearsal ? {} : await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
   } catch (e) {
-    if (e instanceof MissingCredentials) {
+    if (fenced && e instanceof MissingCredentials) {
+      credentials = {};
+    } else if (e instanceof MissingCredentials) {
       // Not a failed delivery and not a reason to spend the retry window: pause the destination (nothing is claimed until the credentials exist) and give the rows back untouched.
       const t = nowFn();
       await deps.db.update(destinations).set({ pausedReason: e.message.slice(0, 300), pausedAt: t }).where(eq(destinations.id, dest.id));
@@ -569,9 +659,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       deps.log?.({ level: "warn", msg: "destination paused: credentials missing", destination: dest.name, type: dest.type, missing: e.missing });
       await handBack(rows, 0);
       return;
+    } else {
+      await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
+      return;
     }
-    await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
-    return;
   }
 
   // Map every claimed row and retain each row's raw personal values so each outbound HTTP chunk builds a tightly scoped scrubber (credentials + that chunk's rows only).
@@ -581,31 +672,67 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const early: Fin[] = [];
   const now0 = nowFn();
   const notIdempotent = (item: MappedItem): boolean => adapter.idempotent?.(item) === false;
-  for (const row of rows) {
-    const event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
-    const pii: (string | undefined)[] = [
-      event.traits.email,
-      event.traits.phone,
-      event.traits.first_name,
-      event.traits.last_name,
-      event.traits.city,
-      event.traits.postal_code,
-      event.traits.birthdate,
-      event.identity.user_id ?? undefined,
-      event.context.ip ?? undefined,
-    ];
-    if (event.traits.extra && typeof event.traits.extra === "object") {
-      for (const v of Object.values(event.traits.extra)) {
-        if (typeof v === "string" && v.length >= 4) pii.push(v);
+  let hasActiveEngine: boolean | undefined;
+  try {
+    for (const row of rows) {
+      let event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
+      const originalName = event.event_name;
+      const pii: (string | undefined)[] = extractEventPiiNeedles(event);
+      if (transformPipeline) {
+        const transformed = await runTransformPipeline(event, transformPipeline);
+        if (transformed.kind === "drop") {
+          early.push({
+            row,
+            f: {
+              status: "skipped",
+              outcome: "skipped",
+              counter: "skipped",
+              error: scrubDeliveryReason(`transform dropped: ${transformed.reason}`, event, [...credValues, ...pii]),
+            },
+          });
+          continue;
+        }
+        if (transformed.kind === "error") {
+          early.push(failFin(row, { message: `transform failed: ${transformed.code}` }, "drop", plain));
+          continue;
+        }
+        event = transformed.event;
       }
+      // Enforce paired-shop purchase and refund deduplication for every claimed row (both pre-upgrade queued rows and post-transform renames).
+      // Preserve maybe_delivered if an earlier worker already started sending this row so a later verified event cannot overwrite it and duplicate the conversion.
+      const commerceName = PAIRED_COMMERCE_EVENTS.has(originalName) ? originalName : event.event_name;
+      if (row.trust < 2 && PAIRED_COMMERCE_EVENTS.has(commerceName) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
+        hasActiveEngine ??= await hasActiveEngineSource(deps, dest.workspaceId);
+        if (hasActiveEngine) {
+          if (row.sendStartedAt) {
+            early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor before paired-shop hold; not sent again", errorClass: "ambiguous" } });
+          } else {
+            early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: pairedHoldReason(commerceName) } });
+          }
+          continue;
+        }
+      }
+      let mapped;
+      try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
+      if (mapped.kind === "skip") {
+        early.push({
+          row,
+          f: {
+            status: "skipped",
+            outcome: "skipped",
+            counter: "skipped",
+            error: scrubDeliveryReason(mapped.reason, event, [...credValues, ...pii]),
+          },
+        });
+        continue;
+      }
+      const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
+      // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
+      if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
+      prepared.push({ row, mapped: item, pii });
     }
-    let mapped;
-    try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
-    if (mapped.kind === "skip") { early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: mapped.reason.slice(0, 300) } }); continue; }
-    const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
-    // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
-    if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
-    prepared.push({ row, mapped: item, pii });
+  } finally {
+    await transformPipeline?.dispose();
   }
   await flush(early);
 
@@ -648,8 +775,8 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
     }
     const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
     const waveRows = waveChunks.flatMap((c) => c.map((p) => p.row));
-    // One markSending statement for the whole wave.
-    const held = await markSending(deps, waveRows, nowFn());
+    // One markSending statement for the whole wave. Shadow-fenced waves verify lease + source filter without marking a live send.
+    const held = await markSending(deps, waveRows, nowFn(), { setSendStarted: !fenced });
     const waveDisconnected: Fin[] = [];
     const readyChunks: Prepared[][] = [];
     for (const planned of waveChunks) {
@@ -671,9 +798,45 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       let outcomes: ItemOutcome[];
       let dryRun = false;
       try {
-        const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
-        http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
-        if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        if (fenced) {
+          const summary: Record<string, unknown> = {
+            shadow_mode: true,
+            source: "worker",
+            workspace_id: dest.workspaceId,
+            destination_id: dest.id,
+            destination_name: dest.name,
+            destination_type: dest.type,
+            test_mode: dest.testMode,
+            batch_size: chunk.length,
+            events: chunk.map((c) => ({
+              event_id: c.mapped.eventId,
+              vendor_event_name: c.mapped.vendorEventName,
+              match_inputs: c.mapped.matchInputs,
+            })),
+            recorded_at: nowFn().toISOString(),
+          };
+          if (fence.shadowSinkUrl) {
+            const sunk = await sendShadowSinkSummary({
+              baseUrl: fence.shadowSinkUrl,
+              destinationKind: dest.type,
+              payload: summary,
+              fetchImpl: deps.fetch,
+              signal: opts.sendSignal,
+            });
+            if (sunk.error) {
+              deps.log?.({ level: "warn", msg: "shadow sink delivery failed", destination: dest.name, type: dest.type, error: sunk.error });
+            }
+            http = [sunk.record];
+          } else {
+            http = [buildDryRunHttpRecord(dest.type, summary)];
+          }
+          outcomes = chunk.map(() => ({ ok: true as const }));
+          dryRun = true;
+        } else {
+          const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
+          http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
+          if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        }
       } catch (e) {
         outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
       }
@@ -706,7 +869,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       const fins: Fin[] = [];
       for (const [i, p] of chunk.entries()) {
         const o = outcomes[i]!;
-        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...base } }); continue; }
+        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...(dryRun ? { errorClass: "dry_run" } : {}), ...base } }); continue; }
         // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
         if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
         fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));
@@ -753,13 +916,19 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 export async function runWorkerOnce(deps: Deps, opts: WorkerOptions = {}): Promise<WorkerResult> {
   const total = emptyResult();
   const lookedAt = nowOf(deps);
-  const destRows = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.enabled, true));
-  const outcomes = await Promise.all(destRows.map((row) => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)));
+  const destRows = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.enabled, true)),
+  );
+  const outcomes = await Promise.all(
+    destRows.map((row) =>
+      runWithWorkspaceScope(row.dest.workspaceId, () => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)),
+    ),
+  );
   for (const o of outcomes) add(total, o.result);
   return total;
 }
@@ -785,36 +954,81 @@ const sleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise<v
   signal?.addEventListener("abort", done, { once: true });
 });
 
+export function idlePollLimit(pollMs = 500, maxIdlePollMs = 10_000): number {
+  return Math.max(pollMs, Math.min(60_000, maxIdlePollMs));
+}
+
 /**
  * The long-running loop. One loop per enabled destination, so a destination whose vendor is slow or down never holds back another.
  * When the signal aborts: no new send starts, rows claimed but not yet sent go back to the queue, sends already running finish, then this returns.
  */
 export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: number; state?: WorkerState; onCycle?: (destinationId: string, r: WorkerResult) => void } = {}): Promise<void> {
   const poll = opts.pollMs ?? 500;
+  const { wakeup, signal } = opts;
+  const maxIdle = idlePollLimit(poll, opts.maxIdlePollMs);
   const state = opts.state ?? newWorkerState();
   const loops = new Map<string, Promise<void>>();
   const note = (e: unknown) => { state.lastError = errorLabel(e); state.lastErrorAt = new Date(); deps.log?.({ level: "error", msg: "worker cycle failed", ...errorFacts(e) }); };
 
+  const wait = async (idleMs: number, generation: number | undefined, lastCycleStartedAt: number, waitMs?: number) => {
+    if (!wakeup) {
+      await sleep(Math.min(Math.max(waitMs ?? poll, 5), poll), signal);
+      return poll;
+    }
+    const throttleNotified = async () => {
+      // Bound woken idle loops to at most one cycle per `poll` ms so a busy tenant's
+      // NOTIFY stream cannot multiply idle destination or discovery query rate.
+      // Truly idle loops (> poll ms since last cycle) still wake immediately.
+      const rem = poll - (performance.now() - lastCycleStartedAt);
+      if (rem > 0) await sleep(rem, signal);
+      return signal?.aborted ? undefined : poll;
+    };
+    // An insert can commit between starting the snapshot and registering the waiter.
+    if (generation !== wakeup.generation) return throttleNotified();
+    const next = wakeup.connected === false ? poll : Math.min(idleMs * 2, maxIdle);
+    const result = await wakeup.waitForWakeup(Math.min(Math.max(waitMs ?? next, 5), next), signal);
+    if (result === "aborted") return undefined;
+    if (result === "notified") return throttleNotified();
+    return next;
+  };
+
   const destinationLoop = async (id: string): Promise<void> => {
+    let currentIdleMs = poll;
     while (!opts.signal?.aborted) {
+      const cycleStartedAt = performance.now();
+      const generation = wakeup?.generation;
       let outcome: CycleOutcome | undefined;
       try { outcome = await runDestinationCycle(deps, id, opts); } catch (e) { note(e); await sleep(1000, opts.signal); continue; }
       state.cycles++;
       state.lastCycleAt = new Date();
       if (outcome.gone) return;
-      if (outcome.result.claimed > 0) { state.lastWorkAt = state.lastCycleAt; opts.onCycle?.(id, outcome.result); continue; }
-      await sleep(Math.min(Math.max(outcome.waitMs ?? poll, 5), poll), opts.signal);
+      if (outcome.result.claimed > 0) {
+        currentIdleMs = poll;
+        state.lastWorkAt = state.lastCycleAt;
+        opts.onCycle?.(id, outcome.result);
+        continue;
+      }
+      const next = await wait(currentIdleMs, generation, cycleStartedAt, outcome.waitMs);
+      if (next === undefined) return;
+      currentIdleMs = next;
     }
   };
 
+  let discoveryIdleMs = poll;
   while (!opts.signal?.aborted) {
+    const cycleStartedAt = performance.now();
+    const generation = wakeup?.generation;
     try {
-      const enabled = await deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true));
+      const enabled = await runWithSystemScope(() =>
+        deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true)),
+      );
       for (const d of enabled) if (!loops.has(d.id)) loops.set(d.id, destinationLoop(d.id).finally(() => { loops.delete(d.id); state.activeDestinations = loops.size; }));
       state.activeDestinations = loops.size;
       state.lastCycleAt = new Date();
-    } catch (e) { note(e); }
-    await sleep(poll, opts.signal);
+    } catch (e) { note(e); await sleep(poll, signal); continue; }
+    const next = await wait(discoveryIdleMs, generation, cycleStartedAt);
+    if (next === undefined) break;
+    discoveryIdleMs = next;
   }
   state.stopping = true;
   await Promise.all(loops.values());

@@ -24,14 +24,14 @@ before(async () => {
 after(async () => { await t.drop(); });
 beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear();
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
   clock = new Date("2026-12-06T12:00:00Z");
   t.deps.fetch = t.vendor.fetch;
 });
 const post = async (id: string, name: string) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, event_name: name, consent: { scope: "marketing" }, ...(name === "purchase" ? { source: "server", properties: { order_id: id, currency: "USD", value_minor: 1000 } } : {}) }) }); assert.equal(r.status, 202, r.text); };
-const statusOf = async (dest: string, id: string) => (await t.deps.db.execute<{ status: string; attempts: number; send_started_at: Date | null }>(sql`select d.status, d.attempts, d.send_started_at from deliveries d join destinations x on x.id = d.destination_id where x.name = ${dest} and d.event_id = ${id}`)).rows[0];
+const statusOf = async (dest: string, id: string) => (await t.db.execute<{ status: string; attempts: number; send_started_at: Date | null }>(sql`select d.status, d.attempts, d.send_started_at from deliveries d join destinations x on x.id = d.destination_id where x.name = ${dest} and d.event_id = ${id}`)).rows[0];
 const sentToGa = (id: string) => t.vendor.requests.filter((q) => q.url.includes("/fake_analytics") && q.body.includes(`"${id}"`)).length;
 const timesOut = (code = "ETIMEDOUT") => { t.deps.fetch = (async () => { throw lostAnswer(code); }) as typeof fetch; };
 
@@ -48,7 +48,7 @@ describe("M4: after a lost answer a non-idempotent event is not resent", () => {
     await runWorkerOnce(t.deps);
     assert.equal(sentToGa("m4_page_0001"), 0, "the vendor never gets a second copy");
     assert.equal((await statusOf("ga", "m4_page_0001"))!.status, "maybe_delivered");
-    const log = await t.deps.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "m4_page_0001"));
+    const log = await t.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "m4_page_0001"));
     assert.ok(log.some((l) => l.outcome === "maybe_delivered"));
   });
   it("a purchase (it has a transaction id) is idempotent, so the same timeout is retried and delivered", async () => {
@@ -87,14 +87,14 @@ describe("M4: after a lost answer a non-idempotent event is not resent", () => {
   });
   it("a worker that died after the send began: the next worker finds the mark and does not resend a non-idempotent event", async () => {
     await post("m4_page_0004", "page_view");
-    await t.deps.db.execute(sql`update deliveries set status = 'in_flight', lease_token = gen_random_uuid(), locked_until = ${new Date(clock.getTime() - 1000)}, next_attempt_at = ${new Date(clock.getTime() - 1000)}, send_started_at = ${new Date(clock.getTime() - 60_000)} where event_id = 'm4_page_0004' and destination_id = ${w.dests.ga!}`);
+    await t.db.execute(sql`update deliveries set status = 'in_flight', lease_token = gen_random_uuid(), locked_until = ${new Date(clock.getTime() - 1000)}, next_attempt_at = ${new Date(clock.getTime() - 1000)}, send_started_at = ${new Date(clock.getTime() - 60_000)} where event_id = 'm4_page_0004' and destination_id = ${w.dests.ga!}`);
     const r = await runWorkerOnce(t.deps);
     assert.equal(r.maybe_delivered, 1);
     assert.equal(t.vendor.requests.filter((q) => q.url.includes("fake_analytics")).length, 0);
   });
   it("the same crash for an idempotent event resends it (the vendor dedupes)", async () => {
     await post("m4_buy_00002", "purchase");
-    await t.deps.db.execute(sql`update deliveries set status = 'in_flight', lease_token = gen_random_uuid(), locked_until = ${new Date(clock.getTime() - 1000)}, next_attempt_at = ${new Date(clock.getTime() - 1000)}, send_started_at = ${new Date(clock.getTime() - 60_000)} where event_id = 'm4_buy_00002' and destination_id = ${w.dests.ga!}`);
+    await t.db.execute(sql`update deliveries set status = 'in_flight', lease_token = gen_random_uuid(), locked_until = ${new Date(clock.getTime() - 1000)}, next_attempt_at = ${new Date(clock.getTime() - 1000)}, send_started_at = ${new Date(clock.getTime() - 60_000)} where event_id = 'm4_buy_00002' and destination_id = ${w.dests.ga!}`);
     await runWorkerOnce(t.deps);
     assert.equal((await statusOf("ga", "m4_buy_00002"))!.status, "delivered");
     assert.equal(sentToGa("m4_buy_00002"), 1);

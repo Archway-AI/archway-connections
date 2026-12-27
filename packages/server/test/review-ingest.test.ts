@@ -11,11 +11,11 @@ before(async () => {
   t = await createTestApp({ adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing") } });
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads" }] });
   // A real insert failure, the kind validation cannot foresee: Postgres raises while storing an event whose properties say POISON.
-  await t.deps.db.execute(sql`create function poison_guard() returns trigger language plpgsql as $$ begin if new.payload::text like '%POISON%' then raise exception 'poisoned'; end if; return new; end $$`);
-  await t.deps.db.execute(sql`create trigger poison_guard before insert on events for each row execute function poison_guard()`);
+  await t.db.execute(sql`create function poison_guard() returns trigger language plpgsql as $$ begin if new.payload::text like '%POISON%' then raise exception 'poisoned'; end if; return new; end $$`);
+  await t.db.execute(sql`create trigger poison_guard before insert on events for each row execute function poison_guard()`);
 });
 after(async () => { await t.drop(); });
-beforeEach(async () => { await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`); });
+beforeEach(async () => { await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`); });
 
 /** Everything written to stdout and stderr while `fn` runs, however it is written (console or a stream). */
 async function captureOutput<T>(fn: () => Promise<T>): Promise<{ result: T; output: string }> {
@@ -27,7 +27,7 @@ async function captureOutput<T>(fn: () => Promise<T>): Promise<{ result: T; outp
   process.stderr.write = grab as typeof process.stderr.write;
   try { return { result: await fn(), output: chunks.join("") }; } finally { process.stdout.write = out; process.stderr.write = err; }
 }
-const stored = async (...ids: string[]) => (await t.deps.db.execute<{ event_id: string }>(sql`select event_id from events where event_id in (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) order by event_id`)).rows.map((r) => r.event_id);
+const stored = async (...ids: string[]) => (await t.db.execute<{ event_id: string }>(sql`select event_id from events where event_id in (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) order by event_id`)).rows.map((r) => r.event_id);
 
 describe("H1: a value the database refuses fails one event, not the batch", () => {
   const BAD: [string, Record<string, unknown>, string][] = [

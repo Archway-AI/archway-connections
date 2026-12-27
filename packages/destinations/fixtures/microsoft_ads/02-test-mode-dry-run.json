@@ -1,0 +1,24 @@
+{
+  "name": "02-test-mode-dry-run",
+  "description": "testMode makes zero requests and reports a dry run. A page_view maps to eventType pageLoad.",
+  "sources": [
+    {
+      "url": "https://learn.microsoft.com/en-us/advertising/guides/uet-conversion-api-integration",
+      "retrievedOn": "2026-12-23",
+      "note": "pageLoad and custom event types. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": { "tagId": "343123456" },
+  "credentials": { "access_token": "ms_fake_capi_token_0002" },
+  "events": [
+    { "event_id": "view_evt_0002", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:00Z", "context": { "click_ids": { "msclkid": "abc123msclkid" } } }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "page_view", "matchInputs": ["msclkid"] }],
+    "requests": []
+  },
+  "outcomes": [{ "ok": true }],
+  "dryRun": true
+}

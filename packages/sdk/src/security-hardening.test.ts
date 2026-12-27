@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { describe, it } from "node:test";
 import {
   createPinnedFetch,
@@ -121,8 +121,7 @@ describe("SDK adversarial security hardening", () => {
     const okDns = await publicDnsProblem("hooks.public.example", async () => [{ address: "93.184.216.34", family: 4 }]);
     assert.equal(okDns, undefined);
 
-    // Dual-stack resolution returns all validated records; pinned fetch connects directly to validated IP(s)
-    // while preserving Host header and refusing mismatched hosts.
+    // Dual-stack resolution returns all validated records for Happy Eyeballs fallback.
     const resolved = await resolvePublicDns("hooks.public.example", async () => [
       { address: "2606:4700:4700::1111", family: 6 },
       { address: "93.184.216.34", family: 4 },
@@ -136,22 +135,84 @@ describe("SDK adversarial security hardening", () => {
         { address: "93.184.216.34", family: 4 },
       ],
     });
+  });
+
+  it("createPinnedFetch isolates from globalAgent and safely reuses sockets only within the same pin", async () => {
     let seenHost = "";
+    let tcpConnections = 0;
     const srv = createServer((req, res) => {
       seenHost = String(req.headers.host ?? "");
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(200, { "content-type": "application/json", connection: "keep-alive" });
       res.end('{"pinned":true}');
     });
+    srv.on("connection", () => { tcpConnections += 1; });
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const pinnedA = createPinnedFetch("hooks.pinned.invalid", [{ address: "127.0.0.1", family: 4 }]);
+    const pinnedB = createPinnedFetch("hooks.pinned.invalid", [{ address: "127.0.0.1", family: 4 }]);
     try {
       const port = (srv.address() as { port: number }).port;
-      const pinned = createPinnedFetch("hooks.pinned.invalid", [{ address: "127.0.0.1", family: 4 }]);
-      const resp = await pinned(`http://hooks.pinned.invalid:${port}/hook`, { method: "POST", body: "{}" });
-      assert.equal(resp.status, 200);
-      assert.equal(await resp.text(), '{"pinned":true}');
+      // Warm http.globalAgent with a keep-alive socket for hooks.pinned.invalid:port; createPinnedFetch must NOT reuse it.
+      await new Promise<void>((resolve, reject) => {
+        const warm = httpRequest(
+          {
+            hostname: "hooks.pinned.invalid",
+            port,
+            path: "/warm",
+            headers: { connection: "keep-alive" },
+            lookup: ((_h: string, opts: unknown, cb?: unknown) => {
+              if (typeof opts === "function") (opts as (err: null, addr: string, fam: number) => void)(null, "127.0.0.1", 4);
+              else (cb as (err: null, recs: { address: string; family: number }[]) => void)(null, [{ address: "127.0.0.1", family: 4 }]);
+            }) as never,
+          },
+          (res) => {
+            res.resume();
+            res.once("end", resolve);
+          },
+        );
+        warm.once("error", reject);
+        warm.end();
+      });
+      assert.equal(tcpConnections, 1);
+
+      // First call on pinnedA must bypass globalAgent and open a fresh pinned socket.
+      const resp1 = await pinnedA(`http://hooks.pinned.invalid:${port}/hook`, { method: "POST", body: "{}" });
+      assert.equal(resp1.status, 200);
+      assert.equal(await resp1.text(), '{"pinned":true}');
       assert.equal(seenHost, `hooks.pinned.invalid:${port}`);
-      await assert.rejects(() => pinned(`http://other.invalid:${port}/hook`), /mismatched hostname/);
+      assert.equal(tcpConnections, 2, "createPinnedFetch must open a fresh pinned socket rather than reusing globalAgent keep-alive");
+
+      // Second sequential call on the SAME pinnedA instance safely reuses its scoped keep-alive socket,
+      // and 35 sequential keep-alive requests must not accumulate close listeners (MaxListenersExceededWarning).
+      const warnings: string[] = [];
+      const onWarning = (w: Error) => warnings.push(`${w.name}:${w.message}`);
+      process.on("warning", onWarning);
+      try {
+        for (let i = 0; i < 35; i++) {
+          const resp = await pinnedA(`http://hooks.pinned.invalid:${port}/hook-${i}`, { method: "POST", body: "{}" });
+          assert.equal(resp.status, 200);
+          assert.equal(await resp.text(), '{"pinned":true}');
+        }
+      } finally {
+        process.off("warning", onWarning);
+      }
+      assert.equal(tcpConnections, 2, "sequential calls on the same createPinnedFetch instance should reuse its scoped pinned socket");
+      assert.deepEqual(
+        warnings.filter((w) => w.includes("MaxListenersExceededWarning")),
+        [],
+        `must not leak socket close listeners across keep-alive reuse: ${warnings.join("; ")}`,
+      );
+
+      // A separate createPinnedFetch instance must NEVER share sockets with pinnedA or globalAgent.
+      const resp3 = await pinnedB(`http://hooks.pinned.invalid:${port}/hook-3`, { method: "POST", body: "{}" });
+      assert.equal(resp3.status, 200);
+      assert.equal(await resp3.text(), '{"pinned":true}');
+      assert.equal(tcpConnections, 3, "distinct createPinnedFetch instances must not share socket pools");
+
+      await assert.rejects(() => pinnedA(`http://other.invalid:${port}/hook`), /mismatched hostname/);
     } finally {
+      pinnedA.close();
+      pinnedB.close();
+      srv.closeAllConnections();
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });

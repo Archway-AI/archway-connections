@@ -1,0 +1,52 @@
+{
+  "name": "@archwayai/connections-studio",
+  "version": "0.1.0",
+  "description": "Standalone, zero-dependency operator Studio for Archway Connections: live event inspector, order trace, destinations and money, governance, audiences and journeys, served as one CSP-nonce document.",
+  "keywords": [
+    "archway",
+    "connections",
+    "studio",
+    "admin",
+    "cdp",
+    "journeys",
+    "audiences",
+    "csp",
+    "privacy"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/studio"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/studio#readme"
+}

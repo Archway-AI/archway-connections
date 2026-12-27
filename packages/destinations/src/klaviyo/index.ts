@@ -28,6 +28,48 @@ export type { KlaviyoConfig, KlaviyoItem } from "./map.ts";
 const API = "https://a.klaviyo.com/api/";
 const JSON_API = "application/vnd.api+json";
 
+// User-defined metric names, trait names and property keys can themselves contain personal data.
+const visibleFields = new Set([
+  "data", "type", "attributes", "properties", "metric", "profile", "time", "value", "value_currency", "unique_id", "name",
+  "email", "phone_number", "external_id", "_kx", "first_name", "last_name", "location", "city", "region", "zip", "country",
+  "ProductID", "SKU", "ProductName", "Quantity", "ItemPrice", "RowTotal", "Categories", "ProductCategories", "Brand",
+  "OrderId", "ItemNames", "Brands", "DiscountCode", "Items", "CheckoutURL", "URL", "Price", "AddedItemProductName",
+  "AddedItemProductID", "AddedItemSKU", "AddedItemCategories", "AddedItemPrice", "AddedItemQuantity",
+]);
+
+export function redactKlaviyoBody(body: unknown): unknown {
+  if (Array.isArray(body)) return body.map(redactKlaviyoBody);
+  if (!body || typeof body !== "object") return "[redacted]";
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (!visibleFields.has(key)) result["[custom fields]"] = "[redacted]";
+    else result[key] = redactKlaviyoBody(value);
+  }
+  return result;
+}
+
+function klaviyoRequest(item: KlaviyoItem, revision: string) {
+  return {
+    method: "POST" as const,
+    url: API + item.endpoint,
+    headers: { revision, accept: JSON_API, "content-type": JSON_API },
+    json: item.body,
+  };
+}
+
+export function previewKlaviyoRequest(item: KlaviyoItem, config: KlaviyoConfig) {
+  const req = klaviyoRequest(item, config.revision);
+  return { method: req.method, url: req.url, revision: req.headers.revision, body: redactKlaviyoBody(req.json) };
+}
+
+export function klaviyoPreviewSkip(reason: string): string {
+  if (reason.startsWith("no profile identifier")) return "Provide an email, phone number or external ID.";
+  if (reason.startsWith("Money mapping requires")) return "Check the configured amount and currency fields.";
+  if (reason.startsWith("eventMap skips")) return "The metric mapping excludes this event.";
+  if (reason === "invalid destination config") return "Check the destination configuration.";
+  return "No Klaviyo metric is configured for this event.";
+}
+
 type KlaviyoError = { id?: unknown; code?: unknown; title?: unknown; source?: { pointer?: unknown; parameter?: unknown } };
 const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 
@@ -78,17 +120,15 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Klav
   if (items.length > 1) throw new Error(`klaviyo sends one event per request (maxBatchSize 1), got ${items.length}`);
   const mapped = items[0]!;
   const item = mapped.item as KlaviyoItem;
-  const url = API + item.endpoint;
+  const req = klaviyoRequest(item, ctx.config.revision);
   const summary = { endpoint: item.endpoint, metric: mapped.vendorEventName, eventId: mapped.eventId, revision: ctx.config.revision, matchInputs: mapped.matchInputs };
-  if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url, durationMs: 0, request: summary }], outcomes: okAll(1) };
+  if (ctx.testMode) return { dryRun: true, http: [{ method: req.method, url: req.url, durationMs: 0, request: summary }], outcomes: okAll(1) };
   const key = ctx.credentials.private_api_key;
   if (!key) return { http: [], outcomes: failAll(1, { message: "missing credential private_api_key", code: "missing_credentials" }) };
   const res = await request({
     fetch: ctx.fetch,
-    method: "POST",
-    url,
-    headers: { authorization: `Klaviyo-API-Key ${key}`, revision: ctx.config.revision, accept: JSON_API, "content-type": JSON_API },
-    json: item.body,
+    ...req,
+    headers: { ...req.headers, authorization: `Klaviyo-API-Key ${key}` },
     signal: ctx.signal,
     summary,
     excerptChars: 0,

@@ -24,7 +24,34 @@ Create a separate public `pixel` source for each browser or mobile app and a pri
 
 Authentication accepts `Authorization: Bearer <writeKey>`, HTTP Basic (`Authorization: Basic base64(writeKey:)`), `X-Write-Key: <writeKey>`, or Segment's browser `body.writeKey`.
 
-The collector accepts JSON and gzip batches up to 100 events and 512 KiB before and after decompression. HTTP 202 can include individual rejections. Inspect each result and reconcile stored IDs. Preserve a unique, stable `messageId` on retries. Use 8–100 characters from the accepted Archway ID alphabet when forwarding.
+By default the collector accepts JSON and gzip batches up to 100 events and 512 KiB before and after decompression. HTTP 202 can include individual rejections. Inspect each result and reconcile stored IDs. Preserve a unique, stable `messageId` on retries. Use 8–100 characters from the accepted Archway ID alphabet when forwarding.
+
+### Larger server SDK batches
+
+For a dedicated HTTP source, pass a map of source IDs to `createApp` or `startConnectionsServer`. The host selects the profile at startup. To roll back, resize the producer's batches first, remove that entry and restart the host.
+
+```ts
+const app = createApp({
+  ...deps,
+  httpBatchProfiles: new Map([
+    [segmentSourceId, "segment"],
+    [rudderSourceId, "rudderstack"],
+  ]),
+});
+```
+
+Only header-authenticated `POST /v1/batch` and `POST /v1/b` requests carrying a `batch` array use the selected profile. Server callers should omit Origin. When present, it must match a configured collector origin exactly. Body-key clients, public pixels, the native `events` array and every other route retain the native limits. Keep the proxy's upload and timeout settings consistent with the selected profile.
+
+| Profile | Encoded and decoded request bytes | Bytes per event | Events |
+| --- | ---: | ---: | ---: |
+| [Segment HTTP](https://www.twilio.com/docs/segment/connections/sources/catalog/libraries/server/http-api) | 500,000 | 32,000 | 2,500 |
+| [RudderStack HTTP](https://www.rudderstack.com/docs/sources/event-streams/http/) | 4,000,000 | 32,000 | 2,500 |
+
+Archway uses decimal byte limits and caps both profiles at 2,500 items to bound server work. The per-event count uses the original UTF-8 JSON value, including escapes and internal whitespace. HTTP 413 applies to the whole request when any byte limit fails. Invalid envelopes, conflicting `event_id` and `messageId`, or excess items return 400. Avoid duplicate keys. For every retry, preserve each message ID and payload.
+
+An authenticated, size-valid batch still records order attribution refusals before a 400 or 429. This protects a linked order when a denial arrives in a malformed envelope. The reader handles the first 2,500 items of a profiled batch, or the first 100 native items when both `events` and `batch` are present. Send remaining items in a corrected request.
+
+The request consumes a single source rate-limit slot. Archway checks all sizes before ingest and processes up to 100 events per transaction in input order. Earlier chunks may commit if a later chunk encounters a database outage. Retry with the original IDs and reconcile each result. The response uses Archway's ordered receipts. HTTP 202 can contain duplicates, consent restrictions, guard drops and individual rejections. These profiles do not emulate vendor success codes, ingestion policies, hosted throughput or destination delivery.
 
 ### Browser
 

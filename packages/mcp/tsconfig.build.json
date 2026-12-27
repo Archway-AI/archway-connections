@@ -10,6 +10,7 @@
     "rewriteRelativeImportExtensions": true,
     "paths": {
       "@archwayai/connections-spec": ["../spec/dist/index.d.ts"],
+      "@archwayai/connections-spec/unique-json": ["../spec/dist/unique-json.d.ts"],
       "@archwayai/connections-spec/schema.json": ["../spec/schema/archway-event.v1.schema.json"],
       "@archwayai/connections-sdk": ["../sdk/dist/index.d.ts"]
     }

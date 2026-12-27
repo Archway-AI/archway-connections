@@ -25,13 +25,13 @@ before(async () => {
 after(async () => { await t.drop(); });
 beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear(); t.vendor.respond = () => ({ status: 200 });
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
   clock = new Date("2026-12-06T12:00:00Z");
 });
 const post = async (over: Record<string, unknown>) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt(over) }); assert.ok(r.status === 202 || r.status === 200, r.text); return r; };
-const statusOf = async (dest: string, id: string) => (await t.deps.db.execute<{ status: string; last_error: string | null }>(sql`select d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where x.name = ${dest} and d.event_id = ${id}`)).rows[0];
+const statusOf = async (dest: string, id: string) => (await t.db.execute<{ status: string; last_error: string | null }>(sql`select d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where x.name = ${dest} and d.event_id = ${id}`)).rows[0];
 const sent = (id: string, type: string) => t.vendor.requests.filter((q) => q.url.includes(`/${type}`) && q.body.includes(`"${id}"`)).length;
 const person = (n: number) => ({ identity: { instance_id: `cid_w${n}` } });
 
@@ -47,7 +47,7 @@ describe("M8: a consent withdrawal stops what is queued for that person", () => 
     }
     await runWorkerOnce(t.deps);
     assert.equal(t.vendor.requests.length, 0, "the vendor receives nothing for this person");
-    const log = await t.deps.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "m8_before_001"));
+    const log = await t.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "m8_before_001"));
     assert.ok(log.some((l) => l.outcome === "blocked_consent" && /withdrawn/.test(l.error ?? "")));
   });
   it("down to analytics: marketing deliveries are cancelled, analytics deliveries are still sent", async () => {
@@ -63,7 +63,7 @@ describe("M8: a consent withdrawal stops what is queued for that person", () => 
     await post({ event_id: "m8_before_003", ...person(3), consent: MARKETING, occurred_at: "2026-12-06T11:00:00Z" });
     t.vendor.respond = () => ({ status: 503 });
     await runWorkerOnce(t.deps);
-    const s = await t.deps.db.execute<{ status: string; attempts: number }>(sql`select status, attempts from deliveries where event_id = 'm8_before_003' and destination_id = ${w.dests.ads!}`);
+    const s = await t.db.execute<{ status: string; attempts: number }>(sql`select status, attempts from deliveries where event_id = 'm8_before_003' and destination_id = ${w.dests.ads!}`);
     assert.deepEqual([s.rows[0]!.status, s.rows[0]!.attempts], ["pending", 1]);
     await post({ event_id: "m8_deny_00003", ...person(3), consent: { scope: "denied" }, occurred_at: "2026-12-06T11:30:00Z" });
     t.vendor.respond = () => ({ status: 200 });
@@ -78,7 +78,7 @@ describe("M8: a consent withdrawal stops what is queued for that person", () => 
     assert.equal((await statusOf("ads", "m8_other_0004"))!.status, "pending");
   });
   it("a delivery claimed by a worker but not yet sent is stopped before it is sent", async () => {
-    await t.deps.db.update(destinations).set({ maxConcurrency: 1 });
+    await t.db.update(destinations).set({ maxConcurrency: 1 });
     await post({ event_id: "m8_claimed_01", ...person(6), consent: MARKETING, occurred_at: "2026-12-06T11:00:00Z" });
     await post({ event_id: "m8_claimed_02", ...person(6), consent: MARKETING, occurred_at: "2026-12-06T11:01:00Z" });
     let release!: () => void;
@@ -144,9 +144,9 @@ describe("M8: a consent withdrawal stops what is queued for that person", () => 
   });
   it("an erasure also deletes the person's consent history", async () => {
     await post({ event_id: "m8_deny_00011", ...person(11), consent: { scope: "denied" }, occurred_at: "2026-12-06T11:30:00Z" });
-    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length > 0, true);
+    assert.equal((await t.db.select().from(consentWithdrawals)).length > 0, true);
     await erasePerson(t.deps, w.workspaceId, { instance_id: "cid_w11" });
-    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length, 0);
+    assert.equal((await t.db.select().from(consentWithdrawals)).length, 0);
   });
 });
 
@@ -190,9 +190,9 @@ describe("M9: the server copy of a purchase was blocked for consent; the browser
   it("a browser copy never replaces a server copy that is already deliverable", async () => {
     await engine({ ...order("9105"), archway: { consent_scope: "marketing", client_id: "cid_w20" } });
     assert.equal((await statusOf("ads", "purchase_9105"))!.status, "pending");
-    const rows = await t.deps.db.execute<{ trust: number }>(sql`select trust from deliveries where event_id = 'purchase_9105' and destination_id = ${w.dests.ads!}`);
+    const rows = await t.db.execute<{ trust: number }>(sql`select trust from deliveries where event_id = 'purchase_9105' and destination_id = ${w.dests.ads!}`);
     await browser("9105", MARKETING);
-    const after = await t.deps.db.execute<{ trust: number }>(sql`select trust from deliveries where event_id = 'purchase_9105' and destination_id = ${w.dests.ads!}`);
+    const after = await t.db.execute<{ trust: number }>(sql`select trust from deliveries where event_id = 'purchase_9105' and destination_id = ${w.dests.ads!}`);
     assert.equal(after.rows[0]!.trust, rows.rows[0]!.trust, "the server's copy stays");
   });
 });

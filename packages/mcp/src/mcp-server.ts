@@ -30,12 +30,24 @@ export type McpServerOptions = {
 export class ConnectionsMcpServer {
   private readonly ctx: ToolContext;
   private readonly tools: Map<string, ToolDefinition<unknown>>;
+  private readonly reviewSyncId: string | undefined;
   private readonly serverName: string;
   private readonly serverVersion: string;
 
   constructor(opts: McpServerOptions) {
-    this.ctx = opts.ctx;
-    this.tools = opts.tools ?? createConnectionsTools();
+    this.reviewSyncId = opts.ctx.env.CONNECTIONS_MCP_REVIEW_SYNC_ID;
+    if (this.reviewSyncId !== undefined) {
+      if (!z.uuid().safeParse(this.reviewSyncId).success) {
+        throw new Error("CONNECTIONS_MCP_REVIEW_SYNC_ID must be a sync UUID");
+      }
+      if (opts.tools) throw new Error("Sync review requires the built-in diagnosis tool");
+      this.ctx = { ...opts.ctx, allowMutations: false };
+      const name = "connections_explain_retl_sync";
+      this.tools = new Map([[name, createConnectionsTools().get(name)!]]);
+    } else {
+      this.ctx = opts.ctx;
+      this.tools = opts.tools ?? createConnectionsTools();
+    }
     this.serverName = opts.serverName ?? MCP_SERVER_NAME;
     this.serverVersion = opts.serverVersion ?? MCP_SERVER_VERSION;
   }
@@ -103,6 +115,9 @@ export class ConnectionsMcpServer {
         const name = typeof params.name === "string" ? params.name : "";
         const tool = this.tools.get(name);
         if (!tool) return err(-32602, `Unknown tool: ${name}`);
+        if (this.reviewSyncId && !z.object({ sync_id: z.literal(this.reviewSyncId) }).safeParse(params.arguments).success) {
+          return err(-32602, "This session is limited to the configured sync");
+        }
         const parsedArgs = tool.inputSchema.safeParse(params.arguments ?? {});
         if (!parsedArgs.success) {
           const issues = parsedArgs.error.issues.map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`);
@@ -133,6 +148,7 @@ export class ConnectionsMcpServer {
       }
 
       case "resources/list":
+        if (this.reviewSyncId) return ok({ resources: [] });
         return ok({
           resources: [
             {
@@ -157,6 +173,7 @@ export class ConnectionsMcpServer {
         });
 
       case "resources/read": {
+        if (this.reviewSyncId) return err(-32602, "Resources are unavailable during sync review");
         const uri = typeof params.uri === "string" ? params.uri : "";
         if (uri === "archway://connections/spec/event-schema") {
           return ok({

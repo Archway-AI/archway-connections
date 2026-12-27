@@ -1,6 +1,23 @@
 export { createApp, isAdminSurfacePath, isProbeSurfacePath } from "./app.ts";
 export { depsFromEnv, numFromEnv, workerOptionsFromEnv } from "./config.ts";
-export { createDb, runMigrations } from "./db/client.ts";
+export {
+  createDb,
+  currentRlsScope,
+  LEGACY_SYSTEM_SCOPE_GUC,
+  LEGACY_WORKSPACE_ID_GUC,
+  rlsScopeSql,
+  runCdpMigrations,
+  runMigrations,
+  runWithSystemScope,
+  runWithWorkspaceScope,
+  splitSqlStatements,
+  SYSTEM_SCOPE_GUC,
+  withScopedClient,
+  withSystemScope,
+  withWorkspaceScope,
+  WORKSPACE_ID_GUC,
+} from "./db/client.ts";
+export type { Db, DbTransactionConfig, DbTx, RlsScope, ScopedClientOptions } from "./db/client.ts";
 export type { Deps, PgReadinessPool } from "./deps.ts";
 export { hasDuplicateRawAuthorizationHeader, startConnectionsServer } from "./http-server.ts";
 export type { StartConnectionsServerOptions, StartedConnectionsServer } from "./http-server.ts";
@@ -122,6 +139,8 @@ export { runDueRetlSyncs } from "./retl/scheduler.ts";
 export { validateReadOnlySql } from "@archwayai/connections-sdk";
 export { evaluateIngressGuard, ingressGuardFromEnv, isBotUserAgent } from "./ingress-guard.ts";
 export type { IngressGuardConfig, IngressGuardDecision } from "./ingress-guard.ts";
+export { isDestinationFenced, parseShadowSinkUrl, resolveShadowFence, shadowFenceFromEnv } from "./shadow-fence.ts";
+export type { ShadowFenceConfig } from "./shadow-fence.ts";
 export { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
 export { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 export { materializeWorkspaceCdp } from "./cdp/materializer.ts";
@@ -129,5 +148,47 @@ export { drain, runWorkerOnce, workerLoop } from "./worker.ts";
 export { BigQueryWarehouseDriver, SnowflakeWarehouseDriver, DatabricksWarehouseDriver } from "./warehouses/drivers.ts";
 export type { BigQueryWarehouseConfig, SnowflakeWarehouseConfig, DatabricksWarehouseConfig } from "./warehouses/drivers.ts";
 export { sealWarehouseConnection, WarehouseAudienceExecutor } from "./warehouses/connections.ts";
-export { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig, validateWorkspaceConfigForServer } from "./config-as-code.ts";
-export type { ConfigAuditActor, ConnectionsConfigApplyResult, ConnectionsConfigExportResult, ServerConfigValidationResult } from "./config-as-code.ts";
+export {
+  applyWorkspaceConfig,
+  applyWorkspaceConfigV1,
+  classifyConfigV1ValidationError,
+  ConfigExportSecretError,
+  ConfigV1ApplyError,
+  createConnectionsConfigAdapter,
+  diffWorkspaceConfig,
+  diffWorkspaceConfigV1,
+  exportWorkspaceConfig,
+  exportWorkspaceConfigV1,
+  validateWorkspaceConfigForServer,
+  validateWorkspaceConfigV1,
+} from "./config-as-code.ts";
+export type {
+  ConfigAuditActor,
+  ConfigV1DestructiveAuthorization,
+  ConfigV1PlannedSnapshot,
+  ConnectionsConfigAdapter,
+  ConnectionsConfigApplyResult,
+  ConnectionsConfigExportResult,
+  ConnectionsConfigV1,
+  ConnectionsConfigV1ApplyReceipt,
+  ConnectionsConfigV1Diff,
+  ConnectionsConfigV1ExportResult,
+  ConnectionsConfigV1ValidationErrorCode,
+  ServerConfigV1ValidationResult,
+  ServerConfigValidationResult,
+} from "./config-as-code.ts";
+export {
+  CANONICAL_BACKFILL_SOURCE_NAME,
+  importCanonicalItems,
+  MAX_CANONICAL_IMPORT_BODY_BYTES,
+  MAX_CANONICAL_IMPORT_ERRORS,
+  MAX_CANONICAL_IMPORT_RECORDS,
+  parseCanonicalImportRequestBody,
+} from "./canonical-import.ts";
+export type {
+  CanonicalImportError,
+  CanonicalImportSummary,
+  CanonicalInputItem,
+  ImportCanonicalOptions,
+  ParsedCanonicalRequestBody,
+} from "./canonical-import.ts";

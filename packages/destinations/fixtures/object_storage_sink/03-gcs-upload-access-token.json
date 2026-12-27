@@ -1,0 +1,80 @@
+{
+  "name": "GCS: media upload with a bearer token, no manifest when turned off",
+  "sources": [
+    {
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html",
+      "retrievedOn": "2026-12-23",
+      "note": "SigV4 header auth; x-amz-content-sha256 required by S3"
+    },
+    {
+      "url": "https://developers.cloudflare.com/r2/api/s3/api/",
+      "retrievedOn": "2026-12-23",
+      "note": "R2 S3 endpoint https://<account_id>.r2.cloudflarestorage.com, region auto"
+    },
+    {
+      "url": "https://cloud.google.com/storage/docs/uploading-objects",
+      "retrievedOn": "2026-12-23",
+      "note": "JSON API media upload: POST /upload/storage/v1/b/<bucket>/o?uploadType=media&name=<object>"
+    }
+  ],
+  "config": {
+    "provider": "gcs",
+    "bucket": "acme-lake",
+    "prefix": "archway/events",
+    "writeManifest": false
+  },
+  "credentials": {
+    "access_token": "ya29.fixture_gcs_token_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://storage.googleapis.com/upload/storage/v1/b/acme-lake/o?uploadType=media&name=archway%2Fevents%2Fworkspace_id%3D0198a000-0000-7000-8000-000000000001%2Fdt%3D2026-12-06%2Fhr%3D10%2F251b5a4ac91552bd1bbc051291d7cc97dd1a593af8451c711e146db1a6530b9a.ndjson.gz",
+        "headers": {
+          "authorization": "Bearer ya29.fixture_gcs_token_0123456789",
+          "content-type": "application/gzip"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "kind": "storage#object",
+        "name": "x"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

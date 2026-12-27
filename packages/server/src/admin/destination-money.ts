@@ -3,6 +3,7 @@ import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { deliveries, destinations, events, workspaces } from "../db/schema.ts";
 import { nowOf, type AnyAdapter, type Deps } from "../deps.ts";
 import { hasActiveEngineSource, planDelivery, storedEvent, type DestinationRow } from "../router.ts";
@@ -37,7 +38,9 @@ export function preserveMoney(before: Pick<DestinationRow, "config">, config: Re
 }
 
 export async function listMoneyDestinations(deps: Deps, workspaceId: string) {
-  const rows = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId)).orderBy(destinations.name);
+  const rows = await runWithWorkspaceScope(workspaceId, () =>
+    deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId)).orderBy(destinations.name),
+  );
   return rows.filter(d => supportsMoney(deps.adapters[d.type])).map(d => ({
     id: d.id, name: d.name, type: d.type, enabled: d.enabled, money: currentMoney(d),
   }));
@@ -88,8 +91,9 @@ export function destinationMoney(deps: Deps, workspaceId: string, id: string, in
     if (!dest) fail(404, "not_found");
     const adapter = tx.adapters[dest.type];
     if (!adapter || !supportsMoney(adapter)) fail(400, "unsupported_money_destination");
-    const config = { ...dest.config, money: input.money };
-    if (!adapter.configSchema.safeParse(config).success) fail(400, "invalid_config");
+    const config: Record<string, unknown> = { ...dest.config, money: input.money };
+    const { transform: _ignoredTransform, ...adapterConfigRaw } = config;
+    if (!adapter.configSchema.safeParse(adapterConfigRaw).success) fail(400, "invalid_config");
     const before = currentMoney(dest);
     const applied = input.revision !== undefined;
     if (applied) {

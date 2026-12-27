@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import type { JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
+import { storeEngineEvent } from "../src/ingest.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -61,6 +62,51 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     ]);
     const deliveryCount = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM deliveries WHERE workspace_id = ${w.workspaceId}::uuid`);
     assert.equal(deliveryCount.rows[0]?.n, 8);
+  });
+
+  it("applies a withdrawal recorded under a phone's legacy bare 10-digit hash to a late event of that phone", async () => {
+    const w = await workspace("batch-legacy-phone-withdrawal");
+    const legacyKey = `ph:${createHash("sha256").update("5551234567", "utf8").digest("hex")}`;
+    await t.db.execute(sql`INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      VALUES (${w.workspaceId}::uuid, ${legacyKey}, 'denied', '2026-12-06T11:00:00Z')`);
+    const results = await sendBatch(w.writeKey, [
+      evt({ event_id: "legacy_phone_late", identity: { instance_id: "browser_legacy_phone" }, traits: { phone: "+1 (555) 123-4567" }, occurred_at: "2026-12-06T10:00:00Z" }),
+      evt({ event_id: "legacy_phone_after", identity: { instance_id: "browser_legacy_phone_2" }, traits: { phone: "5551234567" }, occurred_at: "2026-12-06T11:30:00Z" }),
+    ]);
+    assert.deepEqual([results[0].routed[w.dests.ads!], results[0].routed[w.dests.analytics!]], ["blocked_consent", "blocked_consent"]);
+    assert.deepEqual([results[1].routed[w.dests.ads!], results[1].routed[w.dests.analytics!]], ["pending", "pending"]);
+  });
+
+  it("applies a legacy bare 10-digit phone withdrawal to a single-event engine order of that phone", async () => {
+    const w = await workspace("engine-legacy-phone-withdrawal");
+    const legacyKey = `ph:${createHash("sha256").update("5551234567", "utf8").digest("hex")}`;
+    await t.db.execute(sql`INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      VALUES (${w.workspaceId}::uuid, ${legacyKey}, 'denied', '2026-12-06T11:00:00Z')`);
+    const { rows: [source] } = await t.db.execute<Parameters<typeof storeEngineEvent>[1]>(sql`SELECT id, workspace_id AS "workspaceId", kind, name, key_prefix AS "keyPrefix", key_hash AS "keyHash", hmac_secret_sealed AS "hmacSecretSealed", default_consent_scope AS "defaultConsentScope", environment, rate_limit_per_minute AS "rateLimitPerMinute", disabled_at AS "disabledAt", created_at AS "createdAt" FROM sources WHERE id = ${w.engineSourceId}::uuid`);
+    assert.ok(source);
+    const order = (id: string, occurredAt: string, phone: string) => ({
+      protocol_version: "archway.event.v1" as const,
+      event_id: `purchase_${id}`,
+      type: "track" as const,
+      event_name: "purchase",
+      occurred_at: occurredAt,
+      source: "server" as const,
+      environment: "production" as const,
+      build: "engine",
+      identity: { instance_id: null, session_id: null, user_id: null },
+      traits: { phone },
+      context: { click_ids: {} },
+      consent: { scope: "marketing" as const },
+      properties: { order_id: id, currency: "USD", value_minor: 2500 },
+    });
+    const routedOf = (r: Awaited<ReturnType<typeof storeEngineEvent>>) => ("routed" in r && r.routed ? [r.routed[w.dests.ads!], r.routed[w.dests.analytics!]] : []);
+    const late = await storeEngineEvent(t.deps, source, order("engine_legacy_late", "2026-12-06T10:00:00Z", "5551234567"), false);
+    assert.equal(late.status, "accepted");
+    assert.deepEqual(routedOf(late), ["blocked_consent", "blocked_consent"]);
+    const after = await storeEngineEvent(t.deps, source, order("engine_legacy_after", "2026-12-06T11:30:00Z", "5551234567"), false);
+    assert.deepEqual(routedOf(after), ["pending", "pending"]);
+    const { rows } = await t.db.execute<{ person_keys: string[] }>(sql`SELECT person_keys FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'purchase_engine_legacy_late'`);
+    assert.ok(rows[0] && !rows[0].person_keys.includes(legacyKey), "events.person_keys stays canonical");
   });
 
   it("applies legacy padded withdrawals and preserves the order and scope of withdrawals within a batch", async () => {
@@ -140,7 +186,7 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     });
     assert.equal(created.status, 201, created.text);
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       for (let b = 0; b < 10; b++) {
         const batch = Array.from({ length: 100 }, (_, i) =>
@@ -148,7 +194,7 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         );
         counter.reset();
         await sendBatch(w.writeKey, batch);
-        assert.ok(counter.count <= 25, `batch ${b} expected <=25 SQL queries with unrelated active journey, got ${counter.count}`);
+        assert.ok(counter.dataCount <= 25, `batch ${b} expected <=25 SQL data queries with unrelated active journey, got ${counter.dataCount}`);
       }
     } finally {
       counter.restore();
@@ -200,11 +246,11 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         },
       }),
     );
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       await sendBatch(w.writeKey, pureBatch);
-      assert.ok(counter.count <= 25, `known-user 100-event batch expected <=25 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 25, `known-user 100-event batch expected <=25 SQL data queries, got ${counter.dataCount}`);
     } finally {
       counter.restore();
     }
@@ -330,22 +376,22 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
       }),
     );
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const anDistRes = await sendBatch(w.writeKey, analyticsDistinct);
-      assert.ok(counter.count <= 30, `analytics 100-distinct batch expected <=30 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 30, `analytics 100-distinct batch expected <=30 SQL data queries, got ${counter.dataCount}`);
       assert.equal(anDistRes.every((r: { status: string }) => r.status === "accepted"), true);
       assert.deepEqual(anDistRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "pending" });
 
       counter.reset();
       const anSameRes = await sendBatch(w.writeKey, analyticsSamePerson);
-      assert.ok(counter.count <= 25, `analytics 100-same-person batch expected <=25 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 25, `analytics 100-same-person batch expected <=25 SQL data queries, got ${counter.dataCount}`);
       assert.equal(anSameRes.every((r: { status: string }) => r.status === "accepted"), true);
 
       counter.reset();
       const denRes = await sendBatch(w.writeKey, deniedDistinct);
-      assert.ok(counter.count <= 20, `denied 100-distinct batch expected <=20 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 20, `denied 100-distinct batch expected <=20 SQL data queries, got ${counter.dataCount}`);
       assert.equal(denRes.every((r: { status: string }) => r.status === "accepted"), true);
       assert.deepEqual(denRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "blocked_consent" });
     } finally {

@@ -4,7 +4,8 @@ import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import { MemoryNotifier, SlackWebhookNotifier, evaluateAlerts } from "../src/alerts.ts";
 import { deliveries, deliveryLog, destinationRuntime, destinations, erasureReceipts, events } from "../src/db/schema.ts";
-import type { ErasureSink } from "../src/deps.ts";
+import { runWithSystemScope, withWorkspaceScope } from "../src/db/client.ts";
+import { inTransaction, type ErasureSink } from "../src/deps.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
@@ -21,30 +22,50 @@ before(async () => {
 });
 after(async () => { await t.drop(); });
 beforeEach(async () => {
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, alert_state, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
-  await t.deps.db.update(destinations).set({ enabled: true });
+  await t.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, alert_state, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
+  await t.db.execute(sql`delete from destination_runtime`);
+  await t.db.update(destinations).set({ enabled: true });
   t.deps.erasureSinks = undefined; t.deps.notifier = undefined;
   clock = undefined; t.vendor.requests.length = 0; t.vendor.received.clear();
 });
 
 const post = async (id: string, extra: Record<string, unknown> = {}) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, ...extra }) }); assert.equal(r.status, 202, r.text); };
-const count = async (table: "events" | "deliveries" | "delivery_log") => Number((await t.deps.db.execute<{ n: number }>(sql`select count(*)::int as n from ${sql.raw(table)}`)).rows[0]!.n);
+const count = async (table: "events" | "deliveries" | "delivery_log") => Number((await t.db.execute<{ n: number }>(sql`select count(*)::int as n from ${sql.raw(table)}`)).rows[0]!.n);
 const DAY = 86_400_000;
 
 describe("retention", () => {
+  for (const lockDestination of [true, false]) {
+    it(`skips an expired dead delivery being requeued under a ${lockDestination ? "destination" : "row"} lock`, async () => {
+      await post("race_pending_01");
+      await post("race_expired_01");
+      await t.db.update(deliveries).set({ status: "dead", updatedAt: new Date(Date.now() - 31 * DAY) });
+      await withWorkspaceScope(t.runtimeDb, w.workspaceId, async replay => {
+        if (lockDestination) await replay.execute(sql`select id from destinations where id = ${w.dests.ads!} for share`);
+        await replay.execute(sql`update deliveries set status = 'pending', updated_at = now() where event_id = 'race_pending_01'`);
+        // A separate maintenance connection must skip the busy destination, or just the busy row if its destination is free.
+        await runWithSystemScope(() => inTransaction(t.deps, async maintenance => {
+          await maintenance.db.execute(sql`set local lock_timeout = '1s'`);
+          assert.equal((await pruneOnce(maintenance)).deliveries, lockDestination ? 0 : 1);
+        }));
+      });
+      assert.equal((await pruneOnce(t.deps)).deliveries, lockDestination ? 1 : 0);
+      assert.deepEqual(await t.db.select({ eventId: deliveries.eventId, status: deliveries.status }).from(deliveries),
+        [{ eventId: "race_pending_01", status: "pending" }]);
+    });
+  }
+
   it("prunes by age in batches, keeps what is still being delivered, and never deletes an event that has a delivery", async () => {
     for (const id of ["old_done_0001", "old_pending_01", "new_done_0001", "old_orphan_01"]) await post(id);
     await runWorkerOnce(t.deps);
     const ago = (days: number) => new Date(Date.now() - days * DAY);
-    await t.deps.db.update(events).set({ receivedAt: ago(200) }).where(sql`event_id in ('old_done_0001', 'old_pending_01', 'old_orphan_01')`);
-    await t.deps.db.update(deliveries).set({ updatedAt: ago(100) }).where(sql`event_id in ('old_done_0001', 'old_orphan_01')`);
-    await t.deps.db.update(deliveries).set({ status: "pending", deliveredAt: null, updatedAt: ago(100) }).where(sql`event_id = 'old_pending_01'`);
-    await t.deps.db.delete(deliveries).where(sql`event_id = 'old_orphan_01'`); // an old event with no delivery at all
-    await t.deps.db.update(deliveryLog).set({ createdAt: ago(100) }).where(sql`event_id <> 'new_done_0001'`);
+    await t.db.update(events).set({ receivedAt: ago(200) }).where(sql`event_id in ('old_done_0001', 'old_pending_01', 'old_orphan_01')`);
+    await t.db.update(deliveries).set({ updatedAt: ago(100) }).where(sql`event_id in ('old_done_0001', 'old_orphan_01')`);
+    await t.db.update(deliveries).set({ status: "pending", deliveredAt: null, updatedAt: ago(100) }).where(sql`event_id = 'old_pending_01'`);
+    await t.db.delete(deliveries).where(sql`event_id = 'old_orphan_01'`); // an old event with no delivery at all
+    await t.db.update(deliveryLog).set({ createdAt: ago(100) }).where(sql`event_id <> 'new_done_0001'`);
     const r = await pruneOnce(t.deps, { eventsDays: 90, deliveriesDays: 30, logDays: 30 }, { batch: 1 });
     assert.deepEqual(r, { log: 3, deliveries: 1, events: 2 });
-    const left = (await t.deps.db.select({ id: events.eventId }).from(events)).map((e) => e.id).sort();
+    const left = (await t.db.select({ id: events.eventId }).from(events)).map((e) => e.id).sort();
     assert.deepEqual(left, ["new_done_0001", "old_pending_01"], "the pending delivery keeps its old event");
     assert.equal(await count("deliveries"), 2);
     assert.equal(await count("delivery_log"), 1);
@@ -65,9 +86,9 @@ describe("erasure", () => {
     const r = await erasePerson(t.deps, w.workspaceId, { email: "erase.me@example.com", instance_id: "cid_x" }, "ticket-77");
     assert.equal(r.events_deleted, 2);
     assert.equal(r.status, "completed");
-    assert.deepEqual((await t.deps.db.select({ id: events.eventId }).from(events)).map((e) => e.id), ["erase_other_001"]);
+    assert.deepEqual((await t.db.select({ id: events.eventId }).from(events)).map((e) => e.id), ["erase_other_001"]);
     assert.equal(await count("deliveries"), 1);
-    const [rec] = await t.deps.db.select().from(erasureReceipts);
+    const [rec] = await t.db.select().from(erasureReceipts);
     const dump = JSON.stringify(rec);
     for (const raw of ["erase.me", "Erase.Me", "cid_x", "@example.com"]) assert.ok(!dump.includes(raw), `${raw} is in the receipt`);
     assert.equal(rec!.reference, "ticket-77");
@@ -111,6 +132,28 @@ describe("erasure", () => {
     assert.ok(seen[0]!.some((k) => k.startsWith("em:")) && !seen[0]!.join(" ").includes("example.com"));
   });
 
+  it("keeps an absent sink pending until it confirms the original event scope", async () => {
+    await seedTwo();
+    const attempts: Parameters<ErasureSink["erase"]>[0][] = [];
+    const sink: ErasureSink = { name: "archive", async erase(input) {
+      attempts.push(input);
+      if (attempts.length === 1) throw new Error("unreachable");
+    } };
+    const erase = (...sinks: ErasureSink[]) => erasePerson({ ...t.deps, erasureSinks: sinks }, w.workspaceId, person);
+    assert.equal((await erase(sink)).status, "partial");
+    assert.equal((await erase()).status, "partial");
+    const other = await erase({ name: "other", async erase() {} });
+    assert.equal(other.status, "partial");
+    assert.deepEqual(other.sinks.archive, { ok: false, error: "erasure_sink_not_configured" });
+    const result = await erase(sink);
+    assert.equal(result.status, "completed");
+    assert.equal(result.events_deleted, 0);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0]!.eventIds.length, 1);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal((await t.pool.query("select * from privacy_erasure_pending_sinks")).rowCount, 0);
+  });
+
   it("is an admin endpoint: refuses an empty subject, erases, and lists receipts without identifiers", async () => {
     await seedTwo();
     assert.equal((await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, { admin: true, body: {} })).status, 400);
@@ -126,14 +169,14 @@ describe("erasure", () => {
   it("email-only erasure preserves unrelated co-occurring browser instance keys while erasing legacy padded aliases of the requested subject", async () => {
     await post("shared_browser_1", { traits: { email: "alice@example.com" }, identity: { instance_id: "cid_shared" } });
     await post("shared_browser_2", { traits: { email: "bob@example.com" }, identity: { instance_id: "cid_shared" } });
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at, updated_at)
       VALUES
         (${w.workspaceId}::uuid, 'iid:cid_shared', 'denied', now(), now()),
         (${w.workspaceId}::uuid, 'iid: cid_legacy_1 ', 'denied', now(), now())
     `);
     await post("legacy_padded_1", { identity: { instance_id: "cid_legacy_1" } });
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       UPDATE events SET person_keys = ARRAY['iid: cid_legacy_1 ']::text[]
       WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'legacy_padded_1'
     `);
@@ -141,9 +184,9 @@ describe("erasure", () => {
     // Email-only erasure of Alice must NOT erase Bob's event or the shared browser's withdrawal.
     const r1 = await erasePerson(t.deps, w.workspaceId, { email: "alice@example.com" });
     assert.equal(r1.events_deleted, 1);
-    const remainingIds = (await t.deps.db.select({ id: events.eventId }).from(events)).map((e) => e.id).sort();
+    const remainingIds = (await t.db.select({ id: events.eventId }).from(events)).map((e) => e.id).sort();
     assert.deepEqual(remainingIds, ["legacy_padded_1", "shared_browser_2"]);
-    const sharedW = await t.deps.db.execute<{ n: number }>(sql`
+    const sharedW = await t.db.execute<{ n: number }>(sql`
       SELECT count(*)::int AS n FROM consent_withdrawals WHERE workspace_id = ${w.workspaceId}::uuid AND person_key = 'iid:cid_shared'
     `);
     assert.equal(sharedW.rows[0]!.n, 1, "unrelated co-occurring browser withdrawal must remain intact");
@@ -151,7 +194,7 @@ describe("erasure", () => {
     // Erasing by trimmed instance_id must delete historical whitespace-padded event and consent withdrawal.
     const r2 = await erasePerson(t.deps, w.workspaceId, { instance_id: "cid_legacy_1" });
     assert.equal(r2.events_deleted, 1);
-    const legacyW = await t.deps.db.execute<{ n: number }>(sql`
+    const legacyW = await t.db.execute<{ n: number }>(sql`
       SELECT count(*)::int AS n FROM consent_withdrawals WHERE workspace_id = ${w.workspaceId}::uuid AND person_key = 'iid: cid_legacy_1 '
     `);
     assert.equal(legacyW.rows[0]!.n, 0, "legacy padded consent withdrawal must be deleted");
@@ -161,10 +204,10 @@ describe("erasure", () => {
 describe("alerts", () => {
   const prepare = async () => {
     const d = w.dests.ads!;
-    await t.deps.db.insert(destinationRuntime).values({ destinationId: d, breakerState: "open", openUntil: new Date(Date.now() + 60_000) });
+    await t.db.insert(destinationRuntime).values({ destinationId: d, breakerState: "open", openUntil: new Date(Date.now() + 60_000) });
     for (let i = 0; i < 3; i++) await post(`alert_event_0${i}`);
-    await t.deps.db.update(deliveries).set({ status: "dead" }).where(sql`event_id = 'alert_event_00'`);
-    await t.deps.db.update(deliveries).set({ nextAttemptAt: new Date(Date.now() - 20 * 60_000) }).where(sql`status = 'pending'`);
+    await t.db.update(deliveries).set({ status: "dead" }).where(sql`event_id = 'alert_event_00'`);
+    await t.db.update(deliveries).set({ nextAttemptAt: new Date(Date.now() - 20 * 60_000) }).where(sql`status = 'pending'`);
   };
 
   it("fires for an open breaker, dead letters and lag, once per cooldown, and again after it", async () => {

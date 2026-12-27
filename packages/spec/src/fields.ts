@@ -66,6 +66,15 @@ const envelope = [
   }).map(([key, label]) => field("context." + key, label + ".", { ...nullable, ...personal })),
   field("context.campaign", "Campaign attribution parameters.", open),
   ...["source", "medium", "name", "term", "content"].map((key) => field("context.campaign." + key, "Attribution campaign " + key + ".", { privacy: "unclassified" })),
+  ...Object.entries({
+    utm_id: "Campaign ID from the utm_id parameter", ad_id: "Ad ID from the ad platform", adset_id: "Ad set ID from the ad platform",
+    campaign_id: "Ad platform campaign ID", placement: "Ad placement",
+  }).map(([key, label]) => field("context.campaign." + key, label + ". Kept only with analytics consent. A malformed value is dropped.", { privacy: "unclassified" })),
+  field("context.touch", "The visit or campaign URL this event belongs to. Kept only with analytics consent. A malformed touch is dropped.", open),
+  field("context.touch.id", "Touch ID, new for each visit or campaign URL.", identifier),
+  field("context.touch.at", "Time the touch began, with UTC offset.", { role: "timestamp" }),
+  field("context.touch.landing_path", "Landing path of the touch, without a query string.", personal),
+  field("context.touch.referrer_origin", "Origin of the page that referred the touch.", personal),
   field("context.click_ids", "Attribution identifiers filtered by consent.", open),
   ...CLICK_ID_KEYS.map((key) => key === "ga" ? field("context.click_ids.ga", "Analytics client ID.", identifier)
     : field("context.click_ids." + key, "Marketing attribution identifier (" + key + ").", { privacy: "marketing" })),
@@ -144,7 +153,15 @@ const attributes = [
     checkout_id: "Checkout", cart_id: "Shopping cart", wishlist_id: "Wishlist", refund_id: "Refund transaction",
     customer_id: "Customer in the source system", message_id: "Delivered message, distinct from the event", journey_run_id: "Journey execution",
     review_id: "Product review", question_id: "Product question", answer_id: "Product answer", ticket_id: "Support ticket",
+    fulfillment_id: "Fulfillment or shipment", return_id: "Order return", subscription_id: "Subscription. Removed below the identity-linking consent scope",
   }).map(([key, label]) => property(key, label + " identifier.", identifier)),
+  property("tracking_number", "Carrier tracking number for a shipment. Links to a delivery address, so treat it as personal.", { ...personal }),
+  property("tracking_url", "Carrier tracking link for a shipment. Exclude from analytics.", { privacy: "sensitive" }),
+  property("new_price_minor", "Price after a drop, per unit. Compare only with previous_price_minor in the same currency.", amount),
+  property("previous_price_minor", "Price before a drop, per unit.", amount),
+  property("next_charge_at", "Time of the next subscription charge, with UTC offset.", { role: "timestamp" }),
+  property("interval_count", "Number of billing intervals between subscription charges.", { type: "integer", unit: "count" }),
+  property("keyword", "Keyword in an inbound text message. The message body is never stored.", { privacy: "unclassified" }),
   ...Object.entries({
     name: "Page or screen name", category: "Page or screen category", title: "Displayed content title", query: "User search query",
     file_name: "Downloaded file name", url: "Clicked or downloaded URL", comment: "Customer support feedback", reason: "Reason supplied for this action",
@@ -159,7 +176,8 @@ const attributes = [
     link_id: "Clicked message link ID", bounce_type: "Delivery failure category", platform: "Push registration platform",
     app_version: "Application version for push registration", experiment_id: "Experiment ID", flag_key: "Feature flag key",
     assignment_source: "Origin of the experiment assignment", product_id: "Product referenced by a review or question",
-    status: "Support ticket status", priority: "Support ticket priority",
+    status: "Support ticket status", priority: "Support ticket priority", carrier: "Shipping carrier",
+    interval: "Subscription billing interval, such as month", error_code: "Provider error code for a failed delivery or payment",
   }).map(([key, label]) => property(key, label + ".")),
 ];
 

@@ -1,0 +1,37 @@
+{
+  "name": "02-strict-partial-failure",
+  "description": "EU residency. With strict=1 Mixpanel answers 400 but imports the valid record; failed_records names index 1, which drops, while index 0 is delivered. Response body is synthetic, shaped like the documented strict-mode 400.",
+  "sources": [
+    {
+      "url": "https://developer.mixpanel.com/reference/import-events",
+      "retrievedOn": "2026-12-23",
+      "note": "EU host api-eu.mixpanel.com; strict mode 400 {code:400, num_records_imported, failed_records:[{index, $insert_id, field, message}]}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "projectId": "3141592", "region": "eu" },
+  "credentials": { "service_account_username": "archway-sa.fake", "service_account_secret": "mp_fake_sa_secret_0002", "project_token": "mp_fake_project_token_0002" },
+  "events": [
+    { "event_id": "0c5a2b9e-1f3d-4e6a-8b7c-9d0e1f2a3b4c", "type": "page", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:00Z", "identity": { "instance_id": "device-0001" } },
+    { "event_id": "1d6b3c0f-2a4e-4f7b-9c8d-0e1f2a3b4c5d", "type": "page", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:01Z", "identity": { "instance_id": "device-0002" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "page_view", "matchInputs": ["device_id"] },
+      { "kind": "item", "vendorEventName": "page_view", "matchInputs": ["device_id"] }
+    ],
+    "requests": [{ "method": "POST", "url": "https://api-eu.mixpanel.com/import?strict=1&project_id=3141592" }]
+  },
+  "responses": [
+    {
+      "status": 400,
+      "body": {
+        "code": 400,
+        "num_records_imported": 1,
+        "status": "Bad Request",
+        "failed_records": [{ "index": 1, "$insert_id": "1d6b3c0f-2a4e-4f7b-9c8d-0e1f2a3b4c5d", "field": "properties.time", "message": "'properties.time' is invalid: must be specified as seconds since epoch" }]
+      }
+    }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

@@ -118,7 +118,7 @@ export interface DomainVerificationResult {
 }
 
 function isLikelyInternalHostname(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/\.+$/, "");
+  const host = rawHost.toLowerCase().replace(/(?<!\.)\.+$/, "");
   if (!host) return true;
   if (
     host === "localhost" ||

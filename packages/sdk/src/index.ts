@@ -1,4 +1,6 @@
 export * from "./actions.ts";
+export * from "./config-adapter.ts";
+export * from "./config-adapter-conformance.ts";
 export * from "./config-as-code.ts";
 export * from "./config-v1.ts";
 export * from "./credentials.ts";
@@ -10,3 +12,7 @@ export * from "./sql-guard.ts";
 export * from "./ssrf.ts";
 export * from "./types.ts";
 export * from "./money.ts";
+export * from "./transforms/index.ts";
+export * from "./migration/index.ts";
+export * from "./source-connectors/index.ts";
+export * from "./match-report.ts";

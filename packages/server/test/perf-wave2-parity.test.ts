@@ -119,7 +119,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
   });
 
   it("caps single POST /v1/track to <= 7 SQL statements and 100-event mixed purchase batch to <= 8 SQL statements", async () => {
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const singleView = await t.call("POST", "/v1/track", {
@@ -132,7 +132,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       });
       assert.equal(singleView.status, 202, singleView.text);
       assert.equal(singleView.json.results[0].status, "accepted");
-      assert.ok(counter.count <= 7, `single track page_view expected <= 7 SQL statements, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 5, `single track page_view expected <= 5 SQL data statements, got ${counter.dataCount}`);
 
       counter.reset();
       const singlePurchase = await t.call("POST", "/v1/track", {
@@ -147,7 +147,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       });
       assert.equal(singlePurchase.status, 202, singlePurchase.text);
       assert.equal(singlePurchase.json.results[0].status, "accepted");
-      assert.ok(counter.count <= 7, `single track browser purchase expected <= 7 SQL statements, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 6, `single track browser purchase expected <= 6 SQL data statements, got ${counter.dataCount}`);
 
       // Paired-shop workspace (seedWorkspace creates an active engine source): browser purchase held on ads/analytics, pending on observational webhook!
       assert.equal(singlePurchase.json.results[0].routed[w.dests.ads!], "skipped");
@@ -191,7 +191,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       counter.reset();
       const batchRes = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: batchEvents } });
       assert.equal(batchRes.status, 202, batchRes.text);
-      assert.ok(counter.count <= 8, `100-event batch with 33% browser purchases expected <= 8 SQL statements, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 6, `100-event batch with 33% browser purchases expected <= 6 SQL data statements, got ${counter.dataCount}`);
       assert.equal(batchRes.json.results[0].status, "accepted");
       assert.equal(batchRes.json.results[99].status, "duplicate", "intra-batch duplicate must return duplicate without breaking CTE");
       assert.equal(batchRes.json.results.filter((r: { status: string }) => r.status === "accepted").length, 99);
@@ -202,7 +202,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
 
   it("readers-writer erasure locking blocks concurrent erasure during in-flight ingest and blocks post-erasure ingest with person_erased", async () => {
     const email = "race-erase@example.com";
-    const held = holdClientSql(t.db.$client, "WITH inserted_events AS", "before");
+    const held = holdClientSql(t.deps.db.$client, "WITH inserted_events AS", "before");
     let erasureFinishedBeforeRelease = false;
     try {
       // 1. Start normal ingest (holds pg_advisory_xact_lock_shared) and pause right before write CTE.
@@ -256,7 +256,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
 
   it("exclusive consent withdrawal waits for in-flight shared ingest, cancels its pending deliveries, and blocks subsequent events", async () => {
     const iid = "iid_race_withdraw_1";
-    const held = holdClientSql(t.db.$client, "WITH inserted_events AS", "before");
+    const held = holdClientSql(t.deps.db.$client, "WITH inserted_events AS", "before");
     let withdrawalFinishedBeforeRelease = false;
     try {
       // 1. In-flight normal marketing event at 10:00 (holds shared erasure lock).
@@ -388,14 +388,14 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       });
     });
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const res = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: mixedBatch } });
       assert.equal(res.status, 202, res.text);
       assert.equal(res.json.accepted, 100);
-      // 6 base queries + ~8 queries for the ONE matching enrichServerPurchaseFromLateBrowser (vs 245+ previously!).
-      assert.ok(counter.count <= 20, `mixed 100-event batch with 1 matching server purchase expected <= 20 SQL statements, got ${counter.count}`);
+      // 4 base data queries + ~14 queries for the ONE matching enrichServerPurchaseFromLateBrowser + 1 batched attribution_links insert (vs 245+ previously!).
+      assert.ok(counter.dataCount <= 20, `mixed 100-event batch with 1 matching server purchase expected <= 20 SQL data statements, got ${counter.dataCount}`);
     } finally {
       counter.restore();
     }
@@ -427,19 +427,19 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
     try {
       // 1. takeTokens atomic multi-token reservation in 1 SQL query.
       await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
-      const rlCounter = countPoolSql(t.db.$client);
+      const rlCounter = countPoolSql(t.deps.db.$client);
       try {
         rlCounter.reset();
-        const first = await takeTokens(t.db, destId, 5, 3);
+        const first = await takeTokens(t.deps.db, destId, 5, 3);
         assert.equal(first.granted, 3);
         assert.equal(first.waitMs, 0);
-        assert.equal(rlCounter.count, 1);
+        assert.equal(rlCounter.dataCount, 1);
 
         rlCounter.reset();
-        const second = await takeTokens(t.db, destId, 5, 4);
+        const second = await takeTokens(t.deps.db, destId, 5, 4);
         assert.equal(second.granted, 2);
         assert.ok(second.waitMs > 0 && second.waitMs <= 200);
-        assert.equal(rlCounter.count, 1);
+        assert.equal(rlCounter.dataCount, 1);
       } finally {
         rlCounter.restore();
         await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
@@ -456,14 +456,14 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       );
       t.vendor.requests.length = 0;
       t.vendor.respond = () => ({ status: 200 });
-      const wCounter = countPoolSql(t.db.$client);
+      const wCounter = countPoolSql(t.deps.db.$client);
       try {
         wCounter.reset();
         const res = await runWorkerOnce(t.deps, { defaultConcurrency: 4 });
         assert.equal(res.delivered, 4);
         assert.equal(t.vendor.requests.length, 4);
-        // 1 loadEnabled + BEGIN + lock + state + claim + COMMIT + 1 takeTokens + 1 markSending + 1 finishGroups + 1 recordRequest = 10 SQL queries for 4 separate HTTP sends!
-        assert.ok(wCounter.count <= 11, `4-chunk wave expected <= 11 total SQL statements, got ${wCounter.count}`);
+        // 1 loadEnabled + lock + state + claim + 1 takeTokens + 1 markSending + 1 finishGroups + 1 recordRequest = 8 SQL data queries for 4 separate HTTP sends!
+        assert.ok(wCounter.dataCount <= 9, `4-chunk wave expected <= 9 SQL data statements, got ${wCounter.dataCount}`);
       } finally {
         wCounter.restore();
       }
@@ -511,13 +511,13 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       );
       t.vendor.requests.length = 0;
       t.vendor.respond = () => ({ status: 429, headers: { "retry-after": "5" } });
-      const r429Counter = countPoolSql(t.db.$client);
+      const r429Counter = countPoolSql(t.deps.db.$client);
       let r429;
       try {
         r429Counter.reset();
         r429 = await runWorkerOnce(t.deps, { limit: 8, defaultConcurrency: 2 });
-        // 1 loadEnabled + BEGIN + lock + state + claim + COMMIT + 1 takeTokens + 1 markSending + 1 finishGroups + 2 recordRequest(throttled) + 1 batched release = 12!
-        assert.ok(r429Counter.count <= 13, `429 halt + single batched handBack expected <= 13 SQL statements, got ${r429Counter.count}`);
+        // 1 loadEnabled + lock + state + claim + 1 takeTokens + 1 markSending + 1 finishGroups + 2 recordRequest(throttled) + 1 batched release = 10 data statements!
+        assert.ok(r429Counter.dataCount <= 11, `429 halt + single batched handBack expected <= 11 SQL data statements, got ${r429Counter.dataCount}`);
       } finally {
         r429Counter.restore();
       }
@@ -560,29 +560,29 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
   it("takeTokens guards non-positive/non-finite maxCount and prevents PG int4 overflow on huge counts or rates", async () => {
     const destId = w.dests.ads!;
     await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       for (const badMax of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
         counter.reset();
-        const r = await takeTokens(t.db, destId, 10, badMax);
+        const r = await takeTokens(t.deps.db, destId, 10, badMax);
         assert.deepEqual(r, { granted: 0, waitMs: 0 }, `maxCount=${String(badMax)} must return 0 granted`);
         assert.equal(counter.count, 0, `maxCount=${String(badMax)} must not execute SQL`);
       }
 
-      const hugeMaxNormalRate = await takeTokens(t.db, destId, 5, Number.MAX_SAFE_INTEGER);
+      const hugeMaxNormalRate = await takeTokens(t.deps.db, destId, 5, Number.MAX_SAFE_INTEGER);
       assert.equal(hugeMaxNormalRate.granted, 5);
       assert.ok(hugeMaxNormalRate.waitMs > 0);
 
       await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
-      const hugeBoth = await takeTokens(t.db, destId, 1e12, Number.MAX_SAFE_INTEGER);
+      const hugeBoth = await takeTokens(t.deps.db, destId, 1e12, Number.MAX_SAFE_INTEGER);
       assert.equal(hugeBoth.granted, 2_147_483_647);
       assert.equal(hugeBoth.waitMs, 0);
 
-      const secondHuge = await takeTokens(t.db, destId, 1e12, Number.MAX_SAFE_INTEGER);
+      const secondHuge = await takeTokens(t.deps.db, destId, 1e12, Number.MAX_SAFE_INTEGER);
       assert.ok(secondHuge.granted >= 0 && secondHuge.granted <= 2_147_483_647);
 
       await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
-      const badRps = await takeTokens(t.db, destId, Number.POSITIVE_INFINITY, 2);
+      const badRps = await takeTokens(t.deps.db, destId, Number.POSITIVE_INFINITY, 2);
       assert.equal(badRps.granted, 1);
     } finally {
       counter.restore();
@@ -719,7 +719,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
     const writeKey2 = src2Res.json.write_key as string;
 
     const capturedWriteSql: string[] = [];
-    const pool = t.db.$client;
+    const pool = t.deps.db.$client;
     const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
     const wrappedClients = new Map<pg.PoolClient, (...args: unknown[]) => unknown>();
     const wrap = (client: pg.PoolClient | undefined) => {
@@ -839,7 +839,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
 
       // Hold Tx 1 (marketing stitch of iid_stitch_race_1 -> profileId) after it acquires the exclusive lock on iid_stitch_race_1,
       // BEFORE it writes the event or stitches cdp_identities.
-      held = holdClientSql(tCdp.db.$client, "INSERT INTO events", "before");
+      held = holdClientSql(tCdp.deps.db.$client, "INSERT INTO events", "before");
       const stitchTx = tCdp.call("POST", "/v1/track", {
         key: wCdp.writeKey,
         body: evt({

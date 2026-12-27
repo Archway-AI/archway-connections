@@ -1,0 +1,22 @@
+{
+  "name": "02-test-mode-dry-run",
+  "description": "LinkedIn has no sandbox flag on conversionEvents, so testMode makes zero requests and reports a dry run.",
+  "sources": [
+    {
+      "url": "https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/conversions-api",
+      "retrievedOn": "2026-12-23",
+      "note": "No test or validate-only parameter is documented for conversionEvents. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": { "conversions": { "sign_up": "104014" } },
+  "credentials": { "access_token": "li_fake_access_token_0002" },
+  "events": [{ "event_id": "signup_evt_0003", "event_name": "sign_up", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "c@example.com" } }],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "conversion:104014", "matchInputs": ["sha256_email"] }],
+    "requests": []
+  },
+  "outcomes": [{ "ok": true }],
+  "dryRun": true
+}

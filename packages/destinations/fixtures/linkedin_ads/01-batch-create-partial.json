@@ -1,0 +1,77 @@
+{
+  "name": "01-batch-create-partial",
+  "description": "Two conversions in one BATCH_CREATE: a purchase with SHA-256 email, li_fat_id, user info and value, and a lead. LinkedIn accepts the first (201) and rejects the second (400), which drops. The response body is synthetic, shaped like the documented batch answer.",
+  "sources": [
+    {
+      "url": "https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/conversions-api",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://api.linkedin.com/rest/conversionEvents, headers LinkedIn-Version, X-Restli-Protocol-Version 2.0.0, X-RestLi-Method BATCH_CREATE; body {elements:[{conversion, conversionHappenedAt, conversionValue, eventId, user:{userIds, userInfo}}]}; answer {elements:[{status}]}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "conversions": { "purchase": "104012", "lead": "104013" } },
+  "credentials": { "access_token": "li_fake_access_token_0001" },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "traits": { "email": " Alice@Example.com ", "first_name": "Alice", "last_name": "Archer", "country": "us" },
+      "context": { "page_url": "https://shop.example/thanks?li_fat_id=0d7c2a1e-5b4f-4c3d-9e8f-1a2b3c4d5e6f" },
+      "properties": { "order_id": "1001", "currency": "USD", "value_minor": 12345 }
+    },
+    {
+      "event_id": "lead_evt_0002",
+      "event_name": "lead",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "traits": { "email": "b@example.com" }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "conversion:104012", "matchInputs": ["sha256_email", "li_fat_id", "user_info"] },
+      { "kind": "item", "vendorEventName": "conversion:104013", "matchInputs": ["sha256_email"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.linkedin.com/rest/conversionEvents",
+        "headers": {
+          "authorization": "Bearer li_fake_access_token_0001",
+          "linkedin-version": "202611",
+          "x-restli-protocol-version": "2.0.0",
+          "x-restli-method": "BATCH_CREATE",
+          "content-type": "application/json"
+        },
+        "body": {
+          "elements": [
+            {
+              "conversion": "urn:lla:llaPartnerConversion:104012",
+              "conversionHappenedAt": 1796558340000,
+              "conversionValue": { "currencyCode": "USD", "amount": "123.45" },
+              "eventId": "purchase_1001",
+              "user": {
+                "userIds": [
+                  { "idType": "SHA256_EMAIL", "idValue": "ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976" },
+                  { "idType": "LINKEDIN_FIRST_PARTY_ADS_TRACKING_UUID", "idValue": "0d7c2a1e-5b4f-4c3d-9e8f-1a2b3c4d5e6f" }
+                ],
+                "userInfo": { "firstName": "Alice", "lastName": "Archer", "countryCode": "US" }
+              }
+            },
+            {
+              "conversion": "urn:lla:llaPartnerConversion:104013",
+              "conversionHappenedAt": 1796558340000,
+              "eventId": "lead_evt_0002",
+              "user": { "userIds": [{ "idType": "SHA256_EMAIL", "idValue": "e8f39b3e1382367d6d41ab34dc270d4e7533f978c9e9a775dfe2185b2f96b96c" }] }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    { "status": 200, "body": { "elements": [{ "status": 201 }, { "status": 400, "error": { "message": "conversion rule is not active" } }] } }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

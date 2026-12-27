@@ -15,11 +15,14 @@ const PACKAGES = [
   { dir: "mcp", name: "@archwayai/connections-mcp" },
   { dir: "cdp", name: "@archwayai/connections-cdp" },
   { dir: "links", name: "@archwayai/connections-links" },
+  { dir: "studio", name: "@archwayai/connections-studio" },
+  { dir: "web", name: "@archwayai/connections-web" },
 ];
 
 const FORBIDDEN_PATTERNS = [
   { label: "private scope", re: /@archway-ai\// },
-  { label: "local filesystem path", re: /\/Users\/|\/home\/[a-z0-9_-]+\//i },
+  { label: "macOS local filesystem path", re: /\/Users\/[A-Za-z0-9._-]+(?:\/|$|["'\s])/ },
+  { label: "Linux local filesystem path", re: /\/home\/[A-Za-z0-9._-]+(?:\/|$|["'\s])/i },
   { label: "internal ticket id", re: /\bARC-\d+\b/ },
 ];
 
@@ -123,7 +126,7 @@ try {
     }
   }
   // Link transitive runtime deps inside pnpm virtual store if needed via package directories
-  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp", "links"]) {
+  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp", "links", "studio", "web"]) {
     const pkgNodeModules = join(ROOT, "packages", pkg, "node_modules");
     if (!existsSync(pkgNodeModules)) continue;
     for (const entry of readdirSync(pkgNodeModules)) {
@@ -146,18 +149,27 @@ try {
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
-import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
+import { qualifyEventSession, parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset } from "@archwayai/connections-sdk";
-import { recordingFetch } from "@archwayai/connections-sdk/testing";
-import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
+import { compareMatchRates, EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset, compileTransformPipeline, previewTransform, verifyConnectorWebhook, diffDualRunEvents, synthesizeCutoverPlan } from "@archwayai/connections-sdk";
+import { compareDestinationContracts, recordingFetch } from "@archwayai/connections-sdk/testing";
+import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature, retrieveDataManagerRequestStatus, encodeWarehouseParquet, buildIcebergTableMetadata } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
 import { ConnectionsClient, LIBRARY_VERSION, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
-import { scoreProfilesBatch, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
+import { scoreProfilesBatch, createCohortScorer, computeHoldoutLift, computeAdvancedHoldoutLift, evaluateFrequencyCap, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode, renderQrSvg, buildPlayStoreDeferredUrl, validateSafeLinkUrl } from "@archwayai/connections-links";
+import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
+import { createConnectionsWebClient, createFirstPartyCollectHandler, createStaticConsentAdapter, LIBRARY_VERSION as WEB_LIBRARY_VERSION } from "@archwayai/connections-web";
 
+assert.equal(parseUniqueJson('{"interval":15}').interval, 15);
+assert.throws(() => parseUniqueJson('{"interval":15,"interval":60}'));
 assert.equal(scoreProfilesBatch([]).engine, "wasm");
+assert.equal(createCohortScorer().engine, "wasm");
+assert.equal(computeHoldoutLift({ profiles: 100, converters: 20, netRevenue: 2000, netRevenueVariance: 500 }, { profiles: 100, converters: 10, netRevenue: 1000, netRevenueVariance: 200 }).engine, "wasm");
+assert.equal(computeAdvancedHoldoutLift({ profiles: 100, converters: 20, netRevenue: 2000, netRevenueVariance: 500 }, { profiles: 100, converters: 10, netRevenue: 1000, netRevenueVariance: 200 }, { expectedHoldoutShare: 0.5 }).engine, "wasm");
+assert.equal(typeof evaluateFrequencyCap, "function");
 const parsed = parseEvent({
   protocol_version: "archway.event.v1",
   event_id: "evt_smoke_0001",
@@ -178,7 +190,7 @@ const order = { ...parsed.event, event_name: "purchase", properties: { value_min
 assert.equal(selectDestinationMoney(order, money).event.properties.value_minor, 2900);
 assert.equal(selectDestinationMoney(order).event.properties.value_minor, 3100);
 assert.deepEqual(Object.keys(ADAPTERS).filter(key => Object.hasOwn(ADAPTERS[key].configSchema.shape ?? {}, "money")).sort(),
-  ["ga4", "google_ads", "google_ads_data_manager", "klaviyo", "meta", "reddit_ads", "slack", "x_ads"]);
+  ["amplitude", "braze", "customer_io", "ga4", "google_ads", "google_ads_data_manager", "klaviyo", "linkedin_ads", "meta", "microsoft_ads", "mixpanel", "pinterest_ads", "reddit_ads", "slack", "snapchat_ads", "tiktok", "x_ads"]);
 assert.equal(typeof sha256Hex("test"), "string");
 assert.equal(typeof recordingFetch([]).fetch, "function");
 assert.ok(new EnvCredentialSource({}) instanceof EnvCredentialSource);
@@ -187,6 +199,26 @@ assert.ok(Object.keys(ADAPTERS).includes("reddit_ads"));
 assert.ok(Object.keys(ADAPTERS).includes("x_ads"));
 assert.ok(Object.keys(ADAPTERS).includes("clickhouse"));
 assert.ok(Object.keys(ADAPTERS).includes("webhook"));
+assert.ok(Object.keys(ADAPTERS).includes("tiktok"));
+assert.ok(Object.keys(ADAPTERS).includes("braze"));
+assert.ok(Object.keys(ADAPTERS).includes("bigquery_sink"));
+assert.ok(Object.keys(ADAPTERS).includes("snowflake_sink"));
+assert.ok(Object.keys(ADAPTERS).includes("object_storage_sink"));
+assert.ok(Object.keys(ADAPTERS).includes("databricks_sink"));
+assert.equal(typeof retrieveDataManagerRequestStatus, "function");
+assert.equal(typeof compileTransformPipeline, "function");
+assert.equal(typeof previewTransform, "function");
+assert.equal(typeof verifyConnectorWebhook, "function");
+assert.equal(typeof diffDualRunEvents, "function");
+assert.equal(typeof synthesizeCutoverPlan, "function");
+assert.equal(typeof encodeWarehouseParquet, "function");
+assert.equal(typeof buildIcebergTableMetadata, "function");
+assert.ok(renderStudioHtml().html.includes("Connections Studio"));
+assert.equal(typeof createStudioRouter().fetch, "function");
+assert.equal(typeof createConnectionsWebClient, "function");
+assert.equal(typeof createFirstPartyCollectHandler, "function");
+assert.equal(typeof createStaticConsentAdapter, "function");
+assert.equal(WEB_LIBRARY_VERSION, JSON.parse(readFileSync("./node_modules/@archwayai/connections-web/package.json", "utf8")).version);
 const filterAst = parseFilterExpression('event_name == "page_view" && consent.scope == "analytics"');
 assert.equal(evaluateFilter(filterAst, parsed.event), true);
 assert.equal(describeAdapter(ADAPTERS.webhook).actions.length, 1);
@@ -203,7 +235,19 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 83);
+assert.equal(listRes.result.tools.length, 133);
+assert.ok(listRes.result.tools.some(t => t.name === "connections_get_retl_draft_query" && t.annotations.readOnlyHint));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_propose_retl_query" && !t.annotations.readOnlyHint));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_withdraw_retl_draft"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_export_retl_draft"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_preview_retl_promotion"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_submit_retl_promotion"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_review_retl_deletion"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_delete_retl_sync"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_explain_retl_sync"));
+assert.equal(typeof compareDestinationContracts, "function");
+assert.equal(typeof qualifyEventSession, "function");
+assert.equal(typeof compareMatchRates, "function");
 for (const kind of ["list", "segment", "journey"]) {
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
@@ -213,12 +257,18 @@ for (const name of [
   "connections_describe_fields", "connections_money", "connections_analytics_overview", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
   "connections_config_schema", "connections_config_export", "connections_config_validate", "connections_config_diff", "connections_config_apply", "connections_permissions_audit", "connections_pack_verify",
+  "connections_import_segment_plan", "connections_import_rudderstack_config", "connections_import_elevar_config", "connections_shadow_parity_report",
+  "connections_dual_run_parity_diff", "connections_synthesize_cutover",
   "cdp_list_lists", "cdp_get_list", "cdp_list_members", "cdp_resolve_list", "cdp_resolve_audiences",
   "cdp_create_list", "cdp_update_list", "cdp_delete_list", "cdp_add_list_members", "cdp_remove_list_members",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",
-  "cdp_list_audience_syncs", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
+  "cdp_list_audience_syncs", "cdp_klaviyo_membership", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
+  "connections_reconciliation_report", "connections_google_ads_diagnostics", "cdp_journey_lift", "cdp_evaluate_predictive_triggers",
+  "connections_list_erasure_certificates", "connections_verify_erasure_chain", "connections_export_consent_audit",
+  "connections_links_attribution_report", "connections_creator_credit_report", "connections_governance_attention", "connections_dry_run_transform",
+  "connections_list_growth_packs", "connections_preview_growth_pack", "cdp_profile_decision",
 ]) assert.ok(listRes.result.tools.some((tool) => tool.name === name), name);
 assert.equal(DataGraphSchema.safeParse({}).success, false);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();
@@ -281,6 +331,10 @@ import { PostgresWarehouseDriver, ClickHouseWarehouseDriver, DataGraphSchema } f
 import type { AudienceIR, WarehouseDriver } from "@archwayai/connections-cdp";
 import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, renderQrSvg } from "@archwayai/connections-links";
 import type { AppleAppSiteAssociationDocument, DomainVerificationResult } from "@archwayai/connections-links";
+import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
+import type { RenderedStudio, StudioRouterOptions } from "@archwayai/connections-studio";
+import { createConnectionsWebClient, createFirstPartyCollectHandler, createOneTrustAdapter } from "@archwayai/connections-web";
+import type { ConnectionsWebOptions, FirstPartyCollectOptions, ConsentAdapter } from "@archwayai/connections-web";
 
 export type Check = {
   event: ArchwayEvent;
@@ -295,6 +349,11 @@ export type Check = {
   driver: WarehouseDriver;
   aasa: AppleAppSiteAssociationDocument;
   domainCheck: DomainVerificationResult;
+  studioDoc: RenderedStudio;
+  studioOpts: StudioRouterOptions;
+  webOpts: ConnectionsWebOptions;
+  edgeOpts: FirstPartyCollectOptions;
+  cmpAdapter: ConsentAdapter;
 };
 
 export const runtimeRef = {
@@ -314,6 +373,11 @@ export const runtimeRef = {
   buildAppleAppSiteAssociation,
   buildAndroidAssetLinks,
   renderQrSvg,
+  renderStudioHtml,
+  createStudioRouter,
+  createConnectionsWebClient,
+  createFirstPartyCollectHandler,
+  createOneTrustAdapter,
 };
 `,
   );

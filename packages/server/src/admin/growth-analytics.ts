@@ -1,9 +1,12 @@
 // Read-only, strictly zero-PII workspace growth analytics overview.
 // Reads ClickHouse `events FINAL` (with `readonly=1`) when configured and falls back cleanly to PostgreSQL 18.
+// Link clicks always come from PostgreSQL: a click states no consent, so it is not sent to ClickHouse.
 // Never returns emails, phones, names, IPs, user agents, raw query strings, or individual event/person IDs.
+import { deliveryOutcome } from "./delivery-outcome.ts";
 import { chQuery, chString, chTime, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import { sql } from "drizzle-orm";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 
@@ -116,6 +119,7 @@ export type GrowthAnalyticsOverview = {
     readonly paused_reason: string | null;
     readonly needs_reauth: boolean;
     readonly delivered: number;
+    readonly uncertain: number;
     readonly failed: number;
     readonly blocked_consent: number;
     readonly pending: number;
@@ -201,7 +205,6 @@ type RawTotals = {
   unique_sessions?: unknown;
   leads?: unknown;
   sign_ups?: unknown;
-  link_clicks?: unknown;
 };
 
 type RawDaily = {
@@ -248,6 +251,7 @@ type RawReferrer = {
 type RawLinkClick = {
   code?: unknown;
   clicks?: unknown;
+  total?: unknown;
 };
 
 type RawExperimentVariant = {
@@ -279,6 +283,7 @@ type RawDestinationHealth = {
   paused_reason: string | null;
   needs_reauth_at: string | Date | null;
   delivered: number | string;
+  uncertain: number | string;
   failed: number | string;
   blocked_consent: number | string;
   pending: number | string;
@@ -292,7 +297,6 @@ type RawEventMetrics = {
   topPages: RawPage[];
   topSources: RawSource[];
   topReferrers: RawReferrer[];
-  linkClicks: RawLinkClick[];
   experiments: RawExperimentVariant[];
 };
 
@@ -308,7 +312,7 @@ async function queryClickHouseMetrics(
   const envClause = environment ? `AND environment = ${chString(environment)}` : "";
   const baseWhere = `workspace_id = ${ws} AND occurred_at >= toDateTime64(${since}, 3, 'UTC') ${envClause}`;
 
-  const [totalsRows, daily, funnel, consent, topPages, topSources, topReferrers, linkClicks, experiments] =
+  const [totalsRows, daily, funnel, consent, topPages, topSources, topReferrers, experiments] =
     await Promise.all([
       chJsonRows<RawTotals>(
         target,
@@ -318,8 +322,7 @@ async function queryClickHouseMetrics(
           uniqExactIf(instance_id, instance_id IS NOT NULL AND instance_id != '') AS unique_instances,
           uniqExactIf(session_id, session_id IS NOT NULL AND session_id != '') AS unique_sessions,
           countIf(event_name = 'lead') AS leads,
-          countIf(event_name = 'sign_up') AS sign_ups,
-          countIf(event_name = 'link_clicked') AS link_clicks
+          countIf(event_name = 'sign_up') AS sign_ups
         FROM events FINAL
         WHERE ${baseWhere}`,
       ),
@@ -399,19 +402,6 @@ async function queryClickHouseMetrics(
         ORDER BY unique_instances DESC, events DESC
         LIMIT 20`,
       ),
-      chJsonRows<RawLinkClick>(
-        target,
-        `SELECT
-          JSONExtractString(properties_json, 'code') AS code,
-          count() AS clicks
-        FROM events FINAL
-        WHERE ${baseWhere}
-          AND event_name = 'link_clicked'
-          AND JSONExtractString(properties_json, 'code') != ''
-        GROUP BY code
-        ORDER BY clicks DESC
-        LIMIT 100`,
-      ),
       chJsonRows<RawExperimentVariant>(
         target,
         `WITH
@@ -468,7 +458,6 @@ async function queryClickHouseMetrics(
     topPages,
     topSources,
     topReferrers,
-    linkClicks,
     experiments,
   };
 }
@@ -481,7 +470,7 @@ async function queryPostgresMetrics(
 ): Promise<RawEventMetrics> {
   const envFilter = environment ? sql`and (payload ->> 'environment') = ${environment}` : sql``;
 
-  const [totalsRes, dailyRes, funnelRes, consentRes, pagesRes, sourcesRes, referrersRes, linkClicksRes, expRes] =
+  const [totalsRes, dailyRes, funnelRes, consentRes, pagesRes, sourcesRes, referrersRes, expRes] =
     await Promise.all([
       deps.db.execute<RawTotals>(sql`
         select
@@ -490,8 +479,7 @@ async function queryPostgresMetrics(
           count(distinct nullif(payload -> 'identity' ->> 'instance_id', ''))::int as unique_instances,
           count(distinct nullif(payload -> 'identity' ->> 'session_id', ''))::int as unique_sessions,
           count(*) filter (where event_name = 'lead')::int as leads,
-          count(*) filter (where event_name = 'sign_up')::int as sign_ups,
-          count(*) filter (where event_name = 'link_clicked')::int as link_clicks
+          count(*) filter (where event_name = 'sign_up')::int as sign_ups
         from events
         where workspace_id = ${workspaceId}::uuid
           and occurred_at >= ${fromIso}::timestamptz
@@ -582,20 +570,6 @@ async function queryPostgresMetrics(
         order by unique_instances desc, events desc
         limit 20
       `),
-      deps.db.execute<RawLinkClick>(sql`
-        select
-          payload -> 'properties' ->> 'code' as code,
-          count(*)::int as clicks
-        from events
-        where workspace_id = ${workspaceId}::uuid
-          and occurred_at >= ${fromIso}::timestamptz
-          and event_name = 'link_clicked'
-          and nullif(payload -> 'properties' ->> 'code', '') is not null
-          ${envFilter}
-        group by code
-        order by clicks desc
-        limit 100
-      `),
       deps.db.execute<RawExperimentVariant>(sql`
         with exposures as (
           select
@@ -657,9 +631,34 @@ async function queryPostgresMetrics(
     topPages: pagesRes.rows,
     topSources: sourcesRes.rows,
     topReferrers: referrersRes.rows,
-    linkClicks: linkClicksRes.rows,
     experiments: expRes.rows,
   };
+}
+
+/** The top 100 link codes of the window. `total` on each row counts every click, also of other codes and of no code. */
+async function queryLinkClicks(
+  deps: Deps,
+  workspaceId: string,
+  fromIso: string,
+  environment?: GrowthEnvironment,
+): Promise<RawLinkClick[]> {
+  const envFilter = environment ? sql`and (payload ->> 'environment') = ${environment}` : sql``;
+  const res = await deps.db.execute<RawLinkClick>(sql`
+    with clicks as (
+      select nullif(payload -> 'properties' ->> 'code', '') as code, count(*)::int as clicks
+      from events
+      where workspace_id = ${workspaceId}::uuid
+        and occurred_at >= ${fromIso}::timestamptz
+        and event_name = 'link_clicked'
+        ${envFilter}
+      group by 1
+    )
+    select code, clicks, (sum(clicks) over ())::int as total
+    from clicks
+    order by (code is null), clicks desc
+    limit 100
+  `);
+  return res.rows;
 }
 
 export async function getWorkspaceGrowthOverview(
@@ -667,16 +666,18 @@ export async function getWorkspaceGrowthOverview(
   workspace: GrowthWorkspaceRef,
   query: GrowthOverviewQuery = {},
 ): Promise<GrowthAnalyticsOverview> {
+  return runWithWorkspaceScope(workspace.id, async () => {
   const days = Math.min(Math.max(Math.trunc(query.days ?? 30), 1), 90);
   const now = nowOf(deps);
   const from = new Date(now.getTime() - days * 86_400_000);
   const fromIso = from.toISOString();
   const engine: "clickhouse" | "postgres" = deps.clickHouse ? "clickhouse" : "postgres";
 
-  const [metrics, linksRes, destsRes] = await Promise.all([
+  const [metrics, linkClicks, linksRes, destsRes] = await Promise.all([
     deps.clickHouse
       ? queryClickHouseMetrics(deps.clickHouse, workspace.id, from, query.environment)
       : queryPostgresMetrics(deps, workspace.id, fromIso, query.environment),
+    queryLinkClicks(deps, workspace.id, fromIso, query.environment),
     deps.db.execute<RawShortLink>(sql`
       select code, target_url, campaign_id, utm_params, click_count, disabled_at
       from short_links
@@ -693,7 +694,8 @@ export async function getWorkspaceGrowthOverview(
         d.test_mode,
         d.paused_reason,
         d.needs_reauth_at,
-        coalesce(count(dl.id) filter (where dl.status in ('delivered', 'maybe_delivered')), 0)::int as delivered,
+        coalesce(count(dl.id) filter (where ${deliveryOutcome("dl")} = 'delivered'), 0)::int as delivered,
+        count(dl.id) filter (where dl.status = 'maybe_delivered')::int as uncertain,
         coalesce(count(dl.id) filter (where dl.status in ('dead', 'dropped')), 0)::int as failed,
         coalesce(count(dl.id) filter (where dl.status = 'blocked_consent'), 0)::int as blocked_consent,
         coalesce(count(dl.id) filter (where dl.status in ('pending', 'in_flight')), 0)::int as pending
@@ -760,7 +762,7 @@ export async function getWorkspaceGrowthOverview(
   }));
 
   const windowClicksByCode = new Map<string, number>();
-  for (const row of metrics.linkClicks) {
+  for (const row of linkClicks) {
     const code = typeof row.code === "string" && SAFE_SHORT_CODE_RE.test(row.code.trim()) ? row.code.trim() : null;
     if (code) windowClicksByCode.set(code, num(row.clicks));
   }
@@ -824,6 +826,7 @@ export async function getWorkspaceGrowthOverview(
       paused_reason: d.paused_reason ?? null,
       needs_reauth: d.needs_reauth_at !== null,
       delivered,
+      uncertain: num(d.uncertain),
       failed,
       blocked_consent: num(d.blocked_consent),
       pending: num(d.pending),
@@ -848,7 +851,7 @@ export async function getWorkspaceGrowthOverview(
       unique_sessions: num(metrics.totals.unique_sessions),
       leads: num(metrics.totals.leads),
       sign_ups: num(metrics.totals.sign_ups),
-      link_clicks: num(metrics.totals.link_clicks),
+      link_clicks: num(linkClicks[0]?.total),
     },
     daily: metrics.daily
       .filter((r) => typeof r.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.day))
@@ -872,4 +875,5 @@ export async function getWorkspaceGrowthOverview(
     experiments,
     destinations,
   };
+  });
 }

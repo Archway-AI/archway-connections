@@ -1,0 +1,42 @@
+{
+  "name": "03-engage-profile-set",
+  "description": "An identify sets profile properties through /engage with the project token in the body. Response body is synthetic, shaped like the documented verbose answer.",
+  "sources": [
+    {
+      "url": "https://developer.mixpanel.com/reference/profile-set",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://api.mixpanel.com/engage#profile-set, body [{$token, $distinct_id, $set}]; verbose=1 answers {status:1, error:null}; ip=0 stops geolocation from the server address. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "projectId": "3141592" },
+  "credentials": { "service_account_username": "archway-sa.fake", "service_account_secret": "mp_fake_sa_secret_0003", "project_token": "mp_fake_project_token_0003" },
+  "events": [
+    {
+      "event_id": "identify_evt_0001",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "identity": { "user_id": "customer12345" },
+      "traits": { "email": "Alice@Example.com", "first_name": "Alice", "country": "us", "extra": { "plan": "pro" } }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "$set", "matchInputs": ["user_id"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.mixpanel.com/engage?verbose=1&ip=0",
+        "body": [
+          {
+            "$token": "mp_fake_project_token_0003",
+            "$distinct_id": "customer12345",
+            "$set": { "$email": "alice@example.com", "$first_name": "Alice", "$country_code": "US", "plan": "pro" }
+          }
+        ]
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": 1, "error": null } }],
+  "outcomes": [{ "ok": true }]
+}

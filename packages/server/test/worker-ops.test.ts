@@ -35,23 +35,23 @@ beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear();
   t.vendor.respond = () => ({ status: 200 });
   t.deps.fetch = t.vendor.fetch;
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
   await only();
   clock = undefined;
 });
 
 /** Enables only the named destinations. */
 const only = async (...names: string[]) => {
-  for (const [name, id] of Object.entries(w.dests)) await t.deps.db.update(destinations).set({ enabled: names.includes(name), maxConcurrency: null }).where(eq(destinations.id, id));
+  for (const [name, id] of Object.entries(w.dests)) await t.db.update(destinations).set({ enabled: names.includes(name), maxConcurrency: null }).where(eq(destinations.id, id));
 };
 const post = async (id: string, extra: Record<string, unknown> = {}) => {
   const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, ...extra }) });
   assert.equal(r.status, 202, r.text);
 };
-const rowsOf = (dest: string) => t.deps.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
-const runtimeOf = async (dest: string) => (await t.deps.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, w.dests[dest]!)))[0];
+const rowsOf = (dest: string) => t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
+const runtimeOf = async (dest: string) => (await t.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, w.dests[dest]!)))[0];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const urlType = (req: { url: string }) => new URL(req.url).pathname.slice(1);
 
@@ -75,7 +75,7 @@ describe("leases", () => {
     await only("slow");
     await post("lease_dead_0001");
     // Simulate the kill: claim by hand with a short lease and abandon it.
-    await t.deps.db.execute(sql`update deliveries set status = 'in_flight', attempts = 1, lease_token = gen_random_uuid(), locked_until = now() + interval '300 milliseconds', next_attempt_at = now() + interval '300 milliseconds'`);
+    await t.db.execute(sql`update deliveries set status = 'in_flight', attempts = 1, lease_token = gen_random_uuid(), locked_until = now() + interval '300 milliseconds', next_attempt_at = now() + interval '300 milliseconds'`);
     assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
     await sleep(400);
     assert.equal((await runWorkerOnce(t.deps)).delivered, 1);
@@ -109,7 +109,7 @@ describe("graceful shutdown", () => {
 describe("per-destination concurrency", () => {
   it("never has more requests in flight than max_concurrency, across several workers", async () => {
     await only("slow");
-    await t.deps.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
+    await t.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
     for (let i = 0; i < 12; i++) await post(`conc_${String(i).padStart(5, "0")}`);
     let live = 0;
     let peak = 0;
@@ -120,6 +120,55 @@ describe("per-destination concurrency", () => {
     assert.ok(peak <= 2, `peak in flight ${peak}`);
     assert.ok(peak === 2, "and the cap is used");
     for (const id of [...t.vendor.received.keys()]) assert.equal(t.vendor.received.get(id), 1);
+  });
+
+  it("holds max_concurrency and delivers each row once across concurrent SKIP LOCKED workers after ANALYZE deliveries", async () => {
+    await only("slow");
+    await t.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
+    const ids = Array.from({ length: 10 }, (_, i) => `conca_${String(i).padStart(5, "0")}`);
+    for (const id of ids) await post(id);
+    await t.db.execute(sql`analyze deliveries`);
+    let live = 0;
+    let peak = 0;
+    const trackedFetch = (async (...a: Parameters<typeof fetch>) => { live++; peak = Math.max(peak, live); await sleep(40); try { return await t.vendor.fetch(...a); } finally { live--; } }) as typeof fetch;
+    const dep = { ...t.deps, fetch: trackedFetch };
+    for (let round = 0; round < 6; round++) await Promise.all([runWorkerOnce(dep), runWorkerOnce(dep), runWorkerOnce(dep)]);
+    assert.ok(peak <= 2, `peak in flight ${peak}`);
+    for (const id of ids) assert.equal(t.vendor.received.get(id), 1, `${id} delivered strictly once`);
+    const rows = await rowsOf("slow");
+    assert.equal(rows.length, 10);
+    assert.ok(rows.every((r) => r.status === "delivered"));
+  });
+});
+
+describe("destination type with no adapter", () => {
+  it("claims and drops every due row with a reason after ANALYZE deliveries", async () => {
+    await only("good");
+    for (let i = 0; i < 5; i++) await post(`noad_${String(i).padStart(5, "0")}`);
+    await only();
+    const [gone] = await t.db.insert(destinations)
+      .values({ workspaceId: w.workspaceId, type: "removed_vendor", name: "removed-vendor", config: {}, enabled: true }).returning();
+    assert.ok(gone);
+    try {
+      const stored = await t.db.select().from(events).where(eq(events.workspaceId, w.workspaceId));
+      assert.equal(stored.length, 5);
+      await t.db.insert(deliveries).values(stored.map((e) => ({
+        workspaceId: w.workspaceId, eventRowId: e.id, eventId: e.eventId, destinationId: gone.id, trust: e.trust, status: "pending" as const, nextAttemptAt: new Date(Date.now() - 1000),
+      })));
+      await t.db.execute(sql`analyze deliveries`);
+      const r = await runWorkerOnce(t.deps);
+      assert.equal(r.claimed, 5);
+      assert.equal(r.dropped, 5);
+      const rows = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, gone.id));
+      assert.equal(rows.length, 5);
+      for (const row of rows) {
+        assert.equal(row.status, "dropped");
+        assert.equal(row.lastError, "no adapter for destination type removed_vendor");
+      }
+      assert.equal(t.vendor.requests.length, 0);
+    } finally {
+      await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, gone.id));
+    }
   });
 });
 
@@ -195,6 +244,30 @@ describe("circuit breaker", () => {
     assert.equal((await runtimeOf("bad"))?.breakerState ?? "closed", "closed");
     assert.equal((await rowsOf("bad")).filter((r) => r.status === "dropped").length, 6);
   });
+
+  it("honors half-open probe and claim limits after ANALYZE deliveries populates small-table stats", async () => {
+    await only("bad", "good");
+    for (let i = 0; i < 12; i++) await post(`brka_${String(i).padStart(5, "0")}`);
+    t.vendor.respond = (req) => (urlType(req) === "bad" ? { status: 503 } : { status: 200 });
+    const first = await runWorkerOnce(t.deps, { breaker });
+    assert.equal(first.delivered, 12);
+    assert.equal((await runtimeOf("bad"))!.breakerState, "open");
+
+    // Force PG18 planner stats on a small deliveries table so an unmaterialized IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)
+    // would degrade to a Nested Loop Semi Join and re-run LockRows per outer tuple, claiming far more than LIMIT.
+    await t.db.execute(sql`analyze deliveries`);
+
+    t.vendor.respond = () => ({ status: 200 });
+    clock = new Date(Date.now() + 40 * 60_000);
+    const probe = await runWorkerOnce(t.deps, { breaker });
+    assert.equal(probe.claimed, 1, "half-open probe claims strictly one row after ANALYZE");
+    assert.equal(probe.delivered, 1);
+    assert.equal((await runtimeOf("bad"))!.breakerState, "closed");
+
+    const capped = await runWorkerOnce(t.deps, { breaker, limit: 2 });
+    assert.equal(capped.claimed, 2, "explicit claim limit holds after ANALYZE");
+    assert.equal(capped.delivered, 2);
+  });
 });
 
 describe("per-person order", () => {
@@ -241,6 +314,21 @@ describe("per-person order", () => {
     assert.equal((await rowsOf("ordered")).filter((r) => r.status === "delivered").length, 12);
     for (const p of ["c", "d"]) assert.deepEqual(receivedOrder().filter((id) => id.startsWith(`ord_${p}`)), Array.from({ length: 6 }, (_, i) => `ord_${p}_${String(i).padStart(3, "0")}`));
   });
+
+  it("keeps one row per person in flight and each person's order after ANALYZE deliveries", async () => {
+    await only("ordered");
+    await sendFor("x", 4);
+    await sendFor("y", 4);
+    await t.db.execute(sql`analyze deliveries`);
+    const pass1 = await runWorkerOnce(t.deps, { limit: 1 });
+    assert.equal(pass1.claimed, 1);
+    assert.ok(["ord_x_000", "ord_y_000"].includes(receivedOrder()[0]!), `first send ${receivedOrder()[0]}`);
+    const pass2 = await runWorkerOnce(t.deps);
+    assert.equal(pass2.claimed, 2, "one head per person, never two rows of one person");
+    for (let i = 0; i < 8; i++) await runWorkerOnce(t.deps);
+    assert.equal((await rowsOf("ordered")).filter((r) => r.status === "delivered").length, 8);
+    for (const p of ["x", "y"]) assert.deepEqual(receivedOrder().filter((id) => id.startsWith(`ord_${p}`)), ["000", "001", "002", "003"].map((n) => `ord_${p}_${n}`));
+  });
 });
 
 describe("atomic fan-out", () => {
@@ -248,12 +336,12 @@ describe("atomic fan-out", () => {
     await only("good", "boom");
     const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: "boom_event_0001" }) }).catch((e: Error) => ({ status: 500, text: e.message, json: undefined }));
     assert.notEqual(r.status, 202);
-    assert.equal((await t.deps.db.select().from(events)).length, 0, "no event row without its deliveries");
-    assert.equal((await t.deps.db.select().from(deliveries)).length, 0);
+    assert.equal((await t.db.select().from(events)).length, 0, "no event row without its deliveries");
+    assert.equal((await t.db.select().from(deliveries)).length, 0);
     // The same event id with a mapper that works: accepted, and every destination has its row.
     await only("good");
     await post("boom_event_0001");
-    assert.equal((await t.deps.db.select().from(deliveries)).length, 1);
+    assert.equal((await t.db.select().from(deliveries)).length, 1);
   });
 });
 

@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
-import { createApp, isAdminSurfacePath } from "./app.ts";
+import { createApp, isAdminSurfacePath, MAX_BODY_BYTES } from "./app.ts";
 import { depsFromEnv } from "./config.ts";
 import { CONNECTIONS_STATIC_ADMIN_SECRET_ENV_KEYS } from "./console-app-manifest.ts";
 import {
@@ -16,7 +16,8 @@ import {
   type ConsoleOidcVerifierOptions,
   type EnvRecord,
 } from "./console-oidc.ts";
-import type { Deps } from "./deps.ts";
+import { parseDraftReviewers, type Deps } from "./deps.ts";
+import { startShopifyErasureRunner } from "./sources/shopify-shell-erasure.ts";
 
 export interface StartConnectionsServerOptions extends NodeServerHardeningOptions {
   readonly env?: EnvRecord;
@@ -135,8 +136,34 @@ export async function startConnectionsServer(
   let app: ReturnType<typeof createApp> | undefined;
   let server: Server | undefined;
   try {
+    if (options.deps && env.CONNECTIONS_RETL_DRAFT_REVIEWERS !== undefined) {
+      const retlDraftReviewers = parseDraftReviewers(env.CONNECTIONS_RETL_DRAFT_REVIEWERS);
+      if (deps.retlDraftReviewers !== undefined && deps.retlDraftReviewers !== retlDraftReviewers) {
+        throw new Error("CONNECTIONS_RETL_DRAFT_REVIEWERS conflicts with the supplied dependencies");
+      }
+      deps = { ...deps, retlDraftReviewers };
+    }
     app = createApp(deps);
-    const requestListener = getRequestListener(app.fetch);
+    const handleRequest = app.fetch;
+    const requestListener = getRequestListener(async (request, bindings) => {
+      const response = await handleRequest(request, bindings);
+      // A length check can reject a batch before its upload finishes. A pooled
+      // client must send its resized batch on a fresh HTTP/1 connection.
+      if (response.status === 413 && bindings.incoming.httpVersionMajor === 1 && !bindings.incoming.readableEnded) {
+        bindings.outgoing.setHeader("Connection", "close");
+        // Discard a modest overrun so the uploader can read the 413 before
+        // its write hits a closed socket. Never wait for an unknown or large
+        // body, and leave cancellation to the HTTP adapter on timeout.
+        const bytes = Number(bindings.incoming.headers["content-length"]);
+        if (bytes <= 2 * MAX_BODY_BYTES && request.body && !request.body.locked) {
+          await request.body.pipeTo(new WritableStream(), {
+            signal: AbortSignal.timeout(100),
+            preventCancel: true,
+          }).catch(() => {});
+        }
+      }
+      return response;
+    });
 
     server = createServer((req, res) => {
       const pathname = resolvePathnameFromRawUrl(req.url);
@@ -170,6 +197,8 @@ export async function startConnectionsServer(
       });
     });
 
+    const stopErasures = deps.shopifyShellSecret ? startShopifyErasureRunner(deps) : undefined;
+
     const address = server.address() as AddressInfo;
     const boundPort = address.port;
     const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -186,6 +215,7 @@ export async function startConnectionsServer(
             server!.close(() => resolve());
           });
           await app!.flushPendingLinkClicks().catch(() => {});
+          await stopErasures?.();
           await closeDeps();
         })();
       }

@@ -11,6 +11,7 @@ import {
   ConnectionsTrackingRulesSchema,
   DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
   MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
+  checkRetlDependencies,
   validateConnectionsConfig,
 } from "./config-as-code.ts";
 import type {
@@ -21,6 +22,7 @@ import type {
 import { FilterInputSchema } from "./filter.ts";
 import type { FilterNode } from "./filter.ts";
 import { MoneyMappingSchema } from "./money.ts";
+import { searchParamNames } from "./search-param-names.ts";
 import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.ts";
 import { isBlockedHostname } from "./ssrf.ts";
 
@@ -42,24 +44,26 @@ const IDENTIFIER_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const RETL_SOURCE_PREFIX = "retl:";
 
 const FORBIDDEN_SECRET_KEY_RE =
-  /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
+  /^(?:api[_-]?keys?|api[_-]?token|project[_-]?api[_-]?key|private[_-]?api[_-]?key|api[_-]?secret|access[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?secrets?|service[_-]?secret|hmac[_-]?secret|jwt[_-]?secret|write[_-]?key|password|passwd|passphrase|secret|bearer[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|bridge[_-]?token|encryption[_-]?key|master[_-]?key|session[_-]?secret|shared[_-]?secret|sealed[_-]?credentials|webhook[_-]?secret|service[_-]?account[_-]?key|x-api-key|authorization|cookie)$/i;
 
 const RAW_SECRET_VALUE_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern: RegExp }> = [
   { rule: "resend_key", pattern: /(?:^|\b)re_[A-Za-z0-9]{12,}/ },
   { rule: "stripe_key", pattern: /(?:^|\b)(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}/ },
+  { rule: "provider_sk", pattern: /(?:^|\b)sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}/ },
   { rule: "webhook_secret", pattern: /(?:^|\b)whsec_[A-Za-z0-9]{12,}/ },
   { rule: "write_key", pattern: /(?:^|\b)wk_[A-Za-z0-9_-]{12,}/ },
   { rule: "posthog_key", pattern: /(?:^|\b)phc_[A-Za-z0-9_-]{12,}/ },
   { rule: "pat_token", pattern: /(?:^|\b)pat-[A-Za-z0-9_-]{12,}/ },
-  { rule: "shopify_token", pattern: /(?:^|\b)(?:shpat|shpca|shppa|shpss)_[A-Za-z0-9_-]{12,}/ },
+  { rule: "shopify_token", pattern: /(?:^|\b)(?:shpat|shpca|shppa|shpss|shpua)_[A-Za-z0-9_-]{12,}/ },
   { rule: "aws_access_key", pattern: /(?:^|\b)(?:AKIA|ASIA)[0-9A-Z]{16}/ },
   { rule: "github_token", pattern: /(?:^|\b)gh[pousr]_[A-Za-z0-9]{20,}/ },
   { rule: "github_fine_grained_token", pattern: /(?:^|\b)github_pat_[A-Za-z0-9_]{20,}/ },
   { rule: "slack_token", pattern: /(?:^|\b)xox[baprs]-[A-Za-z0-9-]{10,}/ },
   { rule: "pem_private_key", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { rule: "jwt_token", pattern: /(?:^|\b)eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { rule: "jwt_token", pattern: /\.(?<=\beyJ[A-Za-z0-9_-]{10,}\.)[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { rule: "sealed_envelope", pattern: /(?:^|\b)v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+/ },
   { rule: "archway_api_key", pattern: /(?:^|\b)arch_(?:live|test|sk)_[A-Za-z0-9_-]{16,}/ },
+  { rule: "archway_short_token", pattern: /(?:^|\b)(?:aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}/ },
   { rule: "auth_header_credential", pattern: /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=-]{16,}\b/i },
 ];
 
@@ -286,7 +290,8 @@ export const ConnectionsRetlSyncV1Schema = z.strictObject({
   columnMapping: ConnectionsRetlColumnMappingSchema.default({}),
   defaultConsentScope: ConsentScope.default("unknown"),
   scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
-  observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
+  dependsOn: z.string().trim().min(1).max(128).optional(),
+  observedLastRunStatus: z.enum(["ok", "error", "cancelled"]).nullable().optional(),
 });
 
 export const ConnectionsLinkDomainV1Schema = z.strictObject({
@@ -456,7 +461,7 @@ function sha256HexString(text: string): string {
 }
 
 function normalizeDomain(domain: string): string {
-  return domain.trim().toLowerCase().replace(/\.+$/, "");
+  return domain.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
 }
 
 function canonicalizeUrl(raw: string): string {
@@ -541,18 +546,16 @@ function isAssetSecretKey(key: string): boolean {
   return FORBIDDEN_SECRET_KEY_RE.test(key) || /^(?:credentials|token)$/i.test(key);
 }
 
-const EMBEDDED_URI_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const EMBEDDED_URI_RE = /:\/\/(?<=([a-z][a-z0-9+.-]*):\/\/)[^\s"'<>]+/gi;
 
 export function containsUriCredential(value: string, scope: AssetScope = "workspace"): boolean {
-  const candidates = value.match(EMBEDDED_URI_RE);
-  if (!candidates) return false;
-  for (const raw of candidates) {
-    const cleaned = raw.replace(/[),.;]+$/, "");
+  for (const match of value.matchAll(EMBEDDED_URI_RE)) {
+    const cleaned = `${match[1]}${match[0]}`.replace(/(?<![),.;])[),.;]+$/, "");
     const url = URL.parse(cleaned);
     if (!url) continue;
     if (url.username || url.password) return true;
     if (url.protocol === "http:" || url.protocol === "https:") {
-      for (const key of url.searchParams.keys()) {
+      for (const key of searchParamNames(url)) {
         if (isAssetSecretKey(key) || CREDENTIAL_QUERY_SUFFIX.test(key)) return true;
         if (scope === "portable" && /(?:^|[_-])key$/i.test(key)) return true;
       }
@@ -612,6 +615,12 @@ export function assertNoRawSecretsInConfigV1(config: unknown): void {
       const entries = Object.entries(record);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i]!;
+        if (scanRawSecretsInText(k) !== null || containsUriCredential(k, asset ?? "workspace")) {
+          throw new ConfigSecretRejectedError(
+            path,
+            `Raw secret detected in key under "${path}"; use structured { "$secretRef": "<scheme>:<ref>" } instead.`,
+          );
+        }
         if (k !== "$secretRef" && isAssetSecretKey(k)) {
           throw new ConfigSecretRejectedError(
             `${path}.${k}`,
@@ -777,6 +786,7 @@ function normalizeResourcesV1(
         columnMapping: stableSortValue(r.columnMapping) as z.output<typeof ConnectionsRetlColumnMappingSchema>,
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
+        ...(r.dependsOn && { dependsOn: r.dependsOn }),
       }))
       .sort((a, b) => compareCodePoints(a.name, b.name));
   }
@@ -1169,6 +1179,7 @@ export function validateConnectionsConfigV1(
 
   if (res.retlSyncs) {
     checkUniqueKeys("resources.retlSyncs", res.retlSyncs.map((r) => r.name.trim()), issues);
+    checkRetlDependencies(res.retlSyncs, issues, "resources.retlSyncs");
     for (const sync of res.retlSyncs) {
       const sqlCheck =
         sync.driver === "postgres" || sync.driver === "clickhouse"
@@ -1931,9 +1942,10 @@ export function diffConnectionsConfigV1(
 
     if (change.section === "trackingPlans" && (change.action === "create" || change.action === "update")) {
       const after = change.after as ConnectionsTrackingPlanV1;
-      if (after.enforcementMode === "drop") {
+      const modes = [after.enforcementMode, ...(after.rules.sources ?? []).map((source) => source.enforcement_mode)];
+      if (modes.includes("drop")) {
         elevate("high", `trackingPlans.${change.key} uses enforcementMode "drop"`);
-      } else if (after.enforcementMode === "quarantine") {
+      } else if (modes.includes("quarantine")) {
         elevate("medium", `trackingPlans.${change.key} uses enforcementMode "quarantine"`);
       }
     }
@@ -1949,6 +1961,9 @@ export function diffConnectionsConfigV1(
           "high",
           `retlSyncs.${change.key} widens defaultConsentScope from "${before.defaultConsentScope}" to "${after.defaultConsentScope}"`,
         );
+      }
+      if (before?.dependsOn && before.dependsOn !== after.dependsOn) {
+        elevate("medium", `retlSyncs.${change.key} changes a run prerequisite`);
       }
       if (after.enabled && !before?.enabled) {
         elevate("medium", `retlSyncs.${change.key} enables scheduled Reverse ETL ingestion`);
@@ -2109,9 +2124,29 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           rules: {
             type: "object",
             additionalProperties: false,
+            dependentRequired: { versions: ["sources"], sources: ["versions"] },
             properties: {
               allow_unlisted_events: { type: "boolean" },
               events: { type: "object" },
+              versions: {
+                type: "object", minProperties: 1, maxProperties: 20,
+                propertyNames: { pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                additionalProperties: {
+                  type: "object", additionalProperties: false, required: ["events"],
+                  properties: { allow_unlisted_events: { type: "boolean" }, events: { type: "object" } },
+                },
+              },
+              sources: {
+                type: "array", maxItems: 100,
+                items: {
+                  type: "object", additionalProperties: false, required: ["name", "version", "enforcement_mode"],
+                  properties: {
+                    name: { type: "string", minLength: 1, maxLength: 128 },
+                    version: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                    enforcement_mode: { type: "string", enum: ["observe", "quarantine", "drop"] },
+                  },
+                },
+              },
             },
           },
         },
@@ -2133,8 +2168,9 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           removedEventName: { type: ["string", "null"] },
           columnMapping: { type: "object" },
           defaultConsentScope: { $ref: "#/$defs/ConsentScope" },
+          dependsOn: { type: "string", minLength: 1, maxLength: 128 },
           scheduleMinutes: { type: ["integer", "null"], minimum: 1, maximum: 10080 },
-          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", null] },
+          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", "cancelled", null] },
         },
       },
       LinkDomain: {

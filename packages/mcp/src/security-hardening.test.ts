@@ -5,6 +5,27 @@ import { ConnectionsAdminClient, ConnectionsMcpServer } from "./index.ts";
 const FIXED_NOW = new Date("2026-12-14T12:00:00Z");
 
 describe("MCP adversarial security hardening", () => {
+  it("binds restricted stdio sessions to one diagnosis, even when mutations are enabled", async () => {
+    const syncId = "44444444-4444-4444-8444-444444444444";
+    const options = (id: string) => ({
+      ctx: { allowMutations: true, env: { CONNECTIONS_MCP_REVIEW_SYNC_ID: id }, now: () => FIXED_NOW },
+    });
+    assert.throws(() => new ConnectionsMcpServer(options("")), /REVIEW_SYNC_ID/);
+    const server = new ConnectionsMcpServer(options(syncId));
+    const rpc = (method: string, params = {}) => server.handleMessage({ jsonrpc: "2.0", id: 1, method, params });
+    const list = (await rpc("tools/list"))?.result as { tools: { name: string }[] };
+    assert.deepEqual(list.tools.map(t => t.name), ["connections_explain_retl_sync"]);
+    assert.deepEqual((await rpc("resources/list"))?.result, { resources: [] });
+    assert.ok((await rpc("resources/read", { uri: "archway://connections/catalog" }))?.error);
+    for (const name of ["connections_config_export", "connections_list_retl_syncs", "connections_run_retl_sync"]) {
+      assert.ok((await rpc("tools/call", { name, arguments: { workspace: "demo", sync_id: syncId, confirm: true } }))?.error);
+    }
+    assert.ok((await rpc("tools/call", {
+      name: "connections_explain_retl_sync",
+      arguments: { workspace: "demo", sync_id: "55555555-5555-4555-8555-555555555555" },
+    }))?.error);
+  });
+
   it("P1-7: blocks dot-segment URL path traversal in AdminClient and dynamic-fields tool", async () => {
     const client = new ConnectionsAdminClient({
       baseUrl: "https://api.example.com",

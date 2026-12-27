@@ -106,6 +106,195 @@
       "when": 1797566400000,
       "tag": "0014_config_apply_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1797652800000,
+      "tag": "0015_shopify_shops",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1797739200000,
+      "tag": "0016_shopify_pixel",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797825600000,
+      "tag": "0017_shopify_order_refs",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797912000000,
+      "tag": "0023_order_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797998400000,
+      "tag": "0024_workspace_force_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798084800000,
+      "tag": "0025_enable_force_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798171200000,
+      "tag": "0026_compliance_certificates",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1798257600000,
+      "tag": "0027_cdp_campaigns_parity",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798344000000,
+      "tag": "0028_cdp_identities_lower_uuid_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798430400000,
+      "tag": "0029_frequency_caps_and_stripe_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798516800000,
+      "tag": "0030_creator_codes",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798516800001,
+      "tag": "0031_attribution_links_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798603200000,
+      "tag": "0032_retl_dependencies",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1798689600000,
+      "tag": "0033_contract_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798776000000,
+      "tag": "0034_pruned_backfills",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798862400000,
+      "tag": "0035_source_partitions",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1798948800000,
+      "tag": "0036_retl_sync_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1799035200000,
+      "tag": "0037_retl_sync_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1799208000000,
+      "tag": "0039_retl_sync_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1799294400000,
+      "tag": "0040_retl_sync_retirements",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1799380800000,
+      "tag": "0041_retl_warehouse_stop",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1799467200000,
+      "tag": "0042_retl_profile_mapping_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1799553600000,
+      "tag": "0043_retl_draft_withdrawal",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1799640000000,
+      "tag": "0044_retl_query_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1799726400000,
+      "tag": "0045_table_comments",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1799812800000,
+      "tag": "0046_deliveries_notify",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1799899200000,
+      "tag": "0047_rls_helpers_and_worker_role",
+      "breakpoints": true
     }
   ]
 }

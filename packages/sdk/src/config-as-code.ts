@@ -6,6 +6,7 @@ import type { FilterNode } from "./filter.ts";
 import { MoneyMappingSchema } from "./money.ts";
 import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.ts";
 import { isBlockedHostname } from "./ssrf.ts";
+import { searchParamNames } from "./search-param-names.ts";
 
 export const CONNECTIONS_CONFIG_SCHEMA_VERSION = "archway.connections.config/1" as const;
 export const DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE = 60_000;
@@ -23,6 +24,19 @@ export const CONFIG_SOURCE_KINDS = [
   "adjust",
   "branch",
   "airbridge",
+  "connector_stripe",
+  "connector_hubspot",
+  "connector_recharge",
+  "connector_klaviyo",
+  "connector_attentive",
+  "connector_gorgias",
+  "connector_skio",
+  "connector_loop_subscriptions",
+  "connector_okendo",
+  "connector_yotpo",
+  "connector_smile_loyalty",
+  "connector_meta_lead_ads",
+  "connector_tiktok_lead_ads",
 ] as const;
 
 export const CONFIG_RETL_DRIVERS = [
@@ -45,7 +59,7 @@ const FORBIDDEN_SECRET_KEY_RE =
   /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
 
 const FORBIDDEN_SECRET_VALUE_RE =
-  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)/;
+  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)|\.(?<=\beyJ[A-Za-z0-9_-]{10,}\.)[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 
 export class ConfigSecretRejectedError extends Error {
   readonly fieldPath: string;
@@ -81,9 +95,9 @@ const trackingPropertyType = z.enum(["string", "boolean", "number", "integer", "
 const trackingPropertyName = z
   .string()
   .regex(PROPERTY_NAME_RE)
-  .refine((n) => !FORBIDDEN_OBJECT_KEYS.has(n));
+  .refine((n) => !Object.hasOwn(Object.prototype, n));
 
-function matchesTrackingPropertyType(value: unknown, type: z.infer<typeof trackingPropertyType>): boolean {
+export function matchesTrackingPropertyType(value: unknown, type: z.infer<typeof trackingPropertyType>): boolean {
   switch (type) {
     case "null":
       return value === null;
@@ -100,6 +114,7 @@ const TrackingPropertyRuleSchema = z
   .strictObject({
     type: trackingPropertyType.optional(),
     required: z.boolean().default(false),
+    required_if: z.strictObject({ property: trackingPropertyName, equals: trackingPrimitive }).optional(),
     enum: z.array(trackingPrimitive).min(1).max(20).optional(),
   })
   .refine(
@@ -111,12 +126,43 @@ const TrackingEventRuleSchema = z.strictObject({
   max_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
   strip_unknown_properties: z.boolean().default(false),
   properties: z.record(trackingPropertyName, TrackingPropertyRuleSchema).default({}),
+}).refine(({ properties }) => {
+  const entries = Object.entries(properties);
+  return entries.length <= 50 && entries.every(([name, rule]) => {
+    const when = rule.required_if;
+    if (!when) return true;
+    if (rule.required || name === when.property || !Object.hasOwn(properties, when.property)) return false;
+    return properties[when.property]?.enum?.includes(when.equals) === true;
+  });
+}, "Use at most 50 fields and required_if only with another field's declared enum value");
+
+const trackingEvents = z.record(
+  EventName.refine((name) => !Object.hasOwn(Object.prototype, name)),
+  TrackingEventRuleSchema,
+).refine((events) => Object.keys(events).length <= 100);
+const trackingVersion = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  .refine((name) => !Object.hasOwn(Object.prototype, name) && name !== "prototype");
+const trackingContract = z.strictObject({
+  allow_unlisted_events: z.boolean().default(true),
+  events: trackingEvents,
 });
 
-export const ConnectionsTrackingRulesSchema = z.strictObject({
-  allow_unlisted_events: z.boolean().default(true),
-  events: z.record(EventName.refine((n) => !FORBIDDEN_OBJECT_KEYS.has(n)), TrackingEventRuleSchema).default({}),
-});
+export const ConnectionsTrackingRulesSchema = trackingContract.extend({
+  events: trackingEvents.default({}),
+  versions: z.record(trackingVersion, trackingContract)
+    .refine((versions) => Object.keys(versions).length > 0 && Object.keys(versions).length <= 20).optional(),
+  sources: z.array(z.strictObject({
+    name: z.string().min(1).max(128).refine((name) => name === name.trim()),
+    version: trackingVersion,
+    enforcement_mode: z.enum(["observe", "quarantine", "drop"]),
+  })).max(100).optional(),
+}).refine(({ sources, versions }) => {
+  if (!sources || !versions) return !sources && !versions;
+  return new Set(sources.map((s) => s.name)).size === sources.length
+    && sources.every((s) => Object.hasOwn(versions, s.version));
+}, "Bind each named source once and only to a declared contract version");
+
+export const TrackingRulesDocumentSchema = ConnectionsTrackingRulesSchema.safeExtend({ events: trackingEvents });
 
 export const ConnectionsRetlColumnMappingSchema = z.strictObject({
   user_id: safeColName.optional(),
@@ -284,7 +330,8 @@ export const ConnectionsWorkspaceConfigSchema = z.strictObject({
         columnMapping: ConnectionsRetlColumnMappingSchema.default({}),
         defaultConsentScope: ConsentScope.default("unknown"),
         scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
-        observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
+        dependsOn: z.string().trim().min(1).max(128).optional(),
+        observedLastRunStatus: z.enum(["ok", "error", "cancelled"]).nullable().optional(),
       }),
     )
     .default([]),
@@ -430,7 +477,7 @@ function canonicalJson(value: unknown): string {
 }
 
 function normalizeDomain(domain: string): string {
-  return domain.trim().toLowerCase().replace(/\.+$/, "");
+  return domain.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
 }
 
 function canonicalizeUrl(raw: string): string {
@@ -458,7 +505,7 @@ function containsUrlCredential(value: string, scope: AssetScope = "portable"): b
   const url = URL.parse(value);
   if (!url) return false;
   if (url.username || url.password) return true;
-  for (const key of url.searchParams.keys()) {
+  for (const key of searchParamNames(url)) {
     if (isAssetSecretKey(key) || CREDENTIAL_QUERY_SUFFIX.test(key)) return true;
     // Existing workspace URLs may use public parameters such as key or sort_key.
     if (scope === "portable" && /(?:^|[_-])key$/i.test(key)) return true;
@@ -651,6 +698,7 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         columnMapping: stableSortValue(r.columnMapping) as z.output<typeof ConnectionsRetlColumnMappingSchema>,
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
+        ...(r.dependsOn && { dependsOn: r.dependsOn }),
       }))
       .sort((a, b) => compareCodePoints(a.name, b.name)),
     linkDomain: config.linkDomain
@@ -676,6 +724,31 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
 /** Computes a deterministic SHA-256 digest over a normalized portable Connections config, ignoring volatile observed* fields. */
 export function computeConnectionsConfigDigest(config: ConnectionsWorkspaceConfig): string {
   return createHash("sha256").update(canonicalJson(normalizeConnectionsConfig(config)), "utf8").digest("hex");
+}
+
+export function checkRetlDependencies(
+  syncs: readonly { name: string; dependsOn?: string }[],
+  issues: ConnectionsConfigValidationIssue[],
+  path: string,
+) {
+  const parents = new Map(syncs.map(s => [s.name, s.dependsOn]));
+  const checked = new Set<string>();
+  for (const sync of syncs) {
+    const branch = new Set<string>();
+    let name: string | undefined = sync.name;
+    while (name && !checked.has(name)) {
+      if (!parents.has(name) || branch.has(name)) {
+        issues.push({
+          path: `${path}.${sync.name}.dependsOn`, severity: "error", code: "invalid_retl_dependency",
+          message: "Include every prerequisite in retlSyncs and remove dependency cycles.",
+        });
+        break;
+      }
+      branch.add(name);
+      name = parents.get(name);
+    }
+    for (const key of branch) checked.add(key);
+  }
 }
 
 function checkUniqueKeys(
@@ -946,6 +1019,7 @@ export function validateConnectionsConfig(
     }
   }
 
+  checkRetlDependencies(cfg.retlSyncs, issues, "retlSyncs");
   for (const sync of cfg.retlSyncs) {
     const sqlCheck =
       sync.driver === "postgres" || sync.driver === "clickhouse"

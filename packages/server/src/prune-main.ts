@@ -6,4 +6,6 @@ const { deps, close } = await depsFromEnv();
 const retention = retentionFromEnv();
 const result = await pruneOnce(deps, retention);
 console.log(JSON.stringify({ msg: "pruned", retention, ...result }));
+// A prune of attribution that failed still lets the rest of the pass run; the run then ends with a failure, as it did when the prune threw.
+if (result.attributionFailed) process.exitCode = 1;
 await close();

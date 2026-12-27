@@ -54,9 +54,9 @@ after(async () => { await t.drop(); });
 beforeEach(async () => {
   outbound.length = 0;
   clock = new Date("2026-12-11T12:00:00Z");
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
 });
 
 describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed Webhook + Meta + GA4", () => {
@@ -261,10 +261,10 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
     assert.equal(heldBatchRes.json.accepted, 1);
     assert.equal(heldBatchRes.json.results[0].consent_scope, "marketing");
 
-    const [storedHeld] = await t.deps.db.select().from(events).where(eq(events.eventId, "00000000-0000-4000-8000-000000001001"));
+    const [storedHeld] = await t.db.select().from(events).where(eq(events.eventId, "00000000-0000-4000-8000-000000001001"));
     assert.ok(storedHeld);
     assert.equal(storedHeld.consentScope, "marketing");
-    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length, 0, "promoted held event must not create a consent withdrawal");
+    assert.equal((await t.db.select().from(consentWithdrawals)).length, 0, "promoted held event must not create a consent withdrawal");
 
     await runWorkerOnce(t.deps);
     assert.ok(outbound.some((r) => r.url.includes("graph.facebook.com")), "held landing page_view promoted to marketing must reach Meta");
@@ -353,7 +353,7 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
     });
     assert.equal(gpcRes.status, 202, gpcRes.text);
     assert.equal(gpcRes.json.results[0].consent_scope, "analytics");
-    const gpcWithdrawals = await t.deps.db.select().from(consentWithdrawals).where(eq(consentWithdrawals.personKey, "iid:cid_gpc_held_1"));
+    const gpcWithdrawals = await t.db.select().from(consentWithdrawals).where(eq(consentWithdrawals.personKey, "iid:cid_gpc_held_1"));
     assert.equal(gpcWithdrawals.length, 1);
     assert.equal(gpcWithdrawals[0]!.scope, "analytics", "GPC held event must record analytics scope, never unknown");
     await runWorkerOnce(t.deps);
@@ -436,7 +436,7 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
     assert.equal(pxRes.status, 202, pxRes.text);
     assert.equal(pxRes.json.results[0].event_id, "purchase_9910022");
 
-    const [browserRow] = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9910022"));
+    const [browserRow] = await t.db.select().from(events).where(eq(events.eventId, "purchase_9910022"));
     assert.ok(browserRow, "expected browser purchase_observed normalized to purchase_9910022");
     assert.equal((browserRow.payload as { properties?: { order_id?: string } }).properties?.order_id, "9910022");
 
@@ -510,7 +510,7 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
     assert.equal(res.status, 202, res.text);
     assert.equal(res.json.accepted, 1);
 
-    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, "evt_engine_snake_01"));
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, "evt_engine_snake_01"));
     assert.ok(row);
     const payload = row.payload as {
       identity: { user_id: string | null };
@@ -632,7 +632,7 @@ describe("Segment drop-in HTTP Tracking API compatibility", () => {
     assert.equal(nodeRes.status, 202, nodeRes.text);
 
     // Verify stored rows have expected canonical event names, types, and trust levels.
-    const stored = await t.deps.db.select().from(events);
+    const stored = await t.db.select().from(events);
     assert.equal(stored.length, 6);
     const byId = new Map(stored.map((e) => [e.eventId, e]));
     assert.equal(byId.get("ajs-page-0001")?.eventName, "page_view");
@@ -682,7 +682,7 @@ describe("Segment drop-in HTTP Tracking API compatibility", () => {
     assert.equal(evView.payload.context?.device?.platform, "ios");
 
     // Verify stored personKeys keep BOTH canonical trimmed and legacy untrimmed key so historical withdrawals/events match!
-    const stored = await t.deps.db.select().from(events);
+    const stored = await t.db.select().from(events);
     const row = stored.find((e) => e.eventId === "evt_dev_inspect_01");
     assert.ok(row);
     assert.ok(row.personKeys.includes("iid:cid_legacy_1"));
@@ -703,12 +703,12 @@ describe("Segment drop-in HTTP Tracking API compatibility", () => {
     assert.equal(outbound.length, 0, "legacy-ID withdrawal must stop queued deliveries for the same raw ID");
 
     // Erasing by the trimmed canonical ID must delete BOTH canonical and legacy padded consent_withdrawals rows!
-    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length, 2);
+    assert.equal((await t.db.select().from(consentWithdrawals)).length, 2);
     await erasePerson(t.deps, w.workspaceId, { instance_id: "cid_legacy_1" });
-    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length, 0);
+    assert.equal((await t.db.select().from(consentWithdrawals)).length, 0);
 
     // Pre-upgrade padded consent withdrawal (`iid: cid_pre_upgrade `) must STILL block a post-upgrade trimmed marketing event (`cid_pre_upgrade`)!
-    await t.deps.db.insert(consentWithdrawals).values({
+    await t.db.insert(consentWithdrawals).values({
       workspaceId: w.workspaceId,
       personKey: "iid: cid_pre_upgrade ",
       scope: "denied",
@@ -728,7 +728,7 @@ describe("Segment drop-in HTTP Tracking API compatibility", () => {
     assert.equal(Object.values(lateTrimmed.json.results[0].routed)[0], "blocked_consent");
 
     // Conversely, a post-upgrade trimmed withdrawal must stop a pre-upgrade queued event keyed ONLY by a padded alias!
-    await t.deps.db.insert(events).values({
+    await t.db.insert(events).values({
       workspaceId: w.workspaceId,
       sourceId: w.httpSourceId,
       eventId: "evt_pre_upgrade_padded_01",

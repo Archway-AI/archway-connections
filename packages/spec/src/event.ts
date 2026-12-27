@@ -62,6 +62,25 @@ export const DeviceContext = z.object({
 });
 export type DeviceContext = z.infer<typeof DeviceContext>;
 
+/** Ad-platform ids (ad, ad set, campaign). A value outside this pattern, such as an unexpanded `{{ad.id}}` macro, is dropped and never rejects the event. */
+export const AD_PLATFORM_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+// Postgres refuses a NUL and jsonb refuses a lone surrogate, so a value with either would reject the whole event. These fields drop it instead.
+const storable = (s: string): boolean => !s.includes("\u0000") && s.isWellFormed();
+const adPlatformId = z.string().regex(AD_PLATFORM_ID_PATTERN).optional().catch(undefined);
+const lenient = (n = 256) => z.string().max(n).refine(storable).optional().catch(undefined);
+
+/**
+ * One touch (a visit or a new campaign URL). A bad `id` or `at` drops the touch and never rejects the event. A bad or null `landing_path` or `referrer_origin` drops that field only.
+ * `landing_path` has no query string or fragment. `referrer_origin` is an origin: http or https, a host and an optional port, and no path.
+ */
+export const Touch = z.object({
+  id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/),
+  at: z.iso.datetime({ offset: true }),
+  landing_path: z.string().max(256).regex(/^[^?#]*$/).refine(storable).optional().catch(undefined),
+  referrer_origin: z.string().max(255).regex(/^https?:\/\/[^\s/?#@]+$/).refine(storable).optional().catch(undefined),
+});
+export type Touch = z.infer<typeof Touch>;
+
 export const Context = z.object({
   page_url: short(2048).nullish(),
   page_path: short(256).nullish(),
@@ -73,7 +92,11 @@ export const Context = z.object({
   ip: short(64).nullish(),
   locale: short(35).nullish(),
   timezone: short(64).nullish(),
-  campaign: z.object({ source: short().optional(), medium: short().optional(), name: short().optional(), term: short().optional(), content: short().optional() }).optional(),
+  campaign: z.object({
+    source: short().optional(), medium: short().optional(), name: short().optional(), term: short().optional(), content: short().optional(),
+    utm_id: lenient(), ad_id: adPlatformId, adset_id: adPlatformId, campaign_id: adPlatformId, placement: lenient(),
+  }).optional(),
+  touch: Touch.optional().catch(undefined),
   click_ids: ClickIds.default({}),
   device: DeviceContext.optional(),
   library: z.object({ name: short(64), version: short(32) }).optional(),

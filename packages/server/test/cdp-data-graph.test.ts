@@ -85,7 +85,7 @@ it("persists validated Data Graphs per workspace and refuses unsafe identifiers,
   bad.models.orders.relations[0]!.foreignKey = "order_id";
   bad.models.person.columns.nickname.allowed_uses = ["unclassified_use"];
   assert.equal((await put(bad)).status, 400);
-  await prepareGraphTables(t.db);
+  await prepareGraphTables(t.runtimeDb);
   const aliases = graphFixture();
   const conflicting = { ...aliases, models: { ...aliases.models,
     alternate_orders: { ...aliases.models.orders, name: "alternate_orders" },
@@ -124,7 +124,7 @@ it("uses the active graph for multi-hop and many-to-many audiences, materializat
   const base = `/admin/v1/workspaces/${w.slug}/cdp`;
   const post = (path: string, body: unknown) => t.call("POST", base + path, { admin: true, body });
   const put = (graph: unknown) => t.call("PUT", base + "/data-graph", { admin: true, body: { graph } });
-  await prepareGraphTables(t.db);
+  await prepareGraphTables(t.runtimeDb);
   const graph = graphFixture();
   const accepted = await put(graph);
   assert.equal(accepted.status, 200, accepted.text);

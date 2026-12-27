@@ -1,0 +1,40 @@
+{
+  "name": "02-partial-object-error",
+  "description": "Two custom events in one request; Braze lists events[1] in errors. The first is delivered, the second drops. Email is the identifier when there is no user id. Response body is synthetic, shaped like the documented 201 answer with errors.",
+  "sources": [
+    {
+      "url": "https://www.braze.com/docs/api/endpoints/user_data/post_user_track/",
+      "retrievedOn": "2026-12-23",
+      "note": "A 201 answer may carry errors:[{type, input_array, index}] for rejected objects while the rest are processed. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "restEndpoint": "https://rest.fra-02.braze.eu" },
+  "credentials": { "api_key": "braze_fake_rest_key_0002" },
+  "events": [
+    { "event_id": "login_evt_0001", "event_name": "user_logged_in", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "a@example.com" } },
+    { "event_id": "login_evt_0002", "event_name": "user_logged_in", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "b@example.com" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "user_logged_in", "matchInputs": ["email"] },
+      { "kind": "item", "vendorEventName": "user_logged_in", "matchInputs": ["email"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://rest.fra-02.braze.eu/users/track",
+        "body": {
+          "events": [
+            { "email": "a@example.com", "name": "user_logged_in", "time": "2026-12-06T11:59:00Z", "properties": { "archway_event_id": "login_evt_0001" } },
+            { "email": "b@example.com", "name": "user_logged_in", "time": "2026-12-06T11:59:00Z", "properties": { "archway_event_id": "login_evt_0002" } }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    { "status": 201, "body": { "message": "success", "events_processed": 1, "errors": [{ "type": "'email' is not a valid email address", "input_array": "events", "index": 1 }] } }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

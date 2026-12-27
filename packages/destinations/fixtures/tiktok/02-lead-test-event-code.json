@@ -1,0 +1,36 @@
+{
+  "name": "02-lead-test-event-code",
+  "description": "testMode with a configured test_event_code sends it at the top level. Response body is synthetic.",
+  "sources": [
+    {
+      "url": "https://business-api.tiktok.com/portal/docs?id=1771100865818625",
+      "retrievedOn": "2026-12-23",
+      "note": "test_event_code is a top-level field of the track request. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": { "pixelCode": "CARCHWAY0PIXEL0001", "testEventCode": "TEST12345" },
+  "credentials": { "access_token": "tt_fake_access_token_0002" },
+  "events": [
+    { "event_id": "lead_evt_0002", "event_name": "lead", "occurred_at": "2026-12-06T11:59:00Z", "context": { "ip": "192.0.2.9" } }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "SubmitForm", "matchInputs": ["ip"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://business-api.tiktok.com/open_api/v1.3/event/track/",
+        "body": {
+          "event_source": "web",
+          "event_source_id": "CARCHWAY0PIXEL0001",
+          "test_event_code": "TEST12345",
+          "data": [{ "event": "SubmitForm", "event_time": 1796558340, "event_id": "lead_evt_0002", "user": { "ip": "192.0.2.9" } }]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "code": 0, "message": "OK", "request_id": "synthetic-request-0002", "data": {} } }],
+  "outcomes": [{ "ok": true }],
+  "dryRun": false
+}

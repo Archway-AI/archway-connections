@@ -1,6 +1,6 @@
 // Identity Resolution (IDR), 10-op deterministic attribute patch ledger, consent precedence, and erasure tombstones.
 import { createHash } from "node:crypto";
-import { sanitizeIdentityId } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, sanitizeIdentityId } from "@archwayai/connections-spec";
 
 export type IdentityType = "customer_id" | "email_hash" | "phone_hash" | "instance_id" | "external_id";
 
@@ -37,8 +37,8 @@ export function extractNormalizedIdentities(input: {
     out.push({ idType: "email_hash", idValueNorm: sha256Hex(email), priority: IDENTITY_PRIORITY.email_hash });
   }
 
-  const digits = input.phone?.replace(/\D/g, "");
-  if (digits && digits.length >= 7) {
+  const digits = canonicalPhoneDigits(input.phone);
+  if (digits) {
     out.push({ idType: "phone_hash", idValueNorm: sha256Hex(digits), priority: IDENTITY_PRIORITY.phone_hash });
   }
 
@@ -143,7 +143,7 @@ export function applyProfilePatch(
 }
 
 export interface ConsentLedgerEntry {
-  readonly channel: "email" | "sms" | "push" | "in_app" | "ads" | "analytics";
+  readonly channel: "email" | "sms" | "whatsapp" | "push" | "in_app" | "ads" | "analytics";
   readonly purpose: string;
   readonly status: "subscribed" | "not_subscribed" | "unsubscribed" | "suppressed" | "pending_double_opt_in";
   readonly effectiveAt: string;
@@ -230,8 +230,8 @@ export function identityDenylist(policy: IdentityPolicy): ReadonlySet<string> {
     const normalized = raw.trim().toLowerCase();
     blocked.add(normalized);
     if (normalized.includes("@")) blocked.add(sha256Hex(normalized));
-    const digits = normalized.replace(/\D/g, "");
-    if (digits.length >= 7) blocked.add(sha256Hex(digits));
+    const digits = canonicalPhoneDigits(normalized);
+    if (digits) blocked.add(sha256Hex(digits));
   }
   return blocked;
 }

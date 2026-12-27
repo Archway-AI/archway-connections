@@ -8,12 +8,19 @@ import {
 } from "@archwayai/connections-cdp";
 import type { SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
+import { currentRlsScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 
 type DataGraphRow = { version: number; graph_json: unknown };
 
+// The built-in graph can be saved verbatim. Only upgrade exact copies of the
+// previous default, so a merchant-defined graph never gains an undeclared field.
+const previousDefault = structuredClone(DEFAULT_COMMERCE_SCHEMA_GRAPH);
+Reflect.deleteProperty(previousDefault.models.customers!.columns, "preferred_language");
+Reflect.deleteProperty(previousDefault.models.customers!.columns, "language");
+
 export function validateDataGraph(raw: unknown) {
-  if (isDeepStrictEqual(raw, DEFAULT_COMMERCE_SCHEMA_GRAPH)) {
+  if (isDeepStrictEqual(raw, DEFAULT_COMMERCE_SCHEMA_GRAPH) || isDeepStrictEqual(raw, previousDefault)) {
     return { success: true as const, graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true };
   }
   const parsed = DataGraphSchema.safeParse(raw);
@@ -88,32 +95,35 @@ const DATA_GRAPH_BUNDLE_SQL = `
     ), '[]'::jsonb) AS managed`;
 
 export async function loadDataGraph(db: Db, workspaceId: string, includeDerived = true) {
-  if (!includeDerived) {
-    const result = await db.execute<DataGraphRow>(sql`
-      SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
+  const run = async () => {
+    if (!includeDerived) {
+      const result = await db.execute<DataGraphRow>(sql`
+        SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
+      `);
+      return readDataGraphRow(result.rows[0]);
+    }
+    const result = await db.execute<DataGraphBundleRow>(sql`
+      SELECT
+        (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
+         FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid LIMIT 1) AS graph_row,
+        coalesce((
+          SELECT jsonb_agg(jsonb_build_object(
+            'key', m.key,
+            'ready', coalesce(m.ready AND d.enabled, false),
+            'source_kind', d.source_kind,
+            'entity_name', d.entity_name,
+            'aggregation', d.aggregation,
+            'property_path', d.property_path
+          ))
+          FROM cdp_managed_trait_keys m
+          LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
+          WHERE m.workspace_id = ${workspaceId}::uuid
+        ), '[]'::jsonb) AS managed
     `);
-    return readDataGraphRow(result.rows[0]);
-  }
-  const result = await db.execute<DataGraphBundleRow>(sql`
-    SELECT
-      (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
-       FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid LIMIT 1) AS graph_row,
-      coalesce((
-        SELECT jsonb_agg(jsonb_build_object(
-          'key', m.key,
-          'ready', coalesce(m.ready AND d.enabled, false),
-          'source_kind', d.source_kind,
-          'entity_name', d.entity_name,
-          'aggregation', d.aggregation,
-          'property_path', d.property_path
-        ))
-        FROM cdp_managed_trait_keys m
-        LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
-        WHERE m.workspace_id = ${workspaceId}::uuid
-      ), '[]'::jsonb) AS managed
-  `);
-  const row = result.rows[0];
-  return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
+    const row = result.rows[0];
+    return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 export async function loadDataGraphSnapshot(

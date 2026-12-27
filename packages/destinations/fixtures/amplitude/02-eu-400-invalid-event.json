@@ -1,0 +1,29 @@
+{
+  "name": "02-eu-400-invalid-event",
+  "description": "EU residency endpoint. Amplitude rejects the whole batch with 400 and names events[1] as invalid: event 1 drops, event 0 retries (insert_id makes the resend safe). Response body is synthetic, shaped like the documented 400 answer.",
+  "sources": [
+    {
+      "url": "https://amplitude.com/docs/apis/analytics/http-v2",
+      "retrievedOn": "2026-12-23",
+      "note": "EU endpoint https://api.eu.amplitude.com/2/httpapi; 400 {code:400, error, events_with_invalid_fields:{field:[index]}} rejects the batch. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "region": "eu" },
+  "credentials": { "api_key": "amp_fake_project_api_key_0002" },
+  "events": [
+    { "event_id": "view_evt_0001", "type": "page", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:00Z", "identity": { "instance_id": "device-0001" } },
+    { "event_id": "view_evt_0002", "type": "page", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:01Z", "identity": { "instance_id": "device-0002" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "page_view", "matchInputs": ["device_id"] },
+      { "kind": "item", "vendorEventName": "page_view", "matchInputs": ["device_id"] }
+    ],
+    "requests": [{ "method": "POST", "url": "https://api.eu.amplitude.com/2/httpapi" }]
+  },
+  "responses": [
+    { "status": 400, "body": { "code": 400, "error": "Request missing required field", "events_with_invalid_fields": { "time": [1] } } }
+  ],
+  "outcomes": [{ "ok": false, "class": "retry" }, { "ok": false, "class": "drop" }]
+}

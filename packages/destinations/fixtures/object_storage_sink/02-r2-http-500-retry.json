@@ -1,0 +1,79 @@
+{
+  "name": "R2: 500 on the data object: retry, no manifest written",
+  "sources": [
+    {
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html",
+      "retrievedOn": "2026-12-23",
+      "note": "SigV4 header auth; x-amz-content-sha256 required by S3"
+    },
+    {
+      "url": "https://developers.cloudflare.com/r2/api/s3/api/",
+      "retrievedOn": "2026-12-23",
+      "note": "R2 S3 endpoint https://<account_id>.r2.cloudflarestorage.com, region auto"
+    },
+    {
+      "url": "https://cloud.google.com/storage/docs/uploading-objects",
+      "retrievedOn": "2026-12-23",
+      "note": "JSON API media upload: POST /upload/storage/v1/b/<bucket>/o?uploadType=media&name=<object>"
+    }
+  ],
+  "config": {
+    "provider": "r2",
+    "accountId": "0123456789abcdef0123456789abcdef",
+    "bucket": "acme-lake",
+    "prefix": "lake",
+    "writeManifest": true
+  },
+  "credentials": {
+    "access_key_id": "AKIAFIXTURE0123456789",
+    "secret_access_key": "fixtureSecretAccessKey0123456789abcdefgh"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "PUT",
+        "url": "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/acme-lake/lake/workspace_id%3D0198a000-0000-7000-8000-000000000001/dt%3D2026-12-06/hr%3D10/251b5a4ac91552bd1bbc051291d7cc97dd1a593af8451c711e146db1a6530b9a.ndjson.gz",
+        "headers": {
+          "content-type": "application/gzip"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 500,
+      "body": "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "retry"
+    }
+  ]
+}

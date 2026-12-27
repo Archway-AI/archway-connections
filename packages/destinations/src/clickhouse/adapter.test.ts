@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadCases, recordingFetch, runContractCase } from "@archwayai/connections-sdk/testing";
 import type { MappedItem } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { applySchema, batchToken, chQuery, chRows, clickhouseAdapter, clickhouseConfig, clickhouseUrlProblem, statementsOf } from "./index.ts";
+import { applySchema, batchToken, chQuery, chRows, clickhouseAdapter, clickhouseConfig, clickhouseUrlProblem, SCHEMA_DIR, statementsOf } from "./index.ts";
 import type { ClickHouseConfig, EventsRow } from "./index.ts";
 import { createTestClickHouse, SKIP_MESSAGE } from "./testing.ts";
 
@@ -208,6 +210,19 @@ describe("clickhouse schema files", () => {
   it("split into statements without their comments", () => {
     assert.deepEqual(statementsOf("-- c; not a statement\nCREATE TABLE a (x Int8);\nCREATE TABLE b (y Int8);\n"), ["CREATE TABLE a (x Int8)", "CREATE TABLE b (y Int8)"]);
   });
+  const RETENTION: [string, string][] = [["events", "TTL toDateTime(occurred_at) + INTERVAL 13 MONTH DELETE"], ["delivery_log", "TTL toDateTime(created_at) + INTERVAL 13 MONTH DELETE"]];
+  for (const [table, ttl] of RETENTION) {
+    it(`${table}.sql creates the table with a 13 month TTL`, () => {
+      const [create, ...rest] = statementsOf(readFileSync(join(SCHEMA_DIR, `${table}.sql`), "utf8"));
+      assert.equal(rest.length, 0);
+      assert.match(create!, new RegExp(`^CREATE TABLE IF NOT EXISTS ${table}\\b`));
+      assert.ok(create!.includes(`\n${ttl}\n`), create);
+    });
+  }
+  it("the retention migration gives existing tables the same TTL", () => {
+    const migration = statementsOf(readFileSync(fileURLToPath(new URL("../../../../clickhouse/migrations/0001_retention_ttl.sql", import.meta.url)), "utf8"));
+    assert.deepEqual(migration, RETENTION.map(([table, ttl]) => `ALTER TABLE ${table} MODIFY ${ttl}`));
+  });
 });
 
 const ch = await createTestClickHouse();
@@ -225,6 +240,14 @@ describe("clickhouse against a real server", { skip: ch ? false : SKIP_MESSAGE }
     await applySchema(target);
     const tables = (await chRows(target, `SELECT name FROM system.tables WHERE database = '${ch!.database}' ORDER BY name`)).map((r) => r[0]);
     assert.deepEqual(tables, ["delivery_log", "events"]);
+  });
+
+  it("both tables carry the retention TTL, and the migration applies cleanly to them", async () => {
+    const ttlOf = async () => (await chRows(target, `SELECT name, engine_full FROM system.tables WHERE database = '${ch!.database}' ORDER BY name`)).map(([name, engine]) => [name, /TTL toDateTime\((\w+)\) \+ toIntervalMonth\(13\)/.exec(engine!)?.[1]]);
+    assert.deepEqual(await ttlOf(), [["delivery_log", "created_at"], ["events", "occurred_at"]]);
+    const migration = readFileSync(fileURLToPath(new URL("../../../../clickhouse/migrations/0001_retention_ttl.sql", import.meta.url)), "utf8");
+    for (const statement of statementsOf(migration)) await chQuery(target, statement);
+    assert.deepEqual(await ttlOf(), [["delivery_log", "created_at"], ["events", "occurred_at"]]);
   });
 
   it("send inserts the rows, and nothing raw about the person is stored", async () => {

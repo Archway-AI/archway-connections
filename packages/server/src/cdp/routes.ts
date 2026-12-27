@@ -9,6 +9,7 @@ import {
   DATA_GRAPH_USES,
   evaluateColumnAccess,
   evaluateInAppEligibility,
+  isValidAccountId,
   isGovernedDataGraph,
   isSafeActionUrl,
   JourneyGraphSchema,
@@ -24,26 +25,38 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
+import { resolveJourneyObjectTrigger } from "./journey-enroll.ts";
+import { matchesJourneyReview, ReviewBinding, reviewSendAllowed } from "./review-context.ts";
+import { runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import { destinations, sources } from "../db/schema.ts";
 import type { DestinationRow } from "../router.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
+import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
-import { storeAndRouteIn } from "../ingest.ts";
+import { storeAndRouteBatchIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { rateLimitIp } from "../client-ip.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { ResolveProfileRequestSchema, resolveWorkspaceProfile } from "./profile-resolve.ts";
+import { mountAdminProfileDecisionRoute } from "./decision-routes.ts";
+import { mountFrequencyCapRoutes } from "./frequency-cap-runtime.ts";
 import { profileConsentKeys } from "./idr.ts";
 import { computeScores, ScoreInputError } from "./scores.ts";
 import { mountWarehouseRoutes } from "../warehouses/routes.ts";
 import { mountTraitRoutes } from "./computed-traits.ts";
 import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
+import { mountCsvIoRoutes } from "./csv-io.ts";
+import { mountSuppressionRoutes } from "./suppressions-api.ts";
 import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
+import { mountAudienceCountRoute } from "./audience-count.ts";
+import { mountCatalogRoutes } from "./catalog.ts";
+import { mountCustomObjectRoutes } from "./custom-objects.ts";
 import type { ConfigAuditActor } from "../config-as-code.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
@@ -294,11 +307,16 @@ async function persistInboxEvents(
   if (!items.length) return;
   const plan = await activeTrackingPlan(tx, workspaceId);
   const assessed = plan ? await enforceTrackingPlan(tx, source, plan, items, nowOf(tx)) : items;
+  const unblocked = assessed.filter((item) => !("blocked" in item && item.blocked));
+  if (unblocked.length === 0) return;
   // All telemetry in this operation is for the one profile already locked by the inbox transaction.
-  for (const item of assessed) {
-    if ("blocked" in item && item.blocked) continue;
-    await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
-  }
+  const results = await storeAndRouteBatchIn(
+    tx,
+    { ...source, userIdKind: "profile" },
+    unblocked.map((item) => ({ event: item.event, stated: false })),
+    { prelocked: true, lockedProfileIds: new Set([canonicalUuid(profileId)]), dests: opts.dests },
+  );
+  await resolveCorrections(tx, source, plan, unblocked, results, nowOf(tx));
 }
 
 function mapMessageRow(row: Record<string, unknown>): InAppFeedMessage {
@@ -348,22 +366,24 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     let workspaceId: string;
     let isAnonymous = true;
     let eligibleProfileId: string | null = null;
+    let eligibleAccountId: string | null = null;
     let rateKey: string;
 
     if (tok) {
       const v = verifyCustomerToken(tok, secrets(), { expectedWorkspaceId: wsCheck.workspaceId, nowSec });
       if (!v.ok) return c.json({ error: v.error }, v.status);
-      if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+      if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
         return c.json({ error: "invalid_claims" }, 401);
       }
       const gate = shopperLimiter.take(`elig:p:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
       if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
-      if (await isProfileTombstoned(deps.db, v.claims.workspaceId, v.claims.profileId)) {
+      if (await runWithWorkspaceScope(v.claims.workspaceId, () => isProfileTombstoned(deps.db, v.claims.workspaceId, v.claims.profileId))) {
         return c.json({ error: "profile_erased" }, 401);
       }
       workspaceId = v.claims.workspaceId;
       isAnonymous = false;
       eligibleProfileId = v.claims.profileId;
+      eligibleAccountId = v.claims.accountId ?? null;
     } else {
       const wsHeader = wsCheck.workspaceId ?? "";
       const cid = (c.req.header("x-archway-cid") ?? "").trim();
@@ -383,22 +403,25 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       workspaceId = wsHeader;
     }
 
-    const res = await deps.db.execute(
-      sql`SELECT c.*, p.audiences_cache, g.workspace_id IS NOT NULL AS governed
-          FROM in_app_campaigns c
-          LEFT JOIN cdp_profiles p ON p.workspace_id = c.workspace_id AND p.profile_id = ${eligibleProfileId}::uuid
-          LEFT JOIN cdp_data_graphs g ON g.workspace_id = c.workspace_id
-          WHERE c.workspace_id = ${workspaceId}::uuid AND c.status = 'live' AND p.suppressed_at IS NULL
-            AND (g.workspace_id IS NULL OR (c.required_audience_ids = '[]'::jsonb AND c.excluded_audience_ids = '[]'::jsonb)
-              OR (p.profile_id IS NOT NULL AND g.audiences_ready AND NOT EXISTS (
-                SELECT 1 FROM jsonb_array_elements_text(c.required_audience_ids || c.excluded_audience_ids) ref(id)
-                WHERE NOT EXISTS (SELECT 1 FROM cdp_audiences a WHERE a.workspace_id = c.workspace_id
-                  AND a.graph_usable AND a.audience_id::text = lower(ref.id)))))`,
+    const res = await runWithWorkspaceScope(workspaceId, () =>
+      deps.db.execute(
+        sql`SELECT c.*, p.audiences_cache, g.workspace_id IS NOT NULL AS governed
+            FROM in_app_campaigns c
+            LEFT JOIN cdp_profiles p ON p.workspace_id = c.workspace_id AND p.profile_id = ${eligibleProfileId}::uuid
+            LEFT JOIN cdp_data_graphs g ON g.workspace_id = c.workspace_id
+            WHERE c.workspace_id = ${workspaceId}::uuid AND c.status = 'live' AND p.suppressed_at IS NULL
+              AND (g.workspace_id IS NULL OR (c.required_audience_ids = '[]'::jsonb AND c.excluded_audience_ids = '[]'::jsonb)
+                OR (p.profile_id IS NOT NULL AND g.audiences_ready AND NOT EXISTS (
+                  SELECT 1 FROM jsonb_array_elements_text(c.required_audience_ids || c.excluded_audience_ids) ref(id)
+                  WHERE NOT EXISTS (SELECT 1 FROM cdp_audiences a WHERE a.workspace_id = c.workspace_id
+                    AND a.graph_usable AND a.audience_id::text = lower(ref.id)))))`,
+      ),
     );
     const rows = res.rows as Record<string, unknown>[];
     const audiencesCache = (rows[0]?.audiences_cache ?? {}) as Record<string, boolean>;
     const readAudienceIds = (input: unknown, governed: unknown): string[] =>
       Array.isArray(input) ? (input as string[]).map((id) => governed ? id.toLowerCase() : id) : [];
+    const readAccountIds = (input: unknown): string[] => (Array.isArray(input) ? input.filter(isValidAccountId) : []);
     const campaigns: InAppCampaignRule[] = rows.map((r) => ({
       campaignId: String(r.campaign_id),
       name: String(r.name),
@@ -407,6 +430,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       allowAnonymous: Boolean(r.allow_anonymous),
       requiredAudienceIds: readAudienceIds(r.required_audience_ids, r.governed),
       excludedAudienceIds: readAudienceIds(r.excluded_audience_ids, r.governed),
+      requiredAccountIds: readAccountIds((r.trigger_rule as { requiredAccountIds?: unknown; required_account_ids?: unknown } | null)?.required_account_ids ?? (r.trigger_rule as { requiredAccountIds?: unknown } | null)?.requiredAccountIds ?? r.required_account_ids),
       triggerRule: (r.trigger_rule ?? { eventName: "page_view" }) as InAppCampaignRule["triggerRule"],
       elements: Array.isArray(r.elements_json) ? (r.elements_json as Record<string, unknown>[]) : [],
       minTriggerIntervalSec: Number(r.min_trigger_interval_sec ?? 86_400),
@@ -415,8 +439,11 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       endsAt: r.ends_at instanceof Date ? r.ends_at.toISOString() : typeof r.ends_at === "string" ? r.ends_at : null,
     }));
 
-    const eligible = evaluateInAppEligibility({ campaigns, isAnonymous, audiencesCache, nowIso: now.toISOString() }).map(
-      ({ requiredAudienceIds: _req, excludedAudienceIds: _excl, ...publicRule }) => publicRule,
+    const eligible = evaluateInAppEligibility({ campaigns, isAnonymous, accountId: eligibleAccountId, audiencesCache, nowIso: now.toISOString() }).map(
+      ({ requiredAudienceIds: _req, excludedAudienceIds: _excl, requiredAccountIds: _acct, ...publicRule }) => {
+        const { required_account_ids: _snake, requiredAccountIds: _camel, ...publicTrigger } = (publicRule.triggerRule ?? {}) as Record<string, unknown>;
+        return { ...publicRule, triggerRule: publicTrigger as InAppCampaignRule["triggerRule"] };
+      },
     );
     return c.json({ campaigns: eligible });
   });
@@ -432,91 +459,93 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
-    if (await isProfileTombstoned(deps.db, v.claims.workspaceId, v.claims.profileId)) {
-      return c.json({ error: "profile_erased" }, 401);
-    }
+    return runWithWorkspaceScope(v.claims.workspaceId, async () => {
+      if (await isProfileTombstoned(deps.db, v.claims.workspaceId, v.claims.profileId)) {
+        return c.json({ error: "profile_erased" }, 401);
+      }
 
-    const feedId = validFeedId(c.req.query("feedId"));
-    if (!feedId) return c.json({ error: "invalid_feed_id" }, 400);
-    const statusFilter = c.req.query("status") ?? "all";
-    const rawLimit = Number(c.req.query("limit") ?? 100);
-    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 100) : 100;
-    const rawCursor = c.req.query("cursor");
-    const cursor = rawCursor ? decodeInboxCursor(rawCursor) : null;
-    if (rawCursor && !cursor) {
-      return c.json({ error: "invalid_cursor" }, 400);
-    }
-    const statusSql =
-      statusFilter === "unread"
-        ? sql`AND read_at IS NULL`
-        : statusFilter === "unseen"
-          ? sql`AND seen_at IS NULL`
-          : sql``;
-    const cursorSql = cursor
-      ? sql`AND (
-              priority > ${cursor.priority}
-              OR (priority = ${cursor.priority} AND created_at < ${cursor.created_at}::timestamptz)
-              OR (priority = ${cursor.priority} AND created_at = ${cursor.created_at}::timestamptz AND message_id < ${cursor.message_id}::uuid)
-            )`
-      : sql``;
+      const feedId = validFeedId(c.req.query("feedId"));
+      if (!feedId) return c.json({ error: "invalid_feed_id" }, 400);
+      const statusFilter = c.req.query("status") ?? "all";
+      const rawLimit = Number(c.req.query("limit") ?? 100);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 100) : 100;
+      const rawCursor = c.req.query("cursor");
+      const cursor = rawCursor ? decodeInboxCursor(rawCursor) : null;
+      if (rawCursor && !cursor) {
+        return c.json({ error: "invalid_cursor" }, 400);
+      }
+      const statusSql =
+        statusFilter === "unread"
+          ? sql`AND read_at IS NULL`
+          : statusFilter === "unseen"
+            ? sql`AND seen_at IS NULL`
+            : sql``;
+      const cursorSql = cursor
+        ? sql`AND (
+                priority > ${cursor.priority}
+                OR (priority = ${cursor.priority} AND created_at < ${cursor.created_at}::timestamptz)
+                OR (priority = ${cursor.priority} AND created_at = ${cursor.created_at}::timestamptz AND message_id < ${cursor.message_id}::uuid)
+              )`
+        : sql``;
 
-    // Compute exact badge metadata over the ENTIRE active delivered feed (never truncated by pagination LIMIT).
-    const metaRes = await deps.db.execute<{ total_count: number; unread_count: number; unseen_count: number }>(
-      sql`SELECT
-            COUNT(*)::int AS total_count,
-            COUNT(*) FILTER (WHERE read_at IS NULL)::int AS unread_count,
-            COUNT(*) FILTER (WHERE seen_at IS NULL)::int AS unseen_count
-          FROM in_app_messages
-          WHERE workspace_id = ${v.claims.workspaceId}::uuid
-            AND profile_id = ${v.claims.profileId}::uuid
-            AND feed_id = ${feedId}
-            AND delivery_status = 'delivered'
-            AND retracted_at IS NULL
-            AND archived_at IS NULL
-            AND (expires_at IS NULL OR expires_at > ${nowIso}::timestamptz)`,
-    );
-    const mRow = metaRes.rows[0];
-    const metadata = {
-      total_count: Number(mRow?.total_count ?? 0),
-      unread_count: Number(mRow?.unread_count ?? 0),
-      unseen_count: Number(mRow?.unseen_count ?? 0),
-    };
+      // Compute exact badge metadata over the ENTIRE active delivered feed (never truncated by pagination LIMIT).
+      const metaRes = await deps.db.execute<{ total_count: number; unread_count: number; unseen_count: number }>(
+        sql`SELECT
+              COUNT(*)::int AS total_count,
+              COUNT(*) FILTER (WHERE read_at IS NULL)::int AS unread_count,
+              COUNT(*) FILTER (WHERE seen_at IS NULL)::int AS unseen_count
+            FROM in_app_messages
+            WHERE workspace_id = ${v.claims.workspaceId}::uuid
+              AND profile_id = ${v.claims.profileId}::uuid
+              AND feed_id = ${feedId}
+              AND delivery_status = 'delivered'
+              AND retracted_at IS NULL
+              AND archived_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ${nowIso}::timestamptz)`,
+      );
+      const mRow = metaRes.rows[0];
+      const metadata = {
+        total_count: Number(mRow?.total_count ?? 0),
+        unread_count: Number(mRow?.unread_count ?? 0),
+        unseen_count: Number(mRow?.unseen_count ?? 0),
+      };
 
-    // Stable keyset pagination ordered by (priority ASC, created_at DESC, message_id DESC) with microsecond-lossless cursor.
-    const res = await deps.db.execute(
-      sql`SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
-          FROM in_app_messages
-          WHERE workspace_id = ${v.claims.workspaceId}::uuid
-            AND profile_id = ${v.claims.profileId}::uuid
-            AND feed_id = ${feedId}
-            AND delivery_status = 'delivered'
-            AND retracted_at IS NULL
-            AND archived_at IS NULL
-            AND (expires_at IS NULL OR expires_at > ${nowIso}::timestamptz)
-            ${statusSql}
-            ${cursorSql}
-          ORDER BY priority ASC, created_at DESC, message_id DESC
-          LIMIT ${limit + 1}`,
-    );
-    const rawRows = res.rows as Record<string, unknown>[];
-    const hasMore = rawRows.length > limit;
-    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
-    const items = pageRows.map(mapMessageRow);
-    const lastRaw = pageRows[pageRows.length - 1];
-    const next_cursor =
-      hasMore && lastRaw
-        ? encodeInboxCursor({
-            priority: Number(lastRaw.priority ?? 100),
-            createdAtCursor: String(lastRaw.created_at_cursor),
-            messageId: String(lastRaw.message_id),
-          })
-        : null;
-    return c.json({ items, metadata, next_cursor });
+      // Stable keyset pagination ordered by (priority ASC, created_at DESC, message_id DESC) with microsecond-lossless cursor.
+      const res = await deps.db.execute(
+        sql`SELECT *, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
+            FROM in_app_messages
+            WHERE workspace_id = ${v.claims.workspaceId}::uuid
+              AND profile_id = ${v.claims.profileId}::uuid
+              AND feed_id = ${feedId}
+              AND delivery_status = 'delivered'
+              AND retracted_at IS NULL
+              AND archived_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ${nowIso}::timestamptz)
+              ${statusSql}
+              ${cursorSql}
+            ORDER BY priority ASC, created_at DESC, message_id DESC
+            LIMIT ${limit + 1}`,
+      );
+      const rawRows = res.rows as Record<string, unknown>[];
+      const hasMore = rawRows.length > limit;
+      const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const items = pageRows.map(mapMessageRow);
+      const lastRaw = pageRows[pageRows.length - 1];
+      const next_cursor =
+        hasMore && lastRaw
+          ? encodeInboxCursor({
+              priority: Number(lastRaw.priority ?? 100),
+              createdAtCursor: String(lastRaw.created_at_cursor),
+              messageId: String(lastRaw.message_id),
+            })
+          : null;
+      return c.json({ items, metadata, next_cursor });
+    });
   });
 
   app.post("/v1/inbox/mark-all-read", async (c) => {
@@ -528,7 +557,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -537,7 +566,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     const feedId = validFeedId(c.req.query("feedId"));
     if (!feedId) return c.json({ error: "invalid_feed_id" }, 400);
     const nowIso = now.toISOString();
-    const resTx = await inTransaction(deps, async (tx) => {
+    const resTx = await runWithWorkspaceScope(v.claims.workspaceId, () => inTransaction(deps, async (tx) => {
       const locks = erasureGuardsForKeys(v.claims.workspaceId, [`uid:${canonicalUuid(v.claims.profileId)}`]).lockKeys;
       await acquireErasureLocks(tx.db, locks);
       if (await isProfileTombstoned(tx.db, v.claims.workspaceId, v.claims.profileId)) {
@@ -590,7 +619,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
           rows.map(msg => buildInboxEvent("message_opened", msg, nowIso)), { scope, dests });
       }
       return { erased: false as const, updated: rows.length, hasMore };
-    });
+    }));
     if (resTx.erased) return c.json({ error: "profile_erased" }, 401);
     return c.json({ updated: resTx.updated, ...(resTx.hasMore ? { has_more: true } : {}) });
   });
@@ -605,7 +634,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -618,7 +647,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       return c.json({ error: "invalid_action" }, 400);
     }
 
-    const outcome = await inTransaction(deps, async (tx) => {
+    const outcome = await runWithWorkspaceScope(v.claims.workspaceId, () => inTransaction(deps, async (tx) => {
       const locks = erasureGuardsForKeys(v.claims.workspaceId, [`uid:${canonicalUuid(v.claims.profileId)}`]).lockKeys;
       await acquireErasureLocks(tx.db, locks);
       if (await isProfileTombstoned(tx.db, v.claims.workspaceId, v.claims.profileId)) {
@@ -689,7 +718,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       const src = await ensureInAppSystemSource(tx, v.claims.workspaceId);
       await persistInboxEvents(tx, src, v.claims.workspaceId, v.claims.profileId, [event]);
       return { kind: "ok" as const, body: { message, event, changed: true } };
-    });
+    }));
 
     if (outcome.kind === "erased") return c.json({ error: "profile_erased" }, 401);
     if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
@@ -754,6 +783,35 @@ export function mountAdminCdpRoutes(
     }
   });
 
+  admin.get("/workspaces/:ws/cdp/journeys/:journeyId/runs/:runId/review-context", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const journeyId = c.req.param("journeyId").toLowerCase();
+    const runId = c.req.param("runId").toLowerCase();
+    const query = ReviewBinding.safeParse(c.req.query());
+    if (!query.success || !z.string().uuid().safeParse(journeyId).success || !z.string().uuid().safeParse(runId).success) {
+      return c.json({ error: "invalid_review" }, 400);
+    }
+    c.header("Cache-Control", "private, no-store");
+    const review = query.data;
+    return runWithWorkspaceScope(w.id, async () => {
+      if (!await matchesJourneyReview(deps.db, w.id, journeyId, runId, review)) {
+        return c.json({ error: "review_not_pending" }, 409);
+      }
+      if (!await reviewSendAllowed(deps.db, w.id, journeyId, review, nowOf(deps))) {
+        return c.json({ error: "review_deferred" }, 409);
+      }
+      const source = await resolveJourneyObjectTrigger(deps, w.id, runId, {
+        profileId: review.profile_id, journeyId, versionId: review.version_id,
+      });
+      if (source.status === "unavailable") return c.json({ error: "review_no_longer_eligible" }, 409);
+      return c.json({
+        status: "ready", workspace_id: w.id, journey_id: journeyId, run_id: runId, ...review,
+        ...(source.status === "resolved" ? { trigger: source.trigger } : {}),
+      });
+    });
+  });
+
   admin.post("/workspaces/:ws/cdp/journeys/simulate", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -768,6 +826,10 @@ export function mountAdminCdpRoutes(
             attributes: z.record(z.string(), z.unknown()).default({}),
             correlationKey: z.string().optional(),
             consentEmailSubscribed: z.boolean().optional(),
+            consentSmsSubscribed: z.boolean().optional(),
+            consentPushSubscribed: z.boolean().optional(),
+            triggerProps: z.record(z.string(), z.unknown()).optional(),
+            traits: z.record(z.string(), z.unknown()).optional(),
             futureEvents: z.array(z.object({ eventName: z.string(), atOffsetSec: z.number().int().min(0), correlationKey: z.string().optional(), properties: z.record(z.string(), z.unknown()).optional() })).optional(),
           }),
         ).min(1).max(100),
@@ -777,6 +839,7 @@ export function mountAdminCdpRoutes(
 
     try {
       const report = simulateJourney(body.data.graph, body.data.profiles, {
+        dataGraph: await loadDataGraph(deps.db, w.id),
         horizonSec: body.data.horizon_sec,
         nodeStatuses: body.data.node_statuses,
       });
@@ -811,7 +874,7 @@ export function mountAdminCdpRoutes(
         allow_anonymous: z.boolean().default(false),
         required_audience_ids: z.array(z.string().min(1).max(128)).max(50).default([]),
         excluded_audience_ids: z.array(z.string().min(1).max(128)).max(50).default([]),
-        trigger_rule: z.object({ eventName: z.string().min(1).max(128), urlGlob: z.string().max(512).optional(), delaySec: z.number().int().min(0).max(86_400).optional() }),
+        trigger_rule: z.object({ eventName: z.string().min(1).max(128), urlGlob: z.string().max(512).optional(), delaySec: z.number().int().min(0).max(86_400).optional(), required_account_ids: z.array(z.string().min(1).max(128).refine(isValidAccountId)).max(50).optional() }),
         elements: z.array(z.record(z.string(), z.unknown())).max(50).default([]),
       })
       .safeParse(await c.req.json().catch(() => null));
@@ -953,149 +1016,147 @@ export function mountAdminCdpRoutes(
 
     const nowIso = nowOf(deps).toISOString();
     const driver = new PostgresWarehouseDriver();
-    type PgClientLike = {
-      query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-      release: () => void;
-    };
-    const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
-
-    const client = await pool.connect();
-    let inReadTx = false;
     try {
-      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      inReadTx = true;
-      await client.query("SET LOCAL statement_timeout = '10000'");
-      await client.query("SET LOCAL lock_timeout = '3000'");
-      const { graph, version } = await loadDataGraphSnapshot(client, w.id);
-      if (version > 0 && body.data.exclude_audience_ids.length > 0) {
-        const readiness = await client.query<{ audiences_ready: boolean }>(
-          "SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [w.id],
-        );
-        if (!readiness.rows[0]?.audiences_ready) throw new AudienceCompileError("Excluded audience memberships are being rebuilt.");
-      }
-      const evalIr = async (ir: z.infer<typeof AudienceIRSchema>): Promise<string[]> => {
-        const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, graph, {
-          context: body.data.context,
-          audienceMemberships: version > 0 ? "published" : undefined,
-          nowIso,
-          reconcileConsentWithdrawals: true,
-        });
-        const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
-        const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);
-        if (res.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
-          throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
-        }
-        return res.rows.map((r) => String(r.profile_id));
-      };
+      return await withScopedClient(
+        deps.db,
+        { kind: "workspace", workspaceId: w.id },
+        async (client) => {
+          const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+          if (version > 0 && body.data.exclude_audience_ids.length > 0) {
+            const readiness = await client.query<{ audiences_ready: boolean }>(
+              "SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [w.id],
+            );
+            if (!readiness.rows[0]?.audiences_ready) throw new AudienceCompileError("Excluded audience memberships are being rebuilt.");
+          }
+          const evalIr = async (ir: z.infer<typeof AudienceIRSchema>): Promise<string[]> => {
+            const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, graph, {
+              context: body.data.context,
+              audienceMemberships: version > 0 ? "published" : undefined,
+              nowIso,
+              reconcileConsentWithdrawals: true,
+            });
+            const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
+            const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);
+            if (res.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
+              throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
+            }
+            return res.rows.map((r) => String(r.profile_id));
+          };
 
-      const included = new Set<string>();
-      if (body.data.ir) {
-        for (const pid of await evalIr(body.data.ir)) included.add(pid);
-      }
-      const incIds = [...new Set(body.data.include_audience_ids.map(canonicalUuid))];
-      const exclIds = [...new Set(body.data.exclude_audience_ids.map(canonicalUuid))];
-      const allIds = [...new Set([...incIds, ...exclIds])];
-      const byId = new Map<string, z.infer<typeof AudienceIRSchema>>();
-      const invalidIds: string[] = [];
-      if (allIds.length > 0) {
-        const rows = await client.query<{ audience_id: string; ir_json: unknown; graph_usable: boolean }>(
-          "SELECT audience_id, ir_json, graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = ANY($2::uuid[])",
-          [w.id, allIds],
-        );
-        for (const r of rows.rows) {
-          const aid = canonicalUuid(String(r.audience_id));
-          try {
-            assertAudienceIrBounds(r.ir_json);
-            const parsed = AudienceIRSchema.safeParse(r.ir_json);
-            if (parsed.success && r.graph_usable) byId.set(aid, parsed.data);
-            else invalidIds.push(aid);
-          } catch {
-            invalidIds.push(aid);
+          const included = new Set<string>();
+          if (body.data.ir) {
+            for (const pid of await evalIr(body.data.ir)) included.add(pid);
           }
-        }
-      }
-      if (invalidIds.length > 0) {
-        await client.query("COMMIT");
-        inReadTx = false;
-        return c.json({ error: "invalid_audience_ir", invalid_audience_ids: invalidIds.sort() }, 400);
-      }
-      const missingIncludeIds = incIds.filter((id) => !byId.has(id));
-      const missingExcludeIds = exclIds.filter((id) => !byId.has(id));
-      if (missingIncludeIds.length > 0 || missingExcludeIds.length > 0) {
-        await client.query("COMMIT");
-        inReadTx = false;
-        return c.json(
-          {
-            error: "audience_not_found",
-            missing_include_ids: missingIncludeIds,
-            missing_exclude_ids: missingExcludeIds,
-          },
-          404,
-        );
-      }
-      for (const incId of incIds) {
-        for (const pid of await evalIr(byId.get(incId)!)) included.add(pid);
-      }
-      const { include_list_ids, exclude_list_ids } = body.data;
-      const listIds = [...new Set([...include_list_ids, ...exclude_list_ids].map(canonicalUuid))];
-      if (listIds.length) {
-        if (isGovernedDataGraph(graph)) {
-          const use = body.data.context;
-          if (use === "external_sync" || use === "external_destination" || use === "warehouse_export") {
-            throw new AudienceCompileError("Static list membership has no export-use classification.");
+          const incIds = [...new Set(body.data.include_audience_ids.map(canonicalUuid))];
+          const exclIds = [...new Set(body.data.exclude_audience_ids.map(canonicalUuid))];
+          const allIds = [...new Set([...incIds, ...exclIds])];
+          const byId = new Map<string, z.infer<typeof AudienceIRSchema>>();
+          const invalidIds: string[] = [];
+          if (allIds.length > 0) {
+            const rows = await client.query<{ audience_id: string; ir_json: unknown; graph_usable: boolean }>(
+              "SELECT audience_id, ir_json, graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = ANY($2::uuid[])",
+              [w.id, allIds],
+            );
+            for (const r of rows.rows) {
+              const aid = canonicalUuid(String(r.audience_id));
+              try {
+                assertAudienceIrBounds(r.ir_json);
+                const parsed = AudienceIRSchema.safeParse(r.ir_json);
+                if (parsed.success && r.graph_usable) byId.set(aid, parsed.data);
+                else invalidIds.push(aid);
+              } catch {
+                invalidIds.push(aid);
+              }
+            }
           }
-          const access = evaluateColumnAccess(graph, graph.parentModel, "profile_id", "segmentation");
-          if (!access.allowed) throw new AudienceCompileError(access.reason ?? "Profile segmentation is blocked.");
-        }
-        const lists = await client.query<{ list_id: string }>(
-          "SELECT list_id FROM cdp_lists WHERE workspace_id = $1::uuid AND list_id = ANY($2::uuid[])",
-          [w.id, listIds],
-        );
-        if (lists.rows.length !== listIds.length) {
-          await client.query("COMMIT");
-          inReadTx = false;
-          return c.json({ error: "list_not_found" }, 404);
-        }
-      }
-      const excluded = new Set<string>();
-      for (const exclId of exclIds) {
-        for (const pid of await evalIr(byId.get(exclId)!)) {
-          if (listIds.length) excluded.add(pid);
-          else included.delete(pid);
-        }
-      }
-      if (listIds.length) {
-        const members = await client.query<{ profile_id: string }>(`
-          WITH candidates AS (
-            SELECT unnest($2::uuid[]) AS profile_id
-            UNION ALL
-            SELECT profile_id FROM cdp_list_memberships WHERE workspace_id = $1::uuid AND list_id = ANY($3::uuid[])
-            EXCEPT
-            SELECT unnest($5::uuid[])
-          )
-          SELECT p.profile_id FROM candidates JOIN cdp_profiles p USING (profile_id)
-          WHERE p.workspace_id = $1::uuid AND p.suppressed_at IS NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM cdp_list_memberships m WHERE m.workspace_id = p.workspace_id
-                AND m.profile_id = p.profile_id AND m.list_id = ANY($4::uuid[])
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = p.workspace_id
-                AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || p.profile_id, 'UTF8')), 'hex'),
-                                          encode(sha256(convert_to('erasure:uid:' || p.profile_id, 'UTF8')), 'hex'))
-            )
-          LIMIT $6`, [w.id, [...included], include_list_ids, exclude_list_ids, [...excluded], AUDIENCE_RESOLVE_MAX_PROFILES + 1]);
-        if (members.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
-          throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
-        }
-        included.clear();
-        for (const row of members.rows) included.add(row.profile_id);
-      }
-      await client.query("COMMIT");
-      inReadTx = false;
-      return c.json({ as_of: nowIso, profile_ids: [...included].sort(), ...(listIds.length ? { lists_resolved: true } : {}) });
+          if (invalidIds.length > 0) {
+            return c.json({ error: "invalid_audience_ir", invalid_audience_ids: invalidIds.sort() }, 400);
+          }
+          const missingIncludeIds = incIds.filter((id) => !byId.has(id));
+          const missingExcludeIds = exclIds.filter((id) => !byId.has(id));
+          if (missingIncludeIds.length > 0 || missingExcludeIds.length > 0) {
+            return c.json(
+              {
+                error: "audience_not_found",
+                missing_include_ids: missingIncludeIds,
+                missing_exclude_ids: missingExcludeIds,
+              },
+              404,
+            );
+          }
+          for (const incId of incIds) {
+            for (const pid of await evalIr(byId.get(incId)!)) included.add(pid);
+          }
+          const { include_list_ids, exclude_list_ids } = body.data;
+          const listIds = [...new Set([...include_list_ids, ...exclude_list_ids].map(canonicalUuid))];
+          if (listIds.length) {
+            if (isGovernedDataGraph(graph)) {
+              const use = body.data.context;
+              if (use === "external_sync" || use === "external_destination" || use === "warehouse_export") {
+                throw new AudienceCompileError("Static list membership has no export-use classification.");
+              }
+              const access = evaluateColumnAccess(graph, graph.parentModel, "profile_id", "segmentation");
+              if (!access.allowed) throw new AudienceCompileError(access.reason ?? "Profile segmentation is blocked.");
+            }
+            const lists = await client.query<{ list_id: string }>(
+              "SELECT list_id FROM cdp_lists WHERE workspace_id = $1::uuid AND list_id = ANY($2::uuid[])",
+              [w.id, listIds],
+            );
+            if (lists.rows.length !== listIds.length) {
+              return c.json({ error: "list_not_found" }, 404);
+            }
+          }
+          const excluded = new Set<string>();
+          for (const exclId of exclIds) {
+            for (const pid of await evalIr(byId.get(exclId)!)) {
+              if (listIds.length) excluded.add(pid);
+              else included.delete(pid);
+            }
+          }
+          if (listIds.length) {
+            const members = await client.query<{ profile_id: string }>(`
+              WITH candidates AS (
+                SELECT unnest($2::uuid[]) AS profile_id
+                UNION ALL
+                SELECT profile_id FROM cdp_list_memberships WHERE workspace_id = $1::uuid AND list_id = ANY($3::uuid[])
+                EXCEPT
+                SELECT unnest($5::uuid[])
+              )
+              SELECT p.profile_id FROM candidates JOIN cdp_profiles p USING (profile_id)
+              WHERE p.workspace_id = $1::uuid AND p.suppressed_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM cdp_list_memberships m WHERE m.workspace_id = p.workspace_id
+                    AND m.profile_id = p.profile_id AND m.list_id = ANY($4::uuid[])
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = p.workspace_id
+                    AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || p.profile_id, 'UTF8')), 'hex'),
+                                              encode(sha256(convert_to('erasure:uid:' || p.profile_id, 'UTF8')), 'hex'))
+                )
+              LIMIT $6`, [w.id, [...included], include_list_ids, exclude_list_ids, [...excluded], AUDIENCE_RESOLVE_MAX_PROFILES + 1]);
+            if (members.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
+              throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
+            }
+            included.clear();
+            for (const row of members.rows) included.add(row.profile_id);
+          }
+          const exporting = body.data.context === "warehouse_export";
+          if (exporting && isGovernedDataGraph(graph)) {
+            const access = evaluateColumnAccess(graph, graph.parentModel, "profile_id", "warehouse_export");
+            if (!access.allowed) throw new AudienceCompileError(access.reason ?? "Profile export is blocked.");
+          }
+          return c.json({
+            as_of: nowIso, profile_ids: [...included].sort(),
+            ...(listIds.length ? { lists_resolved: true } : {}),
+            ...(exporting ? { export_workspace_id: w.id } : {}),
+          });
+        },
+        {
+          beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
+        },
+      );
     } catch (err) {
-      if (inReadTx) await client.query("ROLLBACK").catch(() => {});
       if (err instanceof AudienceCompileError) {
         return c.json({ error: "resolve_refused", detail: err.message }, 400);
       }
@@ -1105,13 +1166,12 @@ export function mountAdminCdpRoutes(
       if (pgCode === "57014") return c.json({ error: "resolve_refused", detail: "query_timeout" }, 400);
       if (pgCode === "22P02" || pgCode === "22007") return c.json({ error: "resolve_refused", detail: "invalid_query_value" }, 400);
       return c.json({ error: "internal_error" }, 500);
-    } finally {
-      client.release();
     }
   };
 
   admin.post("/workspaces/:ws/cdp/audiences/resolve", async (c) =>
     resolveAudience(c, c.req.param("ws"), await c.req.json().catch(() => null)));
+  mountAudienceCountRoute(admin, deps, workspaceOf, audienceContext);
   admin.get("/workspaces/:ws/cdp/lists/:listId/members", (c) =>
     resolveAudience(c, c.req.param("ws"), { include_list_ids: [c.req.param("listId")], context: c.req.query("context") }));
   admin.post("/workspaces/:ws/cdp/lists/:listId/resolve", async (c) => {
@@ -1134,6 +1194,17 @@ export function mountAdminCdpRoutes(
     channel: recipientChannel,
     purpose: z.string().default("marketing"),
   });
+
+  admin.post("/workspaces/:ws/cdp/profiles/resolve", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = ResolveProfileRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    return c.json(await resolveWorkspaceProfile(deps, w.id, body.data));
+  });
+
+  mountAdminProfileDecisionRoute(admin, deps, workspaceOf);
+  mountFrequencyCapRoutes(admin, deps, workspaceOf);
 
   admin.get("/workspaces/:ws/cdp/profiles/:profileId/recipient", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -1186,6 +1257,10 @@ export function mountAdminCdpRoutes(
   mountAdminCdpAssetRoutes(admin, deps, workspaceOf, getAuditActor);
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf, getAuditActor);
   mountIdrRoutes(admin, deps, workspaceOf);
+  mountCsvIoRoutes(admin, deps, workspaceOf);
+  mountSuppressionRoutes(admin, deps, workspaceOf, getAuditActor);
+  mountCatalogRoutes(admin, deps, workspaceOf);
+  mountCustomObjectRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);
   mountTraitRoutes(admin, deps, workspaceOf);
   mountWarehouseRoutes(admin, deps, workspaceOf);

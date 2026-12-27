@@ -18,11 +18,11 @@ before(async () => {
   t = await createTestApp({ adapters, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123" }) });
   t.deps.erasureSinks = [{ name: "recorder", erase: async (i) => { sinkCalls.push(i as never); } }];
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads", credentialRef: "shop" }] });
-  await t.deps.db.update(destinations).set({ maxConcurrency: 1 });
+  await t.db.update(destinations).set({ maxConcurrency: 1 });
 });
 after(async () => { await t.drop(); });
 beforeEach(async () => {
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
   t.vendor.requests.length = 0; t.vendor.received.clear(); sinkCalls.length = 0;
 });
 const post = async (id: string, extra: Record<string, unknown> = {}) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, ...extra }) }); assert.equal(r.status, 202, r.text); };
@@ -56,18 +56,18 @@ describe("H2: a send after erasure is impossible", () => {
   });
   it("a delivery that does not hold its lease token any more (the lease expired and another worker claimed it) is not sent", async () => {
     await seedThree();
-    await cycleWithGate(async () => { await t.deps.db.execute(sql`update deliveries set lease_token = gen_random_uuid() where status = 'in_flight' and send_started_at is null`); });
+    await cycleWithGate(async () => { await t.db.execute(sql`update deliveries set lease_token = gen_random_uuid() where status = 'in_flight' and send_started_at is null`); });
     assert.equal(t.vendor.received.size, 1, "the rows whose token changed must not be sent by the old holder");
   });
   it("a cancelled delivery (status no longer in_flight) is not sent", async () => {
     await seedThree();
-    await cycleWithGate(async () => { await t.deps.db.execute(sql`update deliveries set status = 'dropped', lease_token = null where status = 'in_flight' and send_started_at is null`); });
+    await cycleWithGate(async () => { await t.db.execute(sql`update deliveries set status = 'dropped', lease_token = null where status = 'in_flight' and send_started_at is null`); });
     assert.equal(t.vendor.received.size, 1);
   });
   it("the receipt stored with the erasure says what was stopped", async () => {
     await seedThree();
     await cycleWithGate(async () => { await erasePerson(t.deps, w.workspaceId, person, "ticket-1"); });
-    const [row] = await t.deps.db.select().from(erasureReceipts);
+    const [row] = await t.db.select().from(erasureReceipts);
     assert.equal(row!.stoppedBeforeSend, 2);
     assert.equal(row!.inFlightCancelled, 1);
     const listed = await t.call("GET", `/admin/v1/workspaces/${w.slug}/erasures`, { admin: true });

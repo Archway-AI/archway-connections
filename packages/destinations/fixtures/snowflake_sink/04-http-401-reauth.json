@@ -1,0 +1,89 @@
+{
+  "name": "401 bad token: reauth",
+  "sources": [
+    {
+      "url": "https://docs.snowflake.com/en/developer-guide/sql-api/reference",
+      "retrievedOn": "2026-12-23",
+      "note": "POST /api/v2/statements, bindings, 200/202/422 answers, error body code/sqlState"
+    },
+    {
+      "url": "https://docs.snowflake.com/en/developer-guide/sql-api/authenticating",
+      "retrievedOn": "2026-12-23",
+      "note": "X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT, OAUTH, PROGRAMMATIC_ACCESS_TOKEN"
+    }
+  ],
+  "config": {
+    "account": "acme-prod",
+    "database": "ANALYTICS",
+    "schema": "ARCHWAY",
+    "table": "EVENTS",
+    "warehouse": "LOAD_WH"
+  },
+  "credentials": {
+    "programmatic_access_token": "pat_fixture_0123456789abcdef"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://acme-prod.snowflakecomputing.com/api/v2/statements",
+        "body": {
+          "statement": "MERGE INTO ANALYTICS.ARCHWAY.EVENTS AS t\nUSING (\n  SELECT value:insert_id::STRING AS insert_id, value:schema_version::NUMBER(38,0) AS schema_version, value:workspace_id::STRING AS workspace_id, value:event_id::STRING AS event_id, value:event_name::STRING AS event_name, value:type::STRING AS type, value:occurred_at::TIMESTAMP_TZ AS occurred_at, value:received_at::TIMESTAMP_TZ AS received_at, value:source::STRING AS source, value:environment::STRING AS environment, value:consent_scope::STRING AS consent_scope, value:trust::NUMBER(38,0) AS trust, value:row_version::NUMBER(38,0) AS row_version, value:user_hash::STRING AS user_hash, value:instance_hash::STRING AS instance_hash, value:session_hash::STRING AS session_hash, value:person_key_hashes::ARRAY AS person_key_hashes, value:page_url::STRING AS page_url, value:page_path::STRING AS page_path, value:referrer::STRING AS referrer, value:referrer_origin::STRING AS referrer_origin, value:locale::STRING AS locale, value:timezone::STRING AS timezone, value:utm_source::STRING AS utm_source, value:utm_medium::STRING AS utm_medium, value:utm_campaign::STRING AS utm_campaign, value:utm_term::STRING AS utm_term, value:utm_content::STRING AS utm_content, value:click_id_types::ARRAY AS click_id_types, value:currency::STRING AS currency, value:value_minor::NUMBER(38,0) AS value_minor, value:order_id::STRING AS order_id, value:item_count::NUMBER(38,0) AS item_count, PARSE_JSON(value:items_json::STRING) AS items_json, PARSE_JSON(value:properties_json::STRING) AS properties_json\n  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?)))\n  QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, event_id ORDER BY row_version DESC) = 1\n) AS s\nON t.workspace_id = s.workspace_id AND t.event_id = s.event_id\nWHEN MATCHED AND s.row_version > t.row_version THEN UPDATE SET t.insert_id = s.insert_id, t.schema_version = s.schema_version, t.workspace_id = s.workspace_id, t.event_id = s.event_id, t.event_name = s.event_name, t.type = s.type, t.occurred_at = s.occurred_at, t.received_at = s.received_at, t.source = s.source, t.environment = s.environment, t.consent_scope = s.consent_scope, t.trust = s.trust, t.row_version = s.row_version, t.user_hash = s.user_hash, t.instance_hash = s.instance_hash, t.session_hash = s.session_hash, t.person_key_hashes = s.person_key_hashes, t.page_url = s.page_url, t.page_path = s.page_path, t.referrer = s.referrer, t.referrer_origin = s.referrer_origin, t.locale = s.locale, t.timezone = s.timezone, t.utm_source = s.utm_source, t.utm_medium = s.utm_medium, t.utm_campaign = s.utm_campaign, t.utm_term = s.utm_term, t.utm_content = s.utm_content, t.click_id_types = s.click_id_types, t.currency = s.currency, t.value_minor = s.value_minor, t.order_id = s.order_id, t.item_count = s.item_count, t.items_json = s.items_json, t.properties_json = s.properties_json\nWHEN NOT MATCHED THEN INSERT (insert_id, schema_version, workspace_id, event_id, event_name, type, occurred_at, received_at, source, environment, consent_scope, trust, row_version, user_hash, instance_hash, session_hash, person_key_hashes, page_url, page_path, referrer, referrer_origin, locale, timezone, utm_source, utm_medium, utm_campaign, utm_term, utm_content, click_id_types, currency, value_minor, order_id, item_count, items_json, properties_json) VALUES (s.insert_id, s.schema_version, s.workspace_id, s.event_id, s.event_name, s.type, s.occurred_at, s.received_at, s.source, s.environment, s.consent_scope, s.trust, s.row_version, s.user_hash, s.instance_hash, s.session_hash, s.person_key_hashes, s.page_url, s.page_path, s.referrer, s.referrer_origin, s.locale, s.timezone, s.utm_source, s.utm_medium, s.utm_campaign, s.utm_term, s.utm_content, s.click_id_types, s.currency, s.value_minor, s.order_id, s.item_count, s.items_json, s.properties_json)",
+          "timeout": 60,
+          "database": "ANALYTICS",
+          "schema": "ARCHWAY",
+          "warehouse": "LOAD_WH",
+          "bindings": {
+            "1": {
+              "type": "TEXT",
+              "value": "[{\"insert_id\":\"91d095f6b1222cfe3c212ded402786819bacdc962faf6ff23588d9981d7262a9\",\"schema_version\":1,\"workspace_id\":\"0198a000-0000-7000-8000-000000000001\",\"event_id\":\"evt_page_0001\",\"event_name\":\"page_view\",\"type\":\"page\",\"occurred_at\":\"2026-12-06T10:05:00.000Z\",\"received_at\":\"2026-12-06T12:00:00.000Z\",\"source\":\"web\",\"environment\":\"production\",\"consent_scope\":\"analytics\",\"trust\":1,\"row_version\":11796558400000,\"user_hash\":null,\"instance_hash\":\"2a1875997761edf67b867e58677219d42f3c41c1249983743e81adcce2cc33ed\",\"session_hash\":null,\"person_key_hashes\":[\"2a33ad4bee4e3c8941e1bed9b0f0eb23db9a08430394b902ebdac7c7d1342b01\"],\"page_url\":\"https://shop.example.com/\",\"page_path\":\"/\",\"referrer\":null,\"referrer_origin\":null,\"locale\":null,\"timezone\":null,\"utm_source\":null,\"utm_medium\":null,\"utm_campaign\":null,\"utm_term\":null,\"utm_content\":null,\"click_id_types\":[],\"currency\":null,\"value_minor\":null,\"order_id\":null,\"item_count\":null,\"items_json\":\"[]\",\"properties_json\":\"{}\"}]"
+            }
+          },
+          "parameters": {
+            "MULTI_STATEMENT_COUNT": "1"
+          }
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 401,
+      "body": {
+        "code": "390303",
+        "message": "Invalid OAuth access token."
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "reauth"
+    }
+  ]
+}

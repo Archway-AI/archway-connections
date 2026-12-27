@@ -1,0 +1,208 @@
+{
+  "schema": "archway.connections.config.v1",
+  "schema_version": "1",
+  "content_sha256": "3e7ada564eaa7965ff7b81bab30d69b0c51e9df8aa520c63e09eb66bc6984a0d",
+  "resources": {
+    "sources": [
+      { "kind": "http", "name": "Subscription Backend", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 1200, "disabled": false },
+      { "kind": "stripe", "name": "Stripe Billing", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 600, "disabled": false }
+    ],
+    "destinations": [
+      {
+        "type": "klaviyo",
+        "name": "Klaviyo Lifecycle",
+        "enabled": false,
+        "config": {
+          "defaultCountry": "US",
+          "eventMap": {
+            "subscription_started": "Started Subscription",
+            "subscription_renewed": "Renewed Subscription",
+            "subscription_paused": "Paused Subscription",
+            "subscription_cancelled": "Cancelled Subscription"
+          },
+          "money": { "purchase": "revenue", "refund": "refund" }
+        },
+        "eventFilter": { "include": ["subscription_started", "subscription_renewed", "subscription_paused", "subscription_cancelled", "purchase", "refund"] },
+        "consentCategory": "marketing",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:subs_klaviyo" },
+        "retryWindowHours": 24
+      },
+      {
+        "type": "webhook",
+        "name": "Signed Lifecycle Webhook",
+        "enabled": false,
+        "config": {
+          "url": "https://hooks.your-brand.example/archway/subscriptions",
+          "mode": "batch",
+          "includeTraits": false,
+          "signatureHeader": "x-archway-signature"
+        },
+        "eventFilter": { "include": ["subscription_started", "subscription_renewed", "subscription_paused", "subscription_cancelled"] },
+        "consentCategory": "analytics",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:subs_lifecycle_webhook" },
+        "retryWindowHours": 48,
+        "maxConcurrency": 4,
+        "requestsPerSecond": 20
+      },
+      {
+        "type": "clickhouse",
+        "name": "ClickHouse Warehouse",
+        "enabled": false,
+        "config": {
+          "database": "archway",
+          "table": "events"
+        },
+        "eventFilter": {},
+        "consentCategory": "analytics",
+        "testMode": false,
+        "credentialRef": { "$secretRef": "env:subs_clickhouse_writer" },
+        "retryWindowHours": 72
+      }
+    ],
+    "trackingPlans": [
+      {
+        "name": "Subscription Lifecycle v1",
+        "status": "active",
+        "enforcementMode": "observe",
+        "rules": {
+          "allow_unlisted_events": true,
+          "events": {
+            "subscription_started": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "subscription_id": { "type": "string", "required": true },
+                "plan_id": { "type": "string", "required": true },
+                "interval": { "type": "string", "enum": ["week", "month", "quarter", "year"] },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            },
+            "subscription_renewed": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "subscription_id": { "type": "string", "required": true },
+                "plan_id": { "type": "string" },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            },
+            "subscription_paused": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "subscription_id": { "type": "string", "required": true },
+                "resume_at": { "type": "string" }
+              }
+            },
+            "subscription_cancelled": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "subscription_id": { "type": "string", "required": true },
+                "reason": { "type": "string", "enum": ["price", "too_much_product", "quality", "switched", "other"] }
+              }
+            },
+            "purchase": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "order_id": { "type": "string", "required": true },
+                "currency": { "type": "string", "required": true },
+                "value_minor": { "type": "integer", "required": true }
+              }
+            },
+            "refund": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "order_id": { "type": "string", "required": true },
+                "currency": { "type": "string", "required": true },
+                "refund_minor": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    ],
+    "cdp": {
+      "audiences": [
+        {
+          "name": "Churn Risk",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": {
+              "kind": "group",
+              "op": "and",
+              "children": [
+                { "kind": "event", "eventName": "subscription_started", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "all_time" } },
+                {
+                  "kind": "group",
+                  "op": "or",
+                  "children": [
+                    { "kind": "event", "eventName": "subscription_paused", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 30 } },
+                    { "kind": "event", "eventName": "subscription_renewed", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 45 } }
+                  ]
+                },
+                { "kind": "event", "eventName": "subscription_cancelled", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 45 } }
+              ]
+            }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        },
+        {
+          "name": "Active Subscribers",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": {
+              "kind": "group",
+              "op": "and",
+              "children": [
+                {
+                  "kind": "group",
+                  "op": "or",
+                  "children": [
+                    { "kind": "event", "eventName": "subscription_started", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 35 } },
+                    { "kind": "event", "eventName": "subscription_renewed", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 35 } }
+                  ]
+                },
+                { "kind": "event", "eventName": "subscription_cancelled", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 35 } }
+              ]
+            }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        }
+      ],
+      "journeys": [
+        {
+          "name": "Pre-Renewal Reminder",
+          "graph": {
+            "entryNodeId": "entry",
+            "nodes": [
+              { "id": "entry", "type": "entry", "triggerKind": "event", "eventName": "subscription_renewed", "correlationField": "properties.subscription_id", "next": "wait_until_reminder" },
+              { "id": "wait_until_reminder", "type": "time_delay", "delaySec": 2160000, "next": "reminder" },
+              { "id": "reminder", "type": "send_message", "channel": "email", "templateVersionId": "template:pre-renewal-reminder", "next": null }
+            ],
+            "exitRules": [
+              { "eventName": "subscription_cancelled", "matchCorrelationKey": false, "reason": "cancelled" },
+              { "eventName": "subscription_paused", "matchCorrelationKey": false, "reason": "paused" }
+            ]
+          }
+        },
+        {
+          "name": "Winback",
+          "graph": {
+            "entryNodeId": "entry",
+            "nodes": [
+              { "id": "entry", "type": "entry", "triggerKind": "event", "eventName": "subscription_cancelled", "correlationField": "properties.subscription_id", "next": "cool_off" },
+              { "id": "cool_off", "type": "time_delay", "delaySec": 1209600, "next": "offer" },
+              { "id": "offer", "type": "send_message", "channel": "email", "templateVersionId": "template:winback-offer", "next": "wait_resubscribe" },
+              { "id": "wait_resubscribe", "type": "hold_until", "branches": [{ "eventName": "subscription_started", "next": null }], "timeoutSec": 1209600, "timeoutNext": "last_chance" },
+              { "id": "last_chance", "type": "send_message", "channel": "email", "templateVersionId": "template:winback-last-chance", "next": null }
+            ],
+            "exitRules": [{ "eventName": "subscription_started", "matchCorrelationKey": false, "reason": "resubscribed" }]
+          }
+        }
+      ]
+    }
+  }
+}

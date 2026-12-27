@@ -20,10 +20,10 @@ after(async () => { await t.drop(); });
 beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear();
   t.vendor.respond = () => ({ status: 200 });
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-  await t.deps.db.update(destinations).set({ enabled: true, needsReauthAt: null, retryWindowHours: 24, pausedReason: null, pausedAt: null });
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+  await t.db.update(destinations).set({ enabled: true, needsReauthAt: null, retryWindowHours: 24, pausedReason: null, pausedAt: null });
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
   clock = new Date("2026-12-06T12:00:00Z");
 });
 
@@ -34,11 +34,11 @@ const send = async (n: number, prefix = "evt", dest?: string) => {
     assert.equal(r.json.results[0].status, "accepted", r.text);
     ids.push(String(r.json.results[0].event_id));
   }
-  if (dest) await t.deps.db.update(destinations).set({ enabled: true }).where(eq(destinations.id, w.dests[dest]!));
+  if (dest) await t.db.update(destinations).set({ enabled: true }).where(eq(destinations.id, w.dests[dest]!));
   return ids;
 };
-const deliveriesOf = (dest: string) => t.deps.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
-const adsOnly = async () => { await t.deps.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, w.dests.limited!)); };
+const deliveriesOf = (dest: string) => t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
+const adsOnly = async () => { await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, w.dests.limited!)); };
 
 describe("delivery under concurrency", () => {
   it("six workers draining 240 events deliver each exactly once (counted at the vendor), in batches of up to 10", async () => {
@@ -64,9 +64,9 @@ describe("delivery under concurrency", () => {
 
   it("a disabled destination is not worked and keeps its queue", async () => {
     await send(3);
-    await t.deps.db.update(destinations).set({ enabled: false });
+    await t.db.update(destinations).set({ enabled: false });
     assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
-    await t.deps.db.update(destinations).set({ enabled: true });
+    await t.db.update(destinations).set({ enabled: true });
     assert.ok((await drain(t.deps)).delivered >= 3);
   });
 });
@@ -95,7 +95,7 @@ describe("retries, backoff, dead letter", () => {
     advance(60_000);
     t.vendor.respond = () => ({ status: 200 });
     assert.equal((await runWorkerOnce(t.deps)).delivered, 1);
-    const log = await t.deps.db.select().from(deliveryLog).orderBy(deliveryLog.id);
+    const log = await t.db.select().from(deliveryLog).orderBy(deliveryLog.id);
     assert.deepEqual(log.map((l) => [l.attempt, l.outcome, l.responseStatus]), [[1, "retry", 503], [2, "delivered", 200]]);
     assert.equal(t.vendor.received.get("retry_00000"), 1);
   });
@@ -153,12 +153,12 @@ describe("retries, backoff, dead letter", () => {
     assert.equal(d!.status, "pending");
     assert.equal(d!.attempts, 0);
     assert.ok(d!.nextAttemptAt.getTime() - clock.getTime() >= 15 * 60_000 - 1);
-    const [dest] = await t.deps.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    const [dest] = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
     assert.ok(dest!.needsReauthAt);
     advance(16 * 60_000);
     t.vendor.respond = () => ({ status: 200 });
     assert.equal((await runWorkerOnce(t.deps)).delivered, 1);
-    const [after] = await t.deps.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    const [after] = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
     assert.equal(after!.needsReauthAt, null);
   });
 
@@ -172,9 +172,9 @@ describe("retries, backoff, dead letter", () => {
       assert.equal(r.deferred, 1);
       assert.equal(r.reauth, 0);
       assert.equal(t.vendor.requests.length, 0);
-      const [dest] = await t.deps.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+      const [dest] = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
       assert.match(dest!.pausedReason!, /missing credentials: token/);
-      const [row] = await t.deps.db.select().from(deliveries);
+      const [row] = await t.db.select().from(deliveries);
       assert.equal(row!.status, "pending");
       assert.equal(row!.attempts, 0);
     } finally { t.deps.credentials = saved; }
@@ -218,13 +218,13 @@ describe("leases, crashes and rate limits", () => {
     const [d] = await deliveriesOf("ads");
     assert.equal(d!.status, "delivered");
     assert.equal(d!.attempts, 2, "the dead claim counted as an attempt");
-    const log = await t.deps.db.select().from(deliveryLog).where(and(eq(deliveryLog.deliveryId, d!.id)));
+    const log = await t.db.select().from(deliveryLog).where(and(eq(deliveryLog.deliveryId, d!.id)));
     assert.equal(log.length, 1, "only the lease holder logged");
   });
 
   it("the per-destination rate limit holds across workers: a burst of 10 on a 2 per second destination sends 2 requests, and the rest stays queued uncounted", async () => {
-    await t.deps.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, w.dests.ads!));
-    await t.deps.db.update(destinations).set({ enabled: true }).where(eq(destinations.id, w.dests.limited!));
+    await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, w.dests.ads!));
+    await t.db.update(destinations).set({ enabled: true }).where(eq(destinations.id, w.dests.limited!));
     await send(10, "rate");
     const results = await Promise.all([runWorkerOnce(t.deps, { limit: 5 }), runWorkerOnce(t.deps, { limit: 5 })]);
     assert.equal(results.reduce((n, r) => n + r.delivered, 0), 2);
@@ -279,7 +279,7 @@ describe("logs hold no secrets and no raw personal data", () => {
     t.vendor.respond = (req) => ({ status: 500, body: { error: "upstream failure", echo: req.body, url: req.url } });
     await runWorkerOnce(t.deps);
     assert.ok(t.vendor.requests[0]!.body.includes("shopper@example.com"), "the vendor request itself carries the raw email, as Klaviyo's would");
-    const dump = JSON.stringify([await t.deps.db.select().from(deliveryLog), await t.deps.db.select().from(deliveries)]);
+    const dump = JSON.stringify([await t.db.select().from(deliveryLog), await t.db.select().from(deliveries)]);
     for (const secret of ["shopper@example.com", "+15551234567", "tok_marketing_secret_123"]) assert.ok(!dump.includes(secret), `${secret} leaked into the log`);
     assert.ok(dump.includes("[redacted]") || dump.includes("REDACTED"));
   });

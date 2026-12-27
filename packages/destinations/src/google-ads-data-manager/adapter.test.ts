@@ -174,6 +174,9 @@ describe("no personal data or secrets in logs or errors", () => {
   const echo = (text: string) => ({ error: { code: 400, status: "INVALID_ARGUMENT", message: text, details: [{ "@type": "type.googleapis.com/google.rpc.BadRequest", fieldViolations: [{ field: "events.events[0].user_data", reason: "INVALID_HEX_ENCODING", description: text }] }] } });
   for (const [label, responses] of [
     ["a violation that echoes the click id, order id and hashes", (text: string): RecordedResponse[] => [TOKEN, { status: 400, body: echo(text) }]],
+    ["a token endpoint echo in the error code", (): RecordedResponse[] => [{ status: 400, body: { error: CREDENTIALS.refresh_token } }]],
+    ["a token in a warning", (): RecordedResponse[] => [TOKEN, { status: 200, body: { fieldWarnings: [{ reason: "ya29.unit-token" }] } }]],
+    ["a token in an RPC status", (): RecordedResponse[] => [TOKEN, { status: 403, body: { error: { status: "ya29.unit-token" } } }]],
     ["a token endpoint failure", (): RecordedResponse[] => [{ status: 400, body: { error: "invalid_grant", error_description: `bad ${CREDENTIALS.refresh_token}` } }]],
   ] as const) {
     it(label, async () => {

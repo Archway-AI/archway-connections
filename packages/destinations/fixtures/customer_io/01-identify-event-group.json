@@ -1,0 +1,99 @@
+{
+  "name": "01-identify-event-group",
+  "description": "An identify, a track event and a group event become three /api/v2/batch calls with Basic site_id:api_key auth. The event carries a ULID derived from event_id. Response bodies are synthetic, shaped like the documented 200 answer.",
+  "sources": [
+    {
+      "url": "https://docs.customer.io/api/track/#operation/batch",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://track.customer.io/api/v2/batch, Basic site_id:api_key, body {batch:[{type, identifiers, action, name?, id?, timestamp, attributes, cio_relationships?}]}; 200 {}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {},
+  "credentials": { "site_id": "site_fake_0001", "api_key": "cio_fake_api_key_0001" },
+  "events": [
+    {
+      "event_id": "identify_evt_0001",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "identity": { "user_id": "customer12345" },
+      "traits": { "email": "Alice@Example.com", "first_name": "Alice", "extra": { "plan": "pro" } }
+    },
+    {
+      "event_id": "order_evt_1001",
+      "event_name": "product_added",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": { "user_id": "customer12345" },
+      "properties": { "currency": "USD", "value_minor": 2500 }
+    },
+    {
+      "event_id": "group_evt_0003",
+      "type": "group",
+      "event_name": "group",
+      "occurred_at": "2026-12-06T11:59:30Z",
+      "identity": { "user_id": "customer12345" },
+      "properties": { "group_id": "acme-co", "name": "Acme Co", "seats": 40 }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "identify", "matchInputs": ["id"] },
+      { "kind": "item", "vendorEventName": "product_added", "matchInputs": ["id"] },
+      { "kind": "item", "vendorEventName": "group", "matchInputs": ["id"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://track.customer.io/api/v2/batch",
+        "headers": { "authorization": "Basic c2l0ZV9mYWtlXzAwMDE6Y2lvX2Zha2VfYXBpX2tleV8wMDAx", "content-type": "application/json" },
+        "body": {
+          "batch": [
+            {
+              "type": "person",
+              "identifiers": { "id": "customer12345" },
+              "action": "identify",
+              "timestamp": 1796558280,
+              "attributes": { "email": "alice@example.com", "first_name": "Alice", "plan": "pro" }
+            }
+          ]
+        }
+      },
+      {
+        "method": "POST",
+        "url": "https://track.customer.io/api/v2/batch",
+        "body": {
+          "batch": [
+            {
+              "type": "person",
+              "identifiers": { "id": "customer12345" },
+              "action": "event",
+              "name": "product_added",
+              "id": "01M95KHFX0QJRH2XWKYF3BX4MW",
+              "timestamp": 1796558340,
+              "attributes": { "currency": "USD", "value_minor": 2500 }
+            }
+          ]
+        }
+      },
+      {
+        "method": "POST",
+        "url": "https://track.customer.io/api/v2/batch",
+        "body": {
+          "batch": [
+            {
+              "type": "object",
+              "identifiers": { "object_type_id": "1", "object_id": "acme-co" },
+              "action": "identify",
+              "timestamp": 1796558370,
+              "attributes": { "name": "Acme Co", "seats": 40 },
+              "cio_relationships": [{ "identifiers": { "id": "customer12345" } }]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": {} }, { "status": 200, "body": {} }, { "status": 200, "body": {} }],
+  "outcomes": [{ "ok": true }, { "ok": true }, { "ok": true }]
+}

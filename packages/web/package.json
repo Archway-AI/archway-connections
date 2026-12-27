@@ -1,0 +1,50 @@
+{
+  "name": "@archwayai/connections-web",
+  "version": "0.1.0",
+  "description": "Zero-dependency first-party browser SDK for Archway Connections: ITP-resilient first-party storage, click-ID and UTM capture, fail-closed CMP consent adapters, keepalive batch delivery, and a first-party edge proxy handler.",
+  "keywords": [
+    "archway",
+    "connections",
+    "analytics",
+    "browser",
+    "first-party",
+    "consent",
+    "cmp",
+    "attribution",
+    "edge",
+    "privacy"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/web"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/web#readme"
+}

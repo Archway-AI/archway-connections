@@ -1,0 +1,66 @@
+{
+  "name": "test mode is a dry run: no request",
+  "sources": [
+    {
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html",
+      "retrievedOn": "2026-12-23",
+      "note": "SigV4 header auth; x-amz-content-sha256 required by S3"
+    },
+    {
+      "url": "https://developers.cloudflare.com/r2/api/s3/api/",
+      "retrievedOn": "2026-12-23",
+      "note": "R2 S3 endpoint https://<account_id>.r2.cloudflarestorage.com, region auto"
+    },
+    {
+      "url": "https://cloud.google.com/storage/docs/uploading-objects",
+      "retrievedOn": "2026-12-23",
+      "note": "JSON API media upload: POST /upload/storage/v1/b/<bucket>/o?uploadType=media&name=<object>"
+    }
+  ],
+  "config": {
+    "provider": "s3",
+    "bucket": "acme-lake",
+    "region": "us-east-1",
+    "prefix": "archway/events"
+  },
+  "credentials": {
+    "access_key_id": "AKIAFIXTURE0123456789",
+    "secret_access_key": "fixtureSecretAccessKey0123456789abcdefgh"
+  },
+  "testMode": true,
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": []
+  },
+  "responses": [],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "dryRun": true
+}

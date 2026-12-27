@@ -1,0 +1,154 @@
+{
+  "schema": "archway.connections.config.v1",
+  "schema_version": "1",
+  "content_sha256": "387f10f4c38cf0f9e738a252dac8af5322cb2f680d48b282806cdacdffaff85f",
+  "resources": {
+    "sources": [
+      { "kind": "http", "name": "Product App", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 3000, "disabled": false },
+      { "kind": "http", "name": "Marketing Site", "defaultConsentScope": "unknown", "environment": "production", "rateLimitPerMinute": 1200, "disabled": false }
+    ],
+    "destinations": [
+      {
+        "type": "posthog",
+        "name": "PostHog Product Analytics",
+        "enabled": false,
+        "config": {
+          "host": "https://us.i.posthog.com",
+          "includeTraits": false,
+          "defaultGroupType": "company"
+        },
+        "eventFilter": { "include": ["sign_up", "identify", "group", "feature_used", "trial_started", "subscription_started"] },
+        "consentCategory": "analytics",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:plg_posthog_project" },
+        "retryWindowHours": 24
+      },
+      {
+        "type": "hubspot",
+        "name": "HubSpot CRM",
+        "enabled": false,
+        "config": {
+          "lifecycleStage": "lead"
+        },
+        "eventFilter": { "include": ["sign_up", "identify", "group", "trial_started", "subscription_started"] },
+        "consentCategory": "marketing",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:plg_hubspot_private_app" },
+        "retryWindowHours": 48
+      },
+      {
+        "type": "slack",
+        "name": "Slack High-Value Alerts",
+        "enabled": false,
+        "config": {
+          "channel": "C0123456789",
+          "titlePrefix": "High-value subscription",
+          "includeUserEmail": false,
+          "includeProperties": ["plan_id", "seats", "currency", "value_minor"]
+        },
+        "eventFilter": {
+          "include": ["subscription_started"],
+          "when": {
+            "op": "and",
+            "children": [
+              { "op": "eq", "path": "event_name", "value": "subscription_started" },
+              { "op": "gte", "path": "properties.value_minor", "value": 100000 }
+            ]
+          }
+        },
+        "consentCategory": "analytics",
+        "testMode": true,
+        "credentialRef": { "$secretRef": "env:plg_slack_bot" },
+        "retryWindowHours": 6
+      },
+      {
+        "type": "clickhouse",
+        "name": "ClickHouse Warehouse",
+        "enabled": false,
+        "config": {
+          "database": "archway",
+          "table": "events"
+        },
+        "eventFilter": {},
+        "consentCategory": "analytics",
+        "testMode": false,
+        "credentialRef": { "$secretRef": "env:plg_clickhouse_writer" },
+        "retryWindowHours": 72
+      }
+    ],
+    "trackingPlans": [
+      {
+        "name": "SaaS PLG v1",
+        "status": "active",
+        "enforcementMode": "observe",
+        "rules": {
+          "allow_unlisted_events": true,
+          "events": {
+            "sign_up": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "method": { "type": "string", "enum": ["password", "google", "microsoft", "sso", "magic_link"] },
+                "plan_id": { "type": "string" }
+              }
+            },
+            "identify": { "strip_unknown_properties": false, "properties": {} },
+            "group": { "strip_unknown_properties": false, "properties": {} },
+            "feature_used": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "feature": { "type": "string", "required": true },
+                "workspace_size": { "type": "integer" }
+              }
+            },
+            "trial_started": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "plan_id": { "type": "string", "required": true },
+                "trial_days": { "type": "integer" }
+              }
+            },
+            "subscription_started": {
+              "strip_unknown_properties": false,
+              "properties": {
+                "plan_id": { "type": "string", "required": true },
+                "seats": { "type": "integer" },
+                "currency": { "type": "string" },
+                "value_minor": { "type": "integer" }
+              }
+            }
+          }
+        }
+      }
+    ],
+    "cdp": {
+      "audiences": [
+        {
+          "name": "Power Accounts",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": { "kind": "event", "eventName": "feature_used", "quantifier": { "op": ">=", "value": 50 }, "window": { "kind": "last_days", "days": 30 } }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        },
+        {
+          "name": "Trial Expiring",
+          "ir": {
+            "version": "audience-ir/1",
+            "root": {
+              "kind": "group",
+              "op": "and",
+              "children": [
+                { "kind": "event", "eventName": "trial_started", "quantifier": { "op": ">=", "value": 1 }, "window": { "kind": "last_days", "days": 14 } },
+                { "kind": "event", "eventName": "trial_started", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 10 } },
+                { "kind": "event", "eventName": "subscription_started", "quantifier": { "op": "=", "value": 0 }, "window": { "kind": "last_days", "days": 14 } }
+              ]
+            }
+          },
+          "holdoutPct": 0,
+          "holdoutSalt": null
+        }
+      ]
+    }
+  }
+}

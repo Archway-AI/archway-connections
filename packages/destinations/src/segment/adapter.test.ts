@@ -51,17 +51,37 @@ describe("Segment HTTP API forwarding", () => {
     assert.ok(r.ok);
     return adapter.map(r.event, { config: adapter.configSchema.parse(config), now, testMode: false });
   }
-  function message(raw: object) {
-    const result = map(raw);
+  function message(raw: object, config = options) {
+    const result = map(raw, config);
     assert.equal(result.kind, "item");
     return JSON.parse(JSON.stringify(result.item));
   }
+
+  it("uses explicit Track names for Klaviyo Actions while preserving unmapped messages", () => {
+    const config = {
+      targets: ["Klaviyo (Actions)"],
+      eventMap: { product_view: "Product Viewed", product_added: "Product Added", identify: "Never a metric" },
+    };
+    for (const [event, expected] of [["product_view", "Product Viewed"], ["product_added", "Product Added"]] as const) {
+      const input = { ...base, event };
+      assert.equal(message(input).event, event);
+      const mapped = message(input, config);
+      assert.equal(mapped.event, expected);
+      assert.deepEqual(mapped.integrations, { All: false, "Klaviyo (Actions)": true });
+    }
+    assert.equal(message({ ...base, event: "Other Event" }, config).event, "Other Event");
+    assert.equal(message({ ...base, event: "constructor" }, config).event, "constructor");
+    const identify = message({ ...base, type: "identify", event: undefined }, config);
+    assert.equal(identify.type, "identify");
+    assert.equal(identify.event, undefined);
+  });
 
   it("requires a nonempty set of known, distinct canonical targets, with no custom endpoint", () => {
     for (const config of [
       {}, { targets: [] }, { targets: ["All"] }, { targets: ["segment"] }, { targets: ["constructor"] },
       { targets: ["Amplitude", "Actions Amplitude"] }, { targets: ["Klaviyo", "Klaviyo"] },
       { ...options, region: "unsupported" }, { ...options, host: "https://example.test" },
+      { ...options, eventMap: { product_view: "  " } }, { ...options, eventMap: { "Product Viewed": "Viewed" } },
     ]) {
       assert.equal(adapter.configSchema.safeParse(config).success, false);
     }

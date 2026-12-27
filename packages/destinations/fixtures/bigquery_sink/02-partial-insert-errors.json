@@ -1,0 +1,284 @@
+{
+  "name": "200 with insertErrors: only the named row fails (drop), the rest stay ok",
+  "sources": [
+    {
+      "url": "https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/insertAll",
+      "retrievedOn": "2026-12-23",
+      "note": "insertAll request (skipInvalidRows, ignoreUnknownValues, rows[].insertId/json) and response (insertErrors[].index/errors[].reason)"
+    },
+    {
+      "url": "https://cloud.google.com/bigquery/docs/error-messages",
+      "retrievedOn": "2026-12-23",
+      "note": "reasons: invalid 400, accessDenied 403, rateLimitExceeded 403, backendError 5xx, stopped"
+    }
+  ],
+  "config": {
+    "projectId": "acme-analytics",
+    "datasetId": "archway",
+    "tableId": "events"
+  },
+  "credentials": {
+    "access_token": "ya29.fixture_access_token_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_purchase_0001",
+      "event_name": "purchase",
+      "type": "track",
+      "source": "server",
+      "occurred_at": "2026-12-06T10:00:00Z",
+      "identity": {
+        "user_id": "cust_42",
+        "instance_id": "cid_1"
+      },
+      "traits": {
+        "email": "sarah.mason@example.com",
+        "phone": "+15005550006",
+        "first_name": "Sarah"
+      },
+      "context": {
+        "ip": "203.0.113.9",
+        "user_agent": "Mozilla/5.0",
+        "page_url": "https://shop.example.com/thanks?email=sarah.mason%40example.com&utm_source=news"
+      },
+      "properties": {
+        "order_id": "1234",
+        "currency": "USD",
+        "value_minor": 2998,
+        "items": [
+          {
+            "item_id": "1",
+            "name": "Book",
+            "price_minor": 2998,
+            "quantity": 1
+          }
+        ]
+      },
+      "consent": {
+        "scope": "marketing"
+      }
+    },
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    },
+    {
+      "event_id": "evt_page_0002",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:06:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "purchase"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://bigquery.googleapis.com/bigquery/v2/projects/acme-analytics/datasets/archway/tables/events/insertAll",
+        "body": {
+          "skipInvalidRows": true,
+          "ignoreUnknownValues": false,
+          "rows": [
+            {
+              "insertId": "fd2367448947796830856db889571fef17a39e1943f862fe1fb09e015853390c",
+              "json": {
+                "insert_id": "fd2367448947796830856db889571fef17a39e1943f862fe1fb09e015853390c",
+                "schema_version": 1,
+                "workspace_id": "0198a000-0000-7000-8000-000000000001",
+                "event_id": "evt_purchase_0001",
+                "event_name": "purchase",
+                "type": "track",
+                "occurred_at": "2026-12-06T10:00:00.000Z",
+                "received_at": "2026-12-06T12:00:00.000Z",
+                "source": "server",
+                "environment": "production",
+                "consent_scope": "marketing",
+                "trust": 2,
+                "row_version": 21796558400000,
+                "user_hash": "0450273fe8dba09f6cad45785a89100fb9226d2da9945c6154e294587723a5ed",
+                "instance_hash": "e64785996eca93c39e6842f072a44519b162f789a7b3bb79a8502e333d071cea",
+                "session_hash": null,
+                "person_key_hashes": [
+                  "7dd837dc1cb5ff03e74eeeb4ef360b7d1cd26d814c853a9950ff11ec1c9feab0",
+                  "ceb0d3f9a6571cabfe1a33a0a29fb00fe5df51fd744bd9db5338a84e45b7ffaa",
+                  "45908b303e7b40b15d9deac85378a00f9b874275a790002afe5188741e70d773",
+                  "981110474e70835deb76ea5eae871593dd646055e505eb3723cb6db809212999"
+                ],
+                "page_url": "https://shop.example.com/thanks?utm_source=news",
+                "page_path": null,
+                "referrer": null,
+                "referrer_origin": null,
+                "locale": null,
+                "timezone": null,
+                "utm_source": null,
+                "utm_medium": null,
+                "utm_campaign": null,
+                "utm_term": null,
+                "utm_content": null,
+                "click_id_types": [],
+                "currency": "USD",
+                "value_minor": 2998,
+                "order_id": "1234",
+                "item_count": 1,
+                "items_json": "[{\"item_id\":\"1\",\"name\":\"Book\",\"price_minor\":2998,\"quantity\":1}]",
+                "properties_json": "{\"currency\":\"USD\",\"value_minor\":2998,\"order_id\":\"1234\"}"
+              }
+            },
+            {
+              "insertId": "91d095f6b1222cfe3c212ded402786819bacdc962faf6ff23588d9981d7262a9",
+              "json": {
+                "insert_id": "91d095f6b1222cfe3c212ded402786819bacdc962faf6ff23588d9981d7262a9",
+                "schema_version": 1,
+                "workspace_id": "0198a000-0000-7000-8000-000000000001",
+                "event_id": "evt_page_0001",
+                "event_name": "page_view",
+                "type": "page",
+                "occurred_at": "2026-12-06T10:05:00.000Z",
+                "received_at": "2026-12-06T12:00:00.000Z",
+                "source": "web",
+                "environment": "production",
+                "consent_scope": "analytics",
+                "trust": 1,
+                "row_version": 11796558400000,
+                "user_hash": null,
+                "instance_hash": "2a1875997761edf67b867e58677219d42f3c41c1249983743e81adcce2cc33ed",
+                "session_hash": null,
+                "person_key_hashes": [
+                  "2a33ad4bee4e3c8941e1bed9b0f0eb23db9a08430394b902ebdac7c7d1342b01"
+                ],
+                "page_url": "https://shop.example.com/",
+                "page_path": "/",
+                "referrer": null,
+                "referrer_origin": null,
+                "locale": null,
+                "timezone": null,
+                "utm_source": null,
+                "utm_medium": null,
+                "utm_campaign": null,
+                "utm_term": null,
+                "utm_content": null,
+                "click_id_types": [],
+                "currency": null,
+                "value_minor": null,
+                "order_id": null,
+                "item_count": null,
+                "items_json": "[]",
+                "properties_json": "{}"
+              }
+            },
+            {
+              "insertId": "7612e8e6e529d1e30c99ef1439cb5007d685a94224c3269bf64e43f663a6958e",
+              "json": {
+                "insert_id": "7612e8e6e529d1e30c99ef1439cb5007d685a94224c3269bf64e43f663a6958e",
+                "schema_version": 1,
+                "workspace_id": "0198a000-0000-7000-8000-000000000001",
+                "event_id": "evt_page_0002",
+                "event_name": "page_view",
+                "type": "page",
+                "occurred_at": "2026-12-06T10:06:00.000Z",
+                "received_at": "2026-12-06T12:00:00.000Z",
+                "source": "web",
+                "environment": "production",
+                "consent_scope": "analytics",
+                "trust": 1,
+                "row_version": 11796558400000,
+                "user_hash": null,
+                "instance_hash": "2a1875997761edf67b867e58677219d42f3c41c1249983743e81adcce2cc33ed",
+                "session_hash": null,
+                "person_key_hashes": [
+                  "2a33ad4bee4e3c8941e1bed9b0f0eb23db9a08430394b902ebdac7c7d1342b01"
+                ],
+                "page_url": "https://shop.example.com/",
+                "page_path": "/",
+                "referrer": null,
+                "referrer_origin": null,
+                "locale": null,
+                "timezone": null,
+                "utm_source": null,
+                "utm_medium": null,
+                "utm_campaign": null,
+                "utm_term": null,
+                "utm_content": null,
+                "click_id_types": [],
+                "currency": null,
+                "value_minor": null,
+                "order_id": null,
+                "item_count": null,
+                "items_json": "[]",
+                "properties_json": "{}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "kind": "bigquery#tableDataInsertAllResponse",
+        "insertErrors": [
+          {
+            "index": 1,
+            "errors": [
+              {
+                "reason": "invalid",
+                "location": "page_path",
+                "message": "Field value too long."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": false,
+      "class": "drop"
+    },
+    {
+      "ok": true
+    }
+  ]
+}

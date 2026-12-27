@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { describe, it } from "node:test";
 import {
   applyProfilePatch,
@@ -9,6 +10,7 @@ import {
   evaluateInAppEligibility,
   filterRowByPrivacy,
   isSafeActionUrl,
+  isValidAccountId,
   JourneyGraphSchema,
   PostgresWarehouseDriver,
   signCustomerToken,
@@ -224,5 +226,78 @@ describe("CDP adversarial security hardening", () => {
     if (!futureRes.ok) assert.equal(futureRes.error, "token_not_yet_valid");
 
     assert.throws(() => signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 999_999, nowSec }, newSecret), /ttlSec/);
+  });
+  describe("B2B accountId claim", () => {
+    const secret = "b2b_signing_secret_0123456789abcdef";
+    const nowSec = 1_797_000_000;
+    const forge = (claims: Record<string, unknown>): string => {
+      const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "ARCHWAY-INBOX" })).toString("base64url");
+      const p = Buffer.from(JSON.stringify({ workspaceId: ws, profileId: ws, iat: nowSec, exp: nowSec + 600, ...claims })).toString("base64url");
+      const sig = createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url");
+      return `${h}.${p}.${sig}`;
+    };
+
+    it("legacy tokens (no accountId) keep the exact payload shape and verify without accountId", () => {
+      const tok = signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 600, nowSec }, secret);
+      const payload = JSON.parse(Buffer.from(tok.split(".")[1]!, "base64url").toString("utf8"));
+      assert.deepEqual(Object.keys(payload), ["workspaceId", "profileId", "iat", "exp"]);
+      const r = verifyCustomerToken(tok, secret, { expectedWorkspaceId: ws, nowSec });
+      assert.equal(r.ok, true);
+      if (r.ok) assert.equal(Object.hasOwn(r.claims, "accountId"), false);
+    });
+
+    it("round-trips accountId and enforces expectedAccountId", () => {
+      const tok = signCustomerToken({ workspaceId: ws, profileId: ws, accountId: "acct_42", ttlSec: 600, nowSec }, secret);
+      const r = verifyCustomerToken(tok, secret, { expectedWorkspaceId: ws, expectedAccountId: "acct_42", nowSec });
+      assert.equal(r.ok, true);
+      if (r.ok) assert.equal(r.claims.accountId, "acct_42");
+      const bad = verifyCustomerToken(tok, secret, { expectedAccountId: "acct_43", nowSec });
+      assert.deepEqual(bad, { ok: false, status: 403, error: "account_mismatch" });
+      const legacy = signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 600, nowSec }, secret);
+      assert.deepEqual(verifyCustomerToken(legacy, secret, { expectedAccountId: "acct_42", nowSec }), { ok: false, status: 403, error: "account_mismatch" });
+    });
+
+    it("rejects invalid accountId at sign time and forged accountId at verify time with 401", () => {
+      for (const bad of ["", "a".repeat(129), "acct\u0000x", "acct\nx"]) {
+        assert.throws(() => signCustomerToken({ workspaceId: ws, profileId: ws, accountId: bad, nowSec }, secret), /accountId/);
+      }
+      for (const bad of ["", 42, null, {}, ["a"], "a".repeat(129), "acct\u0007x", "acct\u007f"]) {
+        const r = verifyCustomerToken(forge({ accountId: bad }), secret, { nowSec });
+        assert.deepEqual(r, { ok: false, status: 401, error: "invalid_claims" }, JSON.stringify(bad));
+      }
+    });
+
+    it("rejects Unicode C1 control characters in accountId everywhere", () => {
+      for (const c of ["\u0080", "\u0085", "\u009f"]) {
+        const bad = `acct${c}x`;
+        assert.equal(isValidAccountId(bad), false, JSON.stringify(bad));
+        assert.throws(() => signCustomerToken({ workspaceId: ws, profileId: ws, accountId: bad, nowSec }, secret), /accountId/);
+        assert.deepEqual(
+          verifyCustomerToken(forge({ accountId: bad }), secret, { nowSec }),
+          { ok: false, status: 401, error: "invalid_claims" },
+          JSON.stringify(bad),
+        );
+      }
+      assert.equal(isValidAccountId("acct_\u00a0ok\u00e9"), true);
+    });
+
+    it("evaluateInAppEligibility enforces requiredAccountIds", () => {
+      const base = {
+        status: "live" as const, priority: 1, allowAnonymous: true, requiredAudienceIds: [], excludedAudienceIds: [],
+        triggerRule: { eventName: "page_view" }, elements: [], minTriggerIntervalSec: 0, maxImpressions: 1,
+      };
+      const campaigns = [
+        { ...base, campaignId: "open", name: "open", priority: 3 },
+        { ...base, campaignId: "empty", name: "empty", priority: 4, requiredAccountIds: [] },
+        { ...base, campaignId: "scoped", name: "scoped", priority: 2, requiredAccountIds: ["acct_1", "acct_2"] },
+      ];
+      const ids = (accountId: string | null | undefined, isAnonymous = false) =>
+        evaluateInAppEligibility({ campaigns, isAnonymous, accountId }).map((c) => c.campaignId);
+      assert.deepEqual(ids("acct_2"), ["scoped", "open", "empty"]);
+      assert.deepEqual(ids("acct_9"), ["open", "empty"]);
+      assert.deepEqual(ids(null), ["open", "empty"]);
+      assert.deepEqual(ids(undefined), ["open", "empty"]);
+      assert.deepEqual(ids("acct_1", true), ["open", "empty"]);
+    });
   });
 });

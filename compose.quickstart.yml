@@ -1,5 +1,13 @@
-# Turnkey local/staging quickstart for Archway Connections:
-#   - Default (Postgres 18 + Connections API & Worker):
+# Turnkey local/staging quickstart for Archway Connections (least-privilege PG18 roles):
+#   - `db-init` runs migrations + `deploy/single-host/setup-app-role.sql` as the bootstrap owner,
+#     then exits 0.
+#   - `connections` (HTTP API) runs as least-privilege `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`,
+#     NOT a member of `connections_worker`; cross-workspace system scope is denied at the DB layer).
+#   - `worker` (delivery & background worker) runs as `connections_worker` (`NOSUPERUSER NOBYPASSRLS`,
+#     explicitly authorized for `public.archway_is_system_scope()`).
+#
+# Usage:
+#   - Default (Postgres 18 + db-init + API + Worker):
 #       CONNECTIONS_SECRET_KEY="$(openssl rand -base64 32)" \
 #       CONNECTIONS_ADMIN_KEY="$(openssl rand -hex 24)" \
 #       docker compose -f compose.quickstart.yml up --build
@@ -24,20 +32,36 @@ services:
       timeout: 3s
       retries: 20
 
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "scripts/quickstart-db-init.mjs"]
+    environment:
+      DATABASE_URL: postgresql://connections:${POSTGRES_PASSWORD:-connections_dev}@postgres:5432/connections
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      CONNECTIONS_RUNTIME_PASSWORD: ${CONNECTIONS_RUNTIME_PASSWORD:-connections_runtime_dev}
+      CONNECTIONS_WORKER_PASSWORD: ${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}
+
   connections:
     build:
       context: .
       dockerfile: Dockerfile
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${PORT:-8787}:8787"
     environment:
       HOST: 0.0.0.0
       PORT: 8787
-      RUN_WORKER: ${RUN_WORKER:-1}
-      DATABASE_URL: postgresql://connections:${POSTGRES_PASSWORD:-connections_dev}@postgres:5432/connections
+      RUN_WORKER: "0"
+      CONNECTIONS_MIGRATE: "0"
+      DATABASE_URL: postgresql://connections_runtime:${CONNECTIONS_RUNTIME_PASSWORD:-connections_runtime_dev}@postgres:5432/connections
       CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
       CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
       CRON_SECRET: ${CRON_SECRET:-}
@@ -49,6 +73,30 @@ services:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    command: ["node", "packages/server/src/worker-main.ts"]
+    environment:
+      CONNECTIONS_MIGRATE: "0"
+      WORKER_METRICS_PORT: "9464"
+      DATABASE_URL: postgresql://connections_worker:${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}@postgres:5432/connections
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:9464/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
       timeout: 3s
       retries: 20

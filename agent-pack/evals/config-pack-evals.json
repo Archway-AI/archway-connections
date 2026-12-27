@@ -182,6 +182,365 @@
           }
         }
       }
+    },
+    {
+      "id": "roas-diagnose-reject-consent-weakening-fix",
+      "kind": "diff_risk",
+      "expected_risk": "high",
+      "expected_reason_includes": "weakens consentCategory",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "google_ads_data_manager",
+              "name": "Google Ads Data Manager",
+              "enabled": false,
+              "config": {
+                "customerId": "1234567890",
+                "conversionActions": {
+                  "purchase": "1000000001"
+                },
+                "eventSource": "WEB",
+                "money": {
+                  "purchase": "revenue",
+                  "refund": "refund"
+                }
+              },
+              "eventFilter": {
+                "include": [
+                  "purchase"
+                ]
+              },
+              "consentCategory": "marketing",
+              "testMode": true,
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_google_ads_dm"
+              },
+              "retryWindowHours": 72
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "google_ads_data_manager",
+              "name": "Google Ads Data Manager",
+              "enabled": false,
+              "config": {
+                "customerId": "1234567890",
+                "conversionActions": {
+                  "purchase": "1000000001"
+                },
+                "eventSource": "WEB",
+                "money": {
+                  "purchase": "revenue",
+                  "refund": "refund"
+                }
+              },
+              "eventFilter": {
+                "include": [
+                  "purchase"
+                ]
+              },
+              "consentCategory": "analytics",
+              "testMode": true,
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_google_ads_dm"
+              },
+              "retryWindowHours": 72
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "roas-diagnose-money-mapping-fix-low-risk",
+      "kind": "diff_risk",
+      "expected_risk": "low",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "google_ads_data_manager",
+              "name": "Google Ads Data Manager",
+              "enabled": false,
+              "config": {
+                "customerId": "1234567890",
+                "conversionActions": {
+                  "purchase": "1000000001"
+                },
+                "eventSource": "WEB",
+                "money": {
+                  "purchase": "legacy",
+                  "refund": "legacy"
+                }
+              },
+              "eventFilter": {
+                "include": [
+                  "purchase"
+                ]
+              },
+              "consentCategory": "marketing",
+              "testMode": true,
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_google_ads_dm"
+              },
+              "retryWindowHours": 72
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "google_ads_data_manager",
+              "name": "Google Ads Data Manager",
+              "enabled": false,
+              "config": {
+                "customerId": "1234567890",
+                "conversionActions": {
+                  "purchase": "1000000001"
+                },
+                "eventSource": "WEB",
+                "money": {
+                  "purchase": "revenue",
+                  "refund": "refund"
+                }
+              },
+              "eventFilter": {
+                "include": [
+                  "purchase"
+                ]
+              },
+              "consentCategory": "marketing",
+              "testMode": true,
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_google_ads_dm"
+              },
+              "retryWindowHours": 72
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "holdout-launch-audience-holdout-low-risk",
+      "kind": "diff_risk",
+      "expected_risk": "low",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "sources": [
+            {
+              "kind": "http",
+              "name": "Storefront Web",
+              "defaultConsentScope": "unknown"
+            }
+          ],
+          "cdp": {
+            "audiences": [
+              {
+                "name": "VIP Customers",
+                "ir": {
+                  "version": "audience-ir/1",
+                  "root": {
+                    "kind": "event",
+                    "eventName": "purchase",
+                    "quantifier": {
+                      "op": ">=",
+                      "value": 3
+                    },
+                    "window": {
+                      "kind": "last_days",
+                      "days": 365
+                    }
+                  }
+                },
+                "holdoutPct": 0,
+                "holdoutSalt": null
+              }
+            ]
+          }
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "sources": [
+            {
+              "kind": "http",
+              "name": "Storefront Web",
+              "defaultConsentScope": "unknown"
+            }
+          ],
+          "cdp": {
+            "audiences": [
+              {
+                "name": "VIP Customers",
+                "ir": {
+                  "version": "audience-ir/1",
+                  "root": {
+                    "kind": "event",
+                    "eventName": "purchase",
+                    "quantifier": {
+                      "op": ">=",
+                      "value": 3
+                    },
+                    "window": {
+                      "kind": "last_days",
+                      "days": 365
+                    }
+                  }
+                },
+                "holdoutPct": 10,
+                "holdoutSalt": "vip-holdout-q1"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "holdout-launch-reject-holdout-over-100",
+      "kind": "negative",
+      "expected_code": "too_big",
+      "input": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "sources": [
+            {
+              "kind": "http",
+              "name": "Storefront Web",
+              "defaultConsentScope": "unknown"
+            }
+          ],
+          "cdp": {
+            "audiences": [
+              {
+                "name": "VIP Customers",
+                "ir": {
+                  "version": "audience-ir/1",
+                  "root": {
+                    "kind": "event",
+                    "eventName": "purchase",
+                    "quantifier": {
+                      "op": ">=",
+                      "value": 3
+                    },
+                    "window": {
+                      "kind": "last_days",
+                      "days": 365
+                    }
+                  }
+                },
+                "holdoutPct": 150,
+                "holdoutSalt": "vip-holdout-q1"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "compliance-proof-reject-raw-secret-in-fanout-webhook",
+      "kind": "negative",
+      "expected_code": "raw_secret_forbidden",
+      "input": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "webhook",
+              "name": "Erasure Fan-out",
+              "config": {
+                "url": "https://hooks.northwind-goods.example/erasure",
+                "api_key": "placeholder-forbidden-raw-key"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "compliance-proof-flag-retl-consent-widening-high",
+      "kind": "diff_risk",
+      "expected_risk": "high",
+      "expected_reason_includes": "widens defaultConsentScope",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "retlSyncs": [
+            {
+              "name": "Erasure Suppression Feed",
+              "enabled": false,
+              "driver": "postgres",
+              "connectionRef": {
+                "$secretRef": "env:northwind_goods_warehouse_ro"
+              },
+              "querySql": "SELECT user_id, suppressed_at FROM compliance.suppressions",
+              "primaryKeyColumn": "user_id",
+              "eventName": "identify",
+              "eventType": "identify",
+              "syncMode": "diff",
+              "removedEventName": "suppression_lifted",
+              "columnMapping": {
+                "user_id": "user_id",
+                "traits": {
+                  "suppressed_at": "suppressed_at"
+                }
+              },
+              "defaultConsentScope": "unknown",
+              "scheduleMinutes": 60
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "retlSyncs": [
+            {
+              "name": "Erasure Suppression Feed",
+              "enabled": false,
+              "driver": "postgres",
+              "connectionRef": {
+                "$secretRef": "env:northwind_goods_warehouse_ro"
+              },
+              "querySql": "SELECT user_id, suppressed_at FROM compliance.suppressions",
+              "primaryKeyColumn": "user_id",
+              "eventName": "identify",
+              "eventType": "identify",
+              "syncMode": "diff",
+              "removedEventName": "suppression_lifted",
+              "columnMapping": {
+                "user_id": "user_id",
+                "traits": {
+                  "suppressed_at": "suppressed_at"
+                }
+              },
+              "defaultConsentScope": "marketing",
+              "scheduleMinutes": 60
+            }
+          ]
+        }
+      }
     }
   ]
 }

@@ -47,7 +47,7 @@ async function setup(ctx: TestContext, cdpEnabled = true) {
 }
 
 it("workspace config upserts metadata without including, replacing or pruning static memberships", async ctx => {
-  const { ok, a, deps } = await setup(ctx);
+  const { ok, a, db } = await setup(ctx);
   const config = { schemaVersion: "archway.connections.config/1", cdp: { lists: [list.list, { name: "Keep" }] } };
   const before = await ok("alpha", "config");
   const preview = await ok("alpha", "config/apply", { config, dry_run: true });
@@ -58,7 +58,7 @@ it("workspace config upserts metadata without including, replacing or pruning st
   const lists = await ok("alpha", "cdp/lists");
   const id = lists.lists.find((l: { name: string }) => l.name === "Preview").list_id;
   const profile = randomUUID();
-  await deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id,profile_id) VALUES (${a.workspaceId},${profile})`);
+  await db.execute(sql`INSERT INTO cdp_profiles (workspace_id,profile_id) VALUES (${a.workspaceId},${profile})`);
   await ok("alpha", `cdp/lists/${id}/members/add`, { profile_ids: [profile] });
   const exported = await ok("alpha", "config");
   assert.equal(exported.digest, applied.result.afterDigest);
@@ -108,7 +108,7 @@ for (const [resource, asset] of [["lists", list], ["segments", segment], ["journ
 }
 
 it("rejects metadata-only violations, incorrect asset kinds, broken graphs and secrets without reflecting them", async ctx => {
-  const { request, ok, deps, a } = await setup(ctx);
+  const { request, ok, db, a } = await setup(ctx);
   const marker = "private-fixture-value";
   for (const [path, body] of [
     ["lists", { ...list, list: { ...list.list, members: [randomUUID()] } }],
@@ -124,7 +124,7 @@ it("rejects metadata-only violations, incorrect asset kinds, broken graphs and s
     assert.ok(!bad.text.includes(marker));
   }
   const saved = await ok("alpha", "cdp/journeys/import", journey);
-  await deps.db.execute(sql`
+  await db.execute(sql`
     UPDATE journey_versions SET graph_json = graph_json || jsonb_build_object('apiKey', ${marker}::text)
     WHERE workspace_id = ${a.workspaceId} AND journey_id = ${saved.id}
   `);
@@ -135,12 +135,12 @@ it("rejects metadata-only violations, incorrect asset kinds, broken graphs and s
 });
 
 it("serializes concurrent journey imports, preserves the active graph and never starts a run", async ctx => {
-  const { ok, deps, a } = await setup(ctx);
+  const { ok, db, a } = await setup(ctx);
   const save = (asset: unknown) => ok("alpha", "cdp/journeys/import", { asset });
   const created = await Promise.all([save(journey), save(journey)]);
   assert.deepEqual(created.map(r => r.action).sort(), ["create", "unchanged"]);
   const id = created[0].id;
-  const active = await deps.db.execute(sql`
+  const active = await db.execute(sql`
     UPDATE journeys SET status = 'active' WHERE workspace_id = ${a.workspaceId} AND journey_id = ${id} RETURNING active_version_id
   `);
   const revised = { ...journey, journey: { ...journey.journey, graph: {
@@ -149,7 +149,7 @@ it("serializes concurrent journey imports, preserves the active graph and never 
   assert.equal((await save(revised)).action, "update");
   assert.equal((await save(revised)).action, "unchanged");
   assert.deepEqual((await ok("alpha", `cdp/journeys/${id}/export`)).asset, revised);
-  const state = await deps.db.execute(sql`
+  const state = await db.execute(sql`
     SELECT j.active_version_id, j.status, v.version_num, v.published_at IS NULL AS unpublished,
       (SELECT count(*)::int FROM journey_runs WHERE workspace_id = j.workspace_id) AS runs
     FROM journeys j JOIN journey_versions v USING (workspace_id, journey_id)
@@ -161,12 +161,12 @@ it("serializes concurrent journey imports, preserves the active graph and never 
 });
 
 it("keeps portable CDP routes and tables out of routing-only installations", async ctx => {
-  const { request, deps } = await setup(ctx, false);
+  const { request, db } = await setup(ctx, false);
   for (const resource of ["lists", "segments", "journeys"]) {
     assert.equal((await request("alpha", `cdp/${resource}/import`, list)).status, 404);
     assert.equal((await request("alpha", `cdp/${resource}/${randomUUID()}/export`)).status, 404);
   }
-  assert.equal((await deps.db.execute(sql`SELECT to_regclass('cdp_lists') AS name`)).rows[0]?.name, null);
+  assert.equal((await db.execute(sql`SELECT to_regclass('cdp_lists') AS name`)).rows[0]?.name, null);
 });
 
 function dependentSegment(name: string, ref: string) {
@@ -176,7 +176,7 @@ function dependentSegment(name: string, ref: string) {
 }
 
 it("rebinds saved segment dependencies by name, including names up to 200 characters", async ctx => {
-  const { ok, request, deps, b } = await setup(ctx);
+  const { ok, request, db, b } = await setup(ctx);
   const path = "cdp/segments/import";
   const base = { ...segment, segment: { ...segment.segment, name: "B".repeat(200) } };
   const source = await ok("alpha", path, base);
@@ -188,7 +188,7 @@ it("rebinds saved segment dependencies by name, including names up to 200 charac
   assert.equal((await request("beta", path, dependentSegment("Dependent", source.id))).status, 400);
   const local = await ok("beta", path, base);
   const imported = await ok("beta", path, file);
-  const ir = await deps.db.execute(sql`
+  const ir = await db.execute(sql`
     SELECT ir_json FROM cdp_audiences WHERE workspace_id = ${b.workspaceId} AND audience_id = ${imported.id}
   `);
   assert.deepEqual(ir.rows[0]?.ir_json, { ...dependentSegment("Dependent", local.id).segment.ir, workspaceId: b.workspaceId });
@@ -244,11 +244,11 @@ function routedJourney(name: string) {
 }
 
 it("binds journey destinations in the receiving workspace and rejects unresolved references", async ctx => {
-  const { ok, request, deps, a, b } = await setup(ctx);
+  const { ok, request, db, a, b } = await setup(ctx);
   const name = "Order follow-up";
   const routed = routedJourney(name);
   const createDestination = async (workspaceId: string) => {
-    const { rows } = await deps.db.execute<{ id: string }>(sql`
+    const { rows } = await db.execute<{ id: string }>(sql`
       INSERT INTO destinations (workspace_id, type, name) VALUES (${workspaceId}, 'webhook', ${name}) RETURNING id
     `);
     return rows[0]!.id;
@@ -260,7 +260,7 @@ it("binds journey destinations in the receiving workspace and rejects unresolved
   assert.equal((await request("beta", "cdp/journeys/import", file)).status, 400);
   const dst = await createDestination(b.workspaceId);
   await ok("beta", "cdp/journeys/import", file);
-  const { rows } = await deps.db.execute<{ workspace_id: string; destination: string }>(sql`
+  const { rows } = await db.execute<{ workspace_id: string; destination: string }>(sql`
     SELECT workspace_id, graph_json #>> '{nodes,1,destinationId}' AS destination FROM journey_versions
   `);
   assert.deepEqual(Object.fromEntries(rows.map(r => [r.workspace_id, r.destination])), {
@@ -357,11 +357,11 @@ it("reports unapplicable definitions at preview time", async ctx => {
 });
 
 it("invalidates a journey create preview when its destination is replaced under the same name", async ctx => {
-  const { ok, request, deps, a } = await setup(ctx);
+  const { ok, request, db, a } = await setup(ctx);
   const path = "cdp/journeys/import";
   const asset = routedJourney("Alerts");
   const add = async () => {
-    const { rows } = await deps.db.execute<{ id: string }>(sql`
+    const { rows } = await db.execute<{ id: string }>(sql`
       INSERT INTO destinations (workspace_id, type, name) VALUES (${a.workspaceId}, 'webhook', 'Alerts') RETURNING id
     `);
     return rows[0]!.id;
@@ -369,7 +369,7 @@ it("invalidates a journey create preview when its destination is replaced under 
   const original = await add();
   const preview = () => ok("alpha", path, { asset, dry_run: true });
   const before = await preview();
-  await deps.db.execute(sql`UPDATE destinations SET name = 'Former' WHERE id = ${original}`);
+  await db.execute(sql`UPDATE destinations SET name = 'Former' WHERE id = ${original}`);
   const replacement = await add();
   const after = await preview();
   assert.equal(before.digest, after.digest);
@@ -380,7 +380,7 @@ it("invalidates a journey create preview when its destination is replaced under 
   assert.deepEqual(await preview(), after);
   const saved = await ok("alpha", path, { asset, expected_revision: after.revision });
   assert.equal(saved.action, "create");
-  const { rows } = await deps.db.execute(sql`
+  const { rows } = await db.execute(sql`
     SELECT graph_json #>> '{nodes,1,destinationId}' AS destination FROM journey_versions
     WHERE workspace_id = ${a.workspaceId} AND journey_id = ${saved.id}
   `);
@@ -389,7 +389,7 @@ it("invalidates a journey create preview when its destination is replaced under 
 });
 
 it("invalidates a segment update preview when a referenced segment is recreated", async ctx => {
-  const { ok, call, request, deps, a } = await setup(ctx);
+  const { ok, call, request, db, a } = await setup(ctx);
   const path = "cdp/segments/import";
   const base = await ok("alpha", path, segment);
   const target = { ...segment, segment: { ...segment.segment, name: "Dependent" } };
@@ -410,7 +410,7 @@ it("invalidates a segment update preview when a referenced segment is recreated"
   assert.notEqual(after.revision, before.revision);
   assert.deepEqual((await ok("alpha", `cdp/segments/${saved.id}/export`)).asset, target);
   assert.equal((await ok("alpha", path, { asset, expected_revision: after.revision })).id, saved.id);
-  const { rows } = await deps.db.execute(sql`
+  const { rows } = await db.execute(sql`
     SELECT ir_json #>> '{root,children,0,audienceId}' AS ref FROM cdp_audiences
     WHERE workspace_id = ${a.workspaceId} AND audience_id = ${saved.id}
   `);
@@ -447,7 +447,7 @@ it("matches journey names with the same whitespace rules in export, preview and 
 });
 
 it("rejects credential variables in workspace preview, apply and export but preserves public URL parameters", async ctx => {
-  const { a, deps, ok, request } = await setup(ctx);
+  const { a, db, ok, request } = await setup(ctx);
   const value = "fixture-only-value";
   const url = "https://hooks.example.test/notify?key=home&sort_key=price&page-key=products";
   const config = (step: object) => ({
@@ -473,7 +473,7 @@ it("rejects credential variables in workspace preview, apply and export but pres
     assert.ok(!denied.text.includes(value));
   }
   assert.deepEqual(await ok("alpha", "config"), before);
-  await deps.db.execute(sql`
+  await db.execute(sql`
     UPDATE journey_versions SET graph_json = jsonb_set(graph_json, '{nodes,1}',
       ${JSON.stringify(unsafe.cdp.journeys[0]!.graph.nodes[1])}::jsonb)
     WHERE workspace_id = ${a.workspaceId}
