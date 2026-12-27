@@ -447,6 +447,23 @@ it("cancels only the reviewed test read, with no checkpoint change or late write
   assert.deepEqual(await t.db.select().from(events), []);
 });
 
+it("counts a cancelled scheduled read separately even when the driver later fails", async ctx => {
+  const { t, id, now } = await profiles(ctx);
+  now.setMinutes(now.getMinutes() + 15);
+  const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
+  const poll = await runDueRetlSyncs(t.deps, { driver: { async query() {
+    const [reading] = (await t.call("GET", path, { admin: true })).json.runs;
+    const result = await t.call("POST", path + "/" + reading.id + "/cancel", { admin: true, body: {} });
+    assert.equal(result.status, 200);
+    throw new Error("the driver finished with a timeout after cancellation");
+  } } });
+  assert.equal(poll.checked, 1);
+  assert.equal(poll.executed, 0);
+  assert.equal(poll.failed, 0);
+  assert.equal(poll.cancelled, 1);
+  assert.deepEqual(await t.db.select().from(events), []);
+});
+
 it("refuses cancellation once a worker starts applying and keeps its completion", async ctx => {
   const { t, id } = await profiles(ctx);
   const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
@@ -503,6 +520,40 @@ it("rejects an expired reader even without a competing claim and lets the next s
   assert.equal(prior.status, "expired");
   assert.equal(prior.summary, null);
 });
+
+for (const row of ["sync", "history"]) {
+  it("cannot renew a lease that expired while waiting for the " + row + " row", async ctx => {
+    const { t, id, now } = await profiles(ctx);
+    const lock = await t.pool.connect();
+    const ready = Promise.withResolvers<void>();
+    const attempt = runRetlSync(t.deps, id, { driver: { async query() {
+      await lock.query("BEGIN");
+      const target = row === "sync" ? "SELECT id FROM retl_syncs WHERE id = $1 FOR UPDATE"
+        : "SELECT id FROM retl_sync_runs WHERE sync_id = $1 FOR UPDATE";
+      await lock.query(target, [id]);
+      now.setMinutes(now.getMinutes() + 4);
+      ready.resolve();
+      return [{ id: "late", name: "Late", email: "late@example.test", scope: "marketing" }];
+    } } });
+    try {
+      await Promise.race([ready.promise, attempt]);
+      const deadline = Date.now() + 5000;
+      const waiting = "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+      while (!(await t.pool.query(waiting)).rowCount) {
+        assert.ok(Date.now() < deadline, "the reader must be waiting on the sync lock");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      now.setMinutes(now.getMinutes() + 2);
+    } finally {
+      await lock.query("ROLLBACK");
+      lock.release();
+      await assert.rejects(attempt, /lease expired/);
+    }
+    const history = await t.call("GET", "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs", { admin: true });
+    assert.equal(history.json.runs[0].status, "expired");
+    assert.deepEqual(await t.db.select().from(events), []);
+  });
+}
 
 it("rolls back a blocked batch if the lease expires while writing it", async ctx => {
   const { t, warehouse, id, now } = await profiles(ctx);

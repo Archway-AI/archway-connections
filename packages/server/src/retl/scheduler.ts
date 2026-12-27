@@ -6,7 +6,7 @@ import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { retlSyncs } from "../db/schema.ts";
 import { dependencyBlock, RetlBlocked } from "./dependencies.ts";
-import { RetlSafeError, runRetlSync } from "./runner.ts";
+import { RetlCancelled, RetlSafeError, runRetlSync } from "./runner.ts";
 import type { RetlQueryDriver, RetlRunResult } from "./runner.ts";
 
 export interface ScheduledRetlPollSummary {
@@ -15,6 +15,7 @@ export interface ScheduledRetlPollSummary {
   readonly skippedRunning: number;
   readonly blocked: readonly RetlBlocked["detail"][];
   readonly failed: number;
+  readonly cancelled: number;
   readonly results: readonly RetlRunResult[];
 }
 
@@ -49,6 +50,7 @@ export async function runDueRetlSyncs(
   const results: RetlRunResult[] = [];
   let skippedRunning = 0;
   let failed = 0;
+  let cancelled = 0;
   for (const sync of due) {
     try {
       const res = await runRetlSync(deps, sync.id, {
@@ -60,7 +62,9 @@ export async function runDueRetlSyncs(
       });
       results.push(res);
     } catch (err) {
-      if (err instanceof RetlBlocked) {
+      if (err instanceof RetlCancelled) {
+        cancelled++;
+      } else if (err instanceof RetlBlocked) {
         blocked.push(err.detail);
       } else if (err instanceof RetlSafeError && (err.message.includes("already running") || err.message.includes("not due yet"))) {
         skippedRunning += 1;
@@ -76,6 +80,7 @@ export async function runDueRetlSyncs(
     skippedRunning,
     blocked,
     failed,
+    cancelled,
     results,
   };
 }

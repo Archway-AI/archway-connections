@@ -58,6 +58,8 @@ export function cancelRetlRun(deps: Deps, sync: Sync, id: string) {
     // Take the same lock as the reading → applying transition before rereading this attempt.
     const target = and(eq(retlSyncs.workspaceId, sync.workspaceId), eq(retlSyncs.id, sync.id));
     await tx.db.select({ id: retlSyncs.id }).from(retlSyncs).where(target).for("update");
+    await tx.db.select({ id: retlSyncRuns.id }).from(retlSyncRuns)
+      .where(and(scope(sync), eq(retlSyncRuns.id, id))).for("update");
     const run = await getRetlRun(tx, sync, id);
     if (!run || run.status === "cancelled") return run;
     if (!run.can_cancel) return null;

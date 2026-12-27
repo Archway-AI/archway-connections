@@ -24,7 +24,7 @@ import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
-import { diagnoseRetlSync, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
+import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
@@ -2761,7 +2761,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       if (e instanceof RetlBlocked) return c.json({ error: "retl_blocked", ...e.detail }, 409);
       if (e instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: e.message }, 424);
       if (e instanceof RetlSafeError) {
-        const status = /already running|lease expired/.test(e.message) ? 409 : 400;
+        const status = e instanceof RetlCancelled || /already running|lease expired/.test(e.message) ? 409 : 400;
         return c.json({ error: "retl_error", detail: e.message }, status);
       }
       throw e;
