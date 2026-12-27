@@ -188,6 +188,8 @@ function StudioWorkspaceFrame({
     launchStoreId,
     consoleSession,
     activeWorkspaceId,
+    canUseDefaultWorkspace,
+    selectWorkspaceId,
     overview,
     overviewError,
     refreshOverview,
@@ -370,17 +372,19 @@ function StudioWorkspaceFrame({
             >
               <div className="flex items-center gap-2">
                 <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                <span>Could not load workspace overview: {overviewError}</span>
+                <span>{overviewError}</span>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void refreshOverview()}
-                className="gap-1.5"
-              >
-                <RefreshCw className="size-3.5" aria-hidden="true" />
-                <span>Retry</span>
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void refreshOverview()} className="gap-1.5">
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  <span>Retry</span>
+                </Button>
+                {canUseDefaultWorkspace && (
+                  <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>
+                    Use default workspace
+                  </Button>
+                )}
+              </div>
             </div>
           ) : null}
 

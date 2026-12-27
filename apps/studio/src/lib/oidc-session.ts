@@ -2,6 +2,7 @@ export const OIDC_ATTEMPT_KEY = "archway_connections_oidc_attempt";
 export const OIDC_SESSION_KEY = "archway_connections_oidc_session";
 export const OIDC_LAUNCH_GUARD_KEY = "archway_connections_oidc_launch_guard";
 export const OIDC_SIGNED_OUT_KEY = "archway_connections_oidc_signed_out";
+export const SELECTED_WORKSPACE_KEY = "archway_connections_selected_workspace";
 
 export const AUTO_LAUNCH_COOLDOWN_MS = 60_000;
 
@@ -177,6 +178,25 @@ export function normalizeWorkspaceUuid(id: string): string | null {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(cleaned) ? cleaned : null;
 }
 
+export function readSelectedWorkspace(): string | null {
+  const stored = standaloneWindow().sessionStorage.getItem(SELECTED_WORKSPACE_KEY);
+  if (stored === null) return null;
+  const id = normalizeWorkspaceUuid(stored);
+  if (!id) throw new Error("The saved workspace selection is invalid.");
+  return id;
+}
+
+export function saveSelectedWorkspace(id: string | null): boolean {
+  try {
+    const storage = standaloneWindow().sessionStorage;
+    if (id === null) storage.removeItem(SELECTED_WORKSPACE_KEY);
+    else storage.setItem(SELECTED_WORKSPACE_KEY, id);
+    return storage.getItem(SELECTED_WORKSPACE_KEY) === id;
+  } catch {
+    return false;
+  }
+}
+
 export function readJwtDisplayClaims(token: string): Record<string, unknown> {
   const parts = token.split(".");
   const payload = parts[1];
@@ -284,6 +304,7 @@ export function getActiveOidcSession(): OidcSession | null {
       expiresAt <= Date.now()
     ) {
       storage.removeItem(OIDC_SESSION_KEY);
+      storage.removeItem(SELECTED_WORKSPACE_KEY);
       return null;
     }
     const claims = asOidcRecord(rawClaims);
@@ -304,6 +325,7 @@ export function getActiveOidcSession(): OidcSession | null {
         storeId ?? (typeof tenantId === "string" ? normalizeWorkspaceUuid(tenantId) : null),
     };
   } catch {
+    saveSelectedWorkspace(null);
     return null;
   }
 }
@@ -314,6 +336,7 @@ export function clearOidcSession(): void {
   try {
     window.sessionStorage.removeItem(OIDC_ATTEMPT_KEY);
     window.sessionStorage.removeItem(OIDC_SESSION_KEY);
+    window.sessionStorage.removeItem(SELECTED_WORKSPACE_KEY);
     window.sessionStorage.removeItem(OIDC_LAUNCH_GUARD_KEY);
   } catch {
     // Ignore storage clear errors.

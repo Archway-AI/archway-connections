@@ -1,6 +1,7 @@
 import {
   OIDC_ATTEMPT_KEY,
   OIDC_SESSION_KEY,
+  SELECTED_WORKSPACE_KEY,
   asOidcRecord,
   bumpOidcSessionEpoch,
   extractOidcDisplayName,
@@ -289,6 +290,7 @@ export async function completeOidcCallback({
   }
   storage.removeItem(OIDC_ATTEMPT_KEY);
   storage.removeItem(OIDC_SESSION_KEY);
+  storage.removeItem(SELECTED_WORKSPACE_KEY);
   const epoch = bumpOidcSessionEpoch();
   const {
     verifier,

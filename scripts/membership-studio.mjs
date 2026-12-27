@@ -47,7 +47,7 @@ async function openStudio(cleanup) {
     await mkdir(process.env.STUDIO_EVIDENCE_DIR, { recursive: true });
     await page.screenshot({ path: resolve(process.env.STUDIO_EVIDENCE_DIR, name + ".png") });
   };
-  return { page, errors, button, capture, engine };
+  return { page, errors, button, capture, browserVersion: engine + " " + browser.version() };
 }
 
 test("Keep the selected workspace on reload and stop if its membership changes", { timeout: 150_000 }, async t => {
@@ -161,7 +161,7 @@ test("Removing a member while editing a plan stops Studio, API, CLI and MCP acce
   assert.equal(binding.status, 400);
   assert.deepEqual(await binding.json(), { error: "invalid_source_ids" });
 
-  const { page, errors, button, capture, engine } = await openStudio(cleanup);
+  const { page, errors, button, capture, browserVersion } = await openStudio(cleanup);
   await page.goto(appOrigin + "/schemas?tab=plans", { timeout: 120_000 });
   async function edit(eventName) {
     await button("Edit plan").click();
@@ -225,6 +225,6 @@ test("Removing a member while editing a plan stops Studio, API, CLI and MCP acce
   assert.equal((await verifyConfigAccess(apiBaseUrl, readbackKey)).revision, revision);
   assert.equal((await plans(otherKey, "unrelated", 200)).tracking_plans.length, 0);
   assert.deepEqual(errors, []);
-  t.diagnostic(engine + " " + browser.version() + " saved the first edit. A source from the second workspace could not bind.");
+  t.diagnostic(browserVersion + " saved the first edit. A source from the second workspace could not bind.");
   t.diagnostic("Removal blocked both store and organization grants. The pending save, reload, API, CLI and MCP returned 403. Owner readback matched.");
 });

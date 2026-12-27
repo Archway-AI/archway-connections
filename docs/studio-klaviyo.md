@@ -2,6 +2,12 @@
 
 Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile sync** in an isolated workspace. Use synthetic data. The two workflows share Connections’ consent rules, destination adapters and delivery worker. Production routing stays in place.
 
+## Confirm the workspace
+
+Check the workspace name and shop domain in **Settings** before importing a mapping or reviewing a draft. If Console grants access to several workspaces, use **Switch authorized workspace** to choose one. Studio remembers that choice in this tab until you sign out or start a new session. Reloading checks access again before Studio shows syncs, drafts or search results.
+
+If access changes, **Retry** checks the same workspace. **Use default workspace** asks Console for the default workspace available to you. Confirm the shop domain again before continuing. A store-specific sign-in stays with its assigned workspace.
+
 ## Website
 
 1. Use a dedicated test workspace and keep production sources out of it. Keep every destination in test mode, even on unrelated sources, because consent applies across the workspace. In **Sources**, add a Web Pixel, choose **Test** and leave default consent at **Unknown**. Use the public write key once to configure the [first-party Pixel collector](../packages/web/README.md#use-an-existing-archway-pixel).
