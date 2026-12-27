@@ -21,7 +21,64 @@ import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
-import type { SyncsResponse } from "../../lib/types.ts";
+import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
+
+const comparisonMetrics = [
+  ["rows_scanned", "Rows scanned"],
+  ["added", "New"],
+  ["updated", "Updated"],
+  ["removed", "Removed"],
+  ["unchanged", "Unchanged"],
+  ["events_accepted", "Events accepted"],
+  ["events_rejected", "Events rejected"],
+  ["queued_for_test", "Queued for test"],
+  ["held_by_consent", "Held by consent"],
+] as const;
+
+function RunComparison({ latest }: { latest: RetlRunSummary }) {
+  const prior = latest.previous;
+  if (!prior || latest.phase === "Silent baseline" || prior.phase === "Silent baseline") return null;
+  return (
+    <details className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+      <summary className="cursor-pointer font-medium text-ds-foreground">Compare last two runs</summary>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        <span>Previous · {formatTimestamp(prior.as_of)}</span>
+        <span>Latest · {formatTimestamp(latest.as_of)}</span>
+      </div>
+      <div className="mt-2 overflow-x-auto">
+        <table aria-label="Completed sync runs" className="aui-num w-full max-w-xl text-right">
+          <thead>
+            <tr className="text-ds-foreground">
+              <th scope="col" className="py-1 text-left">Metric</th>
+              <th scope="col" className="pl-2">Previous</th>
+              <th scope="col" className="pl-2">Latest</th>
+              <th scope="col" className="pl-2">Change</th>
+            </tr>
+          </thead>
+          <tbody>
+            {comparisonMetrics.map(([key, label]) => {
+              const before = prior[key];
+              const now = latest[key];
+              if (before == null && now == null) return null;
+              const difference = before == null || now == null ? null : now - before;
+              return (
+                <tr key={key} className="border-t border-ds-line">
+                  <th scope="row" className="py-1 text-left font-normal">{label}</th>
+                  <td className="pl-2">{formatCount(before)}</td>
+                  <td className="pl-2">{formatCount(now)}</td>
+                  <td className="pl-2 text-ds-foreground">
+                    {difference !== null && difference > 0 ? "+" : ""}{formatCount(difference)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-2">Accepted events can still be held by consent. Check Deliveries for the outcome.</p>
+    </details>
+  );
+}
 
 export default function SyncsPage() {
   const { fetchJson, canWrite, activeWorkspaceId } = useStudio();
@@ -215,7 +272,7 @@ export default function SyncsPage() {
                         </div>
                       ) : summary && Object.keys(summary).length > 0 ? (
                         <div className="mt-2 flex flex-wrap gap-3 text-[0.75rem] text-ds-muted">
-                          {Object.entries(summary).map(([k, v]) => (
+                          {Object.entries(summary).filter(([k]) => k !== "previous").map(([k, v]) => (
                             <span key={k} className="aui-num">
                               {k.replaceAll("_", " ")}:{" "}
                               <strong className="font-medium text-ds-foreground">
@@ -225,6 +282,8 @@ export default function SyncsPage() {
                           ))}
                         </div>
                       ) : null}
+
+                      {summary && <RunComparison latest={summary} />}
 
                       {sqlOpen ? (
                         <pre className="aui-mono mt-3 overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] text-ds-foreground">

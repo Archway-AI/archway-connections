@@ -708,6 +708,7 @@ async function warehouse(t, page, fixture, web) {
     values ('wh-101', 'new@example.test', 'New', 'marketing', 'Rivera', 'Boston', 'MA', '02109', 'US')`);
   const delta = await sync("Run changes", "run");
   assert.deepEqual([delta.added, delta.updated, delta.unchanged, delta.events_accepted], [1, 1, 99, 2]);
+  await compareRuns(page, { "Rows scanned": ["100", "101", "+1"], "Events accepted": ["0", "2", "+2"] });
   await verifyDiagnosis(fixture, started.id);
   t.diagnostic("Viewer received a dated finding and optional field removal diff. MCP confirmation returned HTTP 403. Owner re-read the unchanged revision.");
   t.diagnostic("Read-only CLI and MCP agreed on 100 to 101 rows and two additional accepted events, without model SQL or source values.");
@@ -738,6 +739,7 @@ async function warehouse(t, page, fixture, web) {
   await visible(page, "Last completed run");
   await visible(page, "101 rows scanned · 2 queued for test · 0 held by consent");
   assert.equal(await page.getByText("Latest changes").count(), 0);
+  assert.equal(await page.getByText("Compare last two runs").count(), 0);
   assert.equal(await stateCount(), 101);
   await vendor.check("Unchanged after query failure", [updated, added], ["wh-2", "wh-3"]);
   await screenshot(page, "07-query-failure");
@@ -862,6 +864,16 @@ async function warehouse(t, page, fixture, web) {
 
 
 // No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
+async function compareRuns(page, expected) {
+  const toggle = page.getByText("Compare last two runs", { exact: true });
+  await toggle.click();
+  const table = page.getByRole("table", { name: "Completed sync runs" });
+  for (const [label, counts] of Object.entries(expected)) {
+    const row = table.getByRole("row").filter({ has: page.getByRole("rowheader", { name: label, exact: true }) });
+    assert.deepEqual(await row.getByRole("cell").allTextContents(), counts, label);
+  }
+}
+
 for (const driver of ["postgres", "bigquery"]) {
   test("Review and resume " + driver + " in Studio", { timeout: 240_000 }, t =>
     withWebsite(t, (page, _browser, _source, fixture) => resumeWarehouse(t, page, fixture, driver)));
@@ -931,6 +943,7 @@ async function resumeWarehouse(t, page, fixture, driver) {
   assert.deepEqual(Object.keys(preview).sort(), ["added", "held", "marketing", "revision", "rows", "unchanged", "updated"]);
   await visible(page, postgres ? "101 rows · 1 added · 2 updated · 98 unchanged" : "1 row · 0 added · 1 updated · 0 unchanged");
   await visible(page, postgres ? "2 eligible for marketing · 1 held by consent" : "1 eligible for marketing · 0 held by consent");
+  if (postgres) await visible(page, "Confirming applies these consent holds immediately");
   await screenshot(page, "resume-" + driver);
   await page.setViewportSize(mobile);
   await button(page, "Confirm resume").scrollIntoViewIfNeeded();
@@ -951,17 +964,59 @@ async function resumeWarehouse(t, page, fixture, driver) {
     postgres ? [1, 2, 98, 2, 1] : [0, 1, 0, 1, 0]);
   await drain();
   await page.reload();
+  await visible(page, "Latest changes");
+  assert.equal(await page.getByText("Compare last two runs").count(), 0, "Do not compare a run with a silent baseline");
+  advance(1);
+  await page.clock.setSystemTime(deps.now());
   const repeated = await sync("Run changes", "run");
   assert.deepEqual([repeated.unchanged, repeated.events_emitted], [preview.rows, 0]);
+  await page.reload();
+  await button(page, "Run changes").waitFor();
+  assert.equal(await page.getByText("Compare last two runs", { exact: true }).count(), 1);
+  await compareRuns(page, {
+    "Queued for test": postgres ? ["2", "0", "-2"] : ["1", "0", "-1"],
+    "Held by consent": postgres ? ["1", "0", "-1"] : ["0", "0", "0"],
+  });
+  await screenshot(page, "comparison-" + driver + "-mobile");
   await pause();
   await verifySettings(false, schedule);
-  advance(61);
+  advance(16);
   assert.equal((await runDueRetlSyncs(deps)).checked, 0);
   await drain();
   const profiles = [{ externalId: postgres ? "wh-1" : "bq-1", firstName: "Reviewed", events: [] }];
   if (postgres) profiles.push({ externalId: "wh-101", firstName: "New", events: [] });
   assert.equal(vendor.requests.length, profiles.length);
   await vendor.check("Resumed changes and second pause", profiles, postgres ? ["wh-2", "wh-3"] : []);
+  if (!postgres) {
+    // Withdraw after the completed update. Replay that very update before the next manual run.
+    warehouse.bigqueryRows[0][3] = "denied";
+    await page.clock.setSystemTime(deps.now());
+    const saved = await checkpoint();
+    const holds = await sync("Review resume", "preview_changes");
+    assert.equal(holds.held, 1);
+    await visible(page, "Confirming applies these consent holds immediately");
+    await sync("Confirm resume", "resume");
+    await button(page, "Run changes").waitFor();
+    assert.deepEqual(await checkpoint(), saved);
+    const delivered = await db.pool.query("select destination_id from deliveries where status = 'delivered'");
+    assert.equal(delivered.rows.length, 1);
+    await page.setViewportSize(desktop);
+    await page.goto(fixture.appOrigin + "/destinations/" + delivered.rows[0].destination_id);
+    await click(page, "Replay deliveries");
+    await page.getByRole("radio", { name: /All events/ }).click();
+    await page.locator("#replay-confirm").fill("REPLAY ALL");
+    const replay = await post(page, "Replay all events", "/replay");
+    assert.deepEqual([replay.examined, replay.blocked_consent, replay.requeued], [1, 1, 0]);
+    await visible(page, "Replay receipt");
+    await screenshot(page, "resume-withdrawal-replay");
+    await drain();
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("Consent blocked replay before the next run", profiles, []);
+    await page.goto(fixture.appOrigin + "/syncs");
+    await pause();
+    await verifySettings(false, null);
+    t.diagnostic("The reviewed withdrawal blocked replay of the delivered profile before any new run.");
+  }
   t.diagnostic(driver + " rejected stale review, resumed the same checkpoint, sent only eligible changes and paused again. API, CLI and MCP agreed.");
   if (output) await writeReceipts(vendor, "resume-" + driver + "-");
 }

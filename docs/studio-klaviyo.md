@@ -51,7 +51,9 @@ Choose **Preview changes** on an active sync to compare the model with the saved
 
 For a paused sync, choose a **Resume schedule** and select **Review resume**. Choose **Manual** if you want to control the first run. A scheduled sync can be due as soon as the scheduler checks it. Check the counts and choose **Confirm resume**. Studio reads the warehouse again. If the review is stale, refresh and review again. Changing the schedule also requires a new review.
 
-Confirmation enables the same test destination and sync. It preserves the checkpoint. The next run reads the model again, so later changes can also enter that run. Rows missing from this upsert model do not delete profiles. To stop future runs, wait for pending deliveries to settle and pause the sync again.
+Confirmation applies the reviewed consent holds for new and updated customers across the test workspace immediately. This protects earlier queued deliveries and replays even if a withdrawn row leaves the model before the next run. Confirmation grants no permissions, sends no profiles and preserves the checkpoint. It reopens the same test destination and sync.
+
+The next run reads the model again, so later changes can also enter that run. Rows missing from this upsert model do not delete profiles. To stop future runs, wait for pending deliveries to settle and pause the sync again. Replay leaves paused warehouse routes alone.
 
 ### Review profile mappings
 
@@ -66,6 +68,10 @@ An invalid optional contact field does not override a withdrawal. If a previousl
 ### Check the saved configuration
 
 Reload Studio and review the owner, enabled triggers, key columns and schedule. The browser suite independently compares the owner API export with the built CLI command `archway-connections config export studio --json` and MCP tool `connections_config_export`. It verifies the version 1 content hash and compares the post-rollback settings with the original. These exports describe settings. They omit runtime checkpoints and delivery history. Use Studio’s reviewed setup to create another rehearsal. Generic configuration imports cannot recreate the test bindings as production resources.
+
+### Compare completed runs
+
+After two successful runs, open **Compare last two runs** to see the counts, times and changes. A silent baseline does not count as a run for comparison. A failed attempt shows the last completed totals separately. After recovery the comparison uses the preceding successful run. A dash means that a count was unavailable. Check **Deliveries** to confirm the outcome of accepted events.
 
 ## Repeat the browser proof
 
@@ -89,7 +95,7 @@ The evidence directory contains screenshots, simulated requests in `receipts.jso
 
 The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. The BigQuery fixture returns boolean and integer cells as strings. The receiver checks that they arrive as a boolean and a number. Counts in each readback cover the identities queried at that step.
 
-Two isolated workspaces exercise pause and resume. Both change a value after review, reject the stale confirmation and verify that the original checkpoint survives a fresh confirmation. The PostgreSQL case resumes on a 15-minute schedule and the BigQuery fixture resumes manually. Each repeats the run, pauses again and checks saved settings through the API, CLI and MCP. Their local receipts and readbacks use the prefixes `resume-postgres-` and `resume-bigquery-`.
+Two isolated workspaces exercise pause and resume. Both change a value after review, reject the stale confirmation and verify that the original checkpoint survives a fresh confirmation. The PostgreSQL case resumes on a 15-minute schedule and the BigQuery fixture resumes manually. Each repeats the run, compares the results, pauses again and checks saved settings through the API, CLI and MCP. The BigQuery case then withdraws consent, resumes and verifies that **Replay all events** blocks the previously delivered update before another run. Their local receipts and readbacks use the prefixes `resume-postgres-` and `resume-bigquery-`.
 
 A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, checks that a pending checkout becomes `blocked_consent` after withdrawal and compares the restored settings across the API, CLI and MCP. The extra events go to `commerce-receipts.json` and `commerce-readback.json` so the three-trigger qualification receipt stays separate.
 

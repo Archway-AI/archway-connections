@@ -554,6 +554,21 @@ export interface AudiencesResponse {
   readonly cohort_outbox: CohortOutboxResponse | null;
 }
 
+export interface RetlRunSummary {
+  readonly as_of?: string;
+  readonly phase?: string;
+  readonly rows_scanned: number;
+  readonly added: number;
+  readonly updated: number;
+  readonly removed: number;
+  readonly unchanged: number;
+  readonly events_accepted: number;
+  readonly events_rejected: number;
+  readonly queued_for_test?: number;
+  readonly held_by_consent?: number;
+  readonly previous?: Omit<RetlRunSummary, "previous">;
+}
+
 export interface RetlSyncRecord {
   readonly klaviyo_test_revision?: string;
   readonly id: string;
@@ -576,8 +591,8 @@ export interface RetlSyncRecord {
   readonly last_run_at: string | null;
   readonly last_run_status: string | null;
   readonly last_run_error: string | null;
-  readonly last_run_summary: Readonly<Record<string, unknown>> | null;
-  readonly last_completed_summary?: Readonly<Record<string, unknown>>;
+  readonly last_run_summary: RetlRunSummary | null;
+  readonly last_completed_summary?: RetlRunSummary;
   readonly updated_at: string;
 }
 
