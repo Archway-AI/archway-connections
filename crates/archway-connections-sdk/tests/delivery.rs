@@ -239,7 +239,12 @@ fn real_connections_accepts_and_deduplicates_when_configured() {
     block.ad_user_data = Some(PurposeState::Granted);
     block.gpc = Some(false);
     block.region = Some("US-TX".into());
-    assert!(client.consent(ConsentEvent::new(block)).unwrap().is_queued());
+    assert!(
+        client
+            .consent(ConsentEvent::new(block))
+            .unwrap()
+            .is_queued()
+    );
 
     let stats = client.shutdown().unwrap();
     assert_eq!((stats.accepted, stats.duplicated, stats.failed), (5, 2, 0));
@@ -475,10 +480,7 @@ fn converts_iso_4217_money_without_floating_point_drift() {
     assert_eq!(to_minor("-5.50", "EUR"), Some(-550));
     assert_eq!(to_minor("-12.345", "USD"), Some(-1235));
     assert_eq!(to_minor("-0.00", "USD"), Some(0));
-    assert_eq!(
-        to_minor("000000000000000000000012.34", "USD"),
-        Some(1234)
-    );
+    assert_eq!(to_minor("000000000000000000000012.34", "USD"), Some(1234));
     assert_eq!(
         to_minor("9007199254740991", "JPY"),
         Some(MAX_SAFE_MINOR_UNITS)
@@ -526,18 +528,23 @@ fn signs_and_verifies_webhooks_with_rotation_and_replay_window() {
     );
     assert!(!verify_webhook_signature(body, Some(&header), secret, i64::MIN, Some(300)).ok);
 
-    let rotated = format!(
-        "t=1765900000,v1={},v1={}",
-        "0".repeat(64),
-        sig_hex
-    );
+    let rotated = format!("t=1765900000,v1={},v1={}", "0".repeat(64), sig_hex);
     assert!(verify_webhook_signature(body, Some(&rotated), secret, 1_765_900_050, Some(300)).ok);
 
     let expired = verify_webhook_signature(body, Some(&header), secret, 1_765_900_301, Some(300));
     assert!(!expired.ok);
-    assert_eq!(expired.reason, Some("signature timestamp outside tolerance window"));
+    assert_eq!(
+        expired.reason,
+        Some("signature timestamp outside tolerance window")
+    );
 
-    let tampered = verify_webhook_signature(r#"{"tampered":true}"#, Some(&header), secret, 1_765_900_010, None);
+    let tampered = verify_webhook_signature(
+        r#"{"tampered":true}"#,
+        Some(&header),
+        secret,
+        1_765_900_010,
+        None,
+    );
     assert!(!tampered.ok);
     assert_eq!(tampered.reason, Some("signature mismatch"));
 
@@ -587,7 +594,12 @@ fn captures_screen_alias_consent_order_library_and_dry_run_disabled() {
     block.ad_storage = Some(PurposeState::Granted);
     block.gpc = Some(false);
     block.region = Some("US".into());
-    assert!(client.consent(ConsentEvent::new(block)).unwrap().is_queued());
+    assert!(
+        client
+            .consent(ConsentEvent::new(block))
+            .unwrap()
+            .is_queued()
+    );
 
     let mut order = OrderEvent::from_total("ord_9001", "jpy", "1500");
     order.coupon = Some("VIP10".into());
@@ -622,14 +634,27 @@ fn captures_screen_alias_consent_order_library_and_dry_run_disabled() {
     let mut dry_cfg = Config::new("", "");
     dry_cfg.dry_run = true;
     let dry_client = Client::new(dry_cfg).unwrap();
-    assert!(dry_client.track(TrackEvent::new("dry_event")).unwrap().is_queued());
+    assert!(
+        dry_client
+            .track(TrackEvent::new("dry_event"))
+            .unwrap()
+            .is_queued()
+    );
     let dry_stats = dry_client.shutdown().unwrap();
-    assert_eq!((dry_stats.accepted, dry_stats.failed, dry_stats.last_status), (1, 0, Some(202)));
+    assert_eq!(
+        (dry_stats.accepted, dry_stats.failed, dry_stats.last_status),
+        (1, 0, Some(202))
+    );
 
     let mut disabled_cfg = Config::new("", "");
     disabled_cfg.disabled = true;
     let disabled_client = Client::new(disabled_cfg).unwrap();
-    assert!(!disabled_client.track(TrackEvent::new("ignored_event")).unwrap().is_queued());
+    assert!(
+        !disabled_client
+            .track(TrackEvent::new("ignored_event"))
+            .unwrap()
+            .is_queued()
+    );
     let dis_stats = disabled_client.shutdown().unwrap();
     assert_eq!((dis_stats.accepted, dis_stats.failed), (0, 0));
     assert_eq!(
@@ -693,7 +718,10 @@ fn replaces_null_context_library_with_sdk_metadata() {
     client.track(event).unwrap();
     assert_eq!(client.shutdown().unwrap().accepted, 1);
     let body: serde_json::Value = serde_json::from_str(&receiver.join().unwrap()).unwrap();
-    assert_eq!(body["events"][0]["context"]["library"]["name"], LIBRARY_NAME);
+    assert_eq!(
+        body["events"][0]["context"]["library"]["name"],
+        LIBRARY_NAME
+    );
 }
 
 #[test]
