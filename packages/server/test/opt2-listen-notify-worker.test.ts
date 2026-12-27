@@ -149,7 +149,7 @@ it("cuts idle cycles and SQL calls substantially over 2.5 seconds", async (ctx) 
 });
 
 it("bounds idle destination and discovery queries under a busy-tenant NOTIFY storm", async (ctx) => {
-  const idleWs = await seedWorkspace(app, { scope: "marketing", destinations: [{ type: "good", name: "idle_dest" }] });
+  const idleWs = await seedWorkspace(app, { slug: "idle-tenant", scope: "marketing", destinations: [{ type: "good", name: "idle_dest" }] });
   ctx.after(async () => {
     await app.pool.query("delete from destinations where id = $1", [idleWs.dests.idle_dest]);
     await app.pool.query("delete from workspaces where id = $1", [idleWs.workspaceId]);
