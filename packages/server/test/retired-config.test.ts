@@ -29,9 +29,22 @@ test("both configuration exports omit a retired route without losing its disable
   assert.ok(!result.plan.changes.some(change => change.action === "delete"));
   const retained = await t.pool.query("select enabled from destinations where workspace_id = $1", [workspaceId]);
   assert.deepEqual(retained.rows, [{ enabled: false }]);
+  const original = await t.pool.query("select source_id from retl_sync_retirements where sync_id = $1", [id]);
+  const event_filter = { source_ids: [original.rows[0].source_id.toUpperCase()] };
+  const routes = "/admin/v1/workspaces/drafts/destinations";
+  const body = { type: "klaviyo", name: "Secondary", test_mode: true, enabled: false };
+  const attempt = await t.call("POST", routes, { admin: true, body: { ...body, event_filter } });
+  assert.equal(attempt.status, 400);
+  assert.equal(attempt.json.error, "invalid_source_ids");
+  const created = await t.call("POST", routes, { admin: true, body });
+  assert.equal(created.status, 201);
+  const update = await t.call("PATCH", routes + "/" + created.json.id, { admin: true, body: { event_filter } });
+  assert.equal(update.status, 400);
+  assert.equal(update.json.error, "invalid_source_ids");
+  assert.deepEqual((await exportWorkspaceConfig(t.deps, workspaceId)).config.destinations.map(d => d.name), ["Secondary"]);
   await seed("First");
   const next = await exportWorkspaceConfigV1(t.deps, workspaceId);
-  assert.deepEqual(next.config.resources.destinations?.map(d => d.name), ["First"]);
+  assert.deepEqual(next.config.resources.destinations?.map(d => d.name).sort(), ["First", "Secondary"]);
   assert.deepEqual(next.config.resources.retlSyncs?.map(s => s.name), ["First"]);
 });
 

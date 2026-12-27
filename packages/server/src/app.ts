@@ -2208,26 +2208,37 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const data = r.data as Record<string, unknown>;
     return { ok: true as const, data: hasTransform ? { ...data, transform: validatedTransform } : data };
   };
-  const sourcesInWorkspace = async (workspaceId: string, ids: string[]) => {
-    const rows = await deps.db.select({ id: sources.id }).from(sources).where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids)));
+  const routableSources = async (tx: Deps, workspaceId: string, ids: string[]) => {
+    const rows = await tx.db.select({ id: sources.id }).from(sources)
+      .leftJoin(retlSyncRetirements, and(
+        eq(retlSyncRetirements.workspaceId, sources.workspaceId), eq(retlSyncRetirements.sourceId, sources.id),
+      ))
+      .where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids), isNull(retlSyncRetirements.syncId)));
     return rows.length === ids.length;
+  };
+  // Check after acquiring the same workspace lock used to retire a sync.
+  const checkBindings = async (tx: Deps, workspaceId: string, ids?: string[] | null) => {
+    if (ids && !await routableSources(tx, workspaceId, ids)) {
+      throw new HTTPException(400, { res: Response.json({ error: "invalid_source_ids" }, { status: 400 }) });
+    }
   };
   admin.post("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const b = DestinationInput.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const sourceIds = b.data.event_filter?.source_ids;
-    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? {};
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
-    const [d] = await changeDestinations(deps, w.id, tx => tx.db.insert(destinations).values({
-      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
-      eventFilter: destinationFilter(b.data.type, b.data.enabled ?? false, nowOf(tx), b.data.event_filter ?? {}),
-      consentCategory: b.data.consent_category ?? null,
-      testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
-    }).onConflictDoNothing().returning());
+    const [d] = await changeDestinations(deps, w.id, async tx => {
+      await checkBindings(tx, w.id, b.data.event_filter?.source_ids);
+      return tx.db.insert(destinations).values({
+        workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
+        eventFilter: destinationFilter(b.data.type, b.data.enabled ?? false, nowOf(tx), b.data.event_filter ?? {}),
+        consentCategory: b.data.consent_category ?? null,
+        testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
+      }).onConflictDoNothing().returning();
+    });
     return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
   });
   admin.patch("/workspaces/:ws/destinations/:id", async (c) => {
@@ -2236,8 +2247,6 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const b = DestinationPatch.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const sourceIds = b.data.event_filter?.source_ids;
-    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? d.config;
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
@@ -2245,6 +2254,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const outcome = await changeDestinations(deps, w.id, async (tx, current) => {
       const before = current.find(row => row.id === d.id);
       if (!before) return { kind: "not_found" as const };
+      await checkBindings(tx, w.id, b.data.event_filter?.source_ids);
       if (before.eventFilter.rehearsal === "warehouse") {
         const [retired] = await tx.db.select({ id: retlSyncRetirements.syncId }).from(retlSyncRetirements)
           .where(and(eq(retlSyncRetirements.workspaceId, w.id), eq(retlSyncRetirements.destinationId, d.id)));
@@ -2398,7 +2408,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const preview = b.data.preview;
     if (preview && (b.data.live || adapter.map !== klaviyoAdapter.map || d.type !== "klaviyo")) return c.json({ error: "invalid_preview" }, 400);
     if (d.eventFilter.source_ids && !b.data.source_id) return c.json({ error: "source_id_required" }, 400);
-    if (b.data.source_id && !await sourcesInWorkspace(w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
+    if (b.data.source_id && !await routableSources(deps, w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
     const now = nowOf(deps);
     const parsed = parseEvent(b.data.event ?? SAMPLE_PURCHASE(now), { now, consent: { scope: "unknown" } });
     if (!parsed.ok) return c.json({ error: "invalid_event", ...(preview ? {} : { issues: parsed.issues }) }, 400);
