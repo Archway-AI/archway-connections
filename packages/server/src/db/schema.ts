@@ -370,6 +370,7 @@ export const retlSyncRuns = pgTable("retl_sync_runs", {
   syncId: uuid("sync_id").notNull(),
   leaseToken: uuid("lease_token").notNull(),
   status: text("status", { enum: ["reading", "applying", "completed", "failed", "cancelled", "expired"] }).notNull(),
+  warehouseStop: text("warehouse_stop", { enum: ["stopped", "finished"] }),
   trigger: text("trigger", { enum: ["manual", "scheduled"] }).notNull(),
   startedAt: ts("started_at").notNull(),
   finishedAt: ts("finished_at"),
@@ -379,6 +380,7 @@ export const retlSyncRuns = pgTable("retl_sync_runs", {
   uniqueIndex("retl_sync_runs_history_ix").on(t.workspaceId, t.syncId, t.position),
   uniqueIndex("retl_sync_runs_target_ix").on(t.workspaceId, t.syncId, t.id),
   uniqueIndex("retl_sync_runs_open_ix").on(t.workspaceId, t.syncId).where(sql`${t.finishedAt} IS NULL`),
+  check("retl_sync_runs_warehouse_stop_check", sql`${t.warehouseStop} IS NULL OR (${t.status} = 'cancelled' AND ${t.warehouseStop} IN ('stopped', 'finished'))`),
 ]);
 
 export const retlSyncDrafts = pgTable("retl_sync_drafts", {

@@ -36,6 +36,7 @@ function view({ run, token, until, environment, kind }: Awaited<ReturnType<typeo
     id: run.id, sync_id: run.syncId, status, trigger: run.trigger,
     started_at: run.startedAt.toISOString(), finished_at: run.finishedAt?.toISOString() ?? null,
     summary: run.summary,
+    ...(status === "cancelled" ? { warehouse_stop: run.warehouseStop ?? "unconfirmed" } : {}),
     can_cancel: status === "reading" && environment === "test" && kind === "reverse_etl",
   };
 }
@@ -78,6 +79,6 @@ export function cancelRetlRun(deps: Deps, sync: Sync, id: string) {
     }).where(target);
     await tx.db.update(retlSyncRuns).set({ status: "cancelled", finishedAt: now })
       .where(and(scope(sync), eq(retlSyncRuns.id, id)));
-    return { ...run, status: "cancelled", finished_at: now.toISOString(), can_cancel: false };
+    return { ...run, status: "cancelled", finished_at: now.toISOString(), can_cancel: false, warehouse_stop: "unconfirmed" };
   });
 }

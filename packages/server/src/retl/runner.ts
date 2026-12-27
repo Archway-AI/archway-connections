@@ -18,10 +18,11 @@ import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
 import { applyReviewedProfileConsent, defaultsFor, reviewedProfileKeys, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
-import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
+import { validateWarehouseSql, type WarehouseReadControl, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
 import type { inspectProfile } from "./review-target.ts";
 import { dependencyBlock, RetlBlocked } from "./dependencies.ts";
+import { ownAttempt, readPostgres, watchRead } from "./read-control.ts";
 import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 
 export const DEFAULT_RETL_MAX_ROWS = 10_000;
@@ -96,7 +97,7 @@ export function validateRetlSql(raw: string, driver: RetlSyncRow["driver"]): Ret
 }
 
 export type RetlQueryDriver = {
-  query(sync: RetlSyncRow, deps: Deps, maxRows: number, testOnly?: boolean): Promise<Record<string, unknown>[]>;
+  query(sync: RetlSyncRow, deps: Deps, maxRows: number, testOnly?: boolean, control?: WarehouseReadControl): Promise<Record<string, unknown>[]>;
 };
 
 export class RetlSafeError extends Error {
@@ -127,7 +128,7 @@ const asString = (v: unknown): string | undefined => {
 };
 
 export const defaultRetlDriver: RetlQueryDriver = {
-  async query(sync, deps, maxRows, testOnly = false) {
+  async query(sync, deps, maxRows, testOnly = false, control) {
     if (testOnly && (sync.connectionRef !== "test_warehouse" ||
         !(sync.driver === "postgres" || (sync.driver === "bigquery" && deps.warehouseLoopbackOrigin)))) {
       throw new RetlSafeError("Configure an isolated warehouse test connection.");
@@ -157,7 +158,8 @@ export const defaultRetlDriver: RetlQueryDriver = {
         await client.query("SET LOCAL statement_timeout = '30000'");
         await client.query("SET LOCAL lock_timeout = '5000'");
         // Bound parameter forces PostgreSQL's Extended Query Protocol, structurally preventing multi-statement execution.
-        const res = await client.query(`SELECT * FROM (\n${validated.sql}\n) AS _archway_retl LIMIT $1`, [maxRows + 1]);
+        const res = await readPostgres(client, creds.url!, `SELECT * FROM (\n${validated.sql}\n) AS _archway_retl LIMIT $1`,
+          maxRows + 1, testOnly ? control : undefined);
         await client.query("COMMIT");
         return res.rows as Record<string, unknown>[];
       } catch (e) {
@@ -173,7 +175,7 @@ export const defaultRetlDriver: RetlQueryDriver = {
       if (!EXTERNAL_WAREHOUSE_KINDS.includes(kind)) throw new RetlSafeError("unsupported Reverse ETL warehouse driver");
       try {
         return await queryWarehouseConnection(deps, { workspaceId: sync.workspaceId, kind, ref: sync.connectionRef }, sync.id,
-          { sql: validated.sql }, maxRows);
+          { sql: validated.sql }, maxRows, testOnly ? control : undefined);
       } catch (error) {
         if (error instanceof WarehouseSafeError) throw new RetlSafeError(error.message);
         throw error;
@@ -600,6 +602,7 @@ async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedR
   let sync: RetlSyncRow | undefined;
   const leaseToken = dryRun ? undefined : randomUUID();
   let runId: string | undefined;
+  let warehouseStop: (typeof retlSyncRuns.$inferSelect)["warehouseStop"] = null;
   let request: typeof requests.$inferSelect | undefined;
 
   async function checkReview(tx: Deps) {
@@ -731,7 +734,16 @@ async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedR
       if (!activeSync.enabled || source.disabledAt) throw new RetlSafeError("This warehouse sync is paused.");
       await checkTestWarehouse(deps, activeSync.workspaceId, activeSync);
     }
-    const rawRows = await driver.query(activeSync, deps, maxRows, testOnly);
+    const watcher = testOnly && leaseToken && runId
+      ? watchRead(deps, { workspaceId: activeSync.workspaceId, syncId, id: runId, leaseToken }, SYNC_LEASE_MS)
+      : undefined;
+    let rawRows: Record<string, unknown>[];
+    try {
+      rawRows = await driver.query(activeSync, deps, maxRows, testOnly, watcher?.control);
+      watcher?.control.report("finished");
+    } finally {
+      warehouseStop = watcher?.dispose() ?? null;
+    }
     if (rawRows.length > maxRows) {
       throw new RetlSafeError(`Reverse ETL query returned more than maxRows (${maxRows}); add a filter or raise maxRows`);
     }
@@ -1034,10 +1046,13 @@ async function execute(deps: Deps, syncId: string, opts: RetlRunOptions, queuedR
       const cancelled = await inTransaction(deps, async tx => {
         const lease = await lockLiveLease(tx, activeSync, leaseToken);
         if (!lease) {
-          const [row] = await tx.db.select({ status: retlSyncRuns.status }).from(retlSyncRuns).where(and(
-            eq(retlSyncRuns.workspaceId, activeSync.workspaceId), eq(retlSyncRuns.syncId, activeSync.id),
-            eq(retlSyncRuns.id, attemptId),
-          ));
+          const attempt = ownAttempt({ workspaceId: activeSync.workspaceId, syncId, id: attemptId, leaseToken });
+          if (warehouseStop) {
+            await tx.db.update(retlSyncRuns).set({ warehouseStop }).where(and(
+              attempt, eq(retlSyncRuns.status, "cancelled"), isNull(retlSyncRuns.warehouseStop),
+            ));
+          }
+          const [row] = await tx.db.select({ status: retlSyncRuns.status }).from(retlSyncRuns).where(attempt);
           return row?.status === "cancelled";
         }
         const finishedAt = lease.checkedAt;

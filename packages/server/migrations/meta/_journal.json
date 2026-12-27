@@ -239,6 +239,13 @@
       "when": 1799294400000,
       "tag": "0039_retl_sync_retirements",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1799380800000,
+      "tag": "0040_retl_warehouse_stop",
+      "breakpoints": true
     }
   ]
 }

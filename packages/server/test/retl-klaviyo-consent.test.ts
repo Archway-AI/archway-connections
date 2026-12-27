@@ -5,10 +5,11 @@ import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { eq } from "drizzle-orm";
 import { evaluateAlerts } from "../src/alerts.ts";
 import { createApp } from "../src/app.ts";
+import { createDb } from "../src/db/client.ts";
 import { consentWithdrawals, deliveries, destinations, events, retlSyncs, retlSyncState, sources } from "../src/db/schema.ts";
 import { createActionLedgerBridge, type GovernedMutationRequest } from "../src/governance/action-ledger-bridge.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
-import { runRetlSync } from "../src/retl/runner.ts";
+import { defaultRetlDriver, RetlCancelled, runRetlSync } from "../src/retl/runner.ts";
 import { runDueRetlSyncs } from "../src/retl/scheduler.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb } from "./helpers.ts";
@@ -384,12 +385,65 @@ it("withdraws all three queued profiles even if the warehouse returns malformed 
   assert.equal((await run()).json.events_rejected, 1);
 });
 
+it("stops only the cancelled PostgreSQL read across separate Connections clients", async ctx => {
+  const { t, warehouse, id } = await profiles(ctx);
+  const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
+  const before = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  const lock = await warehouse.connect();
+  await lock.query("BEGIN");
+  await lock.query("LOCK TABLE profiles IN ACCESS EXCLUSIVE MODE");
+  const other = warehouse.query("SELECT id FROM profiles");
+  const worker = createDb(t.runtimeUrl, { max: 2 });
+  const workerRun = runRetlSync({ ...t.deps, ...worker }, id).catch((error: unknown) => error);
+  try {
+    const waiting = async () => (await warehouse.query(`
+      SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND state = 'active' AND wait_event_type = 'Lock'
+        AND query LIKE '%FROM profiles%'
+    `)).rows[0].n;
+    const deadline = Date.now() + 4000;
+    while (await waiting() < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(await waiting(), 2);
+    const run = (await t.call("GET", path, { admin: true })).json.runs[0];
+    assert.equal(run.status, "reading");
+    assert.ok(!("warehouse_stop" in run));
+    const detail = path + "/" + run.id;
+    const cancel = () => t.call("POST", detail + "/cancel", { admin: true, body: {} });
+    assert.equal((await cancel()).status, 200);
+    assert.ok(await workerRun instanceof RetlCancelled);
+    assert.equal(await waiting(), 1);
+    const observed = (await t.call("GET", detail, { admin: true })).json;
+    assert.deepEqual(observed, {
+      ...run, status: "cancelled", can_cancel: false, finished_at: observed.finished_at, warehouse_stop: "stopped",
+    });
+    assert.deepEqual((await cancel()).json, observed);
+    assert.deepEqual(await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey), before);
+    assert.deepEqual(await t.db.select().from(events), []);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await Promise.allSettled([workerRun, other]);
+    await worker.pool.end();
+  }
+  assert.equal((await other).rowCount, 2);
+  assert.equal((await runRetlSync(t.deps, id)).unchanged, 2);
+  const [retry, stopped] = (await t.call("GET", path, { admin: true })).json.runs;
+  assert.equal(retry.status, "completed");
+  assert.ok(!("warehouse_stop" in retry));
+  assert.equal(stopped.warehouse_stop, "stopped");
+  await assert.rejects(t.pool.query("UPDATE retl_sync_runs SET warehouse_stop = 'stopped' WHERE id = $1", [retry.id]),
+    { code: "23514", constraint: "retl_sync_runs_warehouse_stop_check" });
+});
+
 it("cancels only the reviewed test read, with no checkpoint change or late write after a new run", async ctx => {
   const { t, id, now, action, list, changes } = await profiles(ctx);
   const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
   const history = async () => (await t.call("GET", path, { admin: true })).json;
   await changes();
-  await runRetlSync(t.deps, id, { dryRun: true });
+  await runRetlSync(t.deps, id, { dryRun: true, driver: { query(...args) {
+    assert.equal(args[4], undefined);
+    return defaultRetlDriver.query(...args);
+  } } });
   assert.deepEqual(await history(), { runs: [], next_cursor: null });
   const first = await action({ action: "run", id });
   assert.equal(first.status, 200);
@@ -429,7 +483,7 @@ it("cancels only the reviewed test read, with no checkpoint change or late write
   assert.deepEqual((await history()).runs[0], run);
   const [one, two] = await Promise.all([cancel(), cancel()]);
   assert.equal(one.status, 200, one.text);
-  assert.deepEqual(one.json, { ...run, status: "cancelled", finished_at: now.toISOString(), can_cancel: false });
+  assert.deepEqual(one.json, { ...run, status: "cancelled", finished_at: now.toISOString(), can_cancel: false, warehouse_stop: "unconfirmed" });
   assert.deepEqual(two.json, one.json);
   const notifications: string[] = [];
   await evaluateAlerts({ ...t.deps, notifier: { async notify(alert) { notifications.push(alert.kind); } } });
@@ -453,8 +507,9 @@ it("cancels only the reviewed test read, with no checkpoint change or late write
   await assert.rejects(pending, /lease expired|cancelled/);
   assert.equal((await list()).last_run_status, "ok");
   assert.equal((await history()).runs.length, 3);
-  assert.deepEqual((await t.call("GET", detail, { admin: true })).json, one.json);
-  assert.deepEqual((await cancel()).json, one.json);
+  const late = { ...one.json, warehouse_stop: "finished" };
+  assert.deepEqual((await t.call("GET", detail, { admin: true })).json, late);
+  assert.deepEqual((await cancel()).json, late);
   assert.equal((await list()).last_run_status, "ok");
   assert.deepEqual(await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey), checkpoint);
   assert.deepEqual(await t.db.select().from(events), []);
@@ -474,6 +529,7 @@ it("counts a cancelled scheduled read separately even when the driver later fail
   assert.equal(poll.executed, 0);
   assert.equal(poll.failed, 0);
   assert.equal(poll.cancelled, 1);
+  assert.equal((await t.call("GET", path, { admin: true })).json.runs[0].warehouse_stop, "unconfirmed");
   assert.deepEqual(await t.db.select().from(events), []);
 });
 
