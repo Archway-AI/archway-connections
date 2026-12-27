@@ -2003,10 +2003,10 @@ export async function applyCdpAssets(
 // =================================================================================================
 
 export class ConfigV1ApplyError extends Error {
-  readonly status: 400 | 409;
+  readonly status: 400 | 403 | 409;
   readonly code: string;
 
-  constructor(status: 400 | 409, code: string, message: string) {
+  constructor(status: 400 | 403 | 409, code: string, message: string) {
     super(message);
     this.name = "ConfigV1ApplyError";
     this.status = status;
