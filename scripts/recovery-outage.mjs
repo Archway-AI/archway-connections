@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as socket } from "node:net";
 import { join, resolve } from "node:path";
@@ -80,6 +80,8 @@ async function rehearse(previous) {
     }
     assert.deepEqual(receipts.map(r => r.event), [historical, interrupted, waiting]);
     assert.equal(new Set(receipts.map(r => r.account)).size, 1);
+    // Keep a failed recovery available for diagnosis. Remove only our successful, stopped clusters.
+    rmSync(dir, { recursive: true });
     log({ effects: receipts.length, duplicates: 0, bothClustersStopped: true });
   } finally {
     sink.close();

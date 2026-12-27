@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -162,7 +162,7 @@ test("invalid source bindings and unreachable conditional rules fail in Studio a
   }
 });
 
-test("generated Web SDK calls typecheck per source, including conditional fields", () => {
+test("generated Web SDK calls typecheck per source, including conditional fields", t => {
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const generate = (source: string) => spawnSync(process.execPath, ["scripts/tracking-types.ts", source], {
     cwd: root, encoding: "utf8", input: JSON.stringify(plan),
@@ -171,6 +171,7 @@ test("generated Web SDK calls typecheck per source, including conditional fields
   assert.equal(failed.status, 1);
   assert.equal(failed.stdout, "");
   const dest = mkdtempSync(join(tmpdir(), "connections-track-"));
+  t.after(() => rmSync(dest, { recursive: true }));
   for (const source of ["web", "checkout"]) {
     const types = generate(source);
     assert.equal(types.status, 0, types.stderr);

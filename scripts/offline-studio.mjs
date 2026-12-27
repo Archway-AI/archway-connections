@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtempDisposable, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -65,10 +65,12 @@ test("offline journal survives a browser restart, same-schema library upgrade an
   await once(server, "listening");
   t.after(() => server.close());
   const origin = "http://127.0.0.1:" + server.address().port;
-  const profile = await mkdtemp(join(tmpdir(), "connections-offline-"));
+  const cleanup = new globalThis.AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  const profile = cleanup.use(await mkdtempDisposable(join(tmpdir(), "connections-offline-")));
   async function restart(user) {
-    const context = await browser.launchPersistentContext(profile, { headless: true });
-    t.after(() => context.close());
+    const context = await browser.launchPersistentContext(profile.path, { headless: true });
+    cleanup.defer(() => context.close());
     const page = await context.newPage();
     page.on("pageerror", e => errors.push(e.name));
     await page.goto(origin);

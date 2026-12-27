@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -73,6 +73,7 @@ test("backfill pins an object version, finishes it after replacement and imports
   const w = await seedWorkspace(app, setup);
   const key = { workspaceId: w.workspaceId, sourceId: w.httpSourceId, partition: "objects" };
   const dir = await mkdtemp(join(tmpdir(), "connections-versions-"));
+  t.after(() => rm(dir, { recursive: true }));
   await writeFile(join(dir, "a"), [record("p_object_1"), record("p_object_2")].join("\n"));
   let latest = "a";
   const fetchRow = async (generation: number, row: number, version: string) => {
