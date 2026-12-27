@@ -12,6 +12,14 @@ Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile
 
 Keep the consent manager’s decision across page loads. The [Pixel bridge](../packages/web/README.md#use-an-existing-archway-pixel) can use an approved first-party store to retry a withdrawal after navigation. The rehearsal opts in to same-tab session storage. Without a store, the bridge remembers the subject only on the current page. The server checks withdrawals again on replay. A withdrawal cannot recall an already accepted vendor write.
 
+### Compare workspace exports
+
+Open **Review workspace export** on the migration page. Remove credentials before choosing files. The comparison uses the current browser tab. Choose **Use as baseline**, then load the same resource lists from the same workspace. This checks switches, bindings and inventory changes. Raw settings, credentials and transformation code stay out of the comparison.
+
+For Hightouch, keep the same sort order and filters for every request within a list. To compare models and syncs together, name the first responses `models-offset-0.json` and `syncs-offset-0.json`. If the first sync page has 100 rows and `hasMore` is true, include `syncs-offset-100.json` and continue through the last page. These filenames are a Studio convention. For a single list, the existing `offset-0.json` convention still works.
+
+For RudderStack, use a workspace JSON export with stable IDs for sources, nested destinations and transformations. A change to a source or destination definition can change a binding even when the resource ID stays the same. Review the linked account and mappings before setting up any route.
+
 ### Import subscriptions from Segment
 
 Use the [synthetic Klaviyo Actions sample](examples/segment-klaviyo-subscriptions.json) or the complete JSON response from [List Subscriptions from Destination](https://docs.segmentapis.com/tag/Destinations/#operation/listSubscriptionsFromDestination) for one Klaviyo Actions destination. Paste a single complete response or select all pages together with **Import Segment JSON**. Studio orders the files by their [pagination cursors](https://github.com/segmentio/public-api-sdk-typescript/blob/master/model/paginationOutput.ts) and checks the total count when supplied. Select up to 100 files totaling 256 KiB or less. Leave credentials and customer records out. Studio does not contact Segment or change the original destination.

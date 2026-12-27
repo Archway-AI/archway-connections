@@ -123,7 +123,40 @@ test("Studio reviews three exports privately and reads each holdout revision ind
       await upload([pages[1]]);
       await visible(/Comparison unavailable/);
       assert.equal(await page.getByText("No inventory changes").count(), 0);
+      await click("Clear baseline");
+      const models = ["models-offset-0", { data: [{ id: 1, queryType: "raw", primaryKey: "id", query: sentinel }], hasMore: false }];
+      const [start, end] = pages.map(([name, value]) => ["syncs-" + name, value]);
+      await upload([end, models, start]);
+      await visible("Model 1");
+      await click("Use as baseline");
+      await visible(/Baseline ready/);
+      await upload([start, end, models]);
+      await visible("No inventory changes");
+      await upload([start, models]);
+      await visible(/Incomplete or conflicting pages/);
+      await upload([start, end]);
+      await visible(/Use the same workspace and resource lists/);
+      await upload([start, models, [end[0], { data: [{ ...sync, id: 41, modelId: 17 }], hasMore: false }]]);
+      await visible("Sync 2 · Binding changed");
+      await capture(page, "Hightouch-lists");
+      t.diagnostic("Hightouch model and sync lists matched in either order. Missing pages and lists blocked comparison. One changed binding was detected.");
+    } else if (platform === "RudderStack") {
+      const revised = structuredClone(rudder);
+      const destination = revised.sources[0].destinations[0];
+      destination.transformations[0].id = "transformation-1";
+      await upload([["workspace", revised]]);
+      await click("Use as baseline");
+      await visible(/Baseline ready/);
+      destination.config = { token: sentinel };
+      await upload([["workspace", revised]]);
+      await visible("No inventory changes");
+      destination.destinationDefinition.name = "WEBHOOK";
+      await upload([["workspace", revised]]);
+      await visible("Destination 1 · Binding changed");
+      await capture(page, "RudderStack-definition");
+      t.diagnostic("RudderStack kept the same destination ID. A configuration-only change was excluded and switching its definition was detected.");
     }
+    assert.ok(!(await page.locator("body").innerText()).includes(sentinel));
     t.diagnostic(platform + " review, disabled intent and privacy passed");
   }
   assert.deepEqual(leaked, []);

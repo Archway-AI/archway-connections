@@ -7,8 +7,8 @@ import { compareInventory, platforms, reviewFiles, type Baseline, type FileRevie
 
 const help: Record<Platform, string> = {
   Segment: "Select every page of each Public API list together. Studio checks the cursor links. Workspace exports without cursors support review only.",
-  Hightouch: "Select one REST API list. Name files offset-0.json, offset-100.json and so on using each request’s actual offset. Keep the same query and order.",
-  RudderStack: "Use a workspace configuration with sources and nested destinations. Check its version with the workspace owner.",
+  Hightouch: "For one REST list, use offset-0.json, offset-100.json and so on. To compare several lists together, prefix every file with its list name, such as models-offset-0.json or syncs-offset-0.json. Use the actual request offsets and keep the same query and order for each list.",
+  RudderStack: "Use a workspace configuration with sources and nested destinations. Studio checks source and destination definitions for changes. Check the export version with the workspace owner.",
 };
 
 function Findings({ result }: { result: Extract<Snapshot, { ok: true }> }) {

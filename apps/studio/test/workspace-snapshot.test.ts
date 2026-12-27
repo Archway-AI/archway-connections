@@ -170,6 +170,62 @@ it("accepts only contiguous Hightouch offset files ending in hasMore false", asy
   }
 });
 
+it("compares independent Hightouch lists in any order and blocks changes in scope", async () => {
+  const model = { workspaceId: 9, id: 1, queryType: "raw", primaryKey: "do-not-transmit" };
+  const sync = { workspaceId: 9, id: 1, modelId: 1, destinationId: 7 };
+  const config = { workspaceId: 9, id: 1, type: "do-not-transmit", configuration: { token: "do-not-store" } };
+  const models = file({ data: [model], hasMore: false }, "models-offset-0.json");
+  const syncs = file({ data: [sync], hasMore: true }, "syncs-offset-0.json");
+  const end = (destinationId: number) => file({ data: [{ ...sync, id: 2, destinationId }], hasMore: false }, "syncs-offset-1.json");
+  const source = file({ data: [config], hasMore: false }, "sources-offset-0.json");
+  const destination = file({ data: [{ ...config, id: 7, redactedFields: [] }], hasMore: false }, "destinations-offset-0.json");
+  const pages = [end(7), source, models, syncs, destination];
+  const baseline = await reviewFiles("Hightouch", pages);
+  const repeat = await reviewFiles("Hightouch", pages.toReversed());
+  const changed = await reviewFiles("Hightouch", [destination, models, source, syncs, end(8)]);
+  const subset = await reviewFiles("Hightouch", [syncs, end(7)]);
+  assert.ok(baseline.ok && baseline.comparison.ready && repeat.ok && repeat.comparison.ready);
+  assert.ok(changed.ok && changed.comparison.ready && subset.ok && subset.comparison.ready);
+  assert.equal(baseline.rows.length, 5);
+  assert.doesNotMatch(JSON.stringify(baseline), /do-not-|workspaceId|primaryKey|configuration/);
+  assert.deepEqual(compareInventory(baseline.comparison, repeat.comparison), { ok: true, changes: [] });
+  assert.deepEqual(compareInventory(baseline.comparison, changed.comparison), { ok: true, changes: ["Sync 2 · Binding changed"] });
+  assert.equal(compareInventory(baseline.comparison, subset.comparison).ok, false);
+  for (const files of [
+    [models, syncs], [models, end(7)], [models, syncs, { ...end(7), name: "offset-1.json" }],
+    [models, { ...models, name: "sources-offset-0.json" }], [models, source, source],
+    [source, file({ data: [], hasMore: false }, models.name)],
+    [source, file({ data: [{ ...model, workspaceId: 10 }], hasMore: false }, models.name)],
+    [source, file({ data: [{ ...model, workspaceId: null }], hasMore: false }, models.name)],
+    [source, file({ data: [{ ...model, workspaceId: undefined }], hasMore: false }, models.name)],
+    [source, file({ data: [{ ...sync, modelId: null }], hasMore: false }, syncs.name)],
+  ]) {
+    const review = await reviewFiles("Hightouch", files);
+    assert.ok(!review.ok || !review.comparison.ready);
+  }
+});
+
+it("detects RudderStack definition changes while ignoring private settings and rejecting invalid definitions", async () => {
+  const review = (sourceDefinition: unknown, destinationDefinition: unknown) => reviewFiles("RudderStack", [file({
+    sources: [{ id: "a", sourceDefinition, destinations: [{ id: "b", destinationDefinition }] }],
+  })]);
+  const source = { id: 1, name: "do-not-transmit" };
+  const destination = { id: 2, name: "do-not-store" };
+  const before = await review(source, destination);
+  const same = await review({ ...source, config: { token: "private" } }, { ...destination, code: "private" });
+  const changed = await review({ ...source, id: 3 }, { ...destination, name: "Other" });
+  assert.ok(before.ok && before.comparison.ready && same.ok && same.comparison.ready && changed.ok && changed.comparison.ready);
+  assert.doesNotMatch(JSON.stringify([before, same]), /do-not-|private/);
+  assert.deepEqual(compareInventory(before.comparison, same.comparison), { ok: true, changes: [] });
+  assert.deepEqual(compareInventory(before.comparison, changed.comparison), { ok: true, changes: [
+    "Source 1 · Binding changed", "Destination 1 · Binding changed",
+  ] });
+  for (const bad of [null, "invalid", {}, { id: null, name: "ok" }, { id: 2, name: 3 }, { name: " " }]) {
+    const result = await review(source, bad);
+    assert.ok(!result.ok || !result.comparison.ready);
+  }
+});
+
 it("uses the parent source when comparing RudderStack destination switches", async () => {
   const source = (id: string, enabled: boolean) => ({ id, destinations: [{ id: "shared", enabled }] });
   const review = (sources: object[]) => reviewFiles("RudderStack", [file({ sources })]);

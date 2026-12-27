@@ -57,10 +57,16 @@ function pagination(root: Entry, data: Entry, count: number): Pagination {
 }
 
 function hightouchKind(row: Entry): Kind {
-  if ("overrideConfig" in row && "schedulePaused" in row) return "Template";
-  if ("modelId" in row && "destinationId" in row) return "Sync";
-  if ("queryType" in row && "primaryKey" in row) return "Model";
-  if ("type" in row && "configuration" in row) return "redactedFields" in row ? "Destination" : "Source";
+  if ("overrideConfig" in row && "schedulePaused" in row) {
+    return record(row.overrideConfig) && typeof row.schedulePaused === "boolean" ? "Template" : "Other";
+  }
+  if ("modelId" in row && "destinationId" in row) {
+    return identifier(row.modelId) && identifier(row.destinationId) ? "Sync" : "Other";
+  }
+  if ("queryType" in row && "primaryKey" in row) {
+    return nonempty(row.queryType) && (row.primaryKey === null || nonempty(row.primaryKey)) ? "Model" : "Other";
+  }
+  if (nonempty(row.type) && record(row.configuration)) return "redactedFields" in row ? "Destination" : "Source";
   return "Other";
 }
 
@@ -257,20 +263,36 @@ export function importSegmentFiles(files: string[]): ReturnType<typeof parseSegm
 // Hightouch returns hasMore but the offset exists only on the request. Operators
 // supply that number in each filename. Never infer it from file selection order.
 function hightouchPages(pages: Entry[], files: PageFile[]): Complete | null {
-  const offsets = pages.map((page, i) => {
-    const match = /^offset-(0|[1-9]\d*)\.json$/i.exec(files[i]!.name);
-    return { page, offset: match ? Number(match[1]) : -1 };
-  }).sort((a, b) => a.offset - b.offset);
-  const rows: Entry[] = [];
-  for (const [i, { page, offset }] of offsets.entries()) {
-    if (offset !== rows.length || !Array.isArray(page.data) || !page.data.every(record) ||
-        Object.keys(page).some(k => k !== "data" && k !== "hasMore") ||
-        page.hasMore !== (i < pages.length - 1) || !page.data.length) return null;
-    rows.push(...page.data);
+  type Page = { offset: number; data: Entry[]; hasMore: boolean };
+  const lists = new Map<string, Page[]>();
+  for (const [i, page] of pages.entries()) {
+    const match = /^(?:([a-z]+)-)?offset-(0|[1-9]\d*)\.json$/i.exec(files[i]!.name);
+    if (!match || !Array.isArray(page.data) || !page.data.length || !page.data.every(record) ||
+        Object.keys(page).some(k => k !== "data" && k !== "hasMore") || typeof page.hasMore !== "boolean") return null;
+    const label = match[1]?.toLowerCase() ?? "";
+    const group = lists.get(label) ?? [];
+    group.push({ offset: Number(match[2]), data: page.data, hasMore: page.hasMore });
+    lists.set(label, group);
   }
-  const kind = hightouchKind(rows[0]!);
-  if (kind === "Other" || rows.some(row => hightouchKind(row) !== kind)) return null;
-  return { root: { data: rows, hasMore: false }, scope: [kind] };
+  if (lists.size > 1 && lists.has("")) return null;
+  const scope: Kind[] = [];
+  const rows: Entry[] = [];
+  for (const label of [...lists.keys()].sort()) {
+    const group = lists.get(label)!.sort((a, b) => a.offset - b.offset);
+    const kind = hightouchKind(group[0]!.data[0]!);
+    if (kind === "Other" || (label && label !== kind.toLowerCase() + "s")) return null;
+    scope.push(kind);
+    let next = 0;
+    for (const [i, page] of group.entries()) {
+      if (page.offset !== next || page.hasMore !== (i < group.length - 1) ||
+          page.data.some(row => hightouchKind(row) !== kind)) return null;
+      rows.push(...page.data);
+      next += page.data.length;
+    }
+  }
+  const workspace = rows[0]!.workspaceId;
+  if ((workspace !== undefined && !identifier(workspace)) || rows.some(row => row.workspaceId !== workspace)) return null;
+  return { root: { data: rows, hasMore: false }, scope };
 }
 
 function identifier(value: unknown): value is string | number {
@@ -329,6 +351,19 @@ export async function reviewFiles(platform: Platform, files: PageFile[]): Promis
     keys.set(label, key);
     const references = [row.sourceId, row.modelId, row.destinationId, row.actionId, row.actionSlug, row.syncTemplateId];
     if (references.some(value => value != null && value !== "" && !identifier(value))) ambiguous = true;
+    if (platform === "RudderStack") {
+      const definition = entry.kind === "Source" ? row.sourceDefinition
+        : entry.kind === "Destination" ? row.destinationDefinition : undefined;
+      if (definition !== undefined) {
+        if (!record(definition) || !("id" in definition || "name" in definition) ||
+            ("id" in definition && !identifier(definition.id)) ||
+            ("name" in definition && (!nonempty(definition.name) || definition.name.length > 256))) {
+          ambiguous = true;
+          return;
+        }
+        references.push(definition.id, definition.name);
+      }
+    }
     bindings.set(label, JSON.stringify(references));
   });
   if (!snapshot.ok) return snapshot;
