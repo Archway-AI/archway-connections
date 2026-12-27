@@ -103,9 +103,18 @@ test("Keep the selected workspace on reload and stop if its membership changes",
   await page.locator('a[href="/syncs"]:visible').first().click();
   assert.equal(await (await syncs).headerValue("x-workspace-id"), siblingId);
   await button("Sync drafts").waitFor();
+  async function checkWorkspaceLabel() {
+    await page.getByText("Archway test lab", { exact: true }).first().waitFor();
+    const header = page.getByRole("banner");
+    assert.equal(await header.getByText("Partner shop", { exact: true }).isVisible(), true,
+      "The header must identify the workspace that receives sync changes");
+    assert.equal(await header.getByText("Studio test shop", { exact: true }).count(), 0);
+  }
+  await checkWorkspaceLabel();
   const restored = await overview(() => page.reload());
   assert.equal(restored.workspace.id, siblingId, "Reload silently switched the active workspace");
   await button("New Klaviyo sync").waitFor();
+  await checkWorkspaceLabel();
   await capture("workspace-reload");
   await page.goto(appOrigin + "/settings");
   await selector.waitFor();
