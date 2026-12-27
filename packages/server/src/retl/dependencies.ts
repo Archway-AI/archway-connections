@@ -43,7 +43,7 @@ export function dependencyConflict(): never {
 }
 
 // Serialize graph edits so two concurrent, individually valid links cannot create a cycle.
-export async function lockDependencies(db: DbTx, workspaceId: string) {
+export async function lockDependencies(db: Pick<DbTx, "execute">, workspaceId: string) {
   await db.execute(sql`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid FOR NO KEY UPDATE`);
 }
 

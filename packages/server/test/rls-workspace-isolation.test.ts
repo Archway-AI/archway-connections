@@ -466,6 +466,13 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         [wsA, syncA, wsB, syncB],
       );
       await t.pool.query(
+        `INSERT INTO retl_sync_retirements
+           (workspace_id, sync_id, source_id, destination_id, actor_hash, revision, checkpoint_rows, runs, drafts, triggers)
+         VALUES ($1, uuidv7(), uuidv7(), uuidv7(), 'author', 'base', 1, 0, 0, 0),
+                ($2, uuidv7(), uuidv7(), uuidv7(), 'other', 'base', 1, 0, 0, 0)`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
         "INSERT INTO retl_sync_state (sync_id, row_key, row_hash) VALUES ($1, 'k1', 'h1'), ($2, 'k2', 'h2')",
         [syncA, syncB],
       );
@@ -586,6 +593,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           "retl_sync_runs",
           "retl_sync_drafts",
           "retl_sync_triggers",
+          "retl_sync_retirements",
           "alert_state",
           "consent_withdrawals",
           "shopify_erasures",
@@ -736,6 +744,9 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         const retlTriggers = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_triggers`);
         assert.deepEqual(retlTriggers.rows.map(r => r.sync_id), [syncA]);
 
+        const retired = await tx.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM retl_sync_retirements`);
+        assert.deepEqual(retired.rows.map(r => r.workspace_id), [wsA]);
+
         const retlStateRows = await tx.execute<{ sync_id: string }>(sql`SELECT sync_id FROM retl_sync_state`);
         assert.deepEqual(retlStateRows.rows.map((r) => r.sync_id), [syncA]);
 
@@ -829,6 +840,15 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           tx.transaction(async sp => {
             await sp.execute(sql`INSERT INTO retl_sync_drafts (workspace_id, sync_id, author_hash, base_version, proposed_schedule_minutes)
               VALUES (${wsB}, ${syncB}, 'foreign', 'base', 60)`);
+          }),
+          isRlsViolation,
+        );
+
+        await assert.rejects(
+          tx.transaction(async sp => {
+            await sp.execute(sql`INSERT INTO retl_sync_retirements
+              (workspace_id, sync_id, source_id, destination_id, actor_hash, revision, checkpoint_rows, runs, drafts, triggers)
+              VALUES (${wsB}, uuidv7(), uuidv7(), uuidv7(), 'foreign', 'base', 1, 0, 0, 0)`);
           }),
           isRlsViolation,
         );

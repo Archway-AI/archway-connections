@@ -423,6 +423,25 @@ export const retlSyncTriggers = pgTable("retl_sync_triggers", {
   uniqueIndex("retl_sync_triggers_history_ix").on(t.workspaceId, t.syncId, t.position),
 ]);
 
+/** The receipt outlives the sync, including the history and checkpoints that cascade with it. */
+export const retlSyncRetirements = pgTable("retl_sync_retirements", {
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  syncId: uuid("sync_id").notNull(),
+  sourceId: uuid("source_id").notNull(),
+  destinationId: uuid("destination_id").notNull(),
+  actorHash: text("actor_hash").notNull(),
+  revision: text("revision").notNull(),
+  checkpointRows: integer("checkpoint_rows").notNull(),
+  runs: integer("runs").notNull(),
+  drafts: integer("drafts").notNull(),
+  triggers: integer("triggers").notNull(),
+  deletedAt: ts("deleted_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.syncId] }),
+  unique().on(t.workspaceId, t.sourceId),
+  unique().on(t.workspaceId, t.destinationId),
+]);
+
 export type RetlRowIdentityRecord = {
   user_id?: string;
   instance_id?: string;

@@ -232,6 +232,13 @@
       "when": 1799208000000,
       "tag": "0038_retl_sync_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1799294400000,
+      "tag": "0039_retl_sync_retirements",
+      "breakpoints": true
     }
   ]
 }

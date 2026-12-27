@@ -23,12 +23,13 @@ import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
-import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
+import { destinations, retlSyncRetirements, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { mountKlaviyoSubscriptionTest } from "./cdp/klaviyo-subscriptions.ts";
+import { registerRetlRetirementRoutes } from "./retl/retirement.ts";
 import { registerRetlTriggerRoutes } from "./retl/triggers.ts";
 import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
@@ -2244,6 +2245,11 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const outcome = await changeDestinations(deps, w.id, async (tx, current) => {
       const before = current.find(row => row.id === d.id);
       if (!before) return { kind: "not_found" as const };
+      if (before.eventFilter.rehearsal === "warehouse") {
+        const [retired] = await tx.db.select({ id: retlSyncRetirements.syncId }).from(retlSyncRetirements)
+          .where(and(eq(retlSyncRetirements.workspaceId, w.id), eq(retlSyncRetirements.destinationId, d.id)));
+        if (retired) throw new HTTPException(409, { res: Response.json({ error: "retired_destination" }, { status: 409 }) });
+      }
       const beforeUpdatedMs = new Date(before.updatedAt).getTime();
       if (expectedUpdatedMs !== null && beforeUpdatedMs !== expectedUpdatedMs) {
         return { kind: "conflict" as const, currentUpdatedAt: new Date(before.updatedAt).toISOString() };
@@ -2628,6 +2634,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     })));
   });
 
+  registerRetlRetirementRoutes(admin, deps, workspaceOf, principalByRequest);
   registerRetlTriggerRoutes(admin, deps, workspaceOf, principalByRequest);
   registerRetlDraftRoutes(admin, deps, workspaceOf, principalByRequest);
 
@@ -2745,6 +2752,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const now = nowOf(deps);
     await deps.db.transaction(async (tx) => {
       await lockDependencies(tx, w.id);
+      const [binding] = await tx.select({ sourceId: sources.id, environment: sources.environment }).from(retlSyncs)
+        .innerJoin(sources, and(eq(sources.id, retlSyncs.sourceId), eq(sources.workspaceId, retlSyncs.workspaceId)))
+        .where(and(eq(retlSyncs.workspaceId, w.id), eq(retlSyncs.id, existing.id))).for("update");
+      if (!binding || binding.sourceId !== existing.sourceId || binding.environment === "test") {
+        throw new HTTPException(409, { res: Response.json({ error: "review_sync_deletion" }, { status: 409 }) });
+      }
       const [dependent] = await tx.select({ id: retlSyncs.id }).from(retlSyncs)
         .where(and(eq(retlSyncs.workspaceId, w.id), eq(retlSyncs.dependsOnSyncId, existing.id))).limit(1);
       if (dependent) dependencyConflict();

@@ -289,3 +289,39 @@ test("restore an acknowledged custom reset, execute once and retain the request 
   assert.deepEqual(order.rows.map(row => row.request_id), [reset.request_id, next.request_id]);
   t.diagnostic("Restored the queue, replayed before and after execution, then accepted a new request. Two reads, no deliveries.");
 });
+
+test("restore a deleted warehouse sync's receipt without restarting work or losing its disabled route", async t => {
+  const { t: origin, id, call, sync, server, base, now } = await setupWarehouse(t);
+  const paused = await call("author", "/klaviyo", { action: "pause", id, revision: (await sync()).klaviyo_test_revision });
+  assert.equal(paused.status, 200);
+  const path = "/syncs/" + id + "/retirement";
+  const review = await call("author", path);
+  assert.equal(review.status, 200);
+  const { revision, impact } = review.json;
+  const confirm = (app, actor) => app.request(base + path, {
+    method: "DELETE", headers: { authorization: "Bearer " + actor, "content-type": "application/json" },
+    body: JSON.stringify({ revision, confirm: true }),
+  });
+  const sent = await confirm(server(), "author");
+  assert.equal(sent.status, 200);
+  await sent.body.cancel();
+  const replica = await createTestApp({ adapters: origin.deps.adapters, now: () => now });
+  t.after(() => replica.drop());
+  assert.notEqual(replica.url, origin.url);
+  await copyData(origin, replica, ["retl_syncs", "retl_sync_state", "retl_sync_retirements"]);
+  const standby = server(false, replica.deps);
+  assert.equal((await call("author", path, undefined, standby)).status, 404);
+  assert.equal((await confirm(standby, "reviewer")).status, 409);
+  const replay = await confirm(standby, "author");
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), { deleted: true, sync_id: id, revision, impact });
+  assert.equal((await runDueRetlSyncs(replica.deps)).checked, 0);
+  const bindings = await replica.pool.query(`
+    select d.enabled, s.disabled_at is not null as disabled
+    from retl_sync_retirements r join sources s on r.source_id = s.id
+    join destinations d on d.id = r.destination_id where r.sync_id = $1
+  `, [id]);
+  assert.deepEqual(bindings.rows, [{ enabled: false, disabled: true }]);
+  assert.equal((await replica.pool.query("select count(*)::int n from retl_sync_state")).rows[0].n, 0);
+  t.diagnostic("A fresh database returned the original receipt only to its operator. No checkpoint, scheduled work or active route.");
+});

@@ -355,6 +355,7 @@ type CoreConfigSnapshot = {
   }>;
   destinations: Array<{
     id: string;
+    retired: boolean;
     type: string;
     name: string;
     enabled: boolean;
@@ -418,8 +419,14 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) r), '[]'::jsonb) AS sources,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT id, type, name, enabled, config, event_filter, consent_category, test_mode, credential_ref,
+               NOT enabled AND test_mode AND type = 'klaviyo' AND event_filter->>'rehearsal' = 'warehouse'
+               AND EXISTS (
+                 SELECT 1 FROM retl_sync_retirements r
+                 WHERE r.workspace_id = d.workspace_id AND r.destination_id = d.id
+                   AND d.event_filter->'source_ids' = jsonb_build_array(r.source_id)
+               ) AS retired,
                retry_window_hours, max_concurrency, requests_per_second, needs_reauth_at, paused_reason
-        FROM destinations WHERE workspace_id = ${workspaceId}::uuid
+        FROM destinations d WHERE workspace_id = ${workspaceId}::uuid
       ) r), '[]'::jsonb) AS destinations,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT name, status, enforcement_mode, rules_json
@@ -457,7 +464,8 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
   const core = await loadCoreConfigSnapshot(deps, workspaceId);
   const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
   const sourceRows = core.sources;
-  const destRows = core.destinations.map((d) => ({
+  // Keep retired names reserved in checkRehearsalChanges, outside the portable configuration.
+  const destRows = core.destinations.filter(d => !d.retired).map((d) => ({
     id: d.id,
     type: d.type,
     name: d.name,
@@ -2093,7 +2101,7 @@ async function readWorkspaceConfigV1(
   const core = await loadCoreConfigSnapshot(deps, workspaceId);
   const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
   const sourceRows = core.sources;
-  const destRows = core.destinations.map((d) => ({
+  const destRows = core.destinations.filter(d => !d.retired).map((d) => ({
     id: d.id,
     type: d.type,
     name: d.name,
