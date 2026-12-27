@@ -79,7 +79,7 @@ export function resolveAccountDisplayName(
 
 /**
  * Resolves the friendly store name and host icon for the shared shell chrome.
- * Prefers `consoleFrame.stores` match, then workspace name / shop domain, and NEVER returns a raw UUID.
+ * A workspace ID and a Console store ID identify different resources.
  */
 export function resolveActiveStoreDisplay(input: {
   readonly consoleSession: ShellConsoleSession | null;
@@ -95,20 +95,13 @@ export function resolveActiveStoreDisplay(input: {
 
   if (input.consoleSession) {
     const frame = typeof input.consoleFrame === "object" ? input.consoleFrame : null;
-    const targetStoreId = (
-      input.consoleSession.storeId ??
-      input.activeWorkspaceId ??
-      input.consoleSession.tenantId ??
-      ""
-    )
-      .trim()
-      .toLowerCase();
+    const { storeId, tenantId } = input.consoleSession;
 
-    if (frame) {
-      const matchedStore =
-        (targetStoreId
-          ? frame.stores.find((store) => store.id.trim().toLowerCase() === targetStoreId)
-          : undefined) ?? (frame.stores.length === 1 ? frame.stores[0] : undefined);
+    if (frame && (storeId || !input.activeWorkspaceId)) {
+      const targetStoreId = (storeId ?? tenantId)?.trim().toLowerCase();
+      const matchedStore = targetStoreId
+        ? frame.stores.find((store) => store.id.trim().toLowerCase() === targetStoreId)
+        : frame.stores.length === 1 ? frame.stores[0] : undefined;
       if (matchedStore && isFriendlyLabel(matchedStore.name)) {
         return {
           name: matchedStore.name.trim(),
