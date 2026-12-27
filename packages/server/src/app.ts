@@ -2549,11 +2549,19 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const execute = async () => c.json(await manageKlaviyoSync(deps, w.id, action));
     c.header("cache-control", "no-store");
     try {
-      if (action.action === "preview" || action.action === "run") return await execute();
+      if (action.action === "preview" || action.action === "preview_changes" || action.action === "run") return await execute();
+      const summary = {
+        start: "Configure a test warehouse sync",
+        pause: "Pause a test warehouse sync",
+        resume: "Resume a test warehouse sync",
+      };
       return await governAdminMutation(c, deps, {
         workspaceId: w.id, actionType: "connections.config.apply", riskTier: "medium",
-        summary: action.action === "start" ? "Configure a test warehouse sync" : "Pause a test warehouse sync",
-        impactPreview: { operation: action.action, target: "Klaviyo", test_mode: true },
+        summary: summary[action.action],
+        impactPreview: {
+          operation: action.action, target: "Klaviyo", test_mode: true,
+          ...(action.action === "resume" && { schedule_minutes: action.schedule_minutes }),
+        },
         idempotencyKey: "warehouse-" + action.action + "-" + action.revision,
       }, execute);
     } catch (error) {

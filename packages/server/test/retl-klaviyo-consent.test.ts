@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
-import { deliveries, events, retlSyncState } from "../src/db/schema.ts";
+import { eq } from "drizzle-orm";
+import { createApp } from "../src/app.ts";
+import { deliveries, destinations, events, retlSyncs, retlSyncState, sources } from "../src/db/schema.ts";
+import { createActionLedgerBridge, type GovernedMutationRequest } from "../src/governance/action-ledger-bridge.ts";
+import { runDueRetlSyncs } from "../src/retl/scheduler.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb } from "./helpers.ts";
 
@@ -13,9 +17,9 @@ const definition = {
   schedule_minutes: null,
 };
 
-async function setup(ctx: TestContext) {
+async function setup(ctx: TestContext, now?: () => Date) {
   const env: Record<string, string> = {};
-  const t = await createTestApp({ adapters: ADAPTERS, credentials: new EnvCredentialSource(env) });
+  const t = await createTestApp({ adapters: ADAPTERS, credentials: new EnvCredentialSource(env), now });
   ctx.after(() => t.drop());
   const wh = await createTestDb();
   ctx.after(() => wh.drop());
@@ -27,6 +31,206 @@ async function setup(ctx: TestContext) {
   const action = (body: object) => t.call("POST", "/admin/v1/workspaces/isolated/retl/klaviyo", { admin: true, body });
   return { t, warehouse: wh.runtimePool, action };
 }
+
+async function profiles(ctx: TestContext) {
+  const now = new Date("2026-01-01T00:00:00Z");
+  const { t, warehouse, action } = await setup(ctx, () => now);
+  await warehouse.query(`INSERT INTO profiles VALUES
+    ('one', 'one@example.test', 'One', 'marketing'), ('two', 'two@example.test', 'Two', 'marketing')`);
+  const scheduled = { ...definition, schedule_minutes: 15 };
+  const preview = await action({ action: "preview", definition: scheduled });
+  const started = await action({ action: "start", definition: scheduled, revision: preview.json.revision });
+  assert.equal(started.status, 200, started.text);
+  const { id } = started.json;
+  const list = async () => {
+    const result = await t.call("GET", "/admin/v1/workspaces/isolated/retl/syncs", { admin: true });
+    return result.json.find((sync: { id: string }) => sync.id === id);
+  };
+  const pause = async () => action({ action: "pause", id, revision: (await list()).klaviyo_test_revision });
+  const changes = (schedule_minutes?: number | null) => action({ action: "preview_changes", id, schedule_minutes });
+  const resume = (revision: string, schedule_minutes: number | null = 15) => action({ action: "resume", id, revision, schedule_minutes });
+  return { t, warehouse, action, now, id, list, pause, changes, resume };
+}
+
+it("reviews only changed profiles, resumes once without replay and applies withdrawn consent on the next scheduled run", async ctx => {
+  const { t, warehouse, action, now, id, list, pause, changes, resume } = await profiles(ctx);
+  const checkpoint = () => t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  const before = await checkpoint();
+  const unchanged = await changes();
+  assert.equal(unchanged.status, 200, unchanged.text);
+  assert.deepEqual(unchanged.json, {
+    rows: 2, added: 0, updated: 0, unchanged: 2, marketing: 0, held: 0, revision: unchanged.json.revision,
+  });
+  assert.equal((await resume(unchanged.json.revision)).status, 409);
+  assert.equal((await pause()).status, 200);
+  assert.equal((await resume(unchanged.json.revision)).status, 409);
+  const paused = await list();
+  await warehouse.query("UPDATE profiles SET scope = 'denied' WHERE id = 'one'");
+  await warehouse.query(`INSERT INTO profiles VALUES
+    ('three', 'three@example.test', 'Three', 'marketing'), ('four', 'four@example.test', 'Four', NULL)`);
+  const reviewed = await changes();
+  assert.equal(reviewed.status, 200, reviewed.text);
+  assert.match(reviewed.headers.get("cache-control") ?? "", /\bno-store\b/);
+  const { revision } = reviewed.json;
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(reviewed.json, { rows: 4, added: 2, updated: 1, unchanged: 1, marketing: 1, held: 2, revision });
+  assert.deepEqual((await changes(15)).json, reviewed.json);
+  assert.equal((await resume(revision, null)).status, 409);
+  assert.equal((await action({ action: "resume", id, revision })).status, 400);
+  assert.equal((await changes(0)).status, 400);
+  await warehouse.query("UPDATE profiles SET name = 'Edited' WHERE id = 'three'");
+  assert.equal((await resume(revision)).status, 409);
+  const fresh = await changes();
+  assert.notEqual(fresh.json.revision, revision);
+  assert.deepEqual(await list(), paused);
+  assert.deepEqual(await checkpoint(), before);
+  now.setMinutes(16);
+  assert.equal((await runDueRetlSyncs(t.deps)).checked, 0);
+  const attempts = await Promise.all([resume(fresh.json.revision), resume(fresh.json.revision)]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual(attempts.find(r => r.status === 200)?.json, { resumed: true });
+  const resumed = await list();
+  assert.equal(resumed.enabled, true);
+  assert.equal(resumed.schedule_minutes, 15);
+  assert.deepEqual(resumed.last_run_summary, paused.last_run_summary);
+  assert.deepEqual(await checkpoint(), before);
+  assert.deepEqual(await t.db.select().from(events), []);
+  assert.deepEqual(await t.db.select().from(deliveries), []);
+  const poll = await runDueRetlSyncs(t.deps);
+  assert.equal(poll.executed, 1);
+  const summary = (await list()).last_run_summary;
+  assert.deepEqual([summary.added, summary.updated, summary.unchanged, summary.queued_for_test, summary.held_by_consent], [2, 1, 1, 1, 2]);
+  const queue = await t.db.select().from(deliveries);
+  assert.deepEqual(queue.map(d => d.status).sort(), ["blocked_consent", "blocked_consent", "pending"]);
+  assert.deepEqual((await checkpoint()).find(row => row.rowKey === "one")?.lastIdentity, {});
+  assert.equal((await action({ action: "run", id })).json.events_emitted, 0);
+  assert.equal((await pause()).status, 409);
+  assert.equal(t.vendor.requests.length, 0);
+});
+
+it("binds the checkpoint, route, cadence and workspace to review and supports manual resume", async ctx => {
+  const { t, changes, pause, resume, id, now, list } = await profiles(ctx);
+  assert.equal((await pause()).status, 200);
+  const { revision } = (await changes(null)).json;
+  assert.equal((await resume(revision, 15)).status, 409);
+  assert.equal((await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "other", name: "Other" } })).status, 201);
+  for (const body of [{ action: "preview_changes", id }, { action: "resume", id, revision, schedule_minutes: null }]) {
+    assert.equal((await t.call("POST", "/admin/v1/workspaces/other/retl/klaviyo", { admin: true, body })).status, 409);
+  }
+  await t.db.update(retlSyncState).set({ version: 2 }).where(eq(retlSyncState.rowKey, "one"));
+  assert.equal((await resume(revision, null)).status, 409);
+  const beforeScheduleEdit = (await changes(null)).json;
+  await t.db.update(retlSyncs).set({ scheduleMinutes: 30 });
+  assert.equal((await resume(beforeScheduleEdit.revision, null)).status, 409);
+  const reviewed = (await changes(null)).json;
+  await t.db.update(destinations).set({ retryWindowHours: 12 });
+  assert.equal((await resume(reviewed.revision, null)).status, 409);
+  const fresh = (await changes(null)).json;
+  assert.equal((await resume(fresh.revision, null)).status, 200);
+  assert.equal((await list()).schedule_minutes, null);
+  now.setMinutes(45);
+  assert.equal((await runDueRetlSyncs(t.deps)).checked, 0);
+  assert.equal((await pause()).status, 200);
+  const manual = (await changes()).json;
+  assert.equal((await resume(manual.revision, null)).status, 200);
+  assert.equal((await pause()).status, 200);
+  assert.equal((await resume(manual.revision, null)).status, 409);
+  assert.equal((await resume((await changes(60)).json.revision, 60)).status, 200);
+  assert.equal((await list()).schedule_minutes, 60);
+  assert.equal((await runDueRetlSyncs(t.deps)).checked, 0);
+  now.setMinutes(60);
+  assert.equal((await runDueRetlSyncs(t.deps)).executed, 1);
+  assert.deepEqual(await t.db.select().from(events), []);
+});
+
+it("requires approval for the reviewed resume and leaves preview read-only", async ctx => {
+  const { t, id, pause, list } = await profiles(ctx);
+  assert.equal((await pause()).status, 200);
+  const proposals: GovernedMutationRequest[] = [];
+  const app = createApp({ ...t.deps, actionLedgerBridge: {
+    ...createActionLedgerBridge({ mode: "off" }),
+    mode: "enforced",
+    async govern(request) {
+      proposals.push(request);
+      return { status: "refused", code: "warrant_required", httpStatus: 428, actionId: null, decisionCardUrl: null };
+    },
+  } });
+  const post = (body: object) => app.request("/admin/v1/workspaces/isolated/retl/klaviyo", {
+    method: "POST", body: JSON.stringify(body),
+    headers: { authorization: "Bearer " + t.deps.adminKey, "content-type": "application/json" },
+  });
+  const preview = await post({ action: "preview_changes", id });
+  assert.equal(preview.status, 200);
+  assert.deepEqual(proposals, []);
+  const { revision } = await preview.json();
+  const resume = { action: "resume", id, schedule_minutes: 15, revision };
+  assert.equal((await post(resume)).status, 428);
+  assert.equal((await post(resume)).status, 428);
+  assert.deepEqual(proposals.map(p => p.idempotencyKey), Array(2).fill("warehouse-resume-" + revision));
+  assert.deepEqual(proposals[0]?.impactPreview, { operation: "resume", target: "Klaviyo", test_mode: true, schedule_minutes: 15 });
+  assert.equal((await list()).enabled, false);
+});
+
+it("keeps a paused warehouse route quiet and never resumes with outstanding deliveries", async ctx => {
+  const { t, warehouse, action, pause, changes, resume, id, list, now } = await profiles(ctx);
+  await warehouse.query("UPDATE profiles SET name = 'Edited' WHERE id = 'one'");
+  assert.equal((await action({ action: "run", id })).json.queued_for_test, 1);
+  await runWorkerOnce(t.deps);
+  const [direct] = await t.db.select().from(destinations);
+  const replay = () => t.call("POST", "/admin/v1/workspaces/isolated/destinations/" + direct!.id + "/replay", {
+    admin: true, body: { from: now.toISOString(), to: now.toISOString(), mode: "all" },
+  });
+  assert.equal((await replay()).json.requeued, 1);
+  await runWorkerOnce(t.deps);
+  assert.equal((await pause()).status, 200);
+  const reviewed = await changes();
+  assert.equal(reviewed.status, 200, reviewed.text);
+  const paused = await replay();
+  assert.equal(paused.json.requeued, 0, paused.text);
+  assert.equal(paused.json.left_alone, 1);
+  for (const status of ["pending", "in_flight", "maybe_delivered"] as const) {
+    await t.db.update(deliveries).set({ status });
+    assert.equal((await changes()).status, 409);
+    assert.equal((await resume(reviewed.json.revision)).status, 409);
+    assert.equal((await list()).enabled, false);
+  }
+  assert.equal(t.vendor.requests.length, 0);
+});
+
+it("refuses disabled sources, leases, unsafe routes and replacement syncs", async ctx => {
+  const { t, action, changes, resume, pause, list, now } = await profiles(ctx);
+  assert.equal((await pause()).status, 200);
+  const reviewed = await changes();
+  assert.equal(reviewed.status, 200, reviewed.text);
+  const unsafe = async () => {
+    assert.equal((await changes()).status, 409);
+    assert.equal((await resume(reviewed.json.revision)).status, 409);
+  };
+  await t.db.update(sources).set({ disabledAt: now });
+  await unsafe();
+  await t.db.update(sources).set({ disabledAt: null });
+  await t.db.update(retlSyncs).set({ runningUntil: new Date(now.getTime() + 60_000) });
+  await unsafe();
+  await t.db.update(retlSyncs).set({ runningUntil: null });
+  await t.db.update(destinations).set({ enabled: true });
+  await unsafe();
+  await t.db.update(destinations).set({ enabled: false, consentCategory: "analytics" });
+  await unsafe();
+  await t.db.update(destinations).set({ consentCategory: "marketing" });
+  const [direct] = await t.db.select().from(destinations);
+  const [extra] = await t.db.insert(destinations).values({ ...direct!, id: undefined, name: "Duplicate" }).returning();
+  await unsafe();
+  await t.db.update(destinations).set({ eventFilter: {}, enabled: true }).where(eq(destinations.id, extra!.id));
+  await unsafe();
+  await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, extra!.id));
+  assert.equal((await changes()).status, 200);
+  const replacement = { ...definition, name: "Replacement" };
+  const preview = await action({ action: "preview", definition: replacement });
+  assert.equal((await action({ action: "start", definition: replacement, revision: preview.json.revision })).status, 200);
+  await unsafe();
+  assert.equal((await list()).enabled, false);
+  assert.deepEqual(await t.db.select().from(events), []);
+});
 
 it("rejects unusable Klaviyo external IDs before preview, baseline and later changes, even with email", async ctx => {
   const { t, warehouse, action } = await setup(ctx);

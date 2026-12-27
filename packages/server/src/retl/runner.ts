@@ -403,17 +403,26 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
   return projected;
 }
 
-export async function checkTestWarehouse(deps: Deps, workspaceId: string, sourceId?: string) {
+export function retlRowChange(previous: typeof retlSyncState.$inferSelect | undefined, hash: string, mode: RetlSyncRow["syncMode"]) {
+  if (!previous || previous.status === "removed") return "added";
+  return previous.rowHash !== hash && mode !== "insert_only" ? "updated" : "unchanged";
+}
+
+export async function checkTestWarehouse(deps: Deps, workspaceId: string, sync?: RetlSyncRow) {
   const all = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   if (!deps.adapters.klaviyo || !await isIsolatedTestWorkspace(deps, workspaceId, all)) {
     throw new RetlSafeError("Use an isolated test workspace with Klaviyo available.");
   }
-  const routes = all.filter(d => d.enabled && (!d.eventFilter.source_ids || (sourceId && d.eventFilter.source_ids.includes(sourceId))));
-  if (!sourceId && !routes.length) return;
+  const routes = all.filter(d => {
+    const ids = d.eventFilter.source_ids;
+    if (!ids) return d.enabled;
+    return sync && ids.includes(sync.sourceId) && (d.enabled || d.eventFilter.rehearsal === "warehouse");
+  });
+  if (!sync && !routes.length) return;
   const [direct] = routes;
-  if (!sourceId || routes.length !== 1 || !direct || direct.type !== "klaviyo" || !direct.testMode ||
+  if (!sync || routes.length !== 1 || !direct || direct.enabled !== sync.enabled || direct.type !== "klaviyo" || !direct.testMode ||
       direct.consentCategory !== "marketing" || direct.credentialRef !== "test_klaviyo" || Object.keys(direct.config).length ||
-      canonicalJson(direct.eventFilter) !== canonicalJson({ source_ids: [sourceId], include: ["identify"], rehearsal: "warehouse" })) {
+      canonicalJson(direct.eventFilter) !== canonicalJson({ source_ids: [sync.sourceId], include: ["identify"], rehearsal: "warehouse" })) {
     throw new RetlSafeError("Isolate this source to one test Klaviyo profile destination.");
   }
   return direct;
@@ -613,7 +622,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     if (opts.testProfileOnly && !testOnly) throw new RetlSafeError("Use a test warehouse sync.");
     if (testOnly) {
       if (!activeSync.enabled || source.disabledAt) throw new RetlSafeError("This warehouse sync is paused.");
-      await checkTestWarehouse(deps, activeSync.workspaceId, source.id);
+      await checkTestWarehouse(deps, activeSync.workspaceId, activeSync);
     }
     const rawRows = await driver.query(activeSync, deps, maxRows, testOnly);
     if (rawRows.length > maxRows) {
@@ -650,55 +659,32 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     for (const [rowKey, p] of projected.entries()) {
       const prev = existing.get(rowKey);
-      if (!prev || prev.status === "removed") {
-        added++;
-        const version = prev ? prev.version + 1 : 1;
-        changes.push({
-          kind: "added",
-          row: p,
-          version,
-          stated: p.consent !== undefined,
-          event: {
-            event_id: buildEventId(rowKey, version),
-            type: sync.eventType,
-            event_name: sync.eventName,
-            occurred_at: now.toISOString(),
-            source: "server",
-            environment: source.environment,
-            identity: p.identity,
-            traits: p.traits,
-            properties: { ...p.properties, retl_sync: sync.name, retl_change: "added" },
-            ...(p.consent ? { consent: p.consent } : {}),
-          },
-        });
-      } else if (prev.rowHash !== p.rowHash) {
-        if (sync.syncMode === "insert_only") {
-          unchanged++;
-          continue;
-        }
-        updated++;
-        const version = prev.version + 1;
-        changes.push({
-          kind: "updated",
-          row: p,
-          version,
-          stated: p.consent !== undefined,
-          event: {
-            event_id: buildEventId(rowKey, version),
-            type: sync.eventType,
-            event_name: sync.eventName,
-            occurred_at: now.toISOString(),
-            source: "server",
-            environment: source.environment,
-            identity: p.identity,
-            traits: p.traits,
-            properties: { ...p.properties, retl_sync: sync.name, retl_change: "updated" },
-            ...(p.consent ? { consent: p.consent } : {}),
-          },
-        });
-      } else {
+      const kind = retlRowChange(prev, p.rowHash, sync.syncMode);
+      if (kind === "unchanged") {
         unchanged++;
+        continue;
       }
+      if (kind === "added") added++;
+      else updated++;
+      const version = (prev?.version ?? 0) + 1;
+      changes.push({
+        kind,
+        row: p,
+        version,
+        stated: p.consent !== undefined,
+        event: {
+          event_id: buildEventId(rowKey, version),
+          type: sync.eventType,
+          event_name: sync.eventName,
+          occurred_at: now.toISOString(),
+          source: "server",
+          environment: source.environment,
+          identity: p.identity,
+          traits: p.traits,
+          properties: { ...p.properties, retl_sync: sync.name, retl_change: kind },
+          ...(p.consent ? { consent: p.consent } : {}),
+        },
+      });
     }
 
     if (sync.syncMode === "diff") {
@@ -825,7 +811,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         if (testOnly) {
           // Serialize the route check and the outbox write with destination edits.
           await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, activeSync.workspaceId)).for("share");
-          testDestinationId = (await checkTestWarehouse(tx, activeSync.workspaceId, source.id))?.id;
+          testDestinationId = (await checkTestWarehouse(tx, activeSync.workspaceId, activeSync))?.id;
         }
         await assertAndRenewLease(tx, sync.id, leaseToken!);
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;

@@ -13,9 +13,9 @@ import type { DestinationRow } from "./router.ts";
 
 export type ReplayResult = { examined: number; requeued: number; blocked_consent: number; skipped: number; filtered: number; left_alone: number; past_retention: number };
 
-// Preserve replay for ordinary disabled destinations. A disabled migration candidate cannot drain a queue.
-async function reservedForHandoff(tx: Deps, dest: DestinationRow) {
-  if (dest.type === "segment" || dest.eventFilter.handoff) return true;
+// A paused warehouse or migration candidate must drain before it can resume.
+async function requiresDrainBeforeResume(tx: Deps, dest: DestinationRow) {
+  if (dest.eventFilter.rehearsal === "warehouse" || dest.type === "segment" || dest.eventFilter.handoff) return true;
   const owners = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, dest.workspaceId));
   return owners.some(owner => {
     const source = owner.eventFilter.source_ids?.[0];
@@ -46,7 +46,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           .orderBy(asc(events.id)).limit(500);
         if (page.length === 0) return null;
         const last = page.at(-1)!.id;
-        if (!current || (!current.enabled && await reservedForHandoff(tx, current))) {
+        if (!current || (!current.enabled && await requiresDrainBeforeResume(tx, current))) {
           result.examined += page.length;
           result.left_alone += page.length;
           return last;

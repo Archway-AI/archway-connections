@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Traits } from "@archwayai/connections-spec";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { changeDestinations } from "../admin/segment-bridge.ts";
 import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../db/schema.ts";
@@ -8,7 +8,7 @@ import { nowOf, type Deps } from "../deps.ts";
 import { sha256Hex } from "../secrets.ts";
 import {
   canonicalJson, checkTestWarehouse, OptionalProfileColumns, RetlColumnName, DEFAULT_RETL_MAX_ROWS, defaultRetlDriver,
-  projectRetlRows, RetlSafeError, type RetlSyncRow, runRetlSync,
+  projectRetlRows, retlRowChange, RetlSafeError, type RetlSyncRow, runRetlSync,
 } from "./runner.ts";
 
 const reservedNames = new Set([
@@ -30,6 +30,7 @@ const profileProperties = z.unknown().refine(value => {
   });
 }, { abort: true }).pipe(z.record(z.string(), RetlColumnName));
 
+const schedule = z.number().int().min(1).max(10_080).nullable();
 const definition = z.strictObject({
   name: z.string().trim().min(1).max(96),
   driver: z.enum(["postgres", "bigquery"]),
@@ -41,7 +42,7 @@ const definition = z.strictObject({
     ...OptionalProfileColumns.shape, consent_scope: RetlColumnName,
     traits: profileProperties.optional(),
   }),
-  schedule_minutes: z.number().int().min(1).max(10_080).nullable(),
+  schedule_minutes: schedule,
 }).refine(({ primary_key_column, column_mapping: { consent_scope, traits, ...profile } }) => {
   const columns = [primary_key_column, ...Object.values(profile)];
   if (columns.includes(consent_scope)) return false;
@@ -54,6 +55,8 @@ export const KlaviyoSyncAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("start"), definition, revision }),
   z.strictObject({ action: z.literal("run"), id: z.uuid() }),
   z.strictObject({ action: z.literal("pause"), id: z.uuid(), revision }),
+  z.strictObject({ action: z.literal("preview_changes"), id: z.uuid(), schedule_minutes: schedule.optional() }),
+  z.strictObject({ action: z.literal("resume"), id: z.uuid(), revision, schedule_minutes: schedule }),
 ]);
 
 export function syncRevision(sync: RetlSyncRow) {
@@ -63,11 +66,30 @@ export function syncRevision(sync: RetlSyncRow) {
 }
 
 export function testProfileSync(deps: Deps, workspaceId: string, id: string) {
-  return deps.db.select({ sync: retlSyncs }).from(retlSyncs)
+  return deps.db.select({ sync: retlSyncs, disabledAt: sources.disabledAt, sourceConsent: sources.defaultConsentScope }).from(retlSyncs)
     .innerJoin(sources, eq(sources.id, retlSyncs.sourceId))
     .where(and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, id),
       eq(sources.workspaceId, workspaceId), eq(sources.environment, "test"), eq(sources.kind, "reverse_etl")))
     .limit(1);
+}
+
+async function requireUniqueModel(deps: Deps, sync: RetlSyncRow) {
+  const [duplicate] = await deps.db.select({ id: retlSyncs.id }).from(retlSyncs).where(and(
+    eq(retlSyncs.workspaceId, sync.workspaceId), ne(retlSyncs.id, sync.id), eq(retlSyncs.enabled, true),
+    eq(retlSyncs.driver, sync.driver), eq(retlSyncs.connectionRef, sync.connectionRef), eq(retlSyncs.querySql, sync.querySql),
+  )).limit(1);
+  if (duplicate) throw new RetlSafeError("This model already has an active sync. Pause it before replacing it.");
+}
+
+async function requireSettled(deps: Deps, destinationId: string) {
+  const [open] = await deps.db.select({ id: deliveries.id }).from(deliveries).where(and(
+    eq(deliveries.destinationId, destinationId), inArray(deliveries.status, ["pending", "in_flight", "maybe_delivered"]),
+  )).limit(1);
+  if (open) throw new RetlSafeError("Settle outstanding deliveries before changing this sync.");
+}
+
+function nextRevisionTime(deps: Deps, sync: RetlSyncRow) {
+  return new Date(Math.max(nowOf(deps).getTime(), sync.updatedAt.getTime() + 1));
 }
 
 export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: z.infer<typeof KlaviyoSyncAction>) {
@@ -89,15 +111,70 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
       const [direct, extra] = routes.filter(d => d.eventFilter.rehearsal === "warehouse" &&
         d.eventFilter.source_ids?.length === 1 && d.eventFilter.source_ids[0] === current.sync.sourceId);
       if (!direct?.testMode || direct.type !== "klaviyo" || extra) throw new RetlSafeError("Check the test destination.");
-      const [open] = await tx.db.select({ id: deliveries.id }).from(deliveries).where(and(
-        eq(deliveries.destinationId, direct.id), inArray(deliveries.status, ["pending", "in_flight", "maybe_delivered"]),
-      )).limit(1);
-      if (open) throw new RetlSafeError("Settle outstanding deliveries before pausing this sync.");
+      await requireSettled(tx, direct.id);
+      const updatedAt = nextRevisionTime(tx, current.sync);
       await tx.db.update(retlSyncs).set({
-        enabled: false, runningToken: null, runningUntil: null, updatedAt: now,
+        enabled: false, runningToken: null, runningUntil: null, updatedAt,
       }).where(eq(retlSyncs.id, input.id));
-      await tx.db.update(destinations).set({ enabled: false, updatedAt: now }).where(eq(destinations.id, direct.id));
+      await tx.db.update(destinations).set({ enabled: false, updatedAt }).where(eq(destinations.id, direct.id));
       return { paused: true };
+    });
+  }
+
+  if (input.action === "preview_changes" || input.action === "resume") {
+    const [current] = await testProfileSync(deps, workspaceId, input.id);
+    if (!current || current.disabledAt || current.sourceConsent !== "unknown" ||
+        (input.action === "resume" && current.sync.enabled) ||
+        (current.sync.runningUntil && current.sync.runningUntil > nowOf(deps))) {
+      throw new RetlSafeError("Check the test source, sync status and any run in progress.");
+    }
+    const { sync } = current;
+    if (sync.eventType !== "identify" || sync.eventName !== "identify" || sync.syncMode !== "upsert" ||
+        sync.dependsOnSyncId || sync.removedEventName !== null || sync.defaultConsentScope !== "unknown" ||
+        !definition.safeParse({
+          name: sync.name, driver: sync.driver, connection_ref: sync.connectionRef, query_sql: sync.querySql,
+          primary_key_column: sync.primaryKeyColumn, column_mapping: sync.columnMapping, schedule_minutes: sync.scheduleMinutes,
+        }).success) {
+      throw new RetlSafeError("Choose a test Klaviyo profile sync.");
+    }
+    await checkTestWarehouse(deps, workspaceId, sync);
+    const scheduleMinutes = input.schedule_minutes === undefined ? sync.scheduleMinutes : input.schedule_minutes;
+    // Keep warehouse I/O outside the workspace lock. Bind the read to the same sync before comparing its checkpoint.
+    const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
+    if (rows.length > DEFAULT_RETL_MAX_ROWS) throw new RetlSafeError("Preview at most 10,000 rows.");
+    return changeDestinations(deps, workspaceId, async tx => {
+      const [locked] = await testProfileSync(tx, workspaceId, sync.id).for("update");
+      if (!locked || locked.disabledAt || locked.sourceConsent !== "unknown" || syncRevision(locked.sync) !== syncRevision(sync)) {
+        throw new RetlSafeError("The sync changed. Preview changes again.");
+      }
+      const direct = await checkTestWarehouse(tx, workspaceId, sync);
+      if (!direct) throw new RetlSafeError("Check the test destination.");
+      await requireUniqueModel(tx, sync);
+      if (!sync.enabled) await requireSettled(tx, direct.id);
+      const checkpoint = await tx.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, sync.id)).orderBy(retlSyncState.rowKey);
+      if (!checkpoint.length) throw new RetlSafeError("A saved profile checkpoint is required.");
+      const existing = new Map(checkpoint.map(row => [row.rowKey, row]));
+      const projected = projectRetlRows(rows, sync, true, existing);
+      const counts = { rows: projected.size, added: 0, updated: 0, unchanged: 0, marketing: 0, held: 0 };
+      const snapshot = [];
+      for (const row of projected.values()) {
+        snapshot.push(canonicalJson([row.rowKey, row.rowHash]));
+        const kind = retlRowChange(existing.get(row.rowKey), row.rowHash, sync.syncMode);
+        counts[kind]++;
+        if (kind === "unchanged") continue;
+        if (!Traits.safeParse(row.traits).success) throw new RetlSafeError("Check the lengths of the mapped profile fields.");
+        if (row.effectiveConsentScope === "marketing") counts.marketing++;
+        else counts.held++;
+      }
+      const revision = sha256Hex(canonicalJson([sync, direct, scheduleMinutes, checkpoint, snapshot.sort()]));
+      if (input.action === "preview_changes") return { ...counts, revision };
+      if (revision !== input.revision) throw new RetlSafeError("The sync, route, schedule or rows changed. Preview changes again.");
+      const updatedAt = nextRevisionTime(tx, sync);
+      await tx.db.update(retlSyncs).set({
+        enabled: true, scheduleMinutes, runningToken: null, runningUntil: null, updatedAt,
+      }).where(eq(retlSyncs.id, sync.id));
+      await tx.db.update(destinations).set({ enabled: true, updatedAt }).where(eq(destinations.id, direct.id));
+      return { resumed: true };
     });
   }
 
@@ -132,11 +209,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
   // Install the exact reviewed snapshot and its only route in one commit. No baseline event enters the outbox.
   return changeDestinations(deps, workspaceId, async tx => {
     await checkTestWarehouse(tx, workspaceId);
-    const [duplicate] = await tx.db.select({ id: retlSyncs.id }).from(retlSyncs).where(and(
-      eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.enabled, true), eq(retlSyncs.driver, sync.driver),
-      eq(retlSyncs.connectionRef, sync.connectionRef), eq(retlSyncs.querySql, sync.querySql),
-    )).limit(1);
-    if (duplicate) throw new RetlSafeError("This model already has an active sync. Pause it before replacing it.");
+    await requireUniqueModel(tx, sync);
     const [source] = await tx.db.insert(sources).values({
       id: sync.sourceId, workspaceId, kind: "reverse_etl", name: `retl:${sync.name}`, environment: "test",
     }).onConflictDoNothing().returning();
