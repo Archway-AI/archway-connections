@@ -43,11 +43,11 @@ export async function setup(ctx: TestContext) {
       } }),
       consoleOidcVerifier: {
         async verify(token) {
-          const actor = token === "same-author" ? "author" : token;
+          const actor = token === "same-author" ? "author" : token === "viewer-author" ? "admin-author" : token;
           return { ok: true, principal: {
             authSource: "console_oidc", actorKind: "person", actor: "console:" + actor, subject: actor,
-            orgId: "draft-org", orgRole: token.startsWith("viewer") ? "viewer" : "owner",
-            localRole: token === "viewer" ? "read_only" : "operator",
+            orgId: "draft-org", orgRole: token.startsWith("viewer") ? "viewer" : token.startsWith("admin-") ? "admin" : "owner",
+            localRole: token === "viewer" || token === "viewer-author" ? "read_only" : "operator",
             scope: "org", tenantId: workspaceId, allowedTenantIds: [workspaceId],
             storeId: null, storeRole: null, commerceOrgId: null, jti: null, issuedAt: 1, expiresAt: 2,
           } };

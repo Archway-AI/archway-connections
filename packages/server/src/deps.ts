@@ -79,6 +79,8 @@ export type Deps = {
   notifier?: Notifier;
   /** Opt into read-only workspace MCP over HTTP with the caller's Console OIDC grant. */
   workspaceMcpEnabled?: boolean;
+  /** Which Console operators can approve or reject another person's warehouse sync draft. */
+  retlDraftReviewers?: "operators" | "owners";
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
   /**
@@ -123,6 +125,11 @@ export type ErasureSink = {
   /** Removes every row of a workspace. A sink without it blocks a workspace erasure. */
   eraseWorkspace?(workspaceId: string): Promise<void>;
 };
+
+export function parseDraftReviewers(value = "operators"): NonNullable<Deps["retlDraftReviewers"]> {
+  if (value === "operators" || value === "owners") return value;
+  throw new Error("CONNECTIONS_RETL_DRAFT_REVIEWERS must be operators or owners");
+}
 
 export const nowOf = (deps: Pick<Deps, "now">): Date => deps.now?.() ?? new Date();
 

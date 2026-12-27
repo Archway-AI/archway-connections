@@ -4,7 +4,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ConnectionsAdminPrincipal } from "../console-oidc.ts";
 import { retlSyncDrafts as drafts, retlSyncs, sources } from "../db/schema.ts";
-import { inTransaction, nowOf, type Deps } from "../deps.ts";
+import { inTransaction, nowOf, parseDraftReviewers, type Deps } from "../deps.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 import { sha256Hex } from "../secrets.ts";
 import { invalidatePendingRun } from "./history.ts";
@@ -49,17 +49,19 @@ const review = z.strictObject({
 const page = z.strictObject({
   limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(10),
   cursor: z.uuid().optional(),
-  status: z.enum(["pending", "approved", "rejected"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "withdrawn"]).optional(),
   updated_since: z.iso.datetime({ offset: true }).optional(),
 });
 
 type Draft = typeof drafts.$inferSelect;
+type DraftActor = Actor & { ownersOnly: boolean; reviewer: boolean };
+const decisionStatus = { approve: "approved", reject: "rejected", withdraw: "withdrawn" } as const;
 type Proposed = Pick<Draft, "beforeScheduleMinutes" | "proposedScheduleMinutes" | "mappingField" | "beforeColumn" | "proposedColumn">;
 type Target = { workspaceId: string; syncId: string };
 type Preview = { kind: "preview"; input: z.output<typeof promotionRequest> };
 type Change =
   | { kind: "submit"; input: z.output<typeof proposal> }
-  | { kind: "approve" | "reject"; id: string; input: z.output<typeof review> };
+  | { kind: keyof typeof decisionStatus; id: string; input: z.output<typeof review> };
 
 function scope(workspaceId: string, syncId?: string) {
   return and(eq(drafts.workspaceId, workspaceId), syncId ? eq(drafts.syncId, syncId) : undefined);
@@ -133,12 +135,12 @@ function resourceVersion(version: string, change: Proposed) {
   return change.mappingField ? sha256Hex(canonicalJson(["profile-mapping", version])) : version;
 }
 
-function view(draft: Draft, current: Current, routes: Routing, actor: Actor, now: Date) {
+function view(draft: Draft, current: Current, routes: Routing, actor: DraftActor, now: Date) {
   const state = resource(current, routes, now);
   const version = resourceVersion(state.version, draft);
   const pending = draft.status === "pending";
   const author = actor.hash === draft.authorHash;
-  const canReview = pending && actor.operator && !author;
+  const canReview = pending && actor.reviewer && !author;
   const stale = pending && (!state.eligible || version !== draft.baseVersion);
   const fields = draft.mappingField
     ? [draft.mappingField, draft.beforeColumn, draft.proposedColumn]
@@ -158,11 +160,13 @@ function view(draft: Draft, current: Current, routes: Routing, actor: Actor, now
     draft_version: sha256Hex(canonicalJson([draft.id, draft.baseVersion, draft.authorHash, ...fields])),
     resource_version: version,
     created_at: draft.createdAt.toISOString(), decided_at: draft.decidedAt?.toISOString() ?? null,
+    ...(actor.ownersOnly && { review_policy: "owners" }),
+    ...(pending && author && actor.operator && { can_withdraw: true }),
     is_author: author, can_approve: canReview && !stale && !state.busy, can_reject: canReview, stale,
   };
 }
 
-async function list(deps: Deps, workspaceId: string, syncId: string | undefined, actor: Actor, query: z.output<typeof page>) {
+async function list(deps: Deps, workspaceId: string, syncId: string | undefined, actor: DraftActor, query: z.output<typeof page>) {
   const scoped = scope(workspaceId, syncId);
   let before: bigint | undefined;
   if (query.cursor) {
@@ -188,7 +192,7 @@ async function list(deps: Deps, workspaceId: string, syncId: string | undefined,
 
 // Validate once for the governance preview and again under the same locks as pause/resume.
 // A matching retry is a read, so it cannot consume another warrant or reopen a closed draft.
-async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor, change: Change | Preview, lock: boolean) {
+async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: DraftActor, change: Change | Preview, lock: boolean) {
   if (!actor.operator || !actor.hash) fail(403, "forbidden");
   const { current, routes } = await inspectProfile(deps, workspaceId, syncId, lock);
   const target = and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, syncId));
@@ -228,13 +232,19 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor
   }
   if (!draft) fail(404, "not_found");
   const snapshot = view(draft, current, routes, actor, now);
-  if (snapshot.is_author) fail(403, "independent_review_required");
+  if (change.kind === "withdraw") {
+    if (!snapshot.is_author) fail(403, "forbidden");
+  } else {
+    if (snapshot.is_author) fail(403, "independent_review_required");
+    if (!actor.reviewer) fail(403, "forbidden");
+  }
   const echo = change.input.mapping_change;
   if (snapshot.draft_version !== change.input.draft_version || (echo?.field ?? null) !== draft.mappingField ||
       (echo?.column ?? null) !== draft.proposedColumn) fail(409, "draft_changed");
-  const status = change.kind === "approve" ? "approved" : "rejected";
+  const status = decisionStatus[change.kind];
+  const reviewerHash = status === "withdrawn" ? null : actor.hash;
   if (draft.status !== "pending") {
-    if (draft.status === status && draft.reviewerHash === actor.hash && draft.reviewedVersion === change.input.resource_version) {
+    if (draft.status === status && draft.reviewerHash === reviewerHash && draft.reviewedVersion === change.input.resource_version) {
       return { kind: "replay", snapshot } as const;
     }
     fail(409, "draft_closed");
@@ -242,11 +252,11 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor
   if (snapshot.resource_version !== change.input.resource_version || (status === "approved" && !snapshot.can_approve)) {
     fail(409, "sync_changed_or_unavailable");
   }
-  return { ...context, kind: "decision", draft, status, version: snapshot.resource_version } as const;
+  return { ...context, kind: "decision", draft, status, reviewerHash, version: snapshot.resource_version } as const;
 }
 
 async function applyChange(
-  deps: Deps, target: Target, actor: Actor, change: Change, previewVersion: string, previous?: string,
+  deps: Deps, target: Target, actor: DraftActor, change: Change, previewVersion: string, previous?: string,
 ) {
   return inTransaction(deps, async tx => {
     const check = await inspect(tx, target, actor, change, true);
@@ -271,7 +281,7 @@ async function applyChange(
       await invalidatePendingRun(tx, current.sync);
     }
     const [decided] = await tx.db.update(drafts).set({
-      status, reviewerHash: hash, reviewedVersion: version, decidedAt: now,
+      status, reviewerHash: check.reviewerHash, reviewedVersion: version, decidedAt: now,
     }).where(eq(drafts.id, draft.id)).returning();
     return view(decided!, current, routes, actor, now);
   });
@@ -281,6 +291,7 @@ export function registerRetlDraftRoutes(
   admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
   principals: WeakMap<Request, ConnectionsAdminPrincipal>,
 ) {
+  const ownersOnly = parseDraftReviewers(deps.retlDraftReviewers) === "owners";
   const context = async (c: Context) => {
     c.header("cache-control", "no-store");
     const workspace = await workspaceOf(c.req.param("ws")!);
@@ -289,7 +300,10 @@ export function registerRetlDraftRoutes(
     if (syncId && !z.uuid().safeParse(syncId).success) fail(404, "not_found");
     const draftId = c.req.param("draftId")?.toLowerCase();
     if (draftId && !z.uuid().safeParse(draftId).success) fail(404, "not_found");
-    return { workspaceId: workspace.id, syncId, draftId, actor: actorOf(principals.get(c.req.raw), workspace.id) };
+    const principal = principals.get(c.req.raw);
+    const actor = actorOf(principal, workspace.id);
+    const reviewer = actor.operator && (!ownersOnly || principal?.orgRole === "owner");
+    return { workspaceId: workspace.id, syncId, draftId, actor: { ...actor, ownersOnly, reviewer } };
   };
   const directory = async (c: Context) => {
     const { workspaceId, syncId, actor } = await context(c);
@@ -362,7 +376,7 @@ export function registerRetlDraftRoutes(
     const subject = proposed.mappingField ? "test profile mapping" : "test schedule";
     return governAdminMutation(c, deps, {
       workspaceId, actionType: "connections.config.apply", riskTier: "medium",
-      summary: { submit: "Propose", approve: "Approve", reject: "Reject" }[kind] + " a " + subject,
+      summary: { submit: "Propose", approve: "Approve", reject: "Reject", withdraw: "Withdraw" }[kind] + " a " + subject,
       impactPreview: { operation: kind, test_mode: true, sync_id: syncId,
         ...(preview.kind === "decision" && { draft_id: preview.draft.id }),
         ...(proposed.mappingField ? { field: proposed.mappingField, removes_mapping: proposed.proposedColumn === null }
@@ -385,4 +399,5 @@ export function registerRetlDraftRoutes(
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts", c => mutate(c, "submit"));
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/approve", c => mutate(c, "approve"));
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/reject", c => mutate(c, "reject"));
+  admin.post("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/withdraw", c => mutate(c, "withdraw"));
 }

@@ -16,7 +16,7 @@ import {
   type ConsoleOidcVerifierOptions,
   type EnvRecord,
 } from "./console-oidc.ts";
-import type { Deps } from "./deps.ts";
+import { parseDraftReviewers, type Deps } from "./deps.ts";
 import { startShopifyErasureRunner } from "./sources/shopify-shell-erasure.ts";
 
 export interface StartConnectionsServerOptions extends NodeServerHardeningOptions {
@@ -136,6 +136,13 @@ export async function startConnectionsServer(
   let app: ReturnType<typeof createApp> | undefined;
   let server: Server | undefined;
   try {
+    if (options.deps && env.CONNECTIONS_RETL_DRAFT_REVIEWERS !== undefined) {
+      const retlDraftReviewers = parseDraftReviewers(env.CONNECTIONS_RETL_DRAFT_REVIEWERS);
+      if (deps.retlDraftReviewers !== undefined && deps.retlDraftReviewers !== retlDraftReviewers) {
+        throw new Error("CONNECTIONS_RETL_DRAFT_REVIEWERS conflicts with the supplied dependencies");
+      }
+      deps = { ...deps, retlDraftReviewers };
+    }
     app = createApp(deps);
     const handleRequest = app.fetch;
     const requestListener = getRequestListener(async (request, bindings) => {

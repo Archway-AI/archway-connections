@@ -395,7 +395,7 @@ export const retlSyncDrafts = pgTable("retl_sync_drafts", {
   mappingField: text("mapping_field", { enum: ["first_name", "last_name", "city", "region", "postal_code", "country"] }),
   beforeColumn: text("before_column"),
   proposedColumn: text("proposed_column"),
-  status: text("status", { enum: ["pending", "approved", "rejected"] }).notNull().default("pending"),
+  status: text("status", { enum: ["pending", "approved", "rejected", "withdrawn"] }).notNull().default("pending"),
   reviewerHash: text("reviewer_hash"),
   reviewedVersion: text("reviewed_version"),
   createdAt: ts("created_at").notNull().defaultNow(),

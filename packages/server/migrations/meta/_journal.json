@@ -253,6 +253,13 @@
       "when": 1799467200000,
       "tag": "0041_retl_profile_mapping_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1799553600000,
+      "tag": "0042_retl_draft_withdrawal",
+      "breakpoints": true
     }
   ]
 }
