@@ -674,6 +674,33 @@ describe("frequency caps on PostgreSQL 18", { skip: pgSkip }, () => {
     assert.ok(rows[0].next_wake_at.getTime() > ahead.getTime() + 86_400_000);
   });
 
+  it("keeps a message queued without spending a cap slot until the reviewer gives an explicit decision", async () => {
+    const w = await cappedWorkspace("fc-review-decision", { ...emailOnePerDay, scope: "all_channels" });
+    const profileId = await createProfile(w.slug, "fc_review_decision");
+    const journey = await sendJourney(w.slug, "in_app_feed", "manual");
+    const run = await enroll(w.slug, journey, profileId);
+    const url = `/admin/v1/workspaces/${w.slug}/cdp/journeys/${journey}/runs/${run}/resume`;
+    assert.equal((await cycle(livePort().port)).waiting, 1);
+
+    for (const raw of ['{"action":"reject"', "", "{}", '{"decision":"reject"}', '{"action":"release"}']) {
+      const response = await t.call("POST", url, { admin: true, raw });
+      assert.equal(response.status, 400, raw);
+      assert.equal(response.json.error, "invalid_body");
+    }
+    const held = await t.pool.query(
+      `SELECT r.status, m.delivery_status FROM journey_runs r
+       JOIN in_app_messages m ON m.workspace_id = r.workspace_id AND m.journey_run_id = r.run_id
+       WHERE r.workspace_id = $1 AND r.run_id = $2`, [w.workspaceId, run],
+    );
+    assert.deepEqual(held.rows, [{ status: "awaiting_review", delivery_status: "queued" }]);
+    assert.deepEqual(await ledger(w.workspaceId), []);
+
+    const approved = await t.call("POST", url, { admin: true, body: { action: "approve" } });
+    assert.equal(approved.status, 200);
+    assert.deepEqual([approved.json.status, approved.json.released_in_app_count], ["completed", 1]);
+    assert.equal((await ledger(w.workspaceId)).length, 1);
+  });
+
   it("rechecks a shared cap at manual approval and leaves a losing message queued for later review", async () => {
     const w = await cappedWorkspace("fc-review-race", { id: "one", scope: "all_channels", maxSends: 1, windowSec: 3600 });
     const profileId = await createProfile(w.slug, "fc_review_race");

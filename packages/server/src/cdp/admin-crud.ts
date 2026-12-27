@@ -1418,10 +1418,10 @@ export function mountAdminCdpCrudRoutes(
     const runId = canonicalUuid(rawRid);
     const body = z
       .object({
-        action: z.enum(["approve", "reject"]).default("approve"),
+        action: z.enum(["approve", "reject"]),
         reason: z.string().max(200).optional(),
       })
-      .safeParse(await c.req.json().catch(() => ({})));
+      .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const nowIso = nowOf(deps).toISOString();
