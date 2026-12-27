@@ -8,16 +8,16 @@ import {
   mappingIssue, matchesDraftChange, optionalColumns, type DraftProposal, type ProfileField,
 } from "../../lib/profile-mapping.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
+import { decisions, draftActions, matchesDecision, type DraftDecision as Decision } from "../../lib/sync-draft.ts";
 import { canExport, matchesExport, matchesReceipt, type Promotion } from "../../lib/sync-promotion.ts";
 import type { RetlSyncDraft as Draft, RetlSyncDraftPage, RetlSyncRecord } from "../../lib/types.ts";
 import { PromotionProposal, type ReviewedPromotion } from "./PromotionProposal.tsx";
 import { ScheduleOptions, scheduleLabel } from "./ScheduleOptions.tsx";
 
-type Decision = "approve" | "reject";
 type Review = { draft: Draft; decision?: Decision };
 type Filter = "" | Draft["status"];
 const selectStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
-const labels = { pending: "Pending", approved: "Approved", rejected: "Rejected" };
+const labels = { pending: "Pending", approved: "Approved", rejected: "Rejected", withdrawn: "Withdrawn" };
 
 function draftPath(syncId: string) {
   return `/api/studio/syncs/${encodeURIComponent(syncId)}/drafts`;
@@ -156,6 +156,7 @@ function draftValues(draft: Draft) {
 }
 
 function confirmation(draft: Draft, decision: Decision) {
+  if (decision === "withdraw") return "Withdraw your draft? The sync stays unchanged. You can submit a new draft.";
   if ("mapping_change" in draft) {
     if (decision === "reject") return "Reject this draft and keep the current mapping?";
     const { label, after } = draftValues(draft);
@@ -179,9 +180,7 @@ function DraftReview({ review, disabled, choose, decide, download }: {
   const { canWrite } = useStudio();
   const { draft, decision } = review;
   const pending = draft.status === "pending";
-  const reviewer = canWrite && pending && !draft.is_author;
-  const approve = reviewer && !draft.stale && draft.can_approve;
-  const reject = reviewer && draft.can_reject;
+  const actions = draftActions(draft, canWrite);
   const values = draftValues(draft);
 
   return (
@@ -200,7 +199,7 @@ function DraftReview({ review, disabled, choose, decide, download }: {
         ))}
       </dl>
       {"mapping_change" in draft && draft.status === "approved" && (
-        <p>To undo this change, {draft.mapping_change.before === null ? "choose Remove mapping" : "use the original column"} in a new draft and ask another operator to approve it.</p>
+        <p>To undo this change, {draft.mapping_change.before === null ? "choose Remove mapping" : "use the original column"} in a new draft and ask {draft.review_policy === "owners" ? "another Console owner" : "another operator"} to approve it.</p>
       )}
       <p>Draft ID <span className="aui-mono break-all">{draft.id}</span></p>
       {draft.decided_at && <p className="aui-num">{labels[draft.status]} {formatTimestamp(draft.decided_at)}</p>}
@@ -211,23 +210,26 @@ function DraftReview({ review, disabled, choose, decide, download }: {
         </div>
       )}
       {pending && draft.stale && <p className="font-medium text-ds-foreground">This draft is out of date.</p>}
-      {pending && draft.is_author && <p>Another operator must review your draft.</p>}
-      {reviewer && !approve && !draft.stale && <p>Approval is unavailable. Refresh drafts to check again.</p>}
-      {!decision && (approve || reject) && (
+      {pending && draft.review_policy === "owners" && <p>Only a Console owner other than the author can approve or reject this draft.</p>}
+      {pending && draft.is_author && !draft.review_policy && <p>Another operator must review your draft.</p>}
+      {actions.reject && !actions.approve && !draft.stale && <p>Approval is unavailable. Refresh drafts to check again.</p>}
+      {!decision && (actions.approve || actions.reject || actions.withdraw) && (
         <div className="flex flex-wrap gap-2">
-          {approve && <Button size="sm" variant="ink" disabled={disabled}
+          {actions.approve && <Button size="sm" variant="ink" disabled={disabled}
             onClick={() => choose({ draft, decision: "approve" })}>Approve change</Button>}
-          {reject && <Button size="sm" variant="secondary" disabled={disabled}
+          {actions.reject && <Button size="sm" variant="secondary" disabled={disabled}
             onClick={() => choose({ draft, decision: "reject" })}>Reject change</Button>}
+          {actions.withdraw && <Button size="sm" variant="secondary" disabled={disabled}
+            onClick={() => choose({ draft, decision: "withdraw" })}>Withdraw draft</Button>}
         </div>
       )}
-      {decision && (decision === "approve" ? approve : reject) && (
+      {decision && actions[decision] && (
         <>
           <p className="break-words text-ds-foreground">{confirmation(draft, decision)}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant={decision === "approve" ? "ink" : "danger"} disabled={disabled}
               onClick={() => decide(decision)}>
-              {decision === "approve" ? "Confirm approval" : "Confirm rejection"}
+              {decisions[decision].confirm}
             </Button>
             <Button size="sm" variant="secondary" disabled={disabled} onClick={() => choose({ draft })}>Go back</Button>
           </div>
@@ -296,7 +298,7 @@ export function SyncDrafts({ sync, syncs, refresh }: {
       if (request !== latest.current) return;
       if (draft.id !== row.id || draft.sync_id !== row.sync_id) throw new Error("Unexpected draft");
       if (row.status === "pending" && draft.status !== "pending") {
-        setReceipt(`Another operator already ${draft.status} this draft.`);
+        setReceipt(draft.status === "withdrawn" ? "The author already withdrew this draft." : `Another operator already ${draft.status} this draft.`);
         await Promise.all([refresh(), load(status, [])]);
         return;
       }
@@ -341,22 +343,17 @@ export function SyncDrafts({ sync, syncs, refresh }: {
     try {
       if ("draft" in action) {
         const { draft, decision } = action;
-        const proposal = "mapping_change" in draft
-          ? { mapping_change: { field: draft.mapping_change.field, column: draft.mapping_change.after } }
-          : { schedule_minutes: draft.proposed_schedule_minutes };
+        if (!draftActions(draft, canWrite)[decision]) return;
         const saved = await mutateJson<Draft>(`${draftPath(draft.sync_id)}/${encodeURIComponent(draft.id)}/${decision}`, {
           method: "POST", body: {
             draft_version: draft.draft_version, resource_version: draft.resource_version,
-            ...("mapping_change" in draft && proposal),
+            ...("mapping_change" in draft && {
+              mapping_change: { field: draft.mapping_change.field, column: draft.mapping_change.after },
+            }),
           },
         });
-        const expected = decision === "approve" ? "approved" : "rejected";
-        if (saved.id !== draft.id || saved.sync_id !== draft.sync_id ||
-            saved.draft_version !== draft.draft_version || saved.is_author || saved.status !== expected ||
-            !matchesDraftChange(saved, proposal)) {
-          throw new Error("Unconfirmed decision");
-        }
-        setReceipt(`${"mapping_change" in draft ? "Mapping" : "Schedule"} change ${expected}.`);
+        if (!matchesDecision(saved, draft, decision)) throw new Error("Unconfirmed decision");
+        setReceipt(`${"mapping_change" in draft ? "Mapping" : "Schedule"} change ${decisions[decision].status}.`);
       } else if ("preview" in action) {
         if (!sync?.enabled || sync.id !== action.preview.sync_id) return;
         const saved = await mutateJson<Draft>(draftPath(sync.id), {
@@ -423,9 +420,7 @@ export function SyncDrafts({ sync, syncs, refresh }: {
         <select className={selectStyle + " max-w-40"} disabled={busy} value={status}
           onChange={event => { setReceipt(null); void load(event.target.value as Filter, []); }}>
           <option value="">All statuses</option>
-          <option value="pending">Pending</option>
-          <option value="approved">Approved</option>
-          <option value="rejected">Rejected</option>
+          {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
       {receipt && <p role="status" className="font-medium text-ds-foreground">{receipt}</p>}

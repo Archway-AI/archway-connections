@@ -592,7 +592,7 @@ export interface RetlRunPage {
 export type RetlSyncDraft = {
   readonly id: string;
   readonly sync_id: string;
-  readonly status: "pending" | "approved" | "rejected";
+  readonly status: "pending" | "approved" | "rejected" | "withdrawn";
   readonly draft_version: string;
   readonly resource_version: string;
   readonly created_at: string;
@@ -600,6 +600,8 @@ export type RetlSyncDraft = {
   readonly is_author: boolean;
   readonly can_approve: boolean;
   readonly can_reject: boolean;
+  readonly can_withdraw?: true;
+  readonly review_policy?: "owners";
   readonly stale: boolean;
 } & ({
   readonly before_schedule_minutes: number | null;

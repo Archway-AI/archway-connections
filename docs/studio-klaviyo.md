@@ -115,11 +115,23 @@ Once **Applying** begins, cancellation is unavailable. If the state changes duri
 
 For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel-a-warehouse-run). The workspace Admin API lists attempts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/runs`. Set `limit` from 1 to 100. Pass the returned `next_cursor` as `cursor` for the next page. Append `/{runId}` for a single attempt. To cancel an eligible test run, send `POST` with an empty JSON object to `/{runId}/cancel` under that same collection. A repeat for the same cancelled run returns its receipt. HTTP 409 means the run cannot be cancelled.
 
+### Who can review a sync draft?
+
+By default, a Console owner or admin with operator access can approve or reject another operator's draft. To restrict both decisions to Console owners, set `CONNECTIONS_RETL_DRAFT_REVIEWERS=owners` on every Connections API instance. The default is `operators`. The policy covers all test sync drafts served by that instance, including pending requests and imported changes. Admins with operator access can still submit and withdraw their own drafts. Nobody can approve or reject their own draft.
+
+Apply migration `0042_retl_draft_withdrawal.sql` before enabling withdrawals. Upgrade every API instance and client so each recognizes **Withdrawn**. To restore the default review policy, set `operators` consistently across instances and restart them. Keep the migration and draft history in place.
+
+### Withdraw your draft
+
+Open **Draft history** or **Sync drafts** and choose **Review draft** on your pending change. Select **Withdraw draft**, then **Confirm withdrawal**. **Go back** leaves the draft open. If the sync changed, choose **Refresh drafts** and reopen it. You can withdraw an out-of-date draft after checking its current values.
+
+Withdrawal closes the request without changing the sync, checkpoint or schedule. Set **Draft status** to **Withdrawn** to see the decision time. To submit a replacement, switch back to **All statuses** in **Draft history**. If a reviewer already decided, refresh to check the outcome. An approved change requires a new draft to undo.
+
 ### Change a test schedule with a second reviewer
 
 Use **Draft history** on an enabled test sync to propose a different interval. **Manual** stops automatic runs and keeps the sync enabled. A custom interval can be 1 to 10,080 minutes. Choose **Submit for review**. The existing schedule keeps running while the draft is pending. Each sync can have one pending draft.
 
-A different Console owner or admin opens **Sync drafts** in **Warehouse syncs**, then **Review draft**. Compare the schedule at submission with the proposal and the current schedule. **Go back** dismisses confirmation. **Approve change** followed by **Confirm approval** applies the interval. A shorter interval may make the sync due at the next poll. **Reject change** followed by **Confirm rejection** closes the draft without changing the schedule.
+An eligible reviewer opens **Sync drafts** in **Warehouse syncs**, then **Review draft**. Compare the schedule at submission with the proposal and the current schedule. **Go back** dismisses confirmation. **Approve change** followed by **Confirm approval** applies the interval. A shorter interval may make the sync due at the next poll. **Reject change** followed by **Confirm rejection** closes the draft without changing the schedule.
 
 If the sync changed during review, choose **Refresh drafts** and reopen the draft. A stale proposal can be rejected. Submit a new draft against current settings to try again. To undo an approved schedule change, submit the previous interval and have a different operator review it. Pausing stays available without waiting for review.
 
@@ -131,7 +143,7 @@ Use **Draft history** on an enabled Klaviyo test sync. Choose **Profile mapping*
 
 **Submit for review** checks a new column against the saved query in the test warehouse. If the preview fails, correct the column and resubmit. Removing a field needs no warehouse read. The previous mapping stays active during review. A pending mapping and a pending schedule cannot coexist on the same sync.
 
-Another Console owner or admin opens **Sync drafts** and compares the original, proposed and current column in **Review draft**. Confirm approval or rejection. If the sync or destination changed, refresh and reject the stale draft before submitting a replacement. Approval keeps the existing checkpoint and schedule. The next run can send changed profiles.
+An eligible reviewer opens **Sync drafts** and compares the original, proposed and current column in **Review draft**. Confirm approval or rejection. If the sync or destination changed, refresh and reject the stale draft or ask the author to withdraw it. Approval keeps the existing checkpoint and schedule. The next run can send changed profiles.
 
 Removing a mapping omits the field from future writes. A previously sent value can remain in Klaviyo. To roll back, submit the original column as a new draft using the latest sync revision. If the field had no previous column, choose **Remove mapping**. After independent approval, verify the mapping and check the next run. If a field shares its column with another mapping, you cannot replace or remove it here because a draft could not restore it.
 

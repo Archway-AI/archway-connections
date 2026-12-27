@@ -1,8 +1,10 @@
 import { normalizeUuidLower } from "@archwayai/connections-server";
 import {
   authorizeStudioMutationRequest,
-  proxyAuthorizedConnectionsMutation,
+  fetchConnectionsBackendRequest,
+  readStudioMutationJsonBody,
   studioErrorResponse,
+  studioJsonResponse,
 } from "../../../../../../../../lib/studio-backend.ts";
 
 export const dynamic = "force-dynamic";
@@ -17,8 +19,15 @@ export async function POST(
   const id = normalizeUuidLower(params.id);
   const draftId = normalizeUuidLower(params.draftId);
   const decision = params.decision;
-  if (!id || !draftId || (decision !== "approve" && decision !== "reject")) {
+  if (!id || !draftId || !["approve", "reject", "withdraw"].includes(decision)) {
     return studioErrorResponse("invalid_draft_decision", 400);
   }
-  return proxyAuthorizedConnectionsMutation(auth, request, "POST", `/retl/syncs/${id}/drafts/${draftId}/${decision}`);
+  const parsed = await readStudioMutationJsonBody(request, { rejectDuplicateKeys: true });
+  if (!parsed.ok) return studioErrorResponse(parsed.error, parsed.status);
+  const response = await fetchConnectionsBackendRequest(auth, `/retl/syncs/${id}/drafts/${draftId}/${decision}`, {
+    method: "POST", body: parsed.body,
+  });
+  if (!response.ok) return studioErrorResponse("draft_decision_failed", response.status);
+  if (response.status !== 200) return studioErrorResponse("unconfirmed_draft", 502);
+  return studioJsonResponse(response.data);
 }

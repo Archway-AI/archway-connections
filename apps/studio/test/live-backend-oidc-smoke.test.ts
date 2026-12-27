@@ -417,6 +417,43 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     assert.doesNotMatch(await stale.text(), /private context/);
   });
 
+  it("withdraws a draft only through the operator's workspace and requires a confirmed decision", async t => {
+    const origin = "http://localhost:4450";
+    const path = `/syncs/${SRC_A}/drafts/${WS_A}/withdraw`;
+    const url = origin + "/api/studio" + path;
+    const context = { params: Promise.resolve({ id: SRC_A, draftId: WS_A, decision: "withdraw" }) };
+    const token = (org_role: string) => `Bearer ${signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role })}`;
+    const admin = token("admin");
+    const versions = { draft_version: "a".repeat(64), resource_version: "b".repeat(64) };
+    const body = JSON.stringify({ ...versions, mapping_change: { field: "first_name", column: null } });
+    const write = (payload = body, authorization = admin, from = origin) => new Request(url, {
+      method: "POST", headers: { Authorization: authorization, Origin: from, "Content-Type": "application/json" },
+      body: payload,
+    });
+    const original = globalThis.fetch;
+    const calls: unknown[] = [];
+    let result = Response.json({ status: "withdrawn" });
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith(apiBaseUrl)) return original(input, init);
+      const headers = new Headers(init?.headers);
+      calls.push([String(input), init?.method, headers.get("Authorization") === admin, headers.get("X-Workspace-Id"), init?.body]);
+      return result.clone();
+    });
+    assert.equal((await decideDraft(write(body, token("member")), context)).status, 403);
+    assert.equal((await decideDraft(write(body, admin, "https://example.com"), context)).status, 403);
+    assert.equal((await decideDraft(write(body.replace('"column":', '"column":"other","column":')), context)).status, 400);
+    assert.equal(calls.length, 0);
+    assert.equal((await decideDraft(write(), context)).status, 200);
+    assert.deepEqual(calls, [[`${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl${path}`, "POST", true, WS_A, body]]);
+    result = Response.json({ status: "withdrawn" }, { status: 202 });
+    assert.equal((await decideDraft(write(), context)).status, 502);
+    result = Response.json({ error: "draft_closed", detail: "private context" }, { status: 409 });
+    const stale = await decideDraft(write(), context);
+    assert.equal(stale.status, 409);
+    assert.doesNotMatch(await stale.text(), /private context/);
+    assert.equal(calls.length, 3);
+  });
+
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {
     const origin = "http://localhost:4450";
     const base = origin + "/api/studio/syncs/";
