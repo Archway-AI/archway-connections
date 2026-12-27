@@ -1082,6 +1082,7 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
     assert.equal(await page.getByText(/Check the model and warehouse connection/).count(), 0);
     const { config } = await verifyConfigAccess(fixture.apiBaseUrl, fixture.readbackKey);
     assert.equal("observedLastRunStatus" in config.resources.retlSyncs[0], false, "Runtime status is not portable configuration");
+    await visible(page, "1 row scanned · 0 queued for test · 0 held by consent");
     await screenshot(page, "history-stopped");
     const recovered = await sync("Retry changes", "run");
     assert.deepEqual([recovered.updated, recovered.queued_for_test], [1, 1]);

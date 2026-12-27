@@ -278,7 +278,7 @@ export const CLIENT_BUNDLE: string = [
   "                           ",
   "                                                                                                                              ",
   "                                                                                                            ",
-  "                                                                                                                           ",
+  "                                                                                                                                         ",
   " ",
   "",
   "// Profile Decision API (cdp/decision-routes.ts). The body is strict: unknown keys answer 400.",

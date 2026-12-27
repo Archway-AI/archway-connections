@@ -254,7 +254,8 @@ function WorkspaceSyncs() {
                         <div className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
                           <p className="font-semibold text-ds-foreground">Last completed run</p>
                           <p className="aui-num mt-1">
-                            {String(sync.last_completed_summary.rows_scanned)} rows scanned ·{" "}
+                            {String(sync.last_completed_summary.rows_scanned)}{" "}
+                            {sync.last_completed_summary.rows_scanned === 1 ? "row" : "rows"} scanned ·{" "}
                             {String(sync.last_completed_summary.queued_for_test ?? 0)} queued for test ·{" "}
                             {String(sync.last_completed_summary.held_by_consent ?? 0)} held by consent
                           </p>
