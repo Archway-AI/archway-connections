@@ -140,6 +140,11 @@ it("refuses reserved or duplicate property names, protected source columns and i
   }
   const properties = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`P${i}`, "tier"]));
   assert.equal((await preview(model(properties))).status, 400);
+  delete properties.P32;
+  assert.equal((await preview(model(properties, "repeat('x', 1024)"))).status, 200);
+  for (const value of ["repeat('界', 1024)", "repeat(chr(1), 1024)"]) {
+    assert.equal((await preview(model(properties, value))).status, 409, value);
+  }
   for (const value of ["ARRAY[1]", "'NaN'::float8", "9007199254740992::float8", "repeat('x', 1025)"]) {
     assert.equal((await preview(model({ Level: "tier" }, value))).status, 409, value);
   }

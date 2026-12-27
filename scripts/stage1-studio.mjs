@@ -818,6 +818,14 @@ async function warehouse(t, page, fixture, web) {
   await click(page, "New Klaviyo sync");
   await page.getByRole("combobox", { name: "Warehouse driver" }).selectOption("bigquery");
   await page.getByLabel("Sync name").fill("BigQuery profiles");
+  await page.getByLabel("Model SQL").fill(
+    "SELECT user_id, email, first_name, consent_scope, is_vip, balance FROM warehouse_profiles");
+  await click(page, "Add property");
+  await page.getByLabel("Warehouse column 1").fill("is_vip");
+  await page.getByLabel("Klaviyo property 1").fill("VIP");
+  await click(page, "Add property");
+  await page.getByLabel("Warehouse column 2").fill("balance");
+  await page.getByLabel("Klaviyo property 2").fill("Points");
   await sync("Preview profiles", "preview");
   await page.setViewportSize(mobile);
   await visible(page, "Start with silent baseline");
@@ -826,11 +834,14 @@ async function warehouse(t, page, fixture, web) {
   await drain();
   assert.equal(requests.length, before + 3);
   bigqueryRows[0][2] = "Changed";
+  bigqueryRows[0][5] = "42";
   assert.equal((await sync("Run changes", "run")).events_accepted, 1);
   await drain();
   assert.equal(requests.length, before + 4);
   assert.equal(requests.at(-1).body.data.attributes.external_id, "bq-1");
   assert.equal(requests.at(-1).body.data.attributes.first_name, "Changed");
+  const bigqueryProperties = { VIP: false, Points: 42 };
+  assert.deepEqual(requests.at(-1).body.data.attributes.properties, bigqueryProperties);
   await click(page, "Pause sync");
   await sync("Confirm pause", "pause");
   await page.reload();
@@ -842,11 +853,11 @@ async function warehouse(t, page, fixture, web) {
   assert.equal((await db.pool.query("select count(*) from sources where environment != 'test'")).rows[0].count, "0");
   assert.equal((await db.pool.query("select count(*) from destinations where enabled and type = 'segment'")).rows[0].count, "1");
   await vendor.check("Both warehouse schedules paused", [
-    web, updated, added, { externalId: "bq-1", firstName: "Changed", events: [] },
+    web, updated, added, { externalId: "bq-1", firstName: "Changed", properties: bigqueryProperties, events: [] },
   ], ["web-2", "wh-2", "wh-3"]);
   await vendor.check("Other baseline rows still absent", [], silent);
   t.diagnostic("Independent loopback readback matched four profiles, two events and all excluded identities.");
-  t.diagnostic("Loopback BigQuery driver saved a silent baseline, accepted one updated profile and paused. Every destination remained test-only.");
+  t.diagnostic("BigQuery fixture saved a silent baseline, decoded BOOLEAN and INTEGER cells on one profile update and paused. GET confirmed both property types.");
 }
 
 

@@ -157,7 +157,7 @@ async function warehouseFixture(cleanup) {
   await db.runtimePool.query(
     "insert into warehouse_profiles select 'wh-'||i, 'profile'||i||'@example.test', 'Initial', 'marketing' from generate_series(1,100) i",
   );
-  const bigqueryRows = [["bq-1", "bq1@example.test", "Initial", "marketing"]];
+  const bigqueryRows = [["bq-1", "bq1@example.test", "Initial", "marketing", "false", "0"]];
   const origin = await listen(cleanup, async (req, res) => {
     const url = new URL(req.url, origin);
     if (url.pathname === "/token") return res.end(JSON.stringify({ access_token: "fixture" }));
@@ -171,7 +171,10 @@ async function warehouseFixture(cleanup) {
     res.end(JSON.stringify({
       jobComplete: true, totalRows: String(bigqueryRows.length),
       jobReference: { projectId: "example-project", jobId: "fixture-job", location: "US" },
-      schema: { fields: ["user_id", "email", "first_name", "consent_scope"].map(name => ({ name, type: "STRING" })) },
+      schema: { fields: [
+        ...["user_id", "email", "first_name", "consent_scope"].map(name => ({ name, type: "STRING" })),
+        { name: "is_vip", type: "BOOLEAN" }, { name: "balance", type: "INTEGER" },
+      ] },
       rows: bigqueryRows.map(row => ({ f: row.map(v => ({ v })) })),
     }));
   });

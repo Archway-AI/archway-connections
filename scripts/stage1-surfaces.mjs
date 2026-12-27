@@ -160,11 +160,11 @@ function verifySettings({ sources, destinations, retlSyncs }, phase) {
     const distinct = driver === "postgres";
     const sql = distinct
       ? "SELECT row_id, user_id, email, first_name, surname, town, state_code, postcode, nation, tier, is_vip, balance, consent_scope FROM warehouse_profiles"
-      : "SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles";
+      : "SELECT user_id, email, first_name, consent_scope, is_vip, balance FROM warehouse_profiles";
     assert.equal(sync.querySql, sql, "Unexpected Warehouse model");
     assert.ok(sync.primaryKeyColumn === (distinct ? "row_id" : "user_id") && isDeepStrictEqual(sync.columnMapping,
-      { ...(distinct && { user_id: "user_id", last_name: "surname", city: "town", region: "state_code", postal_code: "postcode", country: "nation",
-          traits: { "Loyalty tier": "tier", VIP: "is_vip", Points: "balance" } }),
+      { ...(distinct && { user_id: "user_id", last_name: "surname", city: "town", region: "state_code", postal_code: "postcode", country: "nation" }),
+        traits: { ...(distinct && { "Loyalty tier": "tier" }), VIP: "is_vip", Points: "balance" },
         email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
     const route = destinations.find(d => isDeepStrictEqual(d.eventFilter.sourceNames, ["retl:" + name]));
     assert.ok(route?.type === "klaviyo" && route.enabled === false && isDeepStrictEqual(route.eventFilter.include, ["identify"]),

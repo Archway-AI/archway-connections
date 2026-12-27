@@ -262,6 +262,10 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow, testOnly: b
     throw new RetlSafeError("Check the lengths of custom properties.");
   }
   if (Object.keys(extraTraits).length > 0) traits.extra = extraTraits;
+  // Leave 1 KiB for the profile-import envelope in the 64 KiB test receiver.
+  if (testOnly && custom && Buffer.byteLength(JSON.stringify({ identity, traits })) > 63 * 1024) {
+    throw new RetlSafeError("Keep the mapped profile within 63 KiB of encoded JSON.");
+  }
 
   const properties: Record<string, unknown> = {};
   let groupId: string | undefined;
