@@ -59,7 +59,9 @@ The Node package uses the bundled WASM with a TypeScript fallback if the module 
 
 Each Rust batch constructs a 1,024-point integration grid per repeat frequency. It skips only weights that round to zero and evaluates the integral once per distinct pair of frequency and exact age. Blocks of eight grid points group independent logarithms and exponentials together. Both horizons still accumulate in grid order, including any partial block. Recency and spend still apply to individual rows.
 
-When a cohort spans pages, Wasm keeps up to 2,048 forecasts keyed by normalized repeat frequency and exact age. It also retains the first 32 integration grids by frequency, up to 512 KiB of grid nodes. This saves setup work on short pages even when every purchase age is distinct. The integral still runs for each new age. Further frequencies use a temporary grid. Starting a new calibration clears both caches. Single-page scoring bypasses them.
+When a cohort spans pages, Wasm keeps up to 2,048 forecasts keyed by normalized repeat frequency and exact age. When the cache fills, it records up to 2,048 missed keys (32 KiB), counting each key once per page. For each distinct key missed on multiple pages in that sample, it frees one unused slot if available. This lets later pages reuse forecasts even when the first pages contain only unique ages. It keeps every forecast used during the sample.
+
+Wasm also retains the first 32 integration grids by frequency, up to 512 KiB of grid nodes. This saves setup work on short pages even when every purchase age is distinct. The integral still runs for each new age. Further frequencies use a temporary grid. Starting a new calibration clears both caches. Single-page scoring bypasses them.
 
 The score writer also decodes each profile's JSON once for both the trait rows and profile cache.
 

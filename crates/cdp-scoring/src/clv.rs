@@ -132,13 +132,58 @@ const MAX_FORECASTS: usize = 2_048;
 // 32 grids of 1,024 (probability, weight) pairs retain at most 512 KiB of nodes.
 const MAX_GRIDS: usize = 32;
 
+type ForecastKey = (u64, u64);
+
 #[derive(Default)]
 pub(super) struct ForecastCache {
-    pairs: BTreeMap<(u64, u64), [f64; 2]>,
+    pairs: ForecastPairs,
     grids: Vec<(u64, Grid)>,
 }
 
-fn forecast_key(row: ClvFeatures) -> (u64, u64) {
+#[derive(Default)]
+struct ForecastPairs {
+    entries: BTreeMap<ForecastKey, ([f64; 2], bool)>,
+    misses: Vec<ForecastKey>,
+}
+
+impl ForecastPairs {
+    fn lookup(&mut self, row: ClvFeatures) -> Option<[f64; 2]> {
+        let (forecast, used) = self.entries.get_mut(&forecast_key(row))?;
+        *used = true;
+        Some(*forecast)
+    }
+
+    fn store(&mut self, row: ClvFeatures, forecast: [f64; 2]) {
+        let key = forecast_key(row);
+        if self.entries.len() == MAX_FORECASTS {
+            // Page grouping already reduced each distinct pair to one miss.
+            // Reclaim one cold slot per recurring miss, never for a one-off scan.
+            self.misses.push(key);
+            if self.misses.len() < MAX_FORECASTS {
+                return;
+            }
+            self.misses.sort_unstable();
+            let mut needed = self
+                .misses
+                .chunk_by(|a, b| a == b)
+                .filter(|group| group.len() > 1)
+                .count();
+            self.misses.clear();
+            self.entries.retain(|_, (_, used)| {
+                if std::mem::take(used) || needed == 0 {
+                    return true;
+                }
+                needed -= 1;
+                false
+            });
+        }
+        if self.entries.len() < MAX_FORECASTS {
+            self.entries.insert(key, (forecast, false));
+        }
+    }
+}
+
+fn forecast_key(row: ClvFeatures) -> ForecastKey {
     (row.frequency.to_bits(), row.age.to_bits())
 }
 
@@ -213,9 +258,9 @@ impl Quadrature {
         };
         let mut forecasts = vec![[0.; 2]; rows.len()];
         let mut order: Vec<_> = (0..rows.len()).collect();
-        if let Some(saved) = pairs.as_deref() {
+        if let Some(saved) = pairs.as_deref_mut() {
             order.retain(|&i| {
-                if let Some(&pair) = saved.get(&forecast_key(rows[i])) {
+                if let Some(pair) = saved.lookup(rows[i]) {
                     forecasts[i] = pair;
                     return false;
                 }
@@ -251,10 +296,8 @@ impl Quadrature {
                 {
                     self.integrations += 1;
                 }
-                if let Some(saved) = pairs.as_deref_mut()
-                    && saved.len() < MAX_FORECASTS
-                {
-                    saved.insert(forecast_key(rows[same_age[0]]), expected);
+                if let Some(saved) = pairs.as_deref_mut() {
+                    saved.store(rows[same_age[0]], expected);
                 }
                 for &i in same_age {
                     forecasts[i] = expected;
@@ -657,7 +700,7 @@ mod tests {
             ..original
         };
         let second = score_page(&[other], model, Some(&mut cache))[0];
-        assert_eq!(cache.pairs.len(), 1);
+        assert_eq!(cache.pairs.entries.len(), 1);
         assert_ne!(first.p_alive, second.p_alive);
         assert_ne!(first.predicted_aov, second.predicted_aov);
         let fresh = score_clv_bgnbd_batch(&[other], model)[0];
@@ -667,7 +710,7 @@ mod tests {
             ..other
         };
         score_page(&[next], model, Some(&mut cache));
-        assert_eq!(cache.pairs.len(), 2);
+        assert_eq!(cache.pairs.entries.len(), 2);
     }
 
     #[test]
@@ -684,12 +727,79 @@ mod tests {
             })
             .collect();
         let first = grid.forecast(&input, model, Some(&mut cache));
-        assert_eq!(cache.pairs.len(), MAX_FORECASTS);
+        assert_eq!(cache.pairs.entries.len(), MAX_FORECASTS);
         let last_pair = [input[0], input[MAX_FORECASTS]];
         let next = grid.forecast(&last_pair, model, Some(&mut cache));
-        assert_eq!(cache.pairs.len(), MAX_FORECASTS);
+        assert_eq!(cache.pairs.entries.len(), MAX_FORECASTS);
         assert_eq!(grid.integrations, input.len() + 1);
         assert_eq!(next, [first[0], first[MAX_FORECASTS]]);
+    }
+
+    #[test]
+    fn recurring_ages_after_a_unique_prefix_reuse_forecasts() {
+        let mut cache = ForecastCache::default();
+        let mut work = Quadrature::default();
+        let model = Model::default();
+        let row = |i: usize, age| ClvFeatures {
+            frequency: (i % 5) as f64,
+            age,
+            recency: 0.,
+            monetary_avg: 0.,
+        };
+        let initial: Vec<_> = (0..MAX_FORECASTS)
+            .map(|i| row(i, 45. + (i + 1) as f64 / 10000.))
+            .collect();
+        work.forecast(&initial, model, Some(&mut cache));
+        let repeating: Vec<_> = (0..455).map(|i| row(i, 45. + (i % 91) as f64)).collect();
+        let expected = Quadrature::default().forecast(&repeating, model, None);
+        for _ in 0..20 {
+            let mut forecasts = Vec::new();
+            for page in repeating.chunks(25) {
+                forecasts.extend(work.forecast(page, model, Some(&mut cache)));
+            }
+            assert_eq!(forecasts, expected);
+            assert!(cache.pairs.entries.len() <= MAX_FORECASTS);
+        }
+        // Allow one full sample of misses and one pass to refill the freed slots.
+        let budget = initial.len() + MAX_FORECASTS + repeating.len();
+        assert!(
+            work.integrations <= budget,
+            "{} integrations",
+            work.integrations
+        );
+    }
+
+    #[test]
+    fn duplicates_on_one_page_do_not_displace_recurring_ages() {
+        let mut cache = ForecastCache::default();
+        let mut work = Quadrature::default();
+        let model = Model::default();
+        let rows: Vec<_> = (0..MAX_FORECASTS)
+            .map(|i| ClvFeatures {
+                frequency: 1.,
+                age: (i + 1) as f64,
+                recency: 0.,
+                monetary_avg: 0.,
+            })
+            .collect();
+        let expected = work.forecast(&rows, model, Some(&mut cache));
+        let duplicate = ClvFeatures { age: 0., ..rows[0] };
+        work.forecast(&vec![duplicate; MAX_FORECASTS + 1], model, Some(&mut cache));
+        assert_eq!(work.forecast(&rows, model, Some(&mut cache)), expected);
+        assert_eq!(work.integrations, MAX_FORECASTS + 1);
+        // Crossing a miss window must still protect the active pairs.
+        let other: Vec<_> = rows[..MAX_FORECASTS / 2]
+            .iter()
+            .map(|&row| ClvFeatures {
+                frequency: 2.,
+                ..row
+            })
+            .collect();
+        for _ in 0..2 {
+            work.forecast(&other, model, Some(&mut cache));
+        }
+        assert_eq!(work.forecast(&rows, model, Some(&mut cache)), expected);
+        assert_eq!(work.integrations, MAX_FORECASTS * 2 + 1);
     }
 
     #[test]
