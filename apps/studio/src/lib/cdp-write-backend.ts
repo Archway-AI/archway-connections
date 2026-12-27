@@ -698,7 +698,7 @@ export async function handleKlaviyoMembershipGet(
   const res = await fetchConnectionsBackendJson<unknown>(
     gate.auth,
     `/cdp/audience-syncs/${id}/klaviyo-membership`,
-    { ...backendOptions(options), timeoutMs: 20_000 },
+    { ...backendOptions(options), timeoutMs: 20_000, signal: request.signal },
   );
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) return studioErrorResponse("forbidden", res.status);

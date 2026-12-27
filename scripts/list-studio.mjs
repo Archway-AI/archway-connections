@@ -41,14 +41,16 @@ async function listReceiver(cleanup) {
         const cursor = url.searchParams.get("page[cursor]");
         assert.ok(cursor === null || cursor === "second");
         if (cursor && hold) {
-          hold.started.resolve();
-          await hold.release.promise;
+          const gate = hold;
           hold = undefined;
+          gate.started.resolve(res);
+          await gate.release.promise;
+          if (res.destroyed) return;
         }
         const data = [...members].slice(cursor ? 100 : 0, cursor ? 200 : 100).map(id => ({ type: "profile", id }));
         const next = new URL(url);
         next.searchParams.set("page[cursor]", "second");
-        const links = { self: url.href, next: !cursor && members.size > 100 ? next.href : null };
+        const links = cursor ? { self: url.href } : { self: url.href, next: members.size > 100 ? next.href : null };
         return res.writeHead(200, { "content-type": "application/vnd.api+json" }).end(JSON.stringify({ data, links }));
       }
       assert.ok(req.method === "POST" || req.method === "DELETE");
@@ -150,7 +152,14 @@ test("Compare a Klaviyo list through loss, retry, withdrawal and rollback in Stu
       errors.push("unexpected browser request");
     }
   });
+  page.on("response", response => {
+    const route = new URL(response.url()).pathname;
+    if (response.status() >= 400 && route.startsWith("/api/studio/")) {
+      t.diagnostic(response.request().method() + " " + route + " " + response.status());
+    }
+  });
   await page.goto(fixture.appOrigin + "/audiences", { timeout: 120_000 });
+  await page.getByText("Gold members", { exact: true }).first().waitFor();
   await page.getByRole("tab", { name: "Cohort syncs" }).click();
   await button(page, "Run Gold list now").waitFor();
   assert.equal(receiver.reads, 0);
@@ -236,6 +245,21 @@ test("Compare a Klaviyo list through loss, retry, withdrawal and rollback in Stu
   await compare("lost-acknowledgment", 2, 2, 2, { clients: true });
   assert.equal(receiver.writes.length, 1);
   assert.ok(receiver.writes[0].key);
+  const delayed = receiver.delaySecondPage();
+  try {
+    await button(page, "Compare list").click();
+    const socket = await Promise.race([
+      delayed.started,
+      new Promise((_, reject) => AbortSignal.timeout(8_000).addEventListener("abort", () => reject(new Error("Expected a second page")))),
+    ]);
+    const closed = once(socket, "close", { signal: AbortSignal.timeout(5_000) });
+    await button(page.getByRole("dialog"), "Done").click();
+    await closed;
+    assert.equal(receiver.writes.length, 1);
+    t.diagnostic("Dismissing the comparison cancelled the in-flight provider read.");
+  } finally {
+    delayed.release();
+  }
   fixture.advance();
   await run(2);
   assert.deepEqual(receiver.writes[1], receiver.writes[0]);

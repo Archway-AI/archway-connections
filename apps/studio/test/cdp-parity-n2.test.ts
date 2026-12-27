@@ -740,6 +740,19 @@ describe("read handlers", () => {
       assert.equal(call.body, undefined);
     });
 
+    it("cancels the upstream list read when the comparison is dismissed", async () => {
+      const dismiss = new AbortController();
+      const request = new Request(getRequest(path), { signal: dismiss.signal });
+      let cancelled = false;
+      const fetchImpl: typeof fetch = async (_url, init) => {
+        dismiss.abort();
+        cancelled = init?.signal?.aborted === true;
+        throw new Error("comparison cancelled");
+      };
+      await handleKlaviyoMembershipGet(request, context, { env, verifier, fetchImpl });
+      assert.ok(cancelled);
+    });
+
     it("rejects an invalid target, extra parameters, HEAD, conflicting scope or a shared key before dispatch", async () => {
       const stub = stubBackend();
       const options = { env, verifier, fetchImpl: stub.fetchImpl };
