@@ -85,6 +85,13 @@ test("a failed prerequisite blocks even a previously successful chain with no re
   const manual = await t.call("POST", api + "/" + second + "/run", { admin: true, body: {} });
   assert.equal(manual.status, 409);
   assert.equal(manual.json.reason, "upstream_failed");
+  await t.pool.query("UPDATE retl_syncs SET last_run_status = 'cancelled', last_run_error = NULL WHERE id = $1", [first]);
+  const cancelled = await poll(3);
+  assert.deepEqual(cancelled.blocked.map(b => b.sync_id).sort(), [second, third].sort());
+  assert.ok(cancelled.blocked.every(b => b.reason === "upstream_pending"));
+  const waiting = await t.call("POST", api + "/" + second + "/run", { admin: true, body: {} });
+  assert.equal(waiting.status, 409);
+  assert.equal(waiting.json.reason, "upstream_pending");
   assert.deepEqual(await state(), before);
   assert.deepEqual(reads, ["people", "orders", "totals", "people"]);
   fail = false;

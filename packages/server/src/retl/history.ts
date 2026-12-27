@@ -66,7 +66,7 @@ export function cancelRetlRun(deps: Deps, sync: Sync, id: string) {
     const now = nowOf(tx);
     await tx.db.update(retlSyncs).set({
       runningToken: null, runningUntil: null, lastRunAt: now, updatedAt: now,
-      lastRunStatus: "error", lastRunError: "Run cancelled before applying changes.",
+      lastRunStatus: "cancelled", lastRunError: null,
     }).where(target);
     await tx.db.update(retlSyncRuns).set({ status: "cancelled", finishedAt: now })
       .where(and(scope(sync), eq(retlSyncRuns.id, id)));

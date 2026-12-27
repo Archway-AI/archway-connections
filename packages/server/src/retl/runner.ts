@@ -512,6 +512,7 @@ function syncFinding(
   current: ReturnType<typeof runCounts> | null,
   acceptedChange: number | undefined,
 ) {
+  if (status === "cancelled") return "The last attempt was cancelled before changes applied. The saved checkpoint is unchanged.";
   if (status === "error") return "The latest attempt failed. Any previous counts belong to an earlier completion.";
   if (!current) return "No completed run is available.";
   if (current.kind === "silent_baseline") return "The silent baseline recorded rows without sending events.";
@@ -551,7 +552,7 @@ export function diagnoseRetlSync(sync: RetlSyncRow, revision: string) {
   return {
     source: current ? "retl_syncs.last_run_summary" : "retl_syncs.last_run_status",
     sync_id: sync.id, last_attempt_at: sync.lastRunAt,
-    as_of: sync.lastRunStatus === "error" ? sync.lastRunAt : current?.as_of ?? null,
+    as_of: sync.lastRunStatus !== "ok" ? sync.lastRunAt : current?.as_of ?? null,
     finding: syncFinding(sync.lastRunStatus, current, change?.events_accepted),
     mapping_draft: diff.length ? { status: "review_required", base_revision: revision, diff } : null,
     status: sync.lastRunStatus, current, previous, change, activation_allowed: false,

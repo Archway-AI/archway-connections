@@ -363,14 +363,21 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
     return run;
   }
 
+  const cancelled = sync.last_run_status === "cancelled";
+  const failed = sync.last_run_status === "error";
+  let guidance = "Only new or changed profiles enter the test pipeline. Check delivery outcomes in Destinations.";
+  if (pausing) {
+    guidance = "Stop future runs and disable this test destination. Previously processed profiles stay unchanged.";
+  } else if (cancelled) {
+    guidance = "Run cancelled. The saved checkpoint and schedule are unchanged.";
+  } else if (failed) {
+    guidance = "Check the model and warehouse connection, then retry from the saved checkpoint.";
+  }
+
   return (
     <div className="mt-3 space-y-2 text-xs text-ds-muted">
       {sync.enabled ? (
-        <p>{pausing
-          ? "Stop future runs and disable this test destination. Previously processed profiles stay unchanged."
-          : sync.last_run_status === "error"
-            ? "Check the model and warehouse connection, then retry from the saved checkpoint."
-            : "Only new or changed profiles enter the test pipeline. Check delivery outcomes in Destinations."}</p>
+        <p>{guidance}</p>
       ) : (
         <p role="status" className="text-ds-foreground">Paused. Production routing is unchanged.</p>
       )}
@@ -424,7 +431,7 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
                   {pending === "preview" ? "Previewing…" : "Preview changes"}
                 </Button>
                 <Button size="sm" variant="ink" disabled={busy} onClick={() => void execute({ action: "run" })}>
-                  {pending === "run" ? "Working…" : sync.last_run_status === "error" ? "Retry changes" : "Run changes"}
+                  {pending === "run" ? "Working…" : failed || cancelled ? "Retry changes" : "Run changes"}
                 </Button>
                 <Button size="sm" variant="secondary" disabled={busy}
                   onClick={() => {

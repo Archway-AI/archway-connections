@@ -250,7 +250,7 @@ function WorkspaceSyncs() {
                         <p className="mt-2 text-xs text-ds-danger">{sync.last_run_error}</p>
                       ) : null}
 
-                      {sync.klaviyo_test_revision && sync.last_run_status === "error" && sync.last_completed_summary ? (
+                      {sync.klaviyo_test_revision && sync.last_completed_summary ? (
                         <div className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
                           <p className="font-semibold text-ds-foreground">Last completed run</p>
                           <p className="aui-num mt-1">

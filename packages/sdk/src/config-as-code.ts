@@ -330,7 +330,7 @@ export const ConnectionsWorkspaceConfigSchema = z.strictObject({
         defaultConsentScope: ConsentScope.default("unknown"),
         scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
         dependsOn: z.string().trim().min(1).max(128).optional(),
-        observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
+        observedLastRunStatus: z.enum(["ok", "error", "cancelled"]).nullable().optional(),
       }),
     )
     .default([]),

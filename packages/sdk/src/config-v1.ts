@@ -288,7 +288,7 @@ export const ConnectionsRetlSyncV1Schema = z.strictObject({
   defaultConsentScope: ConsentScope.default("unknown"),
   scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
   dependsOn: z.string().trim().min(1).max(128).optional(),
-  observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
+  observedLastRunStatus: z.enum(["ok", "error", "cancelled"]).nullable().optional(),
 });
 
 export const ConnectionsLinkDomainV1Schema = z.strictObject({
@@ -2163,7 +2163,7 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           defaultConsentScope: { $ref: "#/$defs/ConsentScope" },
           dependsOn: { type: "string", minLength: 1, maxLength: 128 },
           scheduleMinutes: { type: ["integer", "null"], minimum: 1, maximum: 10080 },
-          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", null] },
+          observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", "cancelled", null] },
         },
       },
       LinkDomain: {

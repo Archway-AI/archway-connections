@@ -83,7 +83,7 @@ History starts when the run history migration is installed. It excludes previews
 
 During **Reading**, writers can choose **Cancel run** on a test warehouse sync and then **Confirm cancellation**. A confirmed cancellation prevents the worker from applying rows even if the warehouse finishes the query. It cannot stop the warehouse job itself. The checkpoint and schedule stay in place. Use **Retry changes** to read the current model again, or **Pause sync** to stop future runs.
 
-Once **Applying** begins, cancellation is unavailable. If the state changes during confirmation, refresh the history and check the outcome. Scheduled polls count cancellations separately from failed runs. Downstream dependencies still wait for a successful sync.
+Once **Applying** begins, cancellation is unavailable. If the state changes during confirmation, refresh the history and check the outcome. Studio and scheduled polls distinguish cancellations from failures. Cancelling a run does not trigger a sync failure alert. Downstream dependencies still wait for a successful sync.
 
 For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel-a-warehouse-run). The workspace Admin API lists attempts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/runs`. Set `limit` from 1 to 100. Pass the returned `next_cursor` as `cursor` for the next page. Append `/{runId}` for a single attempt. To cancel an eligible test run, send `POST` with an empty JSON object to `/{runId}/cancel` under that same collection. A repeat for the same cancelled run returns its receipt. HTTP 409 means the run cannot be cancelled.
 

@@ -2531,8 +2531,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     last_run_status: s.lastRunStatus,
     last_run_error: s.lastRunError,
     // The durable summary belongs to the last completed run. Never report its totals as a failed attempt.
-    last_run_summary: s.lastRunStatus === "error" ? null : s.lastRunSummary,
-    ...(s.lastRunStatus === "error" && s.lastRunSummary && { last_completed_summary: s.lastRunSummary }),
+    last_run_summary: s.lastRunStatus === "ok" ? s.lastRunSummary : null,
+    ...(s.lastRunStatus !== "ok" && s.lastRunSummary && { last_completed_summary: s.lastRunSummary }),
     updated_at: s.updatedAt,
   });
   const retlOf = async (workspaceId: string, id: string): Promise<RetlSyncRow | undefined> => {

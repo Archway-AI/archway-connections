@@ -272,7 +272,7 @@ export interface UnsuppressResult { readonly profile_id: string; readonly channe
 export interface RetlSync {
   readonly id: string; readonly name: string; readonly enabled: boolean; readonly driver: string; readonly event_name: string;
   readonly sync_mode: string; readonly schedule_minutes: number | null; readonly last_run_at: string | null;
-  readonly last_run_status: "ok" | "error" | null; readonly last_run_error: string | null; readonly last_run_summary: Json;
+  readonly last_run_status: "ok" | "error" | "cancelled" | null; readonly last_run_error: string | null; readonly last_run_summary: Json;
 }
 
 // Profile Decision API (cdp/decision-routes.ts). The body is strict: unknown keys answer 400.

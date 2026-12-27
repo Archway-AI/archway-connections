@@ -350,7 +350,7 @@ export const retlSyncs = pgTable("retl_syncs", {
   runningToken: uuid("running_token"),
   runningUntil: ts("running_until"),
   lastRunAt: ts("last_run_at"),
-  lastRunStatus: text("last_run_status", { enum: ["ok", "error"] }),
+  lastRunStatus: text("last_run_status", { enum: ["ok", "error", "cancelled"] }),
   lastRunError: text("last_run_error"),
   lastRunSummary: jsonb("last_run_summary").$type<RetlRunSummaryRecord>(),
   createdAt: ts("created_at").notNull().defaultNow(),
