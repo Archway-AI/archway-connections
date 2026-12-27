@@ -12,11 +12,11 @@ A viewer can use `connections_explain_retl_sync` or `archway-connections retl ex
 
 The optional `mapping_draft` shows which standard name and address mappings an operator could remove to minimize profile data. It excludes identity, consent, custom traits and source columns. A null draft means none of these standard targets are mapped. Removing a mapping leaves other copies of the data intact. The draft grants no authority to write, run or send.
 
-An operator should compare `base_revision` with a fresh diagnosis before reviewing the diff. Discard a stale draft. Review the full configuration and preview its effect on existing rows separately. Never submit this partial diff as a replacement mapping.
+Compare `base_revision` with a fresh diagnosis. Discard a stale suggestion. To stop sending one optional field, use [the mapping review](studio-klaviyo.md#review-a-profile-mapping) and submit the field with a null column. A second operator must approve it. Never use the diagnostic diff as a replacement for the entire mapping.
 
 ## Tools
 
-24 tools here, 125 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+24 tools here, 126 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
@@ -49,7 +49,7 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 
 Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the server's route schema, so a bad input fails in the tool before any request.
 
-For test warehouse schedule changes, see [review a schedule with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator). The author cannot approve their own proposal. A reviewer checks both the draft and resource versions before confirming a change.
+For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). The author cannot approve their own proposal. A reviewer checks both the draft and resource versions before confirming a change.
 
 ### Gated writes
 

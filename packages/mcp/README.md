@@ -101,7 +101,7 @@ MCP's `connections_config_apply` can propose deletions with `prune: true` and `a
 
 ## Delete a paused test sync
 
-Use a Console session with operator access and an organization owner or admin role. Review the exact sync UUID in its workspace. The review lists blockers and counts the checkpoint rows, runs, schedule drafts and trigger requests that deletion would permanently remove. Deletion disables the source and leaves the destination disabled. Events and Klaviyo profiles remain.
+Use a Console session with operator access and an organization owner or admin role. Review the exact sync UUID in its workspace. The review lists blockers and counts the checkpoint rows, runs, sync drafts and trigger requests that deletion would permanently remove. Deletion disables the source and leaves the destination disabled. Events and Klaviyo profiles remain.
 
 ```sh
 archway-connections retl review-deletion my-shop "$sync"
@@ -140,9 +140,11 @@ An `executed` cancellation prevents Connections from applying the selected test 
 
 Read the same run again with `connections_get_retl_run` or `archway-connections retl status <workspace> <syncId> <runId>`, especially after an error or timeout. On the returned run, only `warehouse_stop: "stopped"` confirms that the warehouse stopped the query. `"finished"` means the query finished and Connections discarded the results. If the value is `"unconfirmed"` or missing on an older server, the query may still be running.
 
-## Review a warehouse schedule with a second operator
+## Review a warehouse schedule or profile mapping with a second operator
 
-An operator can submit a schedule draft for an enabled test Klaviyo warehouse sync. Another Console operator can approve or reject it. Each person must use their own authenticated Console identity. A static admin key cannot submit or decide a draft. Keep credentials out of command arguments.
+Before accepting mapping proposals, apply migration `0041_retl_profile_mapping_drafts.sql` and upgrade all API instances. Older instances can mistake a mapping for a stale schedule and reject it. Keep the upgraded API during a client rollback.
+
+An operator can propose a schedule or profile mapping change for an enabled test Klaviyo warehouse sync. Only one draft can be pending per sync. Another Console operator can approve or reject it. Each person must use their own authenticated Console identity. A static admin key cannot submit or decide a draft. Keep credentials out of command arguments.
 
 1. Find the sync in `retl list` and review its current schedule. Use its `klaviyo_test_revision` when proposing a change. The interval takes 1 through 10,080 minutes. Use `manual` to stop automatic runs while keeping the sync enabled.
 2. Submit the change for review. Submission leaves the current schedule in place. The reviewer can filter the workspace queue by status or inspect one sync. Use `--updated-since` with an ISO timestamp and `--cursor` with the previous page's `next_cursor` to narrow results.
@@ -156,6 +158,16 @@ archway-connections retl draft my-shop "$sync" "$draft"
 archway-connections retl approve my-shop "$sync" "$draft" --draft-version "$draft_version" --resource-version "$resource_version"
 ```
 
+For a mapping, choose one of `first_name`, `last_name`, `city`, `region`, `postal_code` or `country`. The proposed column must come from the saved query. Keep identity, consent, custom property and other mapped columns separate. A confirmed submission checks the column against the test warehouse.
+
+```bash
+archway-connections retl propose-mapping my-shop "$sync" --field first_name --column given_name --revision "$revision"
+archway-connections retl draft my-shop "$sync" "$draft"
+archway-connections retl approve my-shop "$sync" "$draft" --field first_name --column given_name --draft-version "$draft_version" --resource-version "$resource_version"
+```
+
+The reviewer compares `mapping_change.before`, `after` and `current`, then repeats the field and proposed column. To stop sending a field, use `--remove` in place of `--column given_name` in both commands. Removing a mapping leaves existing Klaviyo values intact. Approval leaves the schedule and checkpoint unchanged. The next run can send updated profiles. To undo a change, propose the previous mapping with a fresh revision and repeat the review.
+
 Use `retl reject` with the same arguments to decline a change. Each write command above shows a Decision Card without making a request. After review, repeat that command with `--confirm` and mutations enabled. Adding `--dry-run` keeps it a preview.
 
 | MCP tool | Inputs in addition to `workspace` |
@@ -163,7 +175,8 @@ Use `retl reject` with the same arguments to decline a change. Each write comman
 | `connections_list_retl_drafts` | Optional `sync_id`, `status`, `updated_since`, `limit`, `cursor` |
 | `connections_get_retl_draft` | `sync_id`, `draft_id` |
 | `connections_propose_retl_draft` | `sync_id`, `schedule_minutes` (null for manual), `revision` |
-| `connections_approve_retl_draft` or `connections_reject_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version` |
+| `connections_propose_retl_mapping` | `sync_id`, `field`, `column` (null to remove), `revision` |
+| `connections_approve_retl_draft` or `connections_reject_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version`. Mapping decisions also require `mapping_change` with `field` and `column` matching the reviewed `after` value. |
 
 MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until a different operator decides it.
 

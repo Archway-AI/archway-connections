@@ -43,11 +43,12 @@ Usage:
   archway-connections retl review-deletion <workspace> <syncId>   Inspect test sync blockers, counts and deletion revision
   archway-connections retl delete <workspace> <syncId>            --revision HEX [--approval-digest HEX --confirm]
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
-  archway-connections retl drafts <workspace> [syncId]            List schedule drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
-  archway-connections retl draft <workspace> <syncId> <draftId>   Review the schedule change and both versions
+  archway-connections retl drafts <workspace> [syncId]            List schedule and mapping drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
+  archway-connections retl draft <workspace> <syncId> <draftId>   Review the proposed change and both versions
   archway-connections retl propose <workspace> <syncId>           --schedule-minutes N|manual --revision HEX [--confirm]
-  archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--confirm]
-  archway-connections retl reject <workspace> <syncId> <draftId>  --draft-version HEX --resource-version HEX [--confirm]
+  archway-connections retl propose-mapping <workspace> <syncId>   --field FIELD (--column COLUMN | --remove) --revision HEX [--confirm]
+  archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
+  archway-connections retl reject <workspace> <syncId> <draftId>  --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
   archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt. Only warehouse_stop=stopped confirms the query stopped
   archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test read [--confirm]. Check retl status for the warehouse outcome
   archway-connections retl explain <workspace> <syncId>           Compare recorded sync totals without exposing source rows
@@ -212,6 +213,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "sync-slug": { type: "string" },
         "request-id": { type: "string" },
         "schedule-minutes": { type: "string" },
+        field: { type: "string" },
+        column: { type: "string" },
+        remove: { type: "boolean" },
         "draft-version": { type: "string" },
         "resource-version": { type: "string" },
         "updated-since": { type: "string" },
@@ -286,6 +290,22 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
+  const mappingFlags = values.field !== undefined || values.column !== undefined || values.remove;
+  if (mappingFlags || (positionals[0] === "retl" && positionals[1] === "propose-mapping")) {
+    const sub = positionals[1];
+    const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run", "confirm", "field", "column", "remove"]);
+    if (sub === "propose-mapping") allowed.add("revision");
+    else allowed.add("draft-version").add("resource-version");
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    if (positionals[0] !== "retl" || !sub || !["propose-mapping", "approve", "reject"].includes(sub) ||
+        !values.field || Boolean(values.remove) === (values.column !== undefined) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "For retl propose-mapping, approve or reject, supply --field and exactly one of --column or --remove. Use each option once.",
+      } }) + "\n");
+      return 2;
+    }
+  }
   if (values["authorize-destructive"]) {
     const allowed = new Set([
       "json", "compact", "pretty", "url", "admin-key-env", "config-file", "config-json", "overlay", "prune",
@@ -521,6 +541,17 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             revision: values.revision, confirm: values.confirm && !effectiveDryRun,
           });
         }
+        const mapping = { field: values.field, column: values.remove ? null : values.column };
+        if (sub === "propose-mapping") {
+          if (positionals.length !== 4) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl propose-mapping <workspace> <syncId> --field FIELD (--column COLUMN | --remove) --revision HEX");
+            return 2;
+          }
+          return await invoke("connections_propose_retl_mapping", {
+            workspace: positionals[2], sync_id: positionals[3], ...mapping,
+            revision: values.revision, confirm: values.confirm && !effectiveDryRun,
+          });
+        }
         if (sub === "draft" || sub === "approve" || sub === "reject") {
           if (positionals.length !== 5) {
             emitError("USAGE_ERROR", `Usage: archway-connections retl ${sub} <workspace> <syncId> <draftId>`);
@@ -530,6 +561,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           if (sub === "draft") return await invoke("connections_get_retl_draft", target);
           return await invoke(`connections_${sub}_retl_draft`, {
             ...target, draft_version: values["draft-version"], resource_version: values["resource-version"],
+            ...(mappingFlags && { mapping_change: mapping }),
             confirm: values.confirm && !effectiveDryRun,
           });
         }
@@ -563,7 +595,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|propose|approve|reject|history|status|cancel|explain|preview|run> ...\n");
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|propose|propose-mapping|approve|reject|history|status|cancel|explain|preview|run> ...\n");
         return 2;
       }
       case "replay":

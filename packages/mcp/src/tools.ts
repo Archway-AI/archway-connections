@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import {
   AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
-  RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
+  RetlDecision, RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlMappingChange, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
 } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
@@ -79,26 +79,36 @@ const RetlCancel = RetlRunRef.extend({ confirm: z.boolean().default(false) });
 const RetlDraftList = RetlDraftFilters.extend({ workspace: WorkspaceRef, sync_id: z.uuid().optional() });
 const RetlDraftRef = RetlSyncRef.extend({ draft_id: z.uuid() });
 const RetlDraftSubmit = RetlSyncRef.extend({ ...RetlDraftProposal.shape, confirm: z.boolean().default(false) });
-const RetlDraftDecision = RetlDraftRef.extend({ ...RetlDraftVersions.shape, confirm: z.boolean().default(false) });
+const RetlMappingSubmit = RetlSyncRef.extend({
+  ...RetlMappingChange.shape, revision: RetlDraftProposal.shape.revision, confirm: z.boolean().default(false),
+});
+const RetlDraftDecision = RetlDraftRef.extend({ ...RetlDecision.shape, confirm: z.boolean().default(false) });
 
 function draftDecision(decision: "approve" | "reject"): ToolDefinition<z.infer<typeof RetlDraftDecision>> {
   const approve = decision === "approve";
-  const title = approve ? "Approve the test sync schedule" : "Reject the test sync schedule change";
+  const verb = approve ? "Approve" : "Reject";
   return {
     name: `connections_${decision}_retl_draft`,
-    description: `${title}. A different operator must inspect the draft and supply both reviewed versions. Requires confirmation and mutation permission.`,
+    description: `${verb} a test sync draft. A different operator must supply both reviewed versions. For mappings, repeat mapping_change.field and set mapping_change.column to the reviewed after value, including null. Requires confirmation and mutation permission.`,
     inputSchema: RetlDraftDecision,
     annotations: { ...WRITE_API, idempotentHint: true },
     async execute({ workspace, sync_id, draft_id, confirm, ...versions }, ctx) {
+      const change = versions.mapping_change;
+      let summary = "Close the draft without changing the test sync.";
+      if (approve && !change) summary = "Apply the reviewed schedule. An enabled test sync may become due on the next poll.";
+      if (approve && change) {
+        summary = change.column === null
+          ? "Stop sending this field in future runs. Existing Klaviyo values remain."
+          : `Map ${change.column} to ${change.field}. The next run may send updated profiles.`;
+      }
       const card = buildDecisionCard({
         action: `${decision}_retl_draft`,
-        title,
-        summary: approve
-          ? "Apply the reviewed schedule. An enabled test sync may become due on the next poll."
-          : "Close the draft without applying the proposed schedule.",
+        title: change ? `${verb} the ${change.field} mapping change` : `${verb} the test sync schedule change`,
+        summary,
         risk: "medium",
         workspace,
-        impact: { sync_id, draft_id, test_only: true, changes_schedule: approve },
+        impact: { sync_id, draft_id, test_only: true, changes_schedule: approve && !change,
+          ...(change && { changes_mapping: approve, mapping_change: change }) },
         payload: { sync_id, draft_id, ...versions },
       });
       const blocked = gateMutation(confirm, ctx.allowMutations, card);
@@ -597,7 +607,7 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
     },
     {
       name: "connections_list_retl_drafts",
-      description: "List test sync schedule drafts in this workspace, optionally for one sync. Filter by status or updated_since and use next_cursor for older drafts.",
+      description: "List schedule and mapping drafts in this workspace, optionally for one sync. Filter by status or updated_since and use next_cursor for older drafts.",
       inputSchema: RetlDraftList,
       annotations: READ_API,
       async execute({ workspace, sync_id, ...filters }: z.infer<typeof RetlDraftList>, ctx) {
@@ -606,7 +616,7 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
     },
     {
       name: "connections_get_retl_draft",
-      description: "Inspect the original, proposed and current test schedules. Review whether a decision is allowed and keep draft_version and resource_version together.",
+      description: "Inspect the original, proposed and current test schedule or mapping. Review whether a decision is allowed and keep draft_version and resource_version together.",
       inputSchema: RetlDraftRef,
       annotations: READ_API,
       async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
@@ -901,6 +911,30 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
           risk: "low",
           workspace,
           impact: { sync_id, test_only: true, schedule_minutes: proposal.schedule_minutes, changes_schedule: false },
+          payload: { sync_id, ...proposal },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    {
+      name: "connections_propose_retl_mapping",
+      description: "Submit one optional Klaviyo profile field mapping for review on an enabled test sync. A null column removes the mapping. Requires confirmation and mutation permission.",
+      inputSchema: RetlMappingSubmit,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, revision, confirm, ...mapping_change }: z.infer<typeof RetlMappingSubmit>, ctx) {
+        const proposal = { revision, mapping_change };
+        const card = buildDecisionCard({
+          action: "propose_retl_mapping",
+          title: `Submit a ${mapping_change.field} mapping change for review`,
+          summary: mapping_change.column === null
+            ? "Propose omitting this field from future runs. Existing Klaviyo values remain."
+            : `Check ${mapping_change.column} against the saved warehouse query. A second operator must approve the change.`,
+          risk: "medium",
+          workspace,
+          impact: { sync_id, test_only: true, mapping_change, changes_mapping: false },
           payload: { sync_id, ...proposal },
         });
         const blocked = gateMutation(confirm, ctx.allowMutations, card);

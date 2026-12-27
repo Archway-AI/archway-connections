@@ -120,6 +120,14 @@ function retirementPath(workspace: string, syncId: string) {
 const DraftStatus = z.enum(["pending", "approved", "rejected"]);
 const DraftVersion = z.string().regex(/^[a-f0-9]{64}$/);
 const ScheduleMinutes = z.int().min(1).max(10_080).nullable();
+const ProfileField = z.enum(["first_name", "last_name", "city", "region", "postal_code", "country"]);
+const ProfileColumn = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/)
+  .refine(name => !["prototype", "constructor", "__proto__"].includes(name.toLowerCase()), "Reserved column name")
+  .nullable();
+export const RetlMappingChange = z.strictObject({
+  field: ProfileField,
+  column: ProfileColumn.describe("Warehouse column to map, or null to stop sending this field"),
+});
 export const RetlDraftFilters = z.strictObject({
   status: DraftStatus.optional(),
   updated_since: z.iso.datetime({ offset: true }).optional(),
@@ -130,17 +138,18 @@ export const RetlDraftProposal = z.strictObject({
   schedule_minutes: ScheduleMinutes.describe("Interval in minutes, or null for manual runs only"),
   revision: DraftVersion.describe("The klaviyo_test_revision of the reviewed sync"),
 });
+const DraftProposal = z.union([RetlDraftProposal, z.strictObject({
+  revision: DraftVersion, mapping_change: RetlMappingChange,
+})]);
 export const RetlDraftVersions = z.strictObject({
   draft_version: DraftVersion,
   resource_version: DraftVersion,
 });
-const RetlDraft = z.object({
+export const RetlDecision = RetlDraftVersions.extend({ mapping_change: RetlMappingChange.optional() });
+const DraftRecord = z.object({
   id: z.uuid(),
   sync_id: z.uuid(),
   status: DraftStatus,
-  before_schedule_minutes: ScheduleMinutes,
-  proposed_schedule_minutes: ScheduleMinutes,
-  current_schedule_minutes: ScheduleMinutes,
   ...RetlDraftVersions.shape,
   created_at: z.iso.datetime(),
   decided_at: z.iso.datetime().nullable(),
@@ -148,8 +157,30 @@ const RetlDraft = z.object({
   can_approve: z.boolean(),
   can_reject: z.boolean(),
   stale: z.boolean(),
-}).refine(draft => (draft.status === "pending") === (draft.decided_at === null));
+});
+const RetlDraft = z.union([
+  DraftRecord.extend({
+    before_schedule_minutes: ScheduleMinutes,
+    proposed_schedule_minutes: ScheduleMinutes,
+    current_schedule_minutes: ScheduleMinutes,
+    mapping_change: z.never().optional(),
+  }),
+  DraftRecord.extend({
+    before_schedule_minutes: z.never().optional(),
+    proposed_schedule_minutes: z.never().optional(),
+    current_schedule_minutes: z.never().optional(),
+    mapping_change: z.object({
+      field: ProfileField, before: ProfileColumn, after: ProfileColumn, current: ProfileColumn,
+      current_hidden: z.literal(true).optional(),
+    }).refine(change => change.before !== change.after && (!change.current_hidden || change.current === null)),
+  }),
+]).refine(draft => (draft.status === "pending") === (draft.decided_at === null));
 const RetlDraftPage = z.object({ drafts: z.array(RetlDraft).max(100), next_cursor: z.uuid().nullable() });
+
+function matchesMapping(draft: z.infer<typeof RetlDraft>, expected?: z.infer<typeof RetlMappingChange>) {
+  if (!expected) return !draft.mapping_change;
+  return draft.mapping_change?.field === expected.field && draft.mapping_change.after === expected.column;
+}
 
 function draftsPath(workspace: string, syncId?: string): string {
   const base = `/admin/v1/workspaces/${seg(workspace)}/retl`;
@@ -442,28 +473,34 @@ export class ConnectionsAdminClient {
   }
 
   async listRetlDrafts(workspace: string, syncId?: string, filters: z.infer<typeof RetlDraftFilters> = {}) {
-    const result = RetlDraftPage.safeParse(await this.call("GET", draftsPath(workspace, syncId), undefined, filters, true));
-    if (!result.success || result.data.drafts.some(draft =>
+    const response = await this.callWithStatus("GET", draftsPath(workspace, syncId), undefined, filters, true);
+    const result = RetlDraftPage.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.drafts.some(draft =>
       (syncId !== undefined && draft.sync_id !== syncId.toLowerCase()) ||
       (filters.status !== undefined && draft.status !== filters.status))) {
-      throw new Error("Unexpected schedule drafts response.");
+      throw new Error("Unexpected sync drafts response.");
     }
     return result.data;
   }
 
   async getRetlDraft(workspace: string, syncId: string, draftId: string) {
     const path = draftsPath(workspace, syncId) + "/" + seg(draftId);
-    const result = RetlDraft.safeParse(await this.call("GET", path, undefined, undefined, true));
-    if (!result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
-      throw new Error("Unexpected schedule draft response.");
+    const response = await this.callWithStatus("GET", path, undefined, undefined, true);
+    const result = RetlDraft.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
+      throw new Error("Unexpected sync draft response.");
     }
     return result.data;
   }
 
-  async proposeRetlDraft(workspace: string, syncId: string, proposal: z.infer<typeof RetlDraftProposal>) {
-    const result = RetlDraft.safeParse(await this.call("POST", draftsPath(workspace, syncId), proposal, undefined, true));
-    if (!result.success || result.data.status !== "pending" || !result.data.is_author ||
-        result.data.sync_id !== syncId.toLowerCase() || result.data.proposed_schedule_minutes !== proposal.schedule_minutes) {
+  async proposeRetlDraft(workspace: string, syncId: string, input: z.infer<typeof DraftProposal>) {
+    const proposal = DraftProposal.parse(input);
+    const response = await this.callWithStatus("POST", draftsPath(workspace, syncId), proposal, undefined, true);
+    const result = RetlDraft.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.status !== "pending" || !result.data.is_author ||
+        result.data.sync_id !== syncId.toLowerCase() || ("mapping_change" in proposal
+          ? !matchesMapping(result.data, proposal.mapping_change)
+          : result.data.proposed_schedule_minutes !== proposal.schedule_minutes)) {
       throw new Error("Submission not confirmed. Check the pending drafts before retrying.");
     }
     return result.data;
@@ -471,14 +508,17 @@ export class ConnectionsAdminClient {
 
   async decideRetlDraft(
     workspace: string, syncId: string, draftId: string, decision: "approve" | "reject",
-    versions: z.infer<typeof RetlDraftVersions>,
+    input: z.infer<typeof RetlDecision>,
   ) {
+    const versions = RetlDecision.parse(input);
     const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/" + seg(decision);
-    const result = RetlDraft.safeParse(await this.call("POST", path, versions, undefined, true));
-    if (!result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
+    const response = await this.callWithStatus("POST", path, versions, undefined, true);
+    const result = RetlDraft.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
         result.data.draft_version !== versions.draft_version || result.data.is_author ||
+        !matchesMapping(result.data, versions.mapping_change) ||
         result.data.status !== (decision === "approve" ? "approved" : "rejected")) {
-      throw new Error("Decision not confirmed. Read the schedule draft again before retrying.");
+      throw new Error("Decision not confirmed. Read the sync draft again before retrying.");
     }
     return result.data;
   }

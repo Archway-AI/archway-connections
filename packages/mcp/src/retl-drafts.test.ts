@@ -11,11 +11,13 @@ const collection = base + "/syncs/" + sync.sync_id + "/drafts";
 const detail = collection + "/" + target.draft_id;
 const versions = { draft_version: "a".repeat(64), resource_version: "b".repeat(64) };
 const proposal = { schedule_minutes: null, revision: "c".repeat(64) };
-const pending = {
+const draftCore = {
   id: target.draft_id, sync_id: sync.sync_id, status: "pending", ...versions,
-  before_schedule_minutes: 30, proposed_schedule_minutes: null, current_schedule_minutes: 30,
   created_at: "2026-12-26T12:00:00.000Z", decided_at: null,
   can_approve: true, can_reject: true, is_author: false, stale: false,
+};
+const pending = {
+  ...draftCore, before_schedule_minutes: 30, proposed_schedule_minutes: null, current_schedule_minutes: 30,
 };
 const submitted = { ...pending, is_author: true, can_approve: false, can_reject: false };
 const rejected = {
@@ -148,4 +150,112 @@ it("does not report another draft, stale approval or a pending governance respon
   assert.equal((await badList.mcp("list_retl_drafts", sync)).isError, true);
   const badSubmission = fixture(() => Response.json({ ...submitted, proposed_schedule_minutes: 60 }));
   assert.equal((await badSubmission.mcp("propose_retl_draft", { ...sync, ...proposal, confirm: true }, true)).isError, true);
+});
+
+const mapping = { field: "first_name", column: "given_name" };
+const mappingDraft = {
+  ...draftCore,
+  mapping_change: { field: mapping.field, before: null, after: mapping.column, current: null },
+};
+
+it("reads both draft kinds and strips unrelated row, SQL and mapping data", async () => {
+  const raw = { ...mappingDraft, query_sql: "private-value", column_mapping: { email: "private-value" } };
+  const page = fixture(() => Response.json({ drafts: [pending, raw], next_cursor: null }));
+  assert.deepEqual((await page.mcp("list_retl_drafts", sync)).structuredContent, { drafts: [pending, mappingDraft], next_cursor: null });
+  const { cli } = fixture(() => Response.json(raw));
+  assert.deepEqual(await cli("draft", sync.workspace, sync.sync_id, target.draft_id), { code: 0, result: mappingDraft });
+  const hidden = { ...mappingDraft, mapping_change: { ...mappingDraft.mapping_change, current_hidden: true } };
+  const detail = fixture(() => Response.json(hidden));
+  assert.deepEqual((await detail.mcp("get_retl_draft", target)).structuredContent, hidden);
+  for (const draft of [{ ...pending, ...mappingDraft }, { ...mappingDraft, mapping_change: { ...mappingDraft.mapping_change, after: "private-value" } }]) {
+    const malformed = fixture(() => Response.json(draft));
+    assert.equal((await malformed.mcp("get_retl_draft", target)).isError, true);
+  }
+});
+
+it("keeps each mapping proposal and decision behind both gates and sends the exact reviewed change", async () => {
+  for (const column of ["given_name", null]) {
+    const change = { field: mapping.field, column };
+    const before = column === null ? "given_name" : "old_name";
+    const flags = ["--field", change.field, ...(column === null ? ["--remove"] : ["--column", column])];
+    const proposalBody = { revision: proposal.revision, mapping_change: change };
+    const decisionBody = { ...versions, mapping_change: change };
+    const reviewArgs = [sync.workspace, sync.sync_id, target.draft_id, ...flags,
+      "--draft-version", versions.draft_version, "--resource-version", versions.resource_version];
+    for (const [action, args, command, url, request, status] of [
+      ["propose_retl_mapping", { ...sync, ...change, revision: proposal.revision },
+        ["propose-mapping", sync.workspace, sync.sync_id, ...flags, "--revision", proposal.revision], collection, proposalBody, "pending"],
+      ["approve_retl_draft", { ...target, ...decisionBody }, ["approve", ...reviewArgs], detail + "/approve", decisionBody, "approved"],
+      ["reject_retl_draft", { ...target, ...decisionBody }, ["reject", ...reviewArgs], detail + "/reject", decisionBody, "rejected"],
+    ] as const) {
+      const draft = {
+        ...draftCore, status, is_author: status === "pending", can_approve: false, can_reject: false,
+        decided_at: status === "pending" ? null : rejected.decided_at,
+        mapping_change: { field: change.field, before, after: column, current: status === "approved" ? column : before },
+      };
+      const { calls, mcp, cli } = fixture(() => Response.json(draft));
+      const preview = (await mcp(action, args, true)).structuredContent;
+      assert.equal(preview.status, "proposal_required");
+      assert.deepEqual(preview.decision_card?.payload, {
+        sync_id: sync.sync_id, ...(status !== "pending" && { draft_id: target.draft_id }), ...request,
+      });
+      assert.equal((await mcp(action, { ...args, confirm: true })).structuredContent.status, "mutations_disabled");
+      assert.equal((await cli(...command, "--confirm", "--dry-run")).result.status, "proposal_required");
+      assert.equal(calls.length, 0);
+      assert.deepEqual((await mcp(action, { ...args, confirm: true }, true)).structuredContent.draft, draft);
+      assert.deepEqual((await cli(...command, "--confirm")).result.draft, draft);
+      assert.deepEqual(calls, Array(2).fill({ method: "POST", url, body: request }));
+    }
+  }
+});
+
+it("never interprets ambiguous, incomplete or protected mapping inputs as a different change", async () => {
+  const { calls, mcp, cli } = fixture();
+  for (const invalid of [
+    { field: "consent_scope" }, { field: "email" }, { column: undefined }, { column: "prototype" },
+    { column: "constructor" }, { column: "__proto__" }, { column: "raw name" }, { column: "x".repeat(129) },
+    { column: "a.b" }, { extra: true },
+  ]) {
+    const change = { ...mapping, ...invalid };
+    assert.equal((await mcp("propose_retl_mapping", { ...sync, ...change, revision: proposal.revision, confirm: true }, true)).isError, true);
+    assert.equal((await mcp("approve_retl_draft", { ...target, ...versions, mapping_change: change, confirm: true }, true)).isError, true);
+  }
+  for (const flags of [
+    ["--field", mapping.field], ["--remove"], ["--column", mapping.column],
+    ["--field", mapping.field, "--remove", "--column", mapping.column],
+    ["--field", mapping.field, "--remove", "--remove"],
+    ["--field", mapping.field, "--remove", "--schedule-minutes", "15"],
+    ["--field", mapping.field, "--field", "city", "--remove"],
+  ]) {
+    assert.equal((await cli("propose-mapping", sync.workspace, sync.sync_id, "--revision", proposal.revision, ...flags, "--confirm")).code, 2);
+    assert.equal((await cli("approve", sync.workspace, sync.sync_id, target.draft_id,
+      "--draft-version", versions.draft_version, "--resource-version", versions.resource_version, ...flags, "--confirm")).code, 2);
+  }
+  assert.equal((await cli("propose", sync.workspace, sync.sync_id, "--schedule-minutes", "5", "--revision", proposal.revision,
+    "--field", mapping.field, "--remove", "--confirm")).code, 2);
+  assert.equal(calls.length, 0);
+});
+
+it("rejects a mapping receipt for another change or a different kind of draft", async () => {
+  for (const draft of [
+    approved,
+    { ...approved, ...mappingDraft, status: "approved", decided_at: approved.decided_at },
+    { ...mappingDraft, status: "approved", decided_at: approved.decided_at, mapping_change: { ...mappingDraft.mapping_change, after: null } },
+    { ...mappingDraft, status: "approved", decided_at: approved.decided_at, mapping_change: { ...mappingDraft.mapping_change, field: "city" } },
+  ]) {
+    const { mcp } = fixture(() => Response.json(draft));
+    assert.equal((await mcp("approve_retl_draft", { ...target, ...versions, mapping_change: mapping, confirm: true }, true)).isError, true);
+  }
+  const unexpected = fixture(() => Response.json({ ...mappingDraft, status: "approved", decided_at: approved.decided_at }));
+  assert.equal((await unexpected.mcp("approve_retl_draft", { ...target, ...versions, confirm: true }, true)).isError, true);
+});
+
+it("does not treat an asynchronous response as the reviewed mapping or decision", async () => {
+  const accepted = (body: object) => fixture(() => Response.json(body, { status: 202 }));
+  assert.equal((await accepted({ drafts: [mappingDraft], next_cursor: null }).mcp("list_retl_drafts", sync)).isError, true);
+  assert.equal((await accepted(mappingDraft).mcp("get_retl_draft", target)).isError, true);
+  const proposed = accepted({ ...mappingDraft, is_author: true, can_approve: false, can_reject: false });
+  assert.equal((await proposed.mcp("propose_retl_mapping", { ...sync, ...mapping, revision: proposal.revision, confirm: true }, true)).isError, true);
+  const decided = accepted({ ...mappingDraft, status: "rejected", decided_at: rejected.decided_at, can_approve: false, can_reject: false });
+  assert.equal((await decided.mcp("reject_retl_draft", { ...target, ...versions, mapping_change: mapping, confirm: true }, true)).isError, true);
 });
