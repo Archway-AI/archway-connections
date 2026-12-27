@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { ADAPTERS } from "@archwayai/connections-destinations";
 
 const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
 assert.ok(admin?.hostname === "127.0.0.1" && !admin.password && !admin.search && admin.pathname === "/postgres" && !process.env.TEST_DB_PREFIX,
@@ -14,6 +15,7 @@ const roots = process.argv.slice(2);
 assert.equal(roots.length, 3, "Pass the private, upstream and proposed checkouts, in that order.");
 const [previous, upstream, next] = roots.map(root => file => import(resolve(root, "packages/server", file)));
 const { createTestApp } = await next("test/helpers.ts");
+const { createApp } = await next("src/app.ts");
 const { createDb, runCdpMigrations, runMigrations } = await next("src/db/client.ts");
 const command = promisify(execFile);
 const folder = resolve(roots[2], "packages/server/migrations");
@@ -163,7 +165,7 @@ for (const cdp of [false, true]) {
     await oldDb.runWithWorkspaceScope(workspaceId, () => inTransaction(source.deps,
       tx => recordWithdrawal(tx, workspaceId, withdrawn, "denied", effective, [])));
     await erasePerson(source.deps, workspaceId, { user_id: "erased" });
-    const target = await createTestApp();
+    const target = await createTestApp({ adapters: ADAPTERS });
     ctx.after(() => target.drop());
     if (cdp) {
       await oldDb.runCdpMigrations(source.runtimeDb);
@@ -225,6 +227,16 @@ for (const cdp of [false, true]) {
     const listing = await target.call("GET", base + "/syncs", { admin: true });
     assert.equal(listing.status, 200);
     assert.deepEqual(listing.json.map(row => row.id), [replacement]);
+    const unbound = createApp({ ...target.deps, adapters: {} });
+    const unavailable = await unbound.request(base + detail, {
+      headers: { authorization: "Bearer " + target.deps.adminKey },
+    });
+    assert.equal(unavailable.status, 200);
+    const stale = await unavailable.json();
+    assert.equal(stale.stale, true);
+    assert.equal(stale.draft_version, originalDraft.json.draft_version);
+    assert.notEqual(stale.resource_version, originalDraft.json.resource_version);
+    ctx.diagnostic("Missing the Klaviyo adapter invalidated the resource version without rewriting the draft.");
     const restoredDraft = await target.call("GET", base + detail, { admin: true });
     assert.equal(restoredDraft.status, 200);
     assert.deepEqual(restoredDraft.json, originalDraft.json);
