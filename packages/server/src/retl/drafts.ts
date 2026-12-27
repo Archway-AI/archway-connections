@@ -9,6 +9,7 @@ import { governAdminMutation } from "../governance/routes.ts";
 import { sha256Hex } from "../secrets.ts";
 import { invalidatePendingRun } from "./history.ts";
 import { nextRevisionTime, previewProfileRows, syncRevision } from "./klaviyo.ts";
+import { recheckQuery, reviewQuery } from "./query-review.ts";
 import { canonicalJson, OptionalProfileColumns, type RetlSyncRow } from "./runner.ts";
 import {
   actorOf, fail, inspectProfile, resource, routing, sourceJoin, syncFields, type Actor, type Current, type Routing,
@@ -41,11 +42,15 @@ const promotionRequest = z.strictObject({
 const localProposal = z.union([
   z.strictObject({ revision: version, schedule_minutes: interval }),
   z.strictObject({ revision: version, mapping_change: mappingChange }),
+  z.strictObject({
+    revision: version,
+    query_sql: z.string().trim().min(1).max(16_384).refine(sql => !sql.includes("\0") && sql.isWellFormed()),
+  }),
 ]);
 const proposal = z.union([localProposal, promotionRequest.extend({ preview_version: version })]);
 const review = z.strictObject({
-  draft_version: version, resource_version: version, mapping_change: mappingChange.optional(),
-});
+  draft_version: version, resource_version: version, mapping_change: mappingChange.optional(), query_sha256: version.optional(),
+}).refine(value => !value.mapping_change || !value.query_sha256);
 const page = z.strictObject({
   limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(10),
   cursor: z.uuid().optional(),
@@ -56,7 +61,8 @@ const page = z.strictObject({
 type Draft = typeof drafts.$inferSelect;
 type DraftActor = Actor & { ownersOnly: boolean; reviewer: boolean };
 const decisionStatus = { approve: "approved", reject: "rejected", withdraw: "withdrawn" } as const;
-type Proposed = Pick<Draft, "beforeScheduleMinutes" | "proposedScheduleMinutes" | "mappingField" | "beforeColumn" | "proposedColumn">;
+type Proposed = Pick<Draft, "beforeScheduleMinutes" | "proposedScheduleMinutes" | "mappingField" | "beforeColumn" | "proposedColumn">
+  & Partial<Pick<Draft, "beforeQuerySql" | "proposedQuerySql">>;
 type Target = { workspaceId: string; syncId: string };
 type Preview = { kind: "preview"; input: z.output<typeof promotionRequest> };
 type Change =
@@ -84,7 +90,7 @@ function bind({ promotion, column }: Preview["input"]) {
 }
 
 function exportChange(draft: Draft, sync: RetlSyncRow) {
-  if (draft.status !== "approved") fail(409, "draft_not_exportable");
+  if (draft.status !== "approved" || draft.proposedQuerySql) fail(409, "draft_not_exportable");
   const field = draft.mappingField;
   if (field) {
     if ((sync.columnMapping[field] ?? null) !== draft.proposedColumn) fail(409, "draft_not_exportable");
@@ -95,6 +101,14 @@ function exportChange(draft: Draft, sync: RetlSyncRow) {
 }
 
 function propose(sync: RetlSyncRow, input: z.output<typeof localProposal> | ReturnType<typeof bind>): Proposed {
+  if ("query_sql" in input) {
+    if (input.query_sql === sync.querySql) fail(409, "sync_changed_or_unavailable");
+    return {
+      beforeScheduleMinutes: null, proposedScheduleMinutes: null,
+      mappingField: null, beforeColumn: null, proposedColumn: null,
+      beforeQuerySql: sync.querySql, proposedQuerySql: input.query_sql,
+    };
+  }
   if ("schedule_minutes" in input) {
     if (input.schedule_minutes === sync.scheduleMinutes) fail(409, "sync_changed_or_unavailable");
     return {
@@ -130,24 +144,37 @@ function updatedMapping(sync: RetlSyncRow, change: Proposed) {
   return mapping;
 }
 
-// Older schedule-only readers must see a mapping change as stale, never a switch to manual runs.
-function resourceVersion(version: string, change: Proposed) {
+// Older readers must see unknown changes as stale, never a switch to manual runs.
+// A query review also depends on the run revision backing its projected counts.
+function resourceVersion(version: string, change: Proposed, sync: RetlSyncRow) {
+  if (change.proposedQuerySql) return sha256Hex(canonicalJson(["model-query", version, syncRevision(sync)]));
   return change.mappingField ? sha256Hex(canonicalJson(["profile-mapping", version])) : version;
+}
+
+function draftVersion(draft: Draft) {
+  const fields = draft.proposedQuerySql
+    ? ["model-query", draft.beforeQuerySql, draft.proposedQuerySql, draft.queryDigest, draft.queryRows, draft.queryChanged, draft.queryHeld]
+    : draft.mappingField
+      ? [draft.mappingField, draft.beforeColumn, draft.proposedColumn]
+      : [draft.beforeScheduleMinutes, draft.proposedScheduleMinutes];
+  return sha256Hex(canonicalJson([draft.id, draft.baseVersion, draft.authorHash, ...fields]));
 }
 
 function view(draft: Draft, current: Current, routes: Routing, actor: DraftActor, now: Date) {
   const state = resource(current, routes, now);
-  const version = resourceVersion(state.version, draft);
+  const version = resourceVersion(state.version, draft, current.sync);
   const pending = draft.status === "pending";
   const author = actor.hash === draft.authorHash;
   const canReview = pending && actor.reviewer && !author;
   const stale = pending && (!state.eligible || version !== draft.baseVersion);
-  const fields = draft.mappingField
-    ? [draft.mappingField, draft.beforeColumn, draft.proposedColumn]
-    : [draft.beforeScheduleMinutes, draft.proposedScheduleMinutes];
   return {
     id: draft.id, sync_id: draft.syncId, status: draft.status,
-    ...(draft.mappingField ? {
+    ...(draft.proposedQuerySql ? {
+      query_change: {
+        before_sha256: sha256Hex(draft.beforeQuerySql!), after_sha256: sha256Hex(draft.proposedQuerySql),
+        rows: draft.queryRows, changed: draft.queryChanged, held: draft.queryHeld,
+      },
+    } : draft.mappingField ? {
       mapping_change: {
         field: draft.mappingField, before: draft.beforeColumn, after: draft.proposedColumn,
         ...displayColumn(current.sync.columnMapping[draft.mappingField]),
@@ -157,7 +184,7 @@ function view(draft: Draft, current: Current, routes: Routing, actor: DraftActor
       proposed_schedule_minutes: draft.proposedScheduleMinutes,
       current_schedule_minutes: current.sync.scheduleMinutes,
     }),
-    draft_version: sha256Hex(canonicalJson([draft.id, draft.baseVersion, draft.authorHash, ...fields])),
+    draft_version: draftVersion(draft),
     resource_version: version,
     created_at: draft.createdAt.toISOString(), decided_at: draft.decidedAt?.toISOString() ?? null,
     ...(actor.ownersOnly && { review_policy: "owners" }),
@@ -209,7 +236,7 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Draft
       fail(409, "sync_changed_or_unavailable");
     }
     const proposed = propose(current.sync, "promotion" in change.input ? bind(change.input) : change.input);
-    const version = resourceVersion(state.version, proposed);
+    const version = resourceVersion(state.version, proposed, current.sync);
     let previewVersion: string | undefined;
     if ("promotion" in change.input) {
       const predecessor = draft?.status === "pending" ? previous : draft;
@@ -222,6 +249,7 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Draft
     }
     if (draft?.status === "pending") {
       if (change.kind === "preview" || draft.authorHash !== actor.hash || draft.baseVersion !== version ||
+          draft.proposedQuerySql !== (proposed.proposedQuerySql ?? null) ||
           draft.mappingField !== proposed.mappingField || draft.proposedColumn !== proposed.proposedColumn ||
           draft.proposedScheduleMinutes !== proposed.proposedScheduleMinutes) {
         fail(409, "pending_draft_exists");
@@ -240,6 +268,7 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Draft
   }
   const echo = change.input.mapping_change;
   if (snapshot.draft_version !== change.input.draft_version || (echo?.field ?? null) !== draft.mappingField ||
+      change.input.query_sha256 !== (draft.proposedQuerySql ? sha256Hex(draft.proposedQuerySql) : undefined) ||
       (echo?.column ?? null) !== draft.proposedColumn) fail(409, "draft_changed");
   const status = decisionStatus[change.kind];
   const reviewerHash = status === "withdrawn" ? null : actor.hash;
@@ -257,6 +286,7 @@ async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Draft
 
 async function applyChange(
   deps: Deps, target: Target, actor: DraftActor, change: Change, previewVersion: string, previous?: string,
+  queryReview?: Awaited<ReturnType<typeof reviewQuery>>,
 ) {
   return inTransaction(deps, async tx => {
     const check = await inspect(tx, target, actor, change, true);
@@ -265,15 +295,23 @@ async function applyChange(
     const { current, routes, hash, version, now } = check;
     if (check.kind === "submit") {
       if (check.previous !== previous) fail(409, "draft_changed");
+      const summary = check.proposed.proposedQuerySql
+        ? await recheckQuery(tx, current.sync, routes, check.proposed.proposedQuerySql, queryReview) : undefined;
       const [created] = await tx.db.insert(drafts).values({
-        ...target, authorHash: hash, baseVersion: version, createdAt: now, ...check.proposed,
+        ...target, authorHash: hash, baseVersion: version, createdAt: now, ...check.proposed, ...summary,
       }).returning();
       return view(created!, current, routes, actor, now);
     }
     const { status, draft } = check;
     if (status === "approved") {
+      if (draft.proposedQuerySql) {
+        const summary = await recheckQuery(tx, current.sync, routes, draft.proposedQuerySql, queryReview);
+        if (draft.queryDigest !== summary.queryDigest || draft.queryRows !== summary.queryRows ||
+            draft.queryChanged !== summary.queryChanged || draft.queryHeld !== summary.queryHeld) fail(409, "query_preview_changed");
+      }
       const [updated] = await tx.db.update(retlSyncs).set({
-        ...(draft.mappingField ? { columnMapping: updatedMapping(current.sync, draft) }
+        ...(draft.proposedQuerySql ? { querySql: draft.proposedQuerySql }
+          : draft.mappingField ? { columnMapping: updatedMapping(current.sync, draft) }
           : { scheduleMinutes: draft.proposedScheduleMinutes }),
         updatedAt: nextRevisionTime(tx, current.sync),
       }).where(check.target).returning();
@@ -332,6 +370,17 @@ export function registerRetlDraftRoutes(
   };
   admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId", c => detail(c, false));
   admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/export", c => detail(c, true));
+  admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/query", async c => {
+    const { workspaceId, syncId, draftId, actor } = await context(c);
+    if (!actor.operator) fail(403, "forbidden");
+    if (!syncId || !draftId) fail(404, "not_found");
+    const [draft] = await deps.db.select().from(drafts).where(and(scope(workspaceId, syncId), eq(drafts.id, draftId)));
+    if (!draft?.proposedQuerySql) fail(404, "not_found");
+    return c.json({
+      id: draft.id, sync_id: draft.syncId, draft_version: draftVersion(draft),
+      before_sql: draft.beforeQuerySql, after_sql: draft.proposedQuerySql,
+    });
+  });
   const draftBody = (c: Context) => c.req.text().then(parseUniqueJson).catch(() => null);
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts/preview", async c => {
     const { workspaceId, syncId, actor } = await context(c);
@@ -379,16 +428,18 @@ export function registerRetlDraftRoutes(
     if (preview.kind === "replay") return receipt(preview.snapshot);
     const previous = preview.kind === "submit" ? preview.previous : undefined;
     const proposed = preview.kind === "submit" ? preview.proposed : preview.draft;
-    const subject = proposed.mappingField ? "test profile mapping" : "test schedule";
+    const sql = proposed.proposedQuerySql;
+    const subject = sql ? "test model query" : proposed.mappingField ? "test profile mapping" : "test schedule";
     return governAdminMutation(c, deps, {
       workspaceId, actionType: "connections.config.apply", riskTier: "medium",
       summary: { submit: "Propose", approve: "Approve", reject: "Reject", withdraw: "Withdraw" }[kind] + " a " + subject,
       impactPreview: { operation: kind, test_mode: true, sync_id: syncId,
         ...(preview.kind === "decision" && { draft_id: preview.draft.id }),
-        ...(proposed.mappingField ? { field: proposed.mappingField, removes_mapping: proposed.proposedColumn === null }
+        ...(sql ? { query_sha256: sha256Hex(sql) }
+          : proposed.mappingField ? { field: proposed.mappingField, removes_mapping: proposed.proposedColumn === null }
           : { current_schedule_minutes: preview.current.sync.scheduleMinutes, schedule_minutes: proposed.proposedScheduleMinutes }),
       },
-      idempotencyKey: (proposed.mappingField ? "mapping-" : "schedule-") +
+      idempotencyKey: (sql ? "query-" : proposed.mappingField ? "mapping-" : "schedule-") +
         sha256Hex(canonicalJson([workspaceId, syncId, actor.hash, change, previous, preview.version])),
     }, async () => {
       if (preview.kind === "submit" && proposed.proposedColumn !== null) {
@@ -399,7 +450,9 @@ export function registerRetlDraftRoutes(
           fail(400, "mapping_preview_failed");
         }
       }
-      return receipt(await applyChange(deps, target, actor, change, preview.version, previous));
+      const queryReview = sql && (kind === "submit" || kind === "approve")
+        ? await reviewQuery(deps, preview.current.sync, preview.routes, sql) : undefined;
+      return receipt(await applyChange(deps, target, actor, change, preview.version, previous, queryReview));
     });
   };
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts", c => mutate(c, "submit"));

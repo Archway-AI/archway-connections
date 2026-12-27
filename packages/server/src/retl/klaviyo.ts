@@ -72,16 +72,27 @@ export function isKlaviyoProfileSync(sync: RetlSyncRow) {
     }).success;
 }
 
-export async function previewProfileRows(sync: RetlSyncRow, deps: Deps) {
+export async function readProfileModel(sync: RetlSyncRow, deps: Deps) {
   const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
   if (!rows.length || rows.length > DEFAULT_RETL_MAX_ROWS) {
     throw new RetlSafeError("Preview between 1 and 10,000 rows to establish the baseline.");
   }
-  const projected = [...projectRetlRows(rows, sync, true).values()];
+  return rows;
+}
+
+export function validateProfileModel(
+  rows: Record<string, unknown>[], sync: RetlSyncRow,
+  checkpoint?: Map<string, typeof retlSyncState.$inferSelect>,
+) {
+  const projected = [...projectRetlRows(rows, sync, true, checkpoint).values()];
   if (projected.some(row => !Traits.safeParse(row.traits).success)) {
     throw new RetlSafeError("Check the lengths of the mapped profile fields before starting the sync.");
   }
   return projected;
+}
+
+export async function previewProfileRows(sync: RetlSyncRow, deps: Deps) {
+  return validateProfileModel(await readProfileModel(sync, deps), sync);
 }
 
 export function syncRevision(sync: RetlSyncRow) {
@@ -98,7 +109,7 @@ export function testProfileSync(deps: Deps, workspaceId: string, id: string) {
     .limit(1);
 }
 
-async function requireUniqueModel(deps: Deps, sync: RetlSyncRow) {
+export async function requireUniqueModel(deps: Deps, sync: RetlSyncRow) {
   const [duplicate] = await deps.db.select({ id: retlSyncs.id }).from(retlSyncs).where(and(
     eq(retlSyncs.workspaceId, sync.workspaceId), ne(retlSyncs.id, sync.id), eq(retlSyncs.enabled, true),
     eq(retlSyncs.driver, sync.driver), eq(retlSyncs.connectionRef, sync.connectionRef), eq(retlSyncs.querySql, sync.querySql),
@@ -106,7 +117,7 @@ async function requireUniqueModel(deps: Deps, sync: RetlSyncRow) {
   if (duplicate) throw new RetlSafeError("This model already has an active sync. Pause it before replacing it.");
 }
 
-async function requireSettled(deps: Deps, destinationId: string) {
+export async function requireSettled(deps: Deps, destinationId: string) {
   const [open] = await deps.db.select({ id: deliveries.id }).from(deliveries).where(and(
     eq(deliveries.destinationId, destinationId), inArray(deliveries.status, ["pending", "in_flight", "maybe_delivered"]),
   )).limit(1);
