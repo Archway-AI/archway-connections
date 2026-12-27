@@ -38,6 +38,7 @@ import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
+import { subscriptionTestReceiver } from "./klaviyo-subscriptions.ts";
 import { mountProfileRoutesExt } from "./profile-routes-ext.ts";
 import { CONSENT_CHANNELS, ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
 import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
@@ -373,6 +374,7 @@ export function mountAdminCdpCrudRoutes(
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
+      ...(deps.klaviyoSubscriptionTest && await subscriptionTestReceiver(deps, w.id) && { klaviyo_subscription_test: true }),
       as_of: nowIso,
       suppressed: prof.suppressed_at !== null,
       attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,

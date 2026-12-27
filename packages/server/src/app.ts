@@ -28,6 +28,7 @@ import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, Re
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
+import { mountKlaviyoSubscriptionTest } from "./cdp/klaviyo-subscriptions.ts";
 import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -3224,6 +3225,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   mountAdminSourceConnectorRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf, getAuditActor);
+    if (deps.klaviyoSubscriptionTest) mountKlaviyoSubscriptionTest(admin, deps, workspaceOf, principalByRequest);
     mountLiftRoutes(admin, deps, workspaceOf);
   }
   return admin;

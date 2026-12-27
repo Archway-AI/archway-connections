@@ -95,6 +95,8 @@ export type Deps = {
   linksSharedHost?: string;
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
   warehouseLoopbackOrigin?: string;
+  /** Only the isolated test harness binds a subscription receiver. */
+  klaviyoSubscriptionTest?: { readonly workspaceId: string; readonly origin: string };
   cohortLoopbackOrigin?: string;
   linksLoopbackOrigin?: string;
   /** Write a `delivery_log` row when routing records a `skipped` delivery. Default true. `blocked_consent` rows are always logged. */
