@@ -112,7 +112,7 @@ const AUTH_HEADER_SCHEME_PATTERN =
 const BEARER_OR_BASIC_TOKEN_PATTERN =
   /(?:^|[\s=:'"`(,[{])(?:bearer|basic)\s+(\$\{[A-Z_][A-Z0-9_]{0,127}\}|[^\s'"`,)\]}]{16,})/gi;
 const URL_EMBEDDED_CREDENTIALS_PATTERN =
-  /\b[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
+  /:\/\/(?<=\b([a-z][a-z0-9+.-]*):\/\/)(?:[^/\s:@]*:[^/\s@]+|[^/\s:@]+:[^/\s@]*)@[^\s/]+/gi;
 const URL_PLACEHOLDER_CREDENTIALS_PATTERN =
   /^[a-z][a-z0-9+.-]*:\/\/(?:[^/\s:@]*|\$\{[A-Z_][A-Z0-9_]{0,127}\}):\$\{[A-Z_][A-Z0-9_]{0,127}\}@[^\s/]+$/i;
 
@@ -166,12 +166,12 @@ function buildRawSecretRules(): readonly RawSecretRule[] {
     },
     {
       rule: "pem_private_key",
-      pattern: new RegExp(`${pemBegin}\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY${pemEnd}`),
+      pattern: new RegExp(`${pemBegin}(?=\\s)[A-Z0-9\\s]*?\\sPRIVATE KEY${pemEnd}`),
     },
     {
       rule: "jwt_token",
       pattern: new RegExp(
-        `\\b${jwtPrefix}[A-Za-z0-9_-]{8,}\\.${jwtPrefix}[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b`,
+        `\\.${jwtPrefix}(?<=\\b${jwtPrefix}[A-Za-z0-9_-]{8,}\\.${jwtPrefix})[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b`,
       ),
     },
     {
@@ -361,7 +361,7 @@ export function scanStringForRawSecrets(
     if (pattern.test(value)) return rule;
   }
   for (const match of value.matchAll(URL_EMBEDDED_CREDENTIALS_PATTERN)) {
-    const matchedUrl = match[0];
+    const matchedUrl = `${match[1]}${match[0]}`;
     if (allowEnvPlaceholders && URL_PLACEHOLDER_CREDENTIALS_PATTERN.test(matchedUrl)) continue;
     return "url_embedded_credentials";
   }

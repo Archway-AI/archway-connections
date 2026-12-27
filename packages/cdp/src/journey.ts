@@ -27,7 +27,7 @@ export function isSafeJourneyWebhookUrl(raw: string): boolean {
     return false;
   }
   if (u.protocol !== "https:" || u.username || u.password || u.origin === "null") return false;
-  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const host = u.hostname.toLowerCase().replace(/(?<!\.)\.+$/, "");
   const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   if (isIP(unbracketed) !== 0) return false;
   return !isBlockedHostname(host);
@@ -61,7 +61,7 @@ function validPushLink(raw: string, kind: "image" | "deepLink"): boolean {
   const url = URL.parse(value);
   if (url?.protocol !== "https:" || url.username || url.password) return false;
   if (kind === "deepLink") return true;
-  const hostname = url.hostname.replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+  const hostname = url.hostname.replace(/(?<!\.)\.+$/, "").replace(/^\[|\]$/g, "");
   return !isBlockedHostname(hostname) && (isIP(hostname) !== 0 || hostname.includes("."));
 }
 

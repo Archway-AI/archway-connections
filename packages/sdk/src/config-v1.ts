@@ -22,6 +22,7 @@ import type {
 import { FilterInputSchema } from "./filter.ts";
 import type { FilterNode } from "./filter.ts";
 import { MoneyMappingSchema } from "./money.ts";
+import { searchParamNames } from "./search-param-names.ts";
 import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.ts";
 import { isBlockedHostname } from "./ssrf.ts";
 
@@ -59,7 +60,7 @@ const RAW_SECRET_VALUE_RULES: ReadonlyArray<{ readonly rule: string; readonly pa
   { rule: "github_fine_grained_token", pattern: /(?:^|\b)github_pat_[A-Za-z0-9_]{20,}/ },
   { rule: "slack_token", pattern: /(?:^|\b)xox[baprs]-[A-Za-z0-9-]{10,}/ },
   { rule: "pem_private_key", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { rule: "jwt_token", pattern: /(?:^|\b)eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { rule: "jwt_token", pattern: /(?<=\beyJ[A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { rule: "sealed_envelope", pattern: /(?:^|\b)v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+/ },
   { rule: "archway_api_key", pattern: /(?:^|\b)arch_(?:live|test|sk)_[A-Za-z0-9_-]{16,}/ },
   { rule: "archway_short_token", pattern: /(?:^|\b)(?:aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}/ },
@@ -460,7 +461,7 @@ function sha256HexString(text: string): string {
 }
 
 function normalizeDomain(domain: string): string {
-  return domain.trim().toLowerCase().replace(/\.+$/, "");
+  return domain.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
 }
 
 function canonicalizeUrl(raw: string): string {
@@ -545,18 +546,16 @@ function isAssetSecretKey(key: string): boolean {
   return FORBIDDEN_SECRET_KEY_RE.test(key) || /^(?:credentials|token)$/i.test(key);
 }
 
-const EMBEDDED_URI_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const EMBEDDED_URI_RE = /:\/\/(?<=([a-z][a-z0-9+.-]*):\/\/)[^\s"'<>]+/gi;
 
 export function containsUriCredential(value: string, scope: AssetScope = "workspace"): boolean {
-  const candidates = value.match(EMBEDDED_URI_RE);
-  if (!candidates) return false;
-  for (const raw of candidates) {
-    const cleaned = raw.replace(/[),.;]+$/, "");
+  for (const match of value.matchAll(EMBEDDED_URI_RE)) {
+    const cleaned = `${match[1]}${match[0]}`.replace(/(?<![),.;])[),.;]+$/, "");
     const url = URL.parse(cleaned);
     if (!url) continue;
     if (url.username || url.password) return true;
     if (url.protocol === "http:" || url.protocol === "https:") {
-      for (const key of url.searchParams.keys()) {
+      for (const key of searchParamNames(url)) {
         if (isAssetSecretKey(key) || CREDENTIAL_QUERY_SUFFIX.test(key)) return true;
         if (scope === "portable" && /(?:^|[_-])key$/i.test(key)) return true;
       }

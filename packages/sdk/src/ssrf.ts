@@ -111,7 +111,7 @@ export function isPrivateIp(ip: string): boolean {
 
 /** Returns true if a hostname or literal IP is localhost, metadata, local/internal DNS, or a private/reserved IP. */
 export function isBlockedHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  const host = hostname.toLowerCase().replace(/(?<!\.)\.+$/, "");
   if (!host) return true;
   if (host === "localhost" || host === "metadata" || host === "metadata.google.internal") return true;
   if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
@@ -137,7 +137,7 @@ export type PublicDnsResolution =
  * and returns all validated addresses so pinned sockets support dual-stack Happy Eyeballs without DNS rebinding.
  */
 export async function resolvePublicDns(hostname: string, lookupFn: DnsLookupFn = defaultDnsLookup): Promise<PublicDnsResolution> {
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  const host = hostname.toLowerCase().replace(/(?<!\.)\.+$/, "");
   if (isBlockedHostname(host)) return { ok: false, kind: "blocked", error: `host ${hostname} is private or reserved` };
   const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ipVer = isIP(unbracketed);
@@ -189,7 +189,7 @@ export function createPinnedFetch(
   target: string | readonly ResolvedAddress[],
   family?: 4 | 6,
 ): PinnedFetch {
-  const normalizedHost = expectedHostname.toLowerCase().replace(/\.+$/, "");
+  const normalizedHost = expectedHostname.toLowerCase().replace(/(?<!\.)\.+$/, "");
   const pinnedRecords: readonly ResolvedAddress[] =
     typeof target === "string"
       ? [{ address: target, family: family ?? (isIP(target) === 6 ? 6 : 4) }]
@@ -280,7 +280,7 @@ export function createPinnedFetch(
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       throw new Error(`Pinned fetch refused unsupported protocol ${url.protocol}`);
     }
-    if (url.hostname.toLowerCase().replace(/\.+$/, "") !== normalizedHost) {
+    if (url.hostname.toLowerCase().replace(/(?<!\.)\.+$/, "") !== normalizedHost) {
       throw new Error("Pinned fetch refused mismatched hostname");
     }
     const isHttps = url.protocol === "https:";
