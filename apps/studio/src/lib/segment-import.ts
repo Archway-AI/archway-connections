@@ -99,9 +99,6 @@ function readExport(input: unknown): ImportResult {
     if (ids.has(row.id) || switches.has(trigger)) {
       return { ok: false, error: prefix + "Duplicate subscription ID or trigger. Include each subscription once." };
     }
-    if (row.enabled && (trigger === "Checkout Started" || trigger === "Order Completed")) {
-      return { ok: false, error: prefix + "Keep checkout and order triggers disabled in the test export." };
-    }
     const emptyDisabled = !row.enabled && fields(row.settings);
     const supported = trigger === "Identify" ? profileSettings(row.settings) : eventSettings(row.settings);
     if (!emptyDisabled && !supported) {

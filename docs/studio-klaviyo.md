@@ -22,7 +22,10 @@ The browser converts the [subscription records](https://github.com/segmentio/pub
 | --- | --- |
 | [Upsert Profile](https://github.com/segmentio/action-destinations/blob/main/packages/destination-actions/src/destinations/klaviyo/upsertProfile/index.ts) for Identify | Updates a profile. The user ID maps to the external ID. Supported optional paths cover email and first and last names. |
 | [Track Event](https://github.com/segmentio/action-destinations/blob/main/packages/destination-actions/src/destinations/klaviyo/trackEvent/index.ts) for Product Added or Product Viewed | Uses the event name as the metric and the Connections event ID for retries. Archway converts product properties to its Klaviyo fields. Compare the actual item ID, name, amount and timestamp before planning a migration. |
-| Checkout Started and Order Completed | Remain disabled. |
+| Checkout Started | Off by default. When enabled, sends the named metric with checkout items and their value and currency. |
+| Order Completed | Off by default. When enabled, maps a browser `purchase_observed` to the named metric with the observed order ID, items and value. This does not verify payment. If a commerce engine is active, both routes hold the browser order for the trusted source. |
+
+Changing an enabled trigger requires a new review. Reopen an older setup preview before saving it. The original three-trigger Segment relay keeps its existing target on rollback.
 
 Selecting an export does not authenticate its origin. Confirm that it comes from the intended destination. Only switch states carry over. Both routes require a known user and marketing consent, even if the old mapping also used anonymous IDs. The importer blocks partial pages, mixed destinations, duplicate rules, custom expressions, unsupported fields, list or subscription actions and warehouse schedules. If a rule needs a different transformation, leave that workload on Segment until it can be mapped and tested separately.
 
@@ -62,7 +65,9 @@ The test uses real navigation, signed OIDC login, Studio’s backend proxy, Post
 
 The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
-The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
+The warehouse checks cover the silent baseline, a postal-code-only change, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
+
+A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, stops a queued checkout after withdrawal and compares the restored settings across the API, CLI and MCP. These extra events stay outside the three-trigger qualification receipt.
 
 This proof covers a synthetic Segment destination subscriptions export, the version 1 mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
 

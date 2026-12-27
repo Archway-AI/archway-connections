@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { klaviyoAdapter, segmentAdapter } from "@archwayai/connections-destinations";
 import { eq } from "drizzle-orm";
-import { destinations, sources } from "../src/db/schema.ts";
+import { destinations, events, sources } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp } from "./helpers.ts";
 
@@ -41,7 +41,7 @@ async function setup(ctx: TestContext) {
       ...(event === "Order Completed" && { properties: { orderId: "sample", currency: "USD", revenue: 42 } }),
     },
   });
-  return { t, httpSourceId: http.json.id, source: pixel.json.id, migrate, review, save, track };
+  return { t, httpSourceId: http.json.id, source: pixel.json.id, writeKey: pixel.json.write_key, migrate, review, save, track };
 }
 
 it("imports one test pair, preserves disabled mappings, drains and hands off only future consented traffic", async ctx => {
@@ -82,12 +82,82 @@ it("imports one test pair, preserves disabled mappings, drains and hands off onl
   assert.equal(t.vendor.requests.length, 0);
 });
 
+it("rehearses explicitly enabled checkout and observed orders on both routes without verifying a sale", async ctx => {
+  const { t, review, migrate, track, writeKey } = await setup(ctx);
+  const all = { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: true })) };
+  const previous = await review();
+  const plan = await migrate({ action: "review", manifest: all });
+  assert.equal(plan.status, 200, plan.text);
+  assert.deepEqual(plan.json.mappings.slice(3), [
+    { trigger: "Checkout Started", event: "checkout_started", action: "Create event", enabled: true },
+    { trigger: "Order Completed", event: "purchase_observed", action: "Create event", enabled: true },
+  ]);
+  const install = (revision: string) => migrate({ action: "setup", manifest: all, revision });
+  assert.equal((await install(previous.json.revision)).json.error, "stale_preview");
+  assert.equal((await install(plan.json.revision)).json.owner, "segment");
+  const routes = await t.db.select().from(destinations);
+  assert.equal(routes.length, 2);
+  for (const route of routes) {
+    assert.ok(route.testMode);
+    assert.deepEqual(route.config.eventMap, {
+      product_added: "Product Added", product_view: "Product Viewed",
+      checkout_started: "Checkout Started", purchase_observed: "Order Completed",
+    });
+  }
+  const relay = routes.find(d => d.type === "segment")!.id;
+  const direct = routes.find(d => d.type === "klaviyo")!.id;
+  assert.deepEqual((await track("web_cart_0001", "Checkout Started")).json.results[0].routed, { [relay]: "pending" });
+  assert.deepEqual((await track("web_order_0001", "Order Completed")).json.results[0].routed, { [relay]: "pending" });
+  assert.equal((await track("web_order_0001", "Order Completed")).json.results[0].status, "duplicate");
+  const wrongType = await t.call("POST", "/v1/batch", { key: writeKey, body: {
+    batch: [{ type: "page", event: "Checkout Started", userId: "example", messageId: "web_page_0001", consent: { scope: "marketing" } }],
+  } });
+  assert.deepEqual(wrongType.json.results[0].routed, { [relay]: "filtered" });
+  assert.equal((await migrate({ action: "preview", to: "direct" })).json.result.unsettled, 2);
+  await runWorkerOnce(t.deps);
+  await runWorkerOnce(t.deps);
+  const preview = await migrate({ action: "preview", to: "direct" });
+  assert.equal(preview.json.result.unsettled, 0);
+  assert.deepEqual(preview.json.result.comparison, { both: 2, neither: 1, segment_only: 0, direct_only: 0 });
+  assert.equal((await migrate({ action: "apply", to: "direct", revision: preview.json.result.revision })).json.owner, "direct");
+  assert.deepEqual((await track("web_order_0002", "Order Completed")).json.results[0].routed, { [direct]: "pending" });
+  const [stored] = await t.db.select().from(events).where(eq(events.eventId, "web_order_0002"));
+  assert.equal(stored?.eventName, "purchase_observed");
+  assert.equal(stored?.trust, 1);
+  await runWorkerOnce(t.deps);
+  const engine = await t.call("POST", base + "/sources", { admin: true, body: { kind: "engine", environment: "test", name: "Signed" } });
+  assert.equal(engine.status, 201);
+  assert.deepEqual((await track("web_order_0003", "Order Completed")).json.results[0].routed, { [direct]: "skipped" });
+  assert.deepEqual((await track("web_cart_0002", "Checkout Started")).json.results[0].routed, { [direct]: "pending" });
+  await runWorkerOnce(t.deps);
+  const rollback = await migrate({ action: "preview", to: "segment" });
+  assert.deepEqual(rollback.json.result.comparison, { both: 2, neither: 4, segment_only: 0, direct_only: 0 });
+  assert.equal((await migrate({ action: "apply", to: "segment", revision: rollback.json.result.revision })).json.owner, "segment");
+  assert.deepEqual((await track("web_order_0004", "Order Completed")).json.results[0].routed, { [relay]: "skipped" });
+  assert.deepEqual((await track("web_cart_0003", "Checkout Started", "denied")).json.results[0].routed, { [relay]: "blocked_consent" });
+  assert.deepEqual((await track("web_order_0005", "Order Completed", "denied")).json.results[0].routed, { [relay]: "blocked_consent" });
+  assert.equal(t.vendor.requests.length, 0);
+});
+
+it("keeps checkout-only routing separate from orders and rejects a legacy relay for that mapping", async ctx => {
+  const { t, migrate, track } = await setup(ctx);
+  const checkout = {
+    ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: s.trigger === "Checkout Started" })),
+  };
+  const plan = await migrate({ action: "review", manifest: checkout });
+  assert.equal((await migrate({ action: "setup", manifest: checkout, revision: plan.json.revision })).json.owner, "segment");
+  assert.deepEqual(Object.values((await track("only_cart_0001", "Checkout Started")).json.results[0].routed), ["pending"]);
+  assert.deepEqual(Object.values((await track("only_cart_0002", "Order Completed")).json.results[0].routed), ["filtered"]);
+  await t.db.update(destinations).set({ config: { region: "us", targets: ["Klaviyo"] } }).where(eq(destinations.type, "segment"));
+  assert.equal((await migrate({ action: "inspect" })).json.error, "website_route_conflict");
+});
+
 it("rejects unsupported imports, cross-source changes, live routes and changes after review", async ctx => {
   const { t, httpSourceId, source, migrate, review, save } = await setup(ctx);
   assert.equal((await migrate({ action: "review", source_id: httpSourceId, manifest })).json.error, "test_pixel_required");
   for (const invalid of [
     { ...manifest, unexpected: true },
-    { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: true })) },
+    { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: "true" })) },
     { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, trigger: "Identify" })) },
     { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: false })) },
   ]) {

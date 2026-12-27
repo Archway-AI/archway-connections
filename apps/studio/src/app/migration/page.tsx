@@ -47,7 +47,7 @@ const messages: Record<string, string> = {
   website_test_workspace_required: "Choose an isolated test workspace without production sources. Consent applies across the workspace.",
   test_pixel_required: "Choose an enabled test Pixel source. Marketing consent must be explicit.",
   website_route_conflict: "This source has a conflicting route or edited mappings. Check Destinations before continuing.",
-  invalid_website_migration: "Unsupported mappings. Use each trigger in the example once and keep checkout and order events disabled. Enable at least one supported trigger.",
+  invalid_website_migration: "Unsupported mappings. Use each trigger in the example once and enable at least one.",
   website_adapters_unavailable: "This workspace needs both Segment and Klaviyo adapters.",
   invalid_handoff_state: "The active route changed. Refresh to review the current owner.",
   stale_preview: "Settings changed since your review. Refresh and preview again.",
@@ -269,6 +269,11 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
               ))}
             </ul>
             <p className="text-sm text-ds-muted">Both routes require a user ID and marketing consent. Profile updates leave subscriptions unchanged.</p>
+            {state.mappings.some(m => m.enabled && m.event === "purchase_observed") && (
+              <p className="text-sm text-ds-muted">
+                Order Completed records a browser observation. It does not confirm payment. When a commerce engine is active, its verified order takes priority.
+              </p>
+            )}
           </>
         )}
         {state?.state === "review" && (

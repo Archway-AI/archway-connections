@@ -9,7 +9,7 @@ import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { verifyDiagnosis, verifySurfaces } from "./stage1-surfaces.mjs";
+import { verifyConfigAccess, verifyDiagnosis, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -68,7 +68,7 @@ async function createWebsite(page, appOrigin) {
   return source;
 }
 
-test("Stage 1 in Studio", { timeout: 600_000 }, async t => {
+async function withWebsite(t, run) {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const fixture = await startFixture(cleanup, { secondWorkspace: true });
@@ -86,16 +86,8 @@ test("Stage 1 in Studio", { timeout: 600_000 }, async t => {
   try {
     const source = await createWebsite(page, fixture.appOrigin);
     t.diagnostic("OIDC login, test Pixel creation and reopen passed");
-    await screenshot(page, "01-source");
-    const { websiteProfile, retryEventId, storefront } = await website(t, page, browser, source, fixture);
-    await warehouse(t, page, fixture, websiteProfile);
-    await verifySurfaces(fixture, "paused");
-    assert.ok(completeRehearsal(fixture.vendor.checkpoints), "The receiver checks must match the qualification command");
-    t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
-    await verifyDebugger(t, page, fixture, source, retryEventId, screenshot);
-    await verifyUncertainSummary(t, page, fixture, storefront);
+    await run(page, browser, source, fixture);
     assert.deepEqual(errors, []);
-    if (output) await writeReceipts(fixture.vendor);
   } catch (err) {
     const path = new URL(page.url()).pathname;
     const headings = await page.locator("h1,h2,[role=alert]").allTextContents();
@@ -104,7 +96,101 @@ test("Stage 1 in Studio", { timeout: 600_000 }, async t => {
     if (err?.name === "AssertionError") throw err;
     assert.fail(String(err?.message ?? err).replace(/\?[^\s"']+/g, "?[redacted]"));
   }
-});
+}
+
+test("Stage 1 in Studio", { timeout: 600_000 }, t => withWebsite(t, async (page, browser, source, fixture) => {
+  await screenshot(page, "01-source");
+  const { websiteProfile, retryEventId, storefront } = await website(t, page, browser, source, fixture);
+  await warehouse(t, page, fixture, websiteProfile);
+  await verifySurfaces(fixture, "paused");
+  assert.ok(completeRehearsal(fixture.vendor.checkpoints), "The receiver checks must match the qualification command");
+  t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
+  await verifyDebugger(t, page, fixture, source, retryEventId, screenshot);
+  await verifyUncertainSummary(t, page, fixture, storefront);
+  if (output) await writeReceipts(fixture.vendor);
+}));
+
+test("Explicit checkout and order mappings in Studio", { timeout: 240_000 }, t => withWebsite(t, async (page, browser, source, fixture) => {
+  const { vendor, drain, db, apiBaseUrl, readbackKey } = fixture;
+  const shop = await createStorefront({ browser, apiBaseUrl, writeKey: source.write_key });
+  fixture.cleanup.defer(shop.close);
+  const migrate = (name, action) => post(page, name, "/api/studio/migration", action);
+  const input = JSON.parse(await readFile(new URL("../docs/examples/segment-klaviyo-subscriptions.json", import.meta.url), "utf8"));
+  const checkout = input.data.subscriptions.find(row => row.trigger.includes("Checkout Started"));
+  checkout.enabled = true;
+  input.data.subscriptions.push({ ...checkout, id: "DemoSubscription5", name: "Order Completed",
+    trigger: 'type = "track" and event = "Order Completed"' });
+  input.data.pagination.totalEntries = input.data.subscriptions.length;
+  await page.locator('a[href="/migration"]:visible').first().click();
+  await page.getByLabel("Segment mappings").fill(JSON.stringify(input));
+  const review = await migrate("Review mappings", "review");
+  assert.deepEqual(review.mappings.filter(m => m.enabled).map(m => m.event),
+    ["identify", "product_added", "product_view", "checkout_started", "purchase_observed"]);
+  await visible(page, "Order Completed records a browser observation");
+  await screenshot(page, "15-commerce-review");
+  await page.getByRole("checkbox", { name: "Use Archway field mappings" }).check();
+  await migrate("Set up test routes", "setup");
+  await page.reload();
+  await visible(page, "Segment owns test delivery");
+  const original = await verifyConfigAccess(apiBaseUrl, readbackKey);
+  for (const route of original.config.resources.destinations) {
+    assert.equal(route.testMode, true);
+    assert.equal(route.config.eventMap.checkout_started, "Checkout Started");
+    assert.equal(route.config.eventMap.purchase_observed, "Order Completed");
+  }
+  await shop.consent("marketing");
+  await shop.identify("web-1", "shopper@example.test");
+  await shop.track("checkout_started");
+  await shop.track("purchase_observed");
+  await drain();
+  const { requests } = vendor;
+  assert.ok(requests.every(r => r.path === "segment"));
+  assert.deepEqual(requests.flatMap(r => r.body.batch.map(item => item.event ?? item.type)).sort(),
+    ["Checkout Started", "Order Completed", "identify"]);
+  const before = requests.length;
+  await migrate("Preview switch", "preview");
+  await migrate("Switch to Klaviyo", "apply");
+  await drain();
+  assert.equal(requests.length, before);
+  await shop.track("checkout_started");
+  const order = { order_id: "order-18", conversion_key: "order:order-18" };
+  await shop.track("purchase_observed", order);
+  const duplicate = await shop.track("purchase_observed", order);
+  assert.equal(duplicate.results[0].status, "duplicate");
+  await drain();
+  const delivered = requests.slice(before);
+  assert.equal(delivered.length, 2);
+  const events = [];
+  for (const { path, status, body } of delivered) {
+    assert.equal(path, "event");
+    assert.equal(status, 202);
+    const attributes = body.data.attributes;
+    const { rows: [row] } = await db.pool.query(
+      "select occurred_at, event_name, trust from events where event_id = $1", [attributes.unique_id]);
+    const purchase = row.event_name === "purchase_observed";
+    assert.equal(row.trust, 1);
+    if (purchase) assert.equal(attributes.unique_id, "purchase_order-18");
+    assert.equal(attributes.value, 24);
+    assert.equal(attributes.value_currency, "USD");
+    assert.deepEqual(attributes.properties.Items, [
+      { ProductID: "sku-17", ProductName: "Canvas tote", Quantity: 1, ItemPrice: 24, RowTotal: 24 },
+    ]);
+    events.push({ timestamp: Math.floor(row.occurred_at.getTime() / 1000),
+      metric: purchase ? "Order Completed" : "Checkout Started",
+      properties: { ItemNames: ["Canvas tote"], ...(purchase && { OrderId: "order-18" }) } });
+  }
+  assert.deepEqual(events.map(e => e.metric).sort(), ["Checkout Started", "Order Completed"]);
+  await vendor.check("Two commerce metrics", [{ externalId: "web-1", events }], ["web-2"]);
+  await shop.track("checkout_started");
+  await shop.consent("denied");
+  await drain();
+  assert.equal(requests.length, before + 2);
+  await migrate("Preview rollback", "preview");
+  await migrate("Return to Segment", "apply");
+  await visible(page, "Segment owns test delivery");
+  assert.equal((await verifyConfigAccess(apiBaseUrl, readbackKey)).revision, original.revision);
+  t.diagnostic("Five opt-in mappings. Two commerce metrics confirmed by GET. One order duplicate and one withdrawn checkout stopped. Original config restored.");
+}));
 
 async function post(page, name, endpoint, action, expected = 200) {
   const result = page.waitForResponse(r => r.request().method() === "POST" &&
@@ -214,7 +300,7 @@ async function website(t, page, browser, source, fixture) {
   await click(page, "Load example");
   const manifest = page.getByLabel("Segment mappings");
   const example = JSON.parse(await manifest.inputValue());
-  example.subscriptions[4].enabled = true;
+  example.subscriptions[4].trigger = "Identify";
   await manifest.fill(JSON.stringify(example));
   await migrate("Review mappings", "review", 400);
   await visible(page, "Unsupported mappings.");

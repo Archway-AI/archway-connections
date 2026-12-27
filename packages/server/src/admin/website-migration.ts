@@ -14,20 +14,20 @@ const actions = {
   "Identify": { event: "identify", action: "Update profile" },
   "Product Added": { event: "product_added", action: "Create event" },
   "Product Viewed": { event: "product_view", action: "Create event" },
-  "Checkout Started": { event: "checkout_started", action: null },
-  "Order Completed": { event: "purchase_observed", action: null },
+  "Checkout Started": { event: "checkout_started", action: "Create event" },
+  "Order Completed": { event: "purchase_observed", action: "Create event" },
 } as const;
 const triggers = Object.keys(actions) as (keyof typeof actions)[];
 const relayTarget = "Klaviyo (Actions)";
 const legacyRelayConfig = segmentConfig.parse({ targets: ["Klaviyo"] });
+const legacyTriggers = new Set(["Identify", "Product Added", "Product Viewed"]);
 const manifest = z.strictObject({
   schema_version: z.literal("1"),
   destination: z.literal("Klaviyo"),
   subscriptions: z.array(z.strictObject({ trigger: z.enum(triggers), enabled: z.boolean() })).length(triggers.length),
 }).refine(({ subscriptions }) =>
   new Set(subscriptions.map(s => s.trigger)).size === triggers.length &&
-  subscriptions.some(s => s.enabled) &&
-  subscriptions.every(s => !s.enabled || actions[s.trigger].action !== null));
+  subscriptions.some(s => s.enabled));
 
 const source_id = z.uuid().toLowerCase();
 const revision = z.string().regex(/^[0-9a-f]{64}$/);
@@ -142,9 +142,10 @@ export function websiteMigration(deps: Deps, workspaceId: string, input: z.infer
 
     if (pair.length !== 2 || !segment || !direct || segment.enabled === direct.enabled) conflict("website_route_conflict");
     const mappings = mappingsFor(direct.eventFilter.include ?? []);
-    if (!mappings.some(m => m.enabled) || mappings.some(m => m.enabled && !m.action)) conflict("website_route_conflict");
+    if (!mappings.some(m => m.enabled)) conflict("website_route_conflict");
     const [relayRoute, directRoute] = testRoutes(workspaceId, sourceId, mappings, now);
-    const legacy = input.action !== "setup" && isDeepStrictEqual(segment.config, legacyRelayConfig);
+    const legacy = input.action !== "setup" && isDeepStrictEqual(segment.config, legacyRelayConfig) &&
+      mappings.every(m => !m.enabled || legacyTriggers.has(m.trigger));
     assertRoute(segment, legacy ? { ...relayRoute, config: legacyRelayConfig } : relayRoute);
     assertRoute(direct, directRoute);
     const owner = direct.enabled ? "direct" : "segment";

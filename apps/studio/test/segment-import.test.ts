@@ -69,7 +69,16 @@ it("rejects partial pages, mixed destinations and ambiguous subscriptions", () =
   reject(response([view, { ...added, trigger: view.trigger }]), /Duplicate/);
   reject(response([]));
   reject(response([checkout]));
-  reject(response([view, { ...checkout, enabled: true }]), /trigger/);
+  reject(response([view, { ...checkout, enabled: true, settings: {} }]), /settings/);
+});
+
+it("accepts reviewed checkout and order metric paths without enabling other triggers", () => {
+  const order = { ...checkout, id: "order", enabled: true, trigger: 'type = "track" and event = "Order Completed"' };
+  const imported = parseSegmentImport(response([order, { ...checkout, enabled: true }]));
+  assert.ok(imported.ok);
+  assert.deepEqual(imported.manifest.subscriptions.filter(row => row.enabled).map(row => row.trigger),
+    ["Checkout Started", "Order Completed"]);
+  reject(response([{ ...order, settings: { ...order.settings, unique_id: { "@path": "$.properties.orderId" } } }]), /settings/);
 });
 
 it("rejects custom triggers, subscriptions, warehouse models and metadata instead of dropping them", () => {
