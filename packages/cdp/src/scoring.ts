@@ -501,13 +501,15 @@ function readScores(kernel: ScoringWasm, pointer: number, rows: readonly Scoring
     const offset = OUTPUT_HEADER + row * OUTPUT_WIDTH;
     const read = (i: number) => output.getFloat64((offset + i) * 8, true);
     const next = read(7);
+    const sendTimeDistribution = new Array<number>(24);
+    for (let hour = 0; hour < 24; hour++) sendTimeDistribution[hour] = read(12 + hour);
     const { frequency, monetaryAvg } = normalizeClv(features.clv);
     return {
       rfmRecency: read(0), rfmFrequency: read(1), rfmMonetary: read(2), rfmSegment: SEGMENTS[read(3)]!,
       pAlive: read(4), predictedOrders90d: read(5), predictedClv365d: read(6),
       predictedAov: expectedSpend(model, frequency, monetaryAvg), expectedNextOrderDays: next < 0 ? null : next,
       engagementScore: read(8), engagementStatus: STATUSES[read(9)]!,
-      bestLocalHour: read(10), sendTimeConfidence: read(11), sendTimeDistribution: Array.from({ length: 24 }, (_, h) => read(h + 12)),
+      bestLocalHour: read(10), sendTimeConfidence: read(11), sendTimeDistribution,
     };
   });
   return { engine: "wasm", model, scores };
