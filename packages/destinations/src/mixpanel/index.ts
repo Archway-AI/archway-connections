@@ -13,6 +13,7 @@ import type { ActionDestinationAdapter, ActionMappedItem, ItemOutcome, SendConte
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { z } from "zod";
+import { scalarProps } from "../adapter-helpers.ts";
 import { stableEventUuid } from "../uuid.ts";
 
 export const MIXPANEL_HOSTS = { us: "https://api.mixpanel.com", eu: "https://api-eu.mixpanel.com" } as const;
@@ -38,14 +39,6 @@ export type MixpanelProfileSet = z.infer<typeof ProfileSetSchema>;
 /** event_id when it already fits Mixpanel's $insert_id rules, otherwise a stable UUID derived from it. */
 export function mixpanelInsertId(eventId: string): string {
   return /^[A-Za-z0-9-]{1,36}$/.test(eventId) ? eventId : stableEventUuid(eventId, "mixpanel");
-}
-
-function scalarProps(src: Record<string, unknown>): Record<string, string | number | boolean | null> {
-  const out: Record<string, string | number | boolean | null> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === "string" || typeof v === "boolean" || v === null || (typeof v === "number" && Number.isFinite(v))) out[k] = v;
-  }
-  return out;
 }
 
 const distinctIdOf = (event: ArchwayEvent): string | undefined => event.identity.user_id ?? event.identity.instance_id ?? undefined;

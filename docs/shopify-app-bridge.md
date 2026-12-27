@@ -40,6 +40,42 @@ for an earlier installation.
 A `200` is final, including `duplicate`, `ignored` and a recorded mapping rejection (see `engine-rejections`). Limits
 apply per shop, through the source's `rate_limit_per_minute`.
 
+## Order attribution
+
+A paid order also gets its attribution fact, by the same step as an order on the engine route (see `engine-source.md`).
+The fact is read from the cart attributes `__archway_consent`, `__archway_cid`, `__archway_touches` and
+`__archway_click_ids`. The touches and their ad ids need `analytics` consent. The click ids need `marketing` consent.
+
+The attribution step runs before the purchase event is stored, under shared shop/source ownership checks so an order is
+never visible in `events` ahead of its consent refusal or links. If persisting a refusal or link fails, the answer is
+`503 {"error":"retry"}` and no purchase event is stored. If only inserting the `order_attribution` fact fails, a savepoint
+still commits the refusals and links, stores the order event, and answers `503 {"error":"retry"}`; the app's retry answers
+`duplicate` and records the fact. If the shop is uninstalled or begins erasing between the attribution commit and purchase
+ingestion, the newly created unaccepted fact and eligible fallback links are reconciled and removed before answering
+`409 {"error":"source_disabled"}` (when uninstalled/disabled) or `503 {"error":"shop_erasing"}` (while erasing), and any
+interrupted cleanup (including fallback-only links) is reconciled on retry, prune, or reinstall. The same retry rules hold
+for an invalid/rejected order: it answers `200` once the step succeeds and `503` while the step fails, and each rejected
+attempt adds one row to `engine-rejections`. An order that is paid long after it was placed has its fact too, because the
+bridge does not check the order's own date.
+
+A paid order gets a row in `order_attribution`, unless the shopper refused. The row holds the order ID, the values that the
+consent allows, and SHA-256 hashes, without a key, of the checkout token, the visitor, and the email, phone and customer ID
+that the order names. The table `attribution_links` holds the same hashes, and for each phone also the hash of its number
+behind `00`, and the hash of its national form for a US or Canadian one. They let a later refusal or erasure find the
+order. The checkout token itself is not stored. An order whose cart has no `__archway_consent` has the scope `none`: it
+holds no visitor id, touch, ad id or click id, it is not readable, and it refuses nothing.
+
+What a refusal or a redaction leaves:
+
+| What happened | What stays for attribution |
+| --- | --- |
+| The order or its cart refuses, or the pixel refuses at its checkout | The hashes of the order and the checkout, which refuse a copy that arrives later. No row and no link. |
+| A customer redaction by customer ID, email, phone or order | The same two hashes for each order, and the hash of each redacted identity (a tombstone). A second pass 30 minutes later takes away what a request that overlapped the first pass wrote. |
+| The visitor withdraws later | The hash of the visitor with the time, a closure of each earlier order, and the row of each order with its ID and times and nothing else. A link between an order, its checkout and the visitor can stay. |
+| The visitor lowers the consent to `analytics` | The row without its click ids. A hash of the click ids stays, so that the same order sent again agrees with the row. |
+
+A shop redaction deletes every row of the shop.
+
 ## Web pixel
 
 `provision` answers `pixel.publishableKey` and `pixel.lastEventAt`. The key is the same on every call and writes only to
@@ -64,16 +100,18 @@ The key takes only what the pixel sends: the Shopify customer events `page_viewe
 Email, first name and last name are stored only under `marketing` consent. Phone and postal address, country included,
 are never stored. This also holds for a purchase merged from an order and a checkout, and for its refunds. From the pixel
 source only the fields that Shopify's customer events convert to are kept, without a customer ID. For both sources, page
-addresses keep only campaign and click parameters. Email addresses and long keys in a page path, and email addresses in a
-title, are replaced with `redacted`. A discount code that holds an email address, or a phone number that starts with `+`, is left out. Customer and order IDs stay
-under `analytics`, so erasure can find the person.
+addresses keep only campaign, ad and click parameters. Ad parameters (`ad_id`, `fbadid`, `tw_adid`, `adset_id`,
+`campaign_id`, `placement`, `utm_id`) need `analytics` consent and click parameters need `marketing`. Email addresses and long keys in a page path, and email addresses in a
+title, are replaced with `redacted`. A discount code that holds an email address, or a phone number that starts with `+`, is
+left out. Customer and order IDs stay under `analytics`, so erasure can find the person.
 
 An order without consent still holds its order number and ID (inside the event ID), amounts, currency and items. It also
 holds the discount codes that the buyer entered, as `coupon` and `discount_codes`. Automatic discounts and discounts that
 staff set are left out. The pixel source stores no discount codes.
 
 An order without consent also holds two keyed hashes, in columns of the event row: one of the checkout token and one of
-the customer ID. They are pseudonymous and are never sent to a destination or a copy. They are deleted with the row.
+the customer ID. They are pseudonymous and are never sent to a destination or a copy. They are deleted with the row. Its
+attribution row is described under "Order attribution".
 
 A later withdrawal of marketing consent stops further sends to marketing destinations. It does not rewrite events that are
 already stored: their contact details stay until pruning (events older than 90 days by default, where the deployment runs

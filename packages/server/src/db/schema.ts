@@ -640,17 +640,19 @@ export const configApplyReceipts = pgTable("config_apply_receipts", {
 ]);
 
 /**
- * Attribution facts of a paid order, read from its cart attributes. One row for each order, written once from the first signed copy and never updated, and never part of the order's event.
+ * Attribution facts of a paid order, read from its cart attributes. One row for each order that is not refused, written once from the first signed copy, and never part of the order's event. Only a refusal, an
+ * erasure and prune take values away.
  * Only order-attribution.ts reads it, through the view order_attribution_readable. The hash columns are what refusals and erasure tombstones are matched by (keyed like the tombstones).
- * Prune empties a fact that the view hides (scope 'none', every value and hash null) and keeps its key, so a later copy of the order cannot insert a readable fact.
+ * A fact that a withdrawal hides is emptied (scope 'none', every value and hash null) and keeps its key. A fact that is refused for good is deleted.
  */
 export const orderAttribution = pgTable("order_attribution", {
   workspaceId: workspaceFk(),
   /** The canonical order id, the one ingest correlates an order by (properties.order_id of the purchase). */
   orderId: text("order_id").notNull(),
-  /** The stated scope: the strictest of the cart, the order's own consent and Global Privacy Control. 'none' is below analytics, or a fact that prune emptied. */
+  /** The stated scope: the strictest of the cart, the order's own consent and Global Privacy Control. 'none' is an order that states no consent, or a fact that was emptied. */
   scope: text("scope", { enum: ["analytics", "marketing", "none"] }).notNull(),
   visitorId: text("visitor_id"),
+  /** Not written: the checkout token is stored as `checkoutHash` only. Prune clears old values. */
   checkoutId: text("checkout_id"),
   touches: jsonb("touches").$type<Record<string, unknown>[]>(),
   clickIds: jsonb("click_ids").$type<Record<string, string>>(),
@@ -706,4 +708,5 @@ export const attributionLinks = pgTable("attribution_links", {
 }, (t) => [
   primaryKey({ columns: [t.workspaceId, t.anchorHash, t.keyHash, t.day] }),
   index("attribution_links_day_ix").on(t.day),
+  index("attribution_links_key_ix").on(t.workspaceId, t.keyHash),
 ]);

@@ -14,7 +14,7 @@ import { PROFILE_RESOLVE_SQL } from "../src/cdp/profile-resolve.ts";
 import { runJourneyWorkerCycle } from "../src/cdp/journey-worker.ts";
 import { createDb, runCdpMigrations, runMigrations } from "../src/db/client.ts";
 import type { Deps } from "../src/deps.ts";
-import { erasureHashOf } from "../src/lifecycle.ts";
+import { eraseOrders, erasureHashOf } from "../src/lifecycle.ts";
 import { ADMIN_KEY, SECRET_KEY, createTestApp, createTestDb, fixtureCredentials, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 import { rewindConnectionsTables } from "./upgrade-fixture.ts";
@@ -64,11 +64,17 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     assert.ok(e28.when > e27.when);
     assert.ok(e29.when > e28.when);
     const e30 = JOURNAL.entries.find((e) => e.tag === "0030_creator_codes");
+    const e31 = JOURNAL.entries.find((e) => e.tag === "0031_attribution_links_key");
     assert.ok(e30);
+    assert.ok(e31);
+    assert.equal(e30.idx, 25);
+    assert.equal(e31.idx, 26);
+    assert.equal(e31.when, 1798516800001);
     assert.ok(e30.when > e29.when);
-    const after = JOURNAL.entries.slice(JOURNAL.entries.indexOf(e30) + 1);
-    assert.deepEqual(after.slice(0, 2).map(e => e.tag), ["0031_retl_dependencies", "0032_contract_review"]);
-    let prior = e30;
+    assert.ok(e31.when > e30.when);
+    const after = JOURNAL.entries.slice(JOURNAL.entries.indexOf(e31) + 1);
+    assert.deepEqual(after.slice(0, 2).map(e => e.tag), ["0032_retl_dependencies", "0033_contract_review"]);
+    let prior = e31;
     for (const entry of after) {
       assert.equal(entry.idx, prior.idx + 1);
       assert.ok(entry.when > prior.when);
@@ -439,6 +445,16 @@ describe("Profile & Decisioning API", () => {
     assert.equal(other.json.profile_id, profileB);
     assert.deepEqual(other.json.traits, { country: "CA", tier: "bronze" });
     assert.notEqual(other.headers.get("etag"), etag);
+  });
+
+  it("drops cached decisions at once after the erasure of an order", async () => {
+    const w = await seedWorkspace(t, { slug: "decision-order-erasure", scope: "marketing" });
+    const created = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, { admin: true, body: { customer_id: "or_cust" } });
+    assert.equal(created.status, 201, created.text);
+    const cached = async () => (await decide(w.slug, { customer_id: "or_cust" })).headers.get("x-decision-cache");
+    assert.deepEqual([await cached(), await cached()], ["MISS", "HIT"]);
+    await eraseOrders(t.deps, w.workspaceId, ["order_1"]);
+    assert.equal(await cached(), "MISS");
   });
 
   it("drops cached decisions at once after a consent withdrawal and after an erasure", async () => {

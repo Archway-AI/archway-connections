@@ -43,16 +43,17 @@ const IDENTIFIER_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const RETL_SOURCE_PREFIX = "retl:";
 
 const FORBIDDEN_SECRET_KEY_RE =
-  /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
+  /^(?:api[_-]?keys?|api[_-]?token|project[_-]?api[_-]?key|private[_-]?api[_-]?key|api[_-]?secret|access[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?secrets?|service[_-]?secret|hmac[_-]?secret|jwt[_-]?secret|write[_-]?key|password|passwd|passphrase|secret|bearer[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|bridge[_-]?token|encryption[_-]?key|master[_-]?key|session[_-]?secret|shared[_-]?secret|sealed[_-]?credentials|webhook[_-]?secret|service[_-]?account[_-]?key|x-api-key|authorization|cookie)$/i;
 
 const RAW_SECRET_VALUE_RULES: ReadonlyArray<{ readonly rule: string; readonly pattern: RegExp }> = [
   { rule: "resend_key", pattern: /(?:^|\b)re_[A-Za-z0-9]{12,}/ },
   { rule: "stripe_key", pattern: /(?:^|\b)(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}/ },
+  { rule: "provider_sk", pattern: /(?:^|\b)sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}/ },
   { rule: "webhook_secret", pattern: /(?:^|\b)whsec_[A-Za-z0-9]{12,}/ },
   { rule: "write_key", pattern: /(?:^|\b)wk_[A-Za-z0-9_-]{12,}/ },
   { rule: "posthog_key", pattern: /(?:^|\b)phc_[A-Za-z0-9_-]{12,}/ },
   { rule: "pat_token", pattern: /(?:^|\b)pat-[A-Za-z0-9_-]{12,}/ },
-  { rule: "shopify_token", pattern: /(?:^|\b)(?:shpat|shpca|shppa|shpss)_[A-Za-z0-9_-]{12,}/ },
+  { rule: "shopify_token", pattern: /(?:^|\b)(?:shpat|shpca|shppa|shpss|shpua)_[A-Za-z0-9_-]{12,}/ },
   { rule: "aws_access_key", pattern: /(?:^|\b)(?:AKIA|ASIA)[0-9A-Z]{16}/ },
   { rule: "github_token", pattern: /(?:^|\b)gh[pousr]_[A-Za-z0-9]{20,}/ },
   { rule: "github_fine_grained_token", pattern: /(?:^|\b)github_pat_[A-Za-z0-9_]{20,}/ },
@@ -61,6 +62,7 @@ const RAW_SECRET_VALUE_RULES: ReadonlyArray<{ readonly rule: string; readonly pa
   { rule: "jwt_token", pattern: /(?:^|\b)eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { rule: "sealed_envelope", pattern: /(?:^|\b)v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+/ },
   { rule: "archway_api_key", pattern: /(?:^|\b)arch_(?:live|test|sk)_[A-Za-z0-9_-]{16,}/ },
+  { rule: "archway_short_token", pattern: /(?:^|\b)(?:aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}/ },
   { rule: "auth_header_credential", pattern: /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=-]{16,}\b/i },
 ];
 
@@ -614,6 +616,12 @@ export function assertNoRawSecretsInConfigV1(config: unknown): void {
       const entries = Object.entries(record);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i]!;
+        if (scanRawSecretsInText(k) !== null || containsUriCredential(k, asset ?? "workspace")) {
+          throw new ConfigSecretRejectedError(
+            path,
+            `Raw secret detected in key under "${path}"; use structured { "$secretRef": "<scheme>:<ref>" } instead.`,
+          );
+        }
         if (k !== "$secretRef" && isAssetSecretKey(k)) {
           throw new ConfigSecretRejectedError(
             `${path}.${k}`,

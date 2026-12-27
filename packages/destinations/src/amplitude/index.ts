@@ -12,6 +12,7 @@ import type { ActionDestinationAdapter, ActionMappedItem, DeliveryError, ItemOut
 import { Item, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { z } from "zod";
+import { scalarProps } from "../adapter-helpers.ts";
 
 export const AMPLITUDE_ENDPOINTS = { us: "https://api2.amplitude.com/2/httpapi", eu: "https://api.eu.amplitude.com/2/httpapi" } as const;
 
@@ -50,14 +51,6 @@ function idsOf(event: ArchwayEvent): { user_id?: string; device_id?: string } | 
 }
 const matchInputsOf = (ids: { user_id?: string; device_id?: string }): string[] => [...(ids.user_id ? ["user_id"] : []), ...(ids.device_id ? ["device_id"] : [])];
 const NO_ID = "Amplitude needs identity.user_id or identity.instance_id of 5+ characters";
-
-function scalarProps(src: Record<string, unknown>): Record<string, string | number | boolean | null> {
-  const out: Record<string, string | number | boolean | null> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === "string" || typeof v === "boolean" || v === null || (typeof v === "number" && Number.isFinite(v))) out[k] = v;
-  }
-  return out;
-}
 
 /** price/quantity/revenue for a money event; a refund is negative revenue with revenueType "refund". */
 function revenueFields(event: ArchwayEvent): Pick<AmplitudeEvent, "price" | "quantity" | "revenue" | "revenueType"> {

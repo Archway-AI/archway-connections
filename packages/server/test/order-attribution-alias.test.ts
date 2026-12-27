@@ -12,14 +12,14 @@ after(async () => { await h.t.drop(); });
 
 type Event = Record<string, unknown>;
 const at = (hhmm: string) => `2026-12-06T${hhmm}:00Z`;
-const CONSENT_DENIED = { scope: "denied" };
-const CATEGORIES_DENIED = { analytics: false, marketing: false };
-const SEGMENT_DENIED = { categoryPreferences: { Analytics: false, Advertising: false } };
+const CONSENT = { scope: "analytics" };
+const CATEGORIES = { analytics: true, marketing: false };
+const SEGMENT = { categoryPreferences: { Analytics: true, Advertising: false } };
 
-/** The plain spelling: canonical names for everything. It denies, names an order and a checkout, and carries every kind of person key. */
+/** The plain spelling: canonical names for everything. It refuses marketing (a message that refuses everything stores no link), names an order and a checkout, and carries every kind of person key. */
 const base = (): Event => ({
   event_id: "alias_evt_1", event_name: "purchase", type: "track", occurred_at: at("10:59"), sent_at: "2026-12-06T10:59:30Z",
-  identity: { instance_id: "v_alias_1", user_id: "cu_alias_1" }, traits: { email: "alias@example.test", phone: "+1 555 040 1001" }, consent: CONSENT_DENIED,
+  identity: { instance_id: "v_alias_1", user_id: "cu_alias_1" }, traits: { email: "alias@example.test", phone: "+1 555 040 1001" }, consent: CONSENT,
   properties: { order_id: "o_alias_1", checkout_id: "co_alias_1", currency: "USD", value_minor: 4250 },
 });
 const without = (event: Event, ...keys: string[]): Event => Object.fromEntries(Object.entries(event).filter(([k]) => !keys.includes(k)));
@@ -45,9 +45,9 @@ const SPELLINGS: { name: string; event: () => Event; plain?: false }[] = [
   { name: "the user as `user_id` at the top level", event: () => ({ ...withoutIdentity(base(), "user_id"), user_id: "cu_alias_1" }) },
   { name: "the user as `context.archway.user_id`", event: () => ({ ...withoutIdentity(base(), "user_id"), context: { archway: { user_id: "cu_alias_1" } } }) },
   { name: "the email and phone as the traits of an identify, in its properties", event: () => ({ ...without(base(), "traits", "event_name"), type: "identify", event_name: "identify", properties: { traits: { email: "alias@example.test", phone: "+1 555 040 1001" }, order_id: "o_alias_1", checkout_id: "co_alias_1" } }), plain: false },
-  { name: "the consent as categories", event: () => ({ ...base(), consent: CATEGORIES_DENIED }) },
-  { name: "the consent as `context.consent` of Segment", event: () => ({ ...without(base(), "consent"), context: { consent: SEGMENT_DENIED } }) },
-  { name: "the consent as the nested consent of the Pixel", event: () => ({ ...without(base(), "consent"), context: { archway: { consent: CONSENT_DENIED } } }) },
+  { name: "the consent as categories", event: () => ({ ...base(), consent: CATEGORIES }) },
+  { name: "the consent as `context.consent` of Segment", event: () => ({ ...without(base(), "consent"), context: { consent: SEGMENT } }) },
+  { name: "the consent as the nested consent of the Pixel", event: () => ({ ...without(base(), "consent"), context: { archway: { consent: CONSENT } } }) },
   { name: "the order as `orderId`", event: () => withProperties(base(), { orderId: "o_alias_1" }, "order_id") },
   { name: "the order as a conversion key", event: () => withProperties(base(), { conversion_key: "order:o_alias_1" }, "order_id") },
   // The message as received names the global id and its bare id; the plain event names the bare id only, so its rows are a subset and are not compared.

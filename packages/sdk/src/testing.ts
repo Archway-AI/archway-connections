@@ -8,6 +8,7 @@ import { parseEvent } from "@archwayai/connections-spec";
 import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spec";
 import type { DestinationAdapter, ErrorClass, MappedItem } from "./types.ts";
 
+export * from "./config-adapter-conformance.ts";
 export * from "./destination-contract.ts";
 
 export type FixtureSource = { url: string; retrievedOn: string; note?: string };

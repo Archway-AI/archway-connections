@@ -1,7 +1,7 @@
 // What a raw message names, from every place that the normalizer reads it from (ALIAS_PATHS in the spec package). The normalizer keeps the first alias that holds a text and drops the rest, and a value
 // that is no text; ingest, the erasure and the mappers read the event that it makes. A statement names all of them: every instance id, user id, previous id, order and event id that the message holds
 // under any alias, in any form that `idForms` reads (a text, a number, a boolean), and the email and phone that it holds. It reads fixed places only, so a message of any depth is read.
-import { ALIAS_PATHS, personKeysOf, toCanonicalInput, valuesAtPaths } from "@archwayai/connections-spec";
+import { ALIAS_PATHS, legacyPhonePersonKeys, personKeysOf, toCanonicalInput, valuesAtPaths } from "@archwayai/connections-spec";
 import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spec";
 import { idForms } from "./attribution-id.ts";
 import { aliasPreviousPersonKeys } from "./cdp/bridge.ts";
@@ -16,6 +16,9 @@ const unique = (values: readonly string[]): string[] => [...new Set(values)];
 /** The inputs that the person keys of an id are made from: a text as it came (its trimmed and untrimmed spellings are both keys), another scalar by every form. */
 const inputsOf = (value: unknown): string[] => (typeof value === "string" ? [value] : idForms(value));
 
+/** The keys of a phone: the present one, and the one under which an earlier release stored it, so that an erasure of either is met. */
+const phoneKeysOf = (phone: string): string[] => [...personKeysOf({ phone }), ...legacyPhonePersonKeys(phone)];
+
 /** The orders that an event id of the form `purchase_<id>` names. */
 const purchaseOrders = (eventId: unknown): string[] => (typeof eventId === "string" && eventId.startsWith("purchase_") ? unique([eventId.slice("purchase_".length), ...idForms(eventId.slice("purchase_".length))]) : []);
 
@@ -29,11 +32,11 @@ export function rawNamesOf(raw: unknown, alias: boolean, first = false): RawName
   for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.instance_id))) for (const input of inputsOf(value)) keys.push(...personKeysOf({ instance_id: input }));
   for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.user_id))) for (const input of inputsOf(value)) keys.push(...personKeysOf({ user_id: input }));
   for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.email))) if (typeof value === "string") keys.push(...personKeysOf({ email: value }));
-  for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.phone))) for (const input of inputsOf(value)) keys.push(...personKeysOf({ phone: input }));
+  for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.phone))) for (const input of inputsOf(value)) keys.push(...phoneKeysOf(input));
   // A Shopify pixel checkout names every email and phone that it holds, whatever `properties` holds and whichever the normalizer keeps (each when it is a text).
   for (const value of valuesAtPaths(raw, CHECKOUT_EMAIL_PATHS)) if (typeof value === "string") keys.push(...personKeysOf({ email: value }));
   // Each place on its own, as the other phone paths are read: a number is named as the normalizer names it (its text).
-  for (const value of valuesAtPaths(raw, CHECKOUT_PHONE_PATHS)) for (const input of inputsOf(value)) keys.push(...personKeysOf({ phone: input }));
+  for (const value of valuesAtPaths(raw, CHECKOUT_PHONE_PATHS)) for (const input of inputsOf(value)) keys.push(...phoneKeysOf(input));
   if (alias) for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.previous_id))) for (const input of inputsOf(value)) keys.push(...aliasPreviousPersonKeys({ type: "alias", properties: { previous_id: input } } as unknown as ArchwayEvent));
   const conversion = valuesAtPaths(raw, ALIAS_PATHS.conversion_key).flatMap((v) => (typeof v === "string" && v.startsWith("order:") ? idForms(v.slice("order:".length)) : []));
   const orders = [...valuesAtPaths(raw, ALIAS_PATHS.order_id).flatMap(idForms), ...conversion, ...valuesAtPaths(raw, ALIAS_PATHS.event_id).flatMap(purchaseOrders)];

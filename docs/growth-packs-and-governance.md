@@ -145,7 +145,7 @@ A second report, [creator credit from discount codes](creator-credit.md), credit
 
 ### Privacy
 
-Order facts come only from `order_attribution_readable`, never from `order_attribution`. That view decides at read time. A consent refusal, a withdrawal, or an erasure tombstone of any key an order reaches removes that order from the next report. No job has to run first. The end-to-end test proves this: after a withdrawal the raw fact is still stored, and the report no longer counts it.
+Order facts come only from `order_attribution_readable`, never from `order_attribution`. That view decides at read time. A consent refusal, a withdrawal, or an erasure tombstone of any key an order reaches removes that order from the next report. No job has to run first. The end-to-end test proves this: right after a withdrawal the report no longer counts the order, and its row holds no value.
 
 The report holds no order id, visitor id, click id or person key.
 

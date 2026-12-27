@@ -75,7 +75,7 @@ For an order whose attribution record holds a consent, `order_attribution_readab
 
 Credit ends with the retention of events (`RETENTION_EVENTS_DAYS`), when the job removes the event and the attribution record. The event can live longer: a delivery holds it while it is unfinished, or when `RETENTION_DELIVERIES_DAYS` is longer. An order that has lost its attribution record that way is left out and counts in `refused_orders`, also when nobody refused anything, because nothing says any more whether the shopper did.
 
-The Shopify app bridge writes no attribution record, and the `shopify` webhook source does not always write one. Such an order keeps its credit as long as its event is stored, and the report checks every key that `attribution_reach` reaches from the order. A refusal of marketing consent does not leave an order out.
+The `shopify` webhook source does not always write an attribution record. Such an order keeps its credit as long as its event is stored, and the report checks every key that `attribution_reach` reaches from the order. A refusal of marketing consent does not leave an order out.
 
 ### Money
 
@@ -90,8 +90,7 @@ The report holds creator keys and names, codes, counts and sums. It holds no ord
 ## Limits
 
 - **An order the report cannot name.** Below analytics consent, the `shopify` webhook source stores an order without its id. It gets no credit and is counted in `unidentified_orders`. If another source also sent that order with its id, the order is credited from that copy and the webhook copy is still counted there.
-- **The Shopify app bridge does not read the cart's consent attributes.** For its orders, a refusal must name the order, for example a purchase of the Pixel with consent denied. A refusal that names only the checkout does not reach them, because the bridge does not link an order to its checkout. A customer redaction from Shopify removes the order. An erasure request by email or user id does so only when another event links that person to the order.
-- **A later withdrawal does not reach every order.** The engine source stores the cart's visitor with the order when the cart also states its consent, so a visitor who withdraws consent later takes the order out. The `shopify` webhook source and the app bridge do not store that visitor, so a later withdrawal reaches their orders only when a purchase of the Pixel links the visitor to the order. A cart that already says `denied` when the order arrives works with the engine source and the `shopify` webhook source.
+- **A later withdrawal does not reach every order.** The engine source and the Shopify app bridge store the cart's visitor with the order when the cart also states its consent, so a visitor who withdraws consent later takes the order out. The `shopify` webhook source does not store that visitor, so a later withdrawal reaches its orders only when a purchase of the Pixel links the visitor to the order. A cart that already says `denied` when the order arrives works with all three sources.
 - **A refund in another currency is not subtracted.** A store that sells in several currencies can send a refund in the buyer's currency. It does not reduce an order that is stored in the store's currency.
 - **The app bridge names a refund by its transaction id.** The engine and webhook sources use Shopify's refund id. A store that sends one refund through the app bridge and through another source has it subtracted twice, never more than the purchase.
 - **Server keys are trusted.** A holder of the write key of an `http` source can send a `purchase` as a server, with trust 2. Keep that key on your server, and give browsers a `pixel` source.

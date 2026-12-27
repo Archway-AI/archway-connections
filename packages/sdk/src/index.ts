@@ -1,4 +1,6 @@
 export * from "./actions.ts";
+export * from "./config-adapter.ts";
+export * from "./config-adapter-conformance.ts";
 export * from "./config-as-code.ts";
 export * from "./config-v1.ts";
 export * from "./credentials.ts";

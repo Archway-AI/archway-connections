@@ -29,6 +29,7 @@ import {
 import type { DestinationAdapter, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
 import { effectiveScope, Item, satisfies, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { normalized } from "../adapter-helpers.ts";
 
 export const MICROSOFT_UET_CAPI_BASE = "https://capi.uet.microsoft.com/v1";
 const GOAL_NAME = z.string().regex(/^[A-Za-z0-9_ .-]{1,100}$/);
@@ -78,11 +79,6 @@ export function normalizeMicrosoftEmail(raw: string): string | undefined {
 }
 export const normalizeMicrosoftPhone = (raw: string, region?: string): string | undefined => toE164(raw, { region });
 
-function normalized(raw: string | null | undefined, normalise: (v: string) => string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return isSha256Hex(trimmed) ? trimmed.toLowerCase() : normalise(trimmed);
-}
 const hashOf = (v: string): string => (isSha256Hex(v) ? v : sha256Hex(v));
 
 function msclkidOf(event: ArchwayEvent): string | undefined {

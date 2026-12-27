@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isBlockedHostname } from "@archwayai/connections-sdk";
 import { z } from "zod";
+import { DEFAULT_COMMERCE_SCHEMA_GRAPH, evaluateColumnAccess, evaluateEventPropertyAccess, evaluateTraitAccess, filterRowByPrivacy, filterTraitsByPrivacy } from "./privacy-firewall.ts";
+import type { ColumnAccessContext, SchemaGraph } from "./privacy-firewall.ts";
 import { erasureTombstoneHash } from "./profiles.ts";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -10,6 +12,12 @@ const SafeKey = z
   .min(1)
   .max(128)
   .refine((k) => !FORBIDDEN_KEYS.has(k), { message: "forbidden key name" });
+
+export function isJourneyCorrelationState(key: string): boolean {
+  return key === "__correlation_field" || key === "__hold_match_correlation";
+}
+
+const ContextKey = SafeKey.refine(key => !isJourneyCorrelationState(key), { message: "reserved correlation state" });
 
 export function isSafeJourneyWebhookUrl(raw: string): boolean {
   let u: URL;
@@ -26,6 +34,65 @@ export function isSafeJourneyWebhookUrl(raw: string): boolean {
 }
 
 export type MessagingChannel = "email" | "sms" | "push" | "in_app_modal" | "in_app_feed";
+
+// Plans belong to the immutable journey version. Campaigns chooses a variant from
+// fresh, privacy-filtered recipient attributes at delivery (including after review).
+function canonicalLanguage(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return;
+  const code = raw.trim().replaceAll("_", "-");
+  if (!/^[a-z]{2,3}(-[a-z]{4})?(-[a-z]{2}|-\d{3})?$/i.test(code)) return;
+  try {
+    return Intl.getCanonicalLocales(code)[0];
+  } catch {
+    return;
+  }
+}
+
+const messageLocale = z.string().transform(canonicalLanguage).pipe(z.string());
+
+function validPushLink(raw: string, kind: "image" | "deepLink"): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  if (kind === "deepLink") {
+    for (const char of value) if (char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) return false;
+    if (/^(?:javascript|data|file|vbscript|blob|about):/i.test(value)) return false;
+    if (!/^https:\/\//i.test(value)) return /^[a-z][a-z0-9+.-]{1,31}:\/\//i.test(value);
+  }
+  const url = URL.parse(value);
+  if (url?.protocol !== "https:" || url.username || url.password) return false;
+  if (kind === "deepLink") return true;
+  const hostname = url.hostname.replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+  return !isBlockedHostname(hostname) && (isIP(hostname) !== 0 || hostname.includes("."));
+}
+
+const journeyLanguagePlan = z.strictObject({
+  sourceLanguage: messageLocale,
+  defaultLanguage: messageLocale,
+  languageProperty: z.enum(["preferred_language", "language"]).optional(),
+  useLocaleWhenMissing: z.boolean().optional(),
+  translations: z.array(z.discriminatedUnion("channel", [
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("email"), templateVersionId: z.uuid(),
+      subject: z.string().trim().min(1).max(256).regex(/^[^\r\n]+$/), previewText: z.string().max(256).optional(),
+      fromName: z.string().max(255).regex(/^[^\r\n]+$/).regex(/\S/).optional(),
+    }),
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("sms"), smsBody: z.string().max(1600).regex(/\S/),
+    }),
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("push"),
+      pushTitle: z.string().max(200).regex(/\S/), pushBody: z.string().max(2000).regex(/\S/),
+      pushDeepLink: z.string().max(2048).refine(url => validPushLink(url, "deepLink")).optional(),
+      pushImageUrl: z.string().max(2048).refine(url => validPushLink(url, "image")).optional(),
+    }),
+  ])).min(1).max(20),
+}).refine(plan => {
+  const languages = new Set([plan.sourceLanguage, ...plan.translations.map(t => t.locale)]);
+  return languages.size === plan.translations.length + 1 && languages.has(plan.defaultLanguage);
+}, "Languages must be unique and include the default");
+
+export type JourneyLanguagePlan = z.infer<typeof journeyLanguagePlan>;
+
 export type JourneyNodeStatus = "draft" | "live" | "manual" | "disabled";
 export type JourneyRunStatus =
   | "running"
@@ -79,6 +146,8 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
   z.object({
     id: SafeKey,
     type: z.literal("hold_until"),
+    /** Only resume for an event matching this run's correlation key. Unset keeps profile-wide holds. */
+    matchCorrelationKey: z.boolean().optional(),
     branches: z.array(z.object({ eventName: z.string().min(1), alias: SafeKey.optional(), next: z.string().nullable() })).min(1).max(9),
     timeoutSec: z.number().int().min(1).max(31_536_000),
     timeoutNext: z.string().nullable(),
@@ -115,9 +184,12 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     type: z.literal("send_message"),
     channel: z.enum(["email", "sms", "push", "in_app_modal", "in_app_feed"]),
     templateVersionId: z.string().min(1),
+    languagePlan: journeyLanguagePlan.optional(),
     /** When true, bypasses frequency cap rules with `allowTransactionalOverride: true` and does not count against them. */
     transactional: z.boolean().optional(),
     next: z.string().nullable(),
+  }).refine(node => !node.languagePlan || node.languagePlan.translations.every(t => t.channel === node.channel), {
+    path: ["languagePlan"], message: "All translations must match the message channel",
   }),
   z.object({
     id: SafeKey,
@@ -129,7 +201,7 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
   z.object({
     id: SafeKey,
     type: z.literal("set_variable"),
-    key: SafeKey,
+    key: ContextKey,
     value: z.unknown(),
     next: z.string().nullable(),
   }),
@@ -137,7 +209,7 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     id: SafeKey,
     type: z.literal("assign_coupon"),
     poolId: z.string().min(1),
-    contextKey: SafeKey.default("coupon_code"),
+    contextKey: ContextKey.default("coupon_code"),
     next: z.string().nullable(),
   }),
   z.object({
@@ -209,9 +281,25 @@ export function journeyReentryPolicy(graph: JourneyGraph): JourneyReentryPolicy 
   return { kind: "reenter", cooldownSec: graph.reentryCooldownSeconds ?? 0 };
 }
 
+function hasCorrelatedHold(graph: JourneyGraph): boolean {
+  return graph.nodes.some(node => node.type === "hold_until" && node.matchCorrelationKey);
+}
+
+export function journeyRequiresCorrelation(graph: JourneyGraph): boolean {
+  return graph.exitRules.some(rule => rule.matchCorrelationKey) || hasCorrelatedHold(graph);
+}
+
 export function journeyEntryNode(graph: JourneyGraph): JourneyEntryNode | undefined {
   const node = graph.nodes.find((n) => n.id === graph.entryNodeId);
   return node?.type === "entry" ? node : undefined;
+}
+
+/** Pin the selected field on the run. The same value in another ID field belongs to a different entity. */
+export function journeyCorrelationContext(graph: JourneyGraph): Record<string, string> {
+  const entry = journeyEntryNode(graph);
+  return entry?.triggerKind === "event" && entry.correlationField && journeyRequiresCorrelation(graph)
+    ? { __correlation_field: entry.correlationField }
+    : {};
 }
 
 const isLeapYear = (year: number) => (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
@@ -286,7 +374,10 @@ export interface ChannelActionPort {
     readonly profileId: string;
     readonly channel: MessagingChannel;
     readonly templateVersionId: string;
+    readonly languagePlan?: JourneyLanguagePlan;
     readonly idempotencyKey: string;
+    /** Set by the worker after rechecking the enrolled object. Never inferred from template variables. */
+    readonly triggerSource?: "object_date";
     readonly contextVars: Readonly<Record<string, unknown>>;
   }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped"; readonly dryRun?: boolean }>;
   retract(sendId: string, reason: string, workspaceId?: string): Promise<void>;
@@ -329,9 +420,38 @@ export function pickRandomSplitArm(
   return { key: fallback.key, isHoldout: fallback.isHoldout, bucket, next: fallback.next };
 }
 
-function readPath(root: Record<string, unknown>, path: string): unknown {
+export function journeyDataView(
+  snapshot: { readonly graph: SchemaGraph; readonly isDefault: boolean },
+  triggerPayload: Record<string, unknown>,
+  context: ColumnAccessContext,
+) {
+  const { graph: dataGraph, isDefault } = snapshot;
+  return {
+    // The default graph accepts custom fields, but registered restrictions and sensitive nested keys still apply.
+    allowSplitKey: (key: string, trait: boolean) => {
+      if (!isDefault) return true;
+      const column = trait
+        ? evaluateTraitAccess(dataGraph, dataGraph.parentModel, key, "segmentation")
+        : evaluateColumnAccess(dataGraph, dataGraph.parentModel, key, "segmentation");
+      return column.privacy === "unknown_column" ? evaluateEventPropertyAccess(dataGraph, key, "segmentation").allowed : column.allowed;
+    },
+    allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
+    attributes: (row: Record<string, unknown>) =>
+      isDefault && context !== "external_sync"
+        ? row
+        : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
+    traits: (row: Record<string, unknown>) => (isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context)),
+    eventProperties: (properties: Record<string, unknown>) =>
+      filterRowByPrivacy(dataGraph, "events", { properties }, context).row.properties ?? {},
+    trigger: isDefault
+      ? triggerPayload
+      : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
+  };
+}
+
+function readPath(root: Record<string, unknown>, parts: string[]): unknown {
   let cur: unknown = root;
-  for (const part of path.split(".")) {
+  for (const part of parts) {
     if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
     cur = Object.hasOwn(cur, part) ? (cur as Record<string, unknown>)[part] : undefined;
   }
@@ -344,7 +464,7 @@ function evalSplitPredicate(
   expected: unknown,
 ): boolean {
   switch (op) {
-    case "exists": return actual !== undefined && actual !== null;
+    case "exists": return actual !== undefined && actual !== null && actual !== "";
     case "eq": return actual === expected;
     case "neq": return actual !== expected;
     case "gt": return typeof actual === "number" && typeof expected === "number" && actual > expected;
@@ -354,11 +474,42 @@ function evalSplitPredicate(
   }
 }
 
+export function selectJourneyBranch(
+  node: Extract<JourneyNode, { type: "conditional_split" }>,
+  view: ReturnType<typeof journeyDataView>,
+  profile: Readonly<Record<string, unknown>>,
+  traits: Readonly<Record<string, unknown>>,
+  variables: Record<string, unknown>,
+  events: ReadonlyMap<string, Record<string, unknown>>,
+) {
+  const attributes = view.attributes(profile);
+  const vars = { ...view.attributes(variables) };
+  for (const [alias, properties] of events) vars[alias] = view.eventProperties(properties);
+  const scope = {
+    ...attributes,
+    profile: attributes,
+    person: attributes,
+    traits: view.traits(traits),
+    trigger: view.trigger,
+    vars,
+    context_vars: { ...vars, trigger: view.trigger },
+  };
+  return node.branches.find(branch => {
+    const parts = branch.field.split(".").filter(Boolean);
+    if (!parts.length || parts.some((key, index) => FORBIDDEN_KEYS.has(key) || !view.allowSplitKey(key, index === 1 && parts[0] === "traits"))) return false;
+    return evalSplitPredicate(readPath(scope, parts), branch.op, branch.value);
+  });
+}
+
 export interface SimulationProfile {
   readonly profileId: string;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly correlationKey?: string;
   readonly consentEmailSubscribed?: boolean;
+  readonly consentSmsSubscribed?: boolean;
+  readonly consentPushSubscribed?: boolean;
+  readonly traits?: Readonly<Record<string, unknown>>;
+  readonly triggerProps?: Readonly<Record<string, unknown>>;
   readonly futureEvents?: readonly {
     readonly eventName: string;
     readonly atOffsetSec: number;
@@ -374,11 +525,18 @@ export interface SimulationStepTrace {
   readonly outcome: string;
 }
 
+interface SimulatedMessage {
+  readonly nodeId: string;
+  readonly channel: MessagingChannel;
+  readonly templateVersionId: string;
+  readonly locale?: string;
+}
+
 export interface SimulationProfileResult {
   readonly profileId: string;
   readonly finalStatus: "completed" | "exited" | "awaiting_review" | "window_ended" | "step_limit_exceeded";
   readonly exitReason?: string;
-  readonly messagesWouldSend: readonly { readonly nodeId: string; readonly channel: MessagingChannel; readonly templateVersionId: string }[];
+  readonly messagesWouldSend: readonly SimulatedMessage[];
   readonly holdoutArms: readonly { readonly nodeId: string; readonly armKey: string; readonly isHoldout: boolean; readonly bucket: number }[];
   readonly trace: readonly SimulationStepTrace[];
 }
@@ -393,6 +551,62 @@ export interface JourneySimulationReport {
 
 const MAX_SIMULATION_STEPS = 100;
 
+// Keep the simulator's preferred-language names and fallback order aligned with
+// Campaigns chooseTranslation. Only Campaigns resolves the actual delivery.
+// Prefer the generic language to an arbitrary regional spelling. If only
+// regional versions exist, favor the same script, then the configured order.
+function matchMessageLanguage(language: string | undefined, plan: JourneyLanguagePlan): string {
+  if (!language) return plan.defaultLanguage;
+  const available = [plan.sourceLanguage, ...plan.translations.map(t => t.locale)];
+  if (available.includes(language)) return language;
+  const requested = new Intl.Locale(language);
+  const base = requested.language;
+  if (requested.script && available.includes(base + "-" + requested.script)) return base + "-" + requested.script;
+  if (available.includes(base)) return base;
+  const alternatives = available.filter(code => code.startsWith(base + "-"));
+  const script = requested.maximize().script;
+  return alternatives.find(code => new Intl.Locale(code).maximize().script === script)
+    ?? alternatives[0] ?? plan.defaultLanguage;
+}
+
+const languageNames = new Map<string, string>();
+function preferredLanguage(value: string) {
+  if (value !== value.trim()) return;
+  if (value.toLowerCase() === "france") return "fr";
+  if (languageNames.size === 0) {
+    for (const code of ["ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nl", "no", "pl", "pt", "ro", "ru", "sv", "th", "tr", "uk", "vi", "zh"]) {
+      for (const display of ["en", code]) {
+        const name = new Intl.DisplayNames([display], { type: "language" }).of(code);
+        if (name) languageNames.set(name.toLowerCase(), code);
+      }
+    }
+  }
+  return languageNames.get(value.toLowerCase()) ?? canonicalLanguage(value);
+}
+
+function simulatedMessage(
+  node: Extract<JourneyNode, { type: "send_message" }>,
+  attributes: Readonly<Record<string, unknown>>,
+  graph: SchemaGraph,
+): SimulatedMessage {
+  const source = { nodeId: node.id, channel: node.channel, templateVersionId: node.templateVersionId };
+  const plan = node.languagePlan;
+  if (!plan) return source;
+  const { row } = filterRowByPrivacy(graph, graph.parentModel, {
+    locale: attributes.locale, language: attributes.language, preferred_language: attributes.preferred_language,
+  }, "internal_personalization");
+  const preferred = plan.languageProperty && row[plan.languageProperty];
+  const language = typeof preferred === "string" && preferred.trim()
+    ? preferredLanguage(preferred)
+    : plan.languageProperty && plan.useLocaleWhenMissing === false ? undefined : canonicalLanguage(row.locale);
+  const locale = matchMessageLanguage(language, plan);
+  const match = plan.translations.find(t => t.locale === locale);
+  return {
+    ...source, locale,
+    templateVersionId: match?.channel === "email" ? match.templateVersionId : node.templateVersionId,
+  };
+}
+
 /**
  * 30-day (default) virtual-clock Dry-Run Simulator: evaluates a draft or live JourneyGraph across synthetic or sampled
  * profiles without sending any real messages or mutating production state.
@@ -402,19 +616,27 @@ export function simulateJourney(
   profiles: readonly SimulationProfile[],
   options: {
     readonly horizonSec?: number;
+    readonly dataGraph?: { readonly graph: SchemaGraph; readonly isDefault: boolean };
     readonly nodeStatuses?: Readonly<Record<string, JourneyNodeStatus>>;
   } = {},
 ): JourneySimulationReport {
   const { graph, nodeMap } = validateJourneyGraph(rawGraph);
   const horizonSec = options.horizonSec ?? 30 * 86_400;
   const tileArrivals = new Map<string, number>();
+  const dataGraph = options.dataGraph ?? { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true };
 
   const results: SimulationProfileResult[] = [];
+  const requiresHoldKey = hasCorrelatedHold(graph);
   for (const profile of profiles) {
+    if (requiresHoldKey && !profile.correlationKey?.trim()) {
+      throw new Error("Journey simulation requires a non-empty correlationKey when a hold uses matchCorrelationKey.");
+    }
     const events = [...(profile.futureEvents ?? [])].sort((a, b) => a.atOffsetSec - b.atOffsetSec);
     const consumedEventIndices = new Set<number>();
+    const matchedEvents = new Map<string, Record<string, unknown>>();
+    const view = journeyDataView(dataGraph, profile.triggerProps ?? {}, "segmentation");
     const trace: SimulationStepTrace[] = [];
-    const messagesWouldSend: { nodeId: string; channel: MessagingChannel; templateVersionId: string }[] = [];
+    const messagesWouldSend: SimulatedMessage[] = [];
     const holdoutArms: { nodeId: string; armKey: string; isHoldout: boolean; bucket: number }[] = [];
     const contextVars: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     let attributes: Readonly<Record<string, unknown>> = profile.attributes;
@@ -423,11 +645,12 @@ export function simulateJourney(
     let finalStatus: SimulationProfileResult["finalStatus"] = "completed";
     let exitReason: string | undefined;
 
+    const sameCorrelation = (key?: string) => profile.correlationKey !== undefined && key?.trim() === profile.correlationKey.trim();
     const matchesExitRule = (e: { readonly eventName: string; readonly correlationKey?: string }): boolean =>
       graph.exitRules.some(
         (rule) =>
           rule.eventName === e.eventName &&
-          (!rule.matchCorrelationKey || (profile.correlationKey !== undefined && e.correlationKey === profile.correlationKey)),
+          (!rule.matchCorrelationKey || sameCorrelation(e.correlationKey)),
       );
 
     const findExitBetween = (fromSec: number, toSec: number) =>
@@ -490,7 +713,8 @@ export function simulateJourney(
               !consumedEventIndices.has(idx) &&
               e.atOffsetSec >= clockSec &&
               e.atOffsetSec <= Math.min(deadline, horizonSec) &&
-              (matchesExitRule(e) || branchNames.has(e.eventName)),
+              (matchesExitRule(e) || (branchNames.has(e.eventName) &&
+                (!node.matchCorrelationKey || sameCorrelation(e.correlationKey)))),
           );
           const hit = hitIdx >= 0 ? events[hitIdx] : undefined;
           if (hit && matchesExitRule(hit)) {
@@ -504,7 +728,7 @@ export function simulateJourney(
             consumedEventIndices.add(hitIdx);
             const matched = node.branches.find((b) => b.eventName === hit.eventName)!;
             clockSec = hit.atOffsetSec;
-            if (matched.alias) contextVars[matched.alias] = hit.properties ?? {};
+            if (matched.alias) matchedEvents.set(matched.alias, hit.properties ?? {});
             trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `matched:${hit.eventName}` });
             currentId = matched.next;
           } else if (deadline > horizonSec) {
@@ -519,8 +743,7 @@ export function simulateJourney(
           break;
         }
         case "conditional_split": {
-          const scope = { profile: attributes, context_vars: contextVars };
-          const hit = node.branches.find((b) => evalSplitPredicate(readPath(scope, b.field), b.op, b.value));
+          const hit = selectJourneyBranch(node, view, attributes, profile.traits ?? {}, contextVars, matchedEvents);
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: hit ? `branch:${hit.label}` : "branch:else" });
           currentId = hit ? hit.next : node.elseNext;
           break;
@@ -539,22 +762,31 @@ export function simulateJourney(
             currentId = null;
             break;
           }
-          if (node.channel === "email" && profile.consentEmailSubscribed === false) {
+          if (nodeStatus === "draft") {
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_draft" });
+            currentId = node.next;
+            break;
+          }
+          if ((node.channel === "email" && profile.consentEmailSubscribed === false) ||
+              (node.channel === "sms" && profile.consentSmsSubscribed === false) ||
+              (node.channel === "push" && profile.consentPushSubscribed === false)) {
             trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_unsubscribed" });
             currentId = node.next;
             break;
           }
-          messagesWouldSend.push({ nodeId: node.id, channel: node.channel, templateVersionId: node.templateVersionId });
+          messagesWouldSend.push(simulatedMessage(node, attributes, dataGraph.graph));
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `would_send:${node.channel}` });
           currentId = node.next;
           break;
         }
         case "set_variable":
+          matchedEvents.delete(node.key);
           contextVars[node.key] = node.value;
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `set:${node.key}` });
           currentId = node.next;
           break;
         case "assign_coupon":
+          matchedEvents.delete(node.contextKey);
           contextVars[node.contextKey] = `SIM-${node.poolId.slice(0, 6).toUpperCase()}`;
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `coupon:${node.poolId}` });
           currentId = node.next;
@@ -710,10 +942,10 @@ export class PostgresJourneyRunner {
     triggerPayload?: Record<string, unknown>;
   }): Promise<{ runId: string }> {
     validateJourneyGraph(params.graph);
-    const requiresCorrelation = params.graph.exitRules.some((r) => r.matchCorrelationKey);
+    const requiresCorrelation = journeyRequiresCorrelation(params.graph);
     const corr = params.correlationKey?.trim() ?? "";
     if (requiresCorrelation && !corr) {
-      throw new Error("Journey enrollment requires a non-empty correlationKey because an exit rule uses matchCorrelationKey.");
+      throw new Error("Journey enrollment requires a non-empty correlationKey when an exit rule or hold uses matchCorrelationKey.");
     }
     const runId = randomUUID();
     const nowIso = this.now().toISOString();
@@ -761,8 +993,8 @@ export class PostgresJourneyRunner {
            INSERT INTO journey_runs (
              workspace_id, run_id, journey_id, journey_version_id, profile_id,
              correlation_key, entry_seq, trigger_event_id, trigger_payload,
-             current_node_id, status, next_wake_at, created_at, updated_at
-           ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1, $7, $8::jsonb, $9, 'waiting_time', $10::timestamptz, $10::timestamptz, $10::timestamptz)
+             current_node_id, status, next_wake_at, created_at, updated_at, context_vars
+           ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1, $7, $8::jsonb, $9, 'waiting_time', $10::timestamptz, $10::timestamptz, $10::timestamptz, $13::jsonb)
            RETURNING workspace_id, run_id, profile_id
          ),
          inserted_subs AS (
@@ -787,6 +1019,7 @@ export class PostgresJourneyRunner {
           nowIso,
           subEvents,
           subCorrKeys,
+          JSON.stringify(journeyCorrelationContext(params.graph)),
         ],
       );
       return { runId };

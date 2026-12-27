@@ -36,12 +36,15 @@ import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
+import { MetricHistoryBusy } from "./cdp/metric-history.ts";
+import { metricAttributionInputs, parseMetricRequest } from "./metric-ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
-import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
+import { AttributionPending, attributeEnginePost, attributeRequest, attributeWebhook, listOrderAttribution, readBatch } from "./order-attribution.ts";
 import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
+import { isPlainRecord } from "./plain-record.ts";
 import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
@@ -95,6 +98,7 @@ import {
 import {
   applyWorkspaceConfig,
   applyWorkspaceConfigV1,
+  classifyConfigV1ValidationError,
   ConfigExportSecretError,
   ConfigV1ApplyError,
   diffWorkspaceConfig,
@@ -193,7 +197,10 @@ function decorateSurfaceResponse(path: string, response: Response): Response {
 
 function auditActorOf(principal: ConnectionsAdminPrincipal): ConfigAuditActor | undefined {
   if (principal.authSource === "console_oidc") {
-    return { actorKind: "person", actorId: principal.actor };
+    return {
+      actorKind: principal.actorKind === "person" ? "person" : "system",
+      actorId: principal.actor,
+    };
   }
   return undefined;
 }
@@ -240,10 +247,6 @@ function parseIfMatchHeader(
     return { present: true, ok: false };
   }
   return { present: true, ok: true, revision: unwrapped };
-}
-
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
 const RequiredConfigPayload = z.unknown().refine((v) => v !== undefined, "config is required");
@@ -435,9 +438,14 @@ async function handleConfigV1Diff(c: Context, deps: Deps, workspaceId: string, p
     const res = await diffWorkspaceConfigV1(deps, workspaceId, config, { overlay, prune });
     if (!res.ok) {
       if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+      const failureSource =
+        overlay !== undefined && res.issues.some((i) => i.path.startsWith("overlay"))
+          ? overlay
+          : config;
+      const errCode = classifyConfigV1ValidationError(failureSource, res.issues);
       return c.json(
         {
-          error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
+          error: { code: errCode, message: "Desired config failed validation" },
           issues: res.issues,
           warnings: res.warnings,
           ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
@@ -883,7 +891,10 @@ export function createApp(deps: Deps) {
     return decorateSurfaceResponse(c.req.path, c.json({ error: "internal_error" }, 500));
   });
 
-  app.get("/healthz", (c) => c.json({ ok: true }));
+  app.get("/healthz", (c) => {
+    c.header("x-archway-cdp-enabled", deps.cdpEnabled ? "1" : "0");
+    return c.json({ ok: true });
+  });
   app.get("/readyz", async (c) => {
     const ready = await checkReadinessSingleFlight();
     return ready
@@ -1587,6 +1598,27 @@ export function createApp(deps: Deps) {
     return c.json(s.body, s.status);
   };
 
+  const collectMetrics = async (c: Context, source: SourceRow, mode: "single" | "batch" | "backfill", plan?: PreloadedTrackingPlan) => {
+    const parsed = parseMetricRequest(source, await readJson(c), mode, nowOf(deps));
+    if (!parsed) return c.json({ error: "invalid_metrics" }, 400);
+    const reqMeta = mode === "backfill" ? {} : meta(c);
+    const { kept, dropped } = filterWithIngressGuard(source, parsed.messages, reqMeta);
+    const results = await ingestRaw(deps, parsed.source, kept, reqMeta, undefined, plan);
+    const summary = summarize(results);
+    const duplicate = results.filter(r => r.status === "duplicate").length;
+    return c.json({
+      ...summary.body, accepted: summary.body.accepted - duplicate, duplicate,
+      dropped: (summary.body.dropped ?? 0) + dropped.length, results: [...results, ...dropped],
+    }, summary.status);
+  };
+  const handleMetrics = (mode: "single" | "batch") => async (c: Context<Env>) => {
+    const raw = await readJson(c);
+    await attribute(c, () => ({ events: metricAttributionInputs(raw, mode === "single") }), meta(c));
+    return admit(c) ?? collectMetrics(c, c.var.source, mode, c.var.preloadedPlan);
+  };
+  pub.post("/metrics", handleMetrics("single"));
+  pub.post("/metrics/batch", handleMetrics("batch"));
+
   // Canonical endpoints + Segment HTTP Tracking API 1-letter shorthands (/v1/t, /v1/b, /v1/i, /v1/p, /v1/s, /v1/g, /v1/a).
   pub.post("/track", handleTrack);
   pub.post("/t", handleTrack);
@@ -1661,10 +1693,9 @@ export function createApp(deps: Deps) {
       // The slot of the shop is taken here, directly after the authentication, where main takes it: two posts that overlap at the limit take their slots in the order in which they were authenticated, and the step
       // (which awaits the database) cannot change which of them is admitted. The result is kept and answered after the step.
       const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
-      // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
+      // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see attributeEnginePost). An over-limit post
       // still answers 429, and its statements stay. Everything below the limit is the code that always ran.
-      const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now) : undefined;
-      if (message) await recordAttribution(deps, source, [message]);
+      await attributeEnginePost(deps, source, topic, raw, now);
       if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
       if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
       let payload: unknown;
@@ -1760,6 +1791,7 @@ export function createApp(deps: Deps) {
   app.all("/studio/*", (c) => studio.fetch(c.req.raw));
   app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps, {
+    backfillMetrics: (c, source) => collectMetrics(c, source, "backfill"),
     resolveAdminCaller,
     resolveReportCaller,
     rejectConflictingStoreHeader,
@@ -1810,6 +1842,7 @@ const SAMPLE_PURCHASE = (now: Date) => ({
 });
 
 type AdminAppHelpers = {
+  readonly backfillMetrics: (c: Context, source: SourceRow) => Promise<Response>;
   readonly resolveAdminCaller: (c: Context) => Promise<
     | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
     | { readonly ok: false; readonly response: Response }
@@ -2070,6 +2103,22 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (review === "open") return c.json(await reviewQuarantine(deps, w.id, limit.value ?? 50));
     if (review !== undefined) return c.json({ error: "invalid_review" }, 400);
     return c.json({ violations: await listTrackingViolations(deps, w.id, limit.value ?? 50) });
+  });
+
+  admin.post("/workspaces/:ws/sources/:id/metrics/backfill", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("id");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const [source] = await deps.db.select().from(sources).where(and(
+      eq(sources.workspaceId, w.id), eq(sources.id, id), eq(sources.kind, "http"), isNull(sources.disabledAt),
+    ));
+    if (!source) return c.json({ error: "not_found" }, 404);
+    try {
+      return await helpers.backfillMetrics(c, source);
+    } catch (error) {
+      if (error instanceof MetricHistoryBusy) return c.json({ error: "audiences_busy" }, 503, { "retry-after": "5" });
+      throw error;
+    }
   });
 
   admin.post("/workspaces/:ws/sources", async (c) => {

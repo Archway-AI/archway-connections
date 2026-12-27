@@ -29,6 +29,35 @@ beforeEach(async () => {
 const post = async (id: string, occurredAt: string) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, occurred_at: occurredAt }) }); assert.equal(r.status, 202, r.text); };
 const replay = (mode?: "failed" | "all") => t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests.ads!}/replay`, { admin: true, body: { from: "2026-01-01T00:00:00Z", to: "2027-01-01T00:00:00Z", ...(mode ? { mode } : {}) } });
 
+describe("replay while another transaction changes a delivery", () => {
+  for (const status of ["delivered", "maybe_delivered", "in_flight", "pending"]) {
+    it(`preserves a concurrent ${status} result and counts only the remaining failure`, async () => {
+      await post("replay_race_0001", clock.toISOString());
+      await post("replay_race_0002", clock.toISOString());
+      await t.pool.query("update deliveries set status = 'dead'");
+      let request!: ReturnType<typeof replay>;
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`update deliveries set status = ${status}, attempts = 3 where event_id = 'replay_race_0001'`);
+        request = replay(status === "pending" || status === "in_flight" ? "all" : "failed");
+        const deadline = Date.now() + 5000;
+        do {
+          const blocked = await tx.execute(sql`select 1 from pg_locks where not granted
+            and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`);
+          if (blocked.rowCount) return;
+        } while (Date.now() < deadline);
+        assert.fail("Replay did not reach the locked delivery");
+      });
+      const r = await request;
+      assert.equal(r.status, 200, r.text);
+      const { rows } = await t.pool.query("select status, attempts from deliveries order by event_id");
+      assert.deepEqual({ rows, receipt: r.json }, {
+        rows: [{ status, attempts: 3 }, { status: "pending", attempts: 0 }],
+        receipt: { examined: 2, requeued: 1, left_alone: 1, blocked_consent: 0, skipped: 0, filtered: 0, past_retention: 0 },
+      });
+    });
+  }
+});
+
 describe("M5: replay after the delivery rows were pruned", () => {
   it("does not send again an event whose delivery was delivered and then pruned", async () => {
     await post("m5_old_000001", "2026-10-01T11:00:00Z");

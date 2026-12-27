@@ -3,7 +3,9 @@ import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, legacyPhonePersonKeys, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults, PersonSubject } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
-import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { currentRlsScope, runWithWorkspaceScope, withScopedClient, type Db } from "./db/client.ts";
+import { invalidateProfileDecisionCache } from "./cdp/decision-api.ts";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
@@ -18,7 +20,7 @@ import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpA
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
 import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
-import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
+import { hasActiveEngineSource, isCommerceObservation, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
 import { resolveCorrections } from "./contracts/review.ts";
@@ -27,13 +29,13 @@ import { activeTrackingPlan, parseActiveTrackingPlanRow } from "./contracts/plan
 import type { StoredTrackingPlanRow } from "./contracts/plans.ts";
 import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
+import { METRIC_EVENT_ID, metricAdmission, type MetricCapture } from "./metric-ingest.ts";
 import { triggerRealtimeAfterIngest } from "./cdp/realtime-evaluator.ts";
 import { isIsolatedTestWorkspace } from "./test-workspace.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
 
 /** The public Shopify app's sources are stored and routed as on an install without the CDP, unless `shopifyAppProfiles` is set. */
 const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
@@ -144,7 +146,7 @@ export async function prelockEventsBatch(
   await prelockPreparedEvents(scoped, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(scoped, source, event, stated ?? false, raw)));
 }
 
-export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile" };
+export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile"; readonly metricCapture?: MetricCapture };
 
 export type IngestResult =
   | { event_id: string | null; status: "accepted"; consent_scope: string; routed: Record<string, RouteDecision["kind"]> }
@@ -506,7 +508,7 @@ async function finishEvent(
     : item.legacyPhoneKeys.length
       ? await withdrawalFor(tx, row.workspaceId, [...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
       : undefined;
-  const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
+  const pairedShop = isCommerceObservation(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {
     await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind, sourceKind: source.kind });
@@ -524,6 +526,7 @@ export type BatchIngestItem = {
 
 type BatchIngestOptions = {
   readonly prelocked?: boolean;
+  readonly lockedProfileIds?: ReadonlySet<string>;
   readonly dests?: DestinationRow[];
   readonly skipCdpProjection?: boolean;
   readonly lockSource?: boolean;
@@ -692,14 +695,14 @@ async function loadPostLockReadBundle(
   const allTombstoneHashes = [...tombstoneHashSet];
   // A withdrawal recorded under a phone's legacy bare 10-digit hash still covers a late event of that phone.
   const allPersonKeys = [...new Set(items.flatMap((item) => [...item.values.personKeys, ...item.legacyPhoneKeys]))];
-  const hasBrowserPurchase = items.some((item) => !item.blocked && isBrowserPurchase(item.values));
+  const hasObservation = items.some((item) => !item.blocked && isCommerceObservation(item.values));
 
   const purchaseEventIds = new Set<string>();
   const shortOrderIds = new Set<string>();
   const longOrderIds = new Set<string>();
   const shortCheckoutIds = new Set<string>();
   const longCheckoutIds = new Set<string>();
-  if (hasBrowserPurchase) {
+  if (hasObservation) {
     for (const item of items) {
       if (item.blocked) continue;
       const corr = browserPurchaseCorrelation(item);
@@ -743,7 +746,7 @@ async function loadPostLockReadBundle(
     ? sql`COALESCE((SELECT jsonb_agg(to_jsonb(d)) FROM destinations d WHERE d.workspace_id = ${workspaceId}::uuid), '[]'::jsonb)`
     : sql`NULL::jsonb`;
 
-  const engineExpr = hasBrowserPurchase
+  const engineExpr = hasObservation
     ? sql`EXISTS (SELECT 1 FROM sources WHERE workspace_id = ${workspaceId}::uuid AND kind = 'engine' AND disabled_at IS NULL AND hmac_secret_sealed IS NOT NULL)`
     : sql`false`;
 
@@ -982,7 +985,7 @@ async function storePreparedBatch(
   const cdpTwoPhase = !opts.prelocked && !opts.skipCdpProjection && tx.cdpEnabled;
   const extraPersonKeys = opts.extraPersonKeys ?? [];
   const extraProfileIds = opts.extraProfileIds ?? [];
-  let lockedProfileIds = new Set<string>();
+  let lockedProfileIds = new Set<string>(opts.lockedProfileIds ?? []);
   let guardProfileIds: string[] = [];
   let stage1Locks: string[] = [];
   if (!opts.prelocked) {
@@ -1055,6 +1058,9 @@ async function storePreparedBatch(
   }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
 
+  const admitMetric = source.metricCapture
+    ? await metricAdmission(tx, source.workspaceId, source.metricCapture, items.map(item => item.values.eventId))
+    : undefined;
   const out: IngestResult[] = new Array<IngestResult>(items.length);
   const nowMs = nowOf(tx).getTime();
 
@@ -1092,7 +1098,7 @@ async function storePreparedBatch(
       // Capture pre-existing withdrawal coverage BEFORE applying this slice's withdrawals
       // so monotonic same-person events preserve exact sequential routing error reasons.
       const withdrawn = withdrawals.forEvent([...item.values.personKeys, ...item.legacyPhoneKeys], item.values.occurredAt) ?? null;
-      const pairedShop = isBrowserPurchase(item.values) ? hasActiveEngine : undefined;
+      const pairedShop = isCommerceObservation(item.values) ? hasActiveEngine : undefined;
       withdrawnPerEntry[i] = withdrawn;
       pairedShopPerEntry[i] = pairedShop;
       toPlan[i] = {
@@ -1336,7 +1342,7 @@ async function storePreparedBatch(
       }
     }
     if (needCdp && acceptedForCdp.length > 0) {
-      await projectEventsToCdpAndJourneys(tx, source.workspaceId, acceptedForCdp, batch, source.userIdKind, source.kind);
+      await projectEventsToCdpAndJourneys(tx, source.workspaceId, acceptedForCdp, batch, source.userIdKind, source.kind, source.metricCapture?.backfill);
     }
     pending.length = 0;
     pendingByKey.clear();
@@ -1355,6 +1361,15 @@ async function storePreparedBatch(
         await applyBlockedWithdrawal(tx, item, item.blocked, dests, withdrawals, tombstones);
       }
       out[index] = item.blocked;
+      continue;
+    }
+    const metric = admitMetric?.(eventId);
+    if (metric === "conflict") {
+      out[index] = { event_id: eventId, status: "rejected", issues: [{ path: "customer_id", message: "customer identity cannot be resolved safely" }] };
+      continue;
+    }
+    if (metric === "duplicate") {
+      out[index] = { event_id: eventId, status: "duplicate" };
       continue;
     }
     if (item.values.trust >= 2 && item.values.eventName === "purchase") {
@@ -1493,7 +1508,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
 
   const compatibleBrowserForServer = (candPayload: ArchwayEvent): boolean => {
-    if (restrictedReceipt(candPayload)) return false;
+    if (restrictedReceipt(candPayload) || METRIC_EVENT_ID.test(candPayload.event_id)) return false;
     const bCheckout = strProp(candPayload.properties, "checkout_id");
     if (checkoutId && bCheckout && checkoutId !== bCheckout) return false;
     const sUid = event.identity.user_id?.trim();
@@ -1507,6 +1522,9 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
       eq(events.workspaceId, source.workspaceId),
       ne(events.sourceId, source.id),
       lt(events.trust, 2),
+      // Custom metric properties may mention the order. Exclude them before LIMIT so they cannot
+      // supply checkout identity or consent, or displace legitimate browser receipts.
+      sql`${events.eventId} !~ ${METRIC_EVENT_ID.source}`,
       fromPixel,
       or(and(gte(events.occurredAt, windowFrom), lte(events.occurredAt, windowTo), or(...matchClauses)), sameOrder),
     ))
@@ -1709,7 +1727,12 @@ async function storeIngressBatch(
     items = incoming;
   }
   const correlationKeys = items.flatMap(({ event, blocked }) => blocked ? [] : correlationKeysFor(event, tx, source.workspaceId));
-  const prepared = items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(tx, source, event, stated, raw), blocked }));
+  if (source.metricCapture) correlationKeys.push(...items.map(({ event }) => event.event_id));
+  const prepared = items.map(({ event, stated, raw, blocked }) => {
+    // This is server routing metadata. A tracking plan may strip unlisted producer properties.
+    const scoped = source.metricCapture?.backfill ? { ...event, properties: { ...event.properties, backfill: true } } : event;
+    return { ...prepareEvent(tx, source, scoped, stated, raw), blocked };
+  });
   const results = await storePreparedBatch(tx, source, prepared, {
     lockSource: lockSource && !sourceLocked,
     correlationKeys,
@@ -1731,12 +1754,18 @@ async function runIngressBatchTx(
   const extraProfileIds = new Set<string>();
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      return await inTransaction(deps, (tx) =>
-        storeIngressBatch(tx, source, incoming, plan, receivedAt, {
-          extraPersonKeys: [...extraPersonKeys],
-          extraProfileIds: [...extraProfileIds],
-        }),
-      );
+      const store = (tx: Deps) => storeIngressBatch(tx, source, incoming, plan, receivedAt, {
+        extraPersonKeys: [...extraPersonKeys],
+        extraProfileIds: [...extraProfileIds],
+      });
+      if (source.metricCapture?.backfill && deps.cdpEnabled) {
+        // Compiled audience SQL and Drizzle writes must share one scoped transaction and commit together.
+        const result = await withScopedClient(deps.db, { kind: "workspace", workspaceId: source.workspaceId },
+          client => store({ ...deps, db: drizzle(client) as unknown as Db }));
+        invalidateProfileDecisionCache(source.workspaceId, { settle: false });
+        return result;
+      }
+      return await inTransaction(deps, store);
     } catch (err) {
       if (err instanceof IngestLockScopeChangedError && attempt < 4) {
         for (const k of err.extraPersonKeys) extraPersonKeys.add(k);
@@ -1789,7 +1818,7 @@ export async function ingestRaw(
       const event = source.kind === "pixel" && parsed.event.source !== "web" && parsed.event.source !== "ios" && parsed.event.source !== "android"
         ? { ...parsed.event, source: "web" as const }
         : parsed.event;
-      todo.push({ at, event, stated: hasStatedConsent(item) || normalizedBatchConsent !== undefined, raw: item });
+      todo.push({ at, event, stated: !source.metricCapture?.backfill && (hasStatedConsent(item) || normalizedBatchConsent !== undefined), raw: item });
     }
   }
   if (todo.length === 0) return results;
@@ -1801,12 +1830,12 @@ export async function ingestRaw(
   try {
     stored = await runIngressBatchTx(deps, source, todo, plan, receivedAt);
   } catch (e) {
-    if (isTransient(e) || todo.length === 1) throw e;
+    if (isTransient(e) || todo.length === 1 || source.metricCapture?.backfill) throw e;
     deps.log?.({ level: "warn", msg: "batch could not be stored as one; storing its events one by one", events: todo.length, ...errorFacts(e) });
   }
   if (stored) {
     for (const [i, { at }] of todo.entries()) results[at] = stored[i]!;
-    await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
+    if (!source.metricCapture?.backfill) await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
     return results;
   }
   const failed: number[] = [];
@@ -1823,7 +1852,7 @@ export async function ingestRaw(
   }
   if (failed.length === todo.length) throw firstError;
   for (const at of failed) results[at] = { event_id: todo.find((x) => x.at === at)!.event.event_id, status: "rejected", issues: [{ path: "", message: "the event could not be stored" }] };
-  await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
+  if (!source.metricCapture?.backfill) await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
   return results;
   });
 }

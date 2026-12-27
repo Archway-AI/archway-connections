@@ -16,7 +16,6 @@ import {
 import {
   Badge,
   Button,
-  Card,
   CardContent,
   CardHeader,
   CardTitle,
@@ -301,8 +300,8 @@ export function EventPayloadInspector({
   };
 
   return (
-    <Card className="min-w-0 overflow-hidden">
-      <CardHeader className="border-b border-ds-line py-3">
+    <section aria-label="Event details" className="flex min-h-0 min-w-0 flex-col lg:h-full">
+      <CardHeader className="shrink-0 border-b border-ds-line py-3">
         <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
           <div className="flex min-w-0 items-start gap-2.5">
             {matchingViolations.length > 0 ? (
@@ -395,8 +394,8 @@ export function EventPayloadInspector({
         </div>
       </CardHeader>
 
-      <CardContent className="max-h-[42rem] min-w-0 space-y-5 overflow-y-auto pt-4">
-        <dl className="grid min-w-0 grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-4">
+      <CardContent className="min-h-0 min-w-0 flex-1 space-y-5 pt-4 lg:overflow-y-auto">
+        <dl className="grid min-w-0 grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Source</dt>
             <dd className="mt-0.5 truncate font-medium">
@@ -634,7 +633,7 @@ export function EventPayloadInspector({
           {logOpen ? <AttemptLog state={log} destinationMap={destinationMap} /> : null}
         </section>
       </CardContent>
-    </Card>
+    </section>
   );
 }
 

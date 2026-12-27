@@ -142,7 +142,7 @@ Read the same run again with `connections_get_retl_run` or `archway-connections 
 
 ## Review a warehouse schedule or profile mapping with a second operator
 
-Before accepting mapping proposals, apply migration `0041_retl_profile_mapping_drafts.sql` and upgrade all API instances. Older instances can mistake a mapping for a stale schedule and reject it. Keep the upgraded API during a client rollback.
+Before accepting mapping proposals, apply migration `0042_retl_profile_mapping_drafts.sql` and upgrade all API instances. Older instances can mistake a mapping for a stale schedule and reject it. Keep the upgraded API during a client rollback.
 
 An operator can propose a schedule or profile mapping change for an enabled test Klaviyo warehouse sync. Only one draft can be pending per sync. By default another Console owner or admin with operator access can approve or reject it. When the API sets `CONNECTIONS_RETL_DRAFT_REVIEWERS=owners`, drafts report `review_policy: "owners"` and only another Console owner with operator access can decide. Each person must use their own authenticated Console identity. A static admin key cannot submit, withdraw or decide a draft. Keep credentials out of command arguments.
 
@@ -170,7 +170,7 @@ The reviewer compares `mapping_change.before`, `after` and `current`, then repea
 
 Use `retl reject` with the same arguments to decline a change. Each write command above shows a Decision Card without making a request. After review, repeat that command with `--confirm` and mutations enabled. Adding `--dry-run` keeps it a preview.
 
-After applying migration `0042_retl_draft_withdrawal.sql` and upgrading the API and clients, the author can withdraw their own pending draft. Check for `can_withdraw: true` and use both versions from a fresh read, even for a stale draft. For a mapping, also repeat `--field` and either `--column` or `--remove` to match the proposal. Review the Decision Card before adding `--confirm`.
+After applying migration `0043_retl_draft_withdrawal.sql` and upgrading the API and clients, the author can withdraw their own pending draft. Check for `can_withdraw: true` and use both versions from a fresh read, even for a stale draft. For a mapping, also repeat `--field` and either `--column` or `--remove` to match the proposal. Review the Decision Card before adding `--confirm`.
 
 ```sh
 archway-connections retl draft my-shop "$sync" "$draft"
@@ -182,7 +182,7 @@ Withdrawal leaves the sync, checkpoint and existing profiles untouched and frees
 
 ### Review a warehouse model query
 
-Apply migration 0043 and upgrade all API instances and draft readers before using SQL drafts. Use an enabled Klaviyo test sync. Keep credentials and customer data out of your SQL and use a private terminal or MCP session approved to display warehouse queries.
+Apply migration 0044 and upgrade all API instances and draft readers before using SQL drafts. Use an enabled Klaviyo test sync. Keep credentials and customer data out of your SQL and use a private terminal or MCP session approved to display warehouse queries.
 
 1. The author prepares a UTF-8 file with one read-only query of up to 16,384 characters. Keep the same keys, customer identities and consent. Use the current `klaviyo_test_revision` from `retl list`. To supply stdin, replace the filename with `-`. The preview shows a digest of the trimmed SQL. Add `--confirm` with mutations enabled to submit the proposal for review.
 

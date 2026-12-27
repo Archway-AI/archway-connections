@@ -17,7 +17,7 @@ This rehearses **worker-only** rollback with an externally enforced single sende
 
 ## Retention during a rollback
 
-Apply migration `0033_pruned_backfills.sql` before starting the new replay and cleanup code. Keep that schema in place during a worker rollback. Run only the compatible administrative and cleanup code. Older versions ignore the extra evidence or fail to record it.
+Apply migration `0034_pruned_backfills.sql` before starting the new replay and cleanup code. Keep that schema in place during a worker rollback. Run only the compatible administrative and cleanup code. Older versions ignore the extra evidence or fail to record it.
 
 A normal failed-only replay uses the destination's cleanup timestamp. For an event outside that interval, cleanup also records the relevant destination ID on the retained event. This covers backfills, clock skew and a second source with the same delivery key. Expiring or erasing the event removes that evidence. Cleanup skips a locked destination or delivery for a later pass. A deliberate replay of all events can still cause a second effect.
 
@@ -27,7 +27,7 @@ The change is prospective. For deliveries already removed before the upgrade, re
 
 Use this drill when a warehouse build has migrations through sync retirement but lacks the earlier attribution index. The normal startup check must still reject a database with a missing migration. Keep the source available for rollback. Restore the application rows to a fresh database with the complete migration history.
 
-Use three trusted checkouts with dependencies installed. The first has the warehouse migrations through 0039, the second has the upstream attribution index and object feeds, and the proposal combines both histories. Run this command with `TEST_DATABASE_ADMIN_URL` pointing to a disposable PostgreSQL 18 cluster on 127.0.0.1. It must use the postgres database with no password or query string.
+Use three trusted checkouts with dependencies installed. The first has the warehouse migrations through 0040, the second has the upstream attribution index and object feeds, and the proposal combines both histories. Run this command with `TEST_DATABASE_ADMIN_URL` pointing to a disposable PostgreSQL 18 cluster on 127.0.0.1. It must use the postgres database with no password or query string.
 
 ```sh
 node scripts/recovery-transition.mjs /path/to/warehouse-build /path/to/attribution-build /path/to/proposal

@@ -133,6 +133,11 @@ function coreConfig(customDomain: string | null = "go.northwind-stage.example"):
   };
 }
 
+const renewalLanguagePlan = {
+  sourceLanguage: "en", defaultLanguage: "en", languageProperty: "preferred_language",
+  translations: [{ channel: "sms", locale: "fr", smsBody: "Votre abonnement est actif" }],
+};
+
 function cdpSection(): NonNullable<ConnectionsWorkspaceConfigInput["cdp"]> {
   return {
     idrPolicy: {
@@ -188,7 +193,8 @@ function cdpSection(): NonNullable<ConnectionsWorkspaceConfigInput["cdp"]> {
           entryNodeId: "n_entry",
           nodes: [
             { id: "n_entry", type: "entry", triggerKind: "event", eventName: "purchase", next: "n_wait" },
-            { id: "n_wait", type: "time_delay", delaySec: 3600, next: null },
+            { id: "n_wait", type: "time_delay", delaySec: 3600, next: "n_sms" },
+            { id: "n_sms", type: "send_message", channel: "sms", templateVersionId: "4983b768-16c9-4d14-acbd-1afb880994f4", languagePlan: renewalLanguagePlan, next: null },
           ],
           exitRules: [{ eventName: "order_refunded", matchCorrelationKey: false, reason: "refunded" }],
         },
@@ -503,6 +509,9 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       await client.applyWorkspaceConfig("cdp-prod", stageExport.config);
       const prodExport = (await client.exportWorkspaceConfig("cdp-prod")) as { digest: string };
       assert.equal(prodExport.digest, stageExport.digest);
+      assert.partialDeepStrictEqual(prodExport, {
+        config: { cdp: { journeys: [{ graph: { nodes: [{ id: "n_sms", languagePlan: renewalLanguagePlan }] } }] } },
+      });
 
       const prodAuds = await t.db.execute<{ audience_id: string; name: string; ir_json: { root: { children: { audienceId?: string }[] } } }>(sql`
         SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${prodId}::uuid

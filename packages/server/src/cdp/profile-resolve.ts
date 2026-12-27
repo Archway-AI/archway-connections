@@ -15,6 +15,7 @@ import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { canonicalUuid, erasureGuardsForKeys, erasureHashOf } from "../lifecycle.ts";
+import { isPlainRecord } from "../plain-record.ts";
 import { loadDataGraphSnapshot } from "./data-graph.ts";
 
 const SCORE_KEY_LIST = [...SCORE_KEYS];
@@ -706,10 +707,6 @@ function toIsoString(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isValidIsoTimestamp(value: string): boolean {
   if (!ISO_TIMESTAMP_RE.test(value)) return false;
   const ms = Date.parse(value);
@@ -757,7 +754,7 @@ function isNestedKeyAllowed(graph: SchemaGraph, key: string): boolean {
   return true;
 }
 
-function parseJsonObjectOrArray(raw: string): Record<string, unknown> | unknown[] | null {
+export function parseJsonObjectOrArray(raw: string): Record<string, unknown> | unknown[] | null {
   const trimmed = raw.trim();
   if (
     !((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
@@ -945,14 +942,18 @@ function filterResolvedEvents(
 }
 
 /** Object attributes are merchant JSON, so they pass the same per-key firewall as nested event properties. */
+export function filterObjectAttributes(graph: SchemaGraph, attributes: unknown) {
+  const cleaned = isPlainRecord(attributes) ? sanitizeNestedJsonValue(graph, attributes, 0) : undefined;
+  return cleaned?.keep && isPlainRecord(cleaned.value) ? cleaned.value : {};
+}
+
 function filterResolvedObjects(graph: SchemaGraph, raw: RawProfileBundle["objects"]): Record<string, ResolvedObjectRecord[]> {
   const out: Record<string, ResolvedObjectRecord[]> = {};
   for (const [slug, records] of Object.entries(raw)) {
     const value = records.map((record) => {
-      const cleaned = isPlainRecord(record.attributes) ? sanitizeNestedJsonValue(graph, record.attributes, 0) : undefined;
       return {
         record_id: String(record.record_id),
-        attributes: cleaned?.keep && isPlainRecord(cleaned.value) ? cleaned.value : {},
+        attributes: filterObjectAttributes(graph, record.attributes),
         created_at: toIsoString(record.created_at),
         updated_at: toIsoString(record.updated_at),
       };

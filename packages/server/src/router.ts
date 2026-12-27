@@ -20,7 +20,15 @@ import { scrubDeliveryReason } from "./safe-error.ts";
 /** Raw observational sinks that mirror incoming telemetry rather than counting conversions/revenue. */
 export const OBSERVATIONAL_DESTINATIONS = new Set(["webhook", "clickhouse"]);
 export const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
+export const PAIRED_COMMERCE_EVENTS = new Set([...PURCHASE_EVENTS, "refund", "order_refunded"]);
+export const PAIRED_BROWSER_REFUND_HOLD_REASON = "paired shop: browser refund observation held for context; awaiting verified commerce refund";
 export const PAIRED_BROWSER_PURCHASE_HOLD_REASON = "paired shop: browser purchase observation held for context; awaiting verified commerce purchase";
+
+export const isCommerceObservation = (row: Pick<EventRow, "trust" | "eventName">): boolean =>
+  row.trust < 2 && PAIRED_COMMERCE_EVENTS.has(row.eventName);
+
+export const pairedHoldReason = (eventName: string) =>
+  PURCHASE_EVENTS.has(eventName) ? PAIRED_BROWSER_PURCHASE_HOLD_REASON : PAIRED_BROWSER_REFUND_HOLD_REASON;
 
 /** True when this workspace has an active signed commerce engine source (paired-shop mode). */
 export async function hasActiveEngineSource(deps: Deps, workspaceId: string): Promise<boolean> {
@@ -145,14 +153,14 @@ function finalizePlannedDecision(
     finalDecision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
   }
   if (finalDecision.kind === "pending" && pairedShop && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
-    finalDecision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
+    finalDecision = { kind: "skipped", reason: pairedHoldReason(event.event_name) };
   }
   if (finalDecision.kind === "filtered") return { decision: finalDecision };
   const status = STATUS_FOR[finalDecision.kind];
   const matchInputs = finalDecision.kind === "pending" ? finalDecision.matchInputs : null;
   const orderingKey = finalDecision.kind === "pending" && adapter.ordering === "person" ? (personKeysList[0] ?? personKeys(event)[0] ?? null) : null;
   const reason = finalDecision.kind === "skipped"
-    ? (finalDecision.reason === PAIRED_BROWSER_PURCHASE_HOLD_REASON
+    ? (finalDecision.reason === pairedHoldReason(event.event_name)
       ? finalDecision.reason
       : scrubDeliveryReason(finalDecision.reason, event))
     : finalDecision.kind === "blocked_consent"
@@ -349,8 +357,7 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
     const now = nowOf(deps);
     const event = storedEvent(row.payload);
     const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
-    const isBrowserPurchase = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName);
-    const pairedShop = isBrowserPurchase && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
+    const pairedShop = isCommerceObservation(row) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
       ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
       : false;
     const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
@@ -361,6 +368,73 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
 }
 
 type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
+
+/** Routes events with distinct event IDs and preloaded consent to one destination (enabled or ordinary disabled, as in replay). */
+export async function routeEventsToDestination(
+  deps: Deps,
+  dest: DestinationRow,
+  eventsToRoute: readonly EventToRoute[],
+  opts: RouteOptions = {},
+): Promise<RouteDecision[]> {
+  if (eventsToRoute.length === 0) return [];
+  const run = async (): Promise<RouteDecision[]> => {
+    const adapter = deps.adapters[dest.type];
+    if (!adapter) {
+      const skipped: RouteDecision = { kind: "skipped", reason: `no adapter for type ${dest.type}` };
+      return eventsToRoute.map(() => skipped);
+    }
+    const now = nowOf(deps);
+    const category = stricter(adapter.category, dest.consentCategory);
+    let parsedConfig: ParsedDestConfig | undefined;
+    const decisions: RouteDecision[] = new Array<RouteDecision>(eventsToRoute.length);
+    const deliveriesToWrite: DeliveryInsert[] = [];
+    for (let i = 0; i < eventsToRoute.length; i++) {
+      const { row, withdrawn, pairedShop } = eventsToRoute[i]!;
+      const event = storedEvent(row.payload);
+      let rawDecision: RouteDecision;
+      if (event.properties?.backfill === true) {
+        rawDecision = { kind: "filtered" };
+      } else if (dest.eventFilter.source_ids && !dest.eventFilter.source_ids.includes(row.sourceId)) {
+        rawDecision = { kind: "filtered" };
+      } else if (!allowsIntegration(event.integrations, dest.type)) {
+        rawDecision = { kind: "filtered" };
+      } else {
+        const scope = effectiveScope(event.consent);
+        const gated = applyConsentGate(event, scope);
+        rawDecision = decideWithGated(
+          adapter,
+          dest,
+          scope,
+          gated,
+          now,
+          category,
+          () => (parsedConfig ??= parseDestConfig(adapter, dest.config)),
+        );
+      }
+      const planned = finalizePlannedDecision(adapter, dest, category, rawDecision, event, row.personKeys, withdrawn, pairedShop);
+      decisions[i] = planned.decision;
+      if (planned.status) {
+        deliveriesToWrite.push({
+          workspaceId: dest.workspaceId,
+          destinationId: dest.id,
+          eventRowId: row.id,
+          eventId: row.eventId,
+          status: planned.status,
+          trust: row.trust,
+          matchInputs: planned.matchInputs ?? null,
+          orderingKey: planned.orderingKey ?? null,
+          lastError: planned.reason ?? null,
+          nextAttemptAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    await persistDeliveries(deps, deliveriesToWrite, opts);
+    return decisions;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(dest.workspaceId, run);
+}
 
 /** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
 export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
@@ -411,7 +485,7 @@ export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationR
     const withdrawn = opts.withdrawn === undefined
       ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null
       : opts.withdrawn;
-    const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
+    const pairedShop = isCommerceObservation(row) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
     return (await routeEvents(deps, [{ row, withdrawn, pairedShop }], dests, opts))[0]!;
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(row.workspaceId, run);

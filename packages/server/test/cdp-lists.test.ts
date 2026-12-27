@@ -47,6 +47,23 @@ describe("Static CDP lists", () => {
   });
   after(() => t.drop());
 
+  it("continues beyond 200 list definitions at a tied timestamp and rejects a cursor from another catalog", async () => {
+    const page = await seedWorkspace(t, { slug: "list-catalog" });
+    await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
+      SELECT $1, gen_random_uuid(), 'List ' || i, now(), '2026-12-21T00:00:00.123456Z'::timestamptz
+      FROM generate_series(1,201) i`, [page.workspaceId]);
+    const read = (name: string) => t.call("GET", `/admin/v1/workspaces/${page.slug}/cdp/${name}`, { admin: true });
+    const first = (await read("lists")).json;
+    assert.equal(first.lists.length, 200);
+    const query = "?cursor=" + first.next_cursor;
+    const second = (await read("lists" + query)).json;
+    assert.equal(second.lists.length, 1);
+    assert.equal(second.next_cursor, undefined);
+    assert.equal(new Set([...first.lists, ...second.lists].map(row => row.list_id)).size, 201);
+    assert.equal((await read("audiences" + query)).status, 400);
+    assert.equal((await api("GET", "/lists" + query)).status, 400);
+  });
+
   it("validates list metadata and scopes create, read, rename and delete to the workspace", async () => {
     assert.equal((await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/lists`)).status, 401);
     for (const body of [{ name: " " }, { name: "a".repeat(201) }, { name: "bad", profile_ids: [] }]) {
@@ -162,6 +179,33 @@ describe("Static CDP lists", () => {
     assert.equal((await api("PATCH", "/profiles/" + d, { suppressed: true })).status, 200);
     assert.deepEqual((await api("POST", "/lists/" + id + "/resolve")).json.profile_ids, []);
     assert.deepEqual((await resolve({ include_list_ids: [id] })).json.profile_ids, []);
+  });
+
+  it("rejects a suppressed member and a stale batch without applying any of the reviewed changes", async () => {
+    const id = await createList("Reviewed");
+    const [a, b, c] = await Promise.all([profile(), profile(), profile()]);
+    const add = (ids: string[]) => api("POST", "/lists/" + id + "/members/add", {
+      profile_ids: ids, require_change: true,
+    });
+    assert.equal((await change(id, "add", b)).status, 200);
+    assert.equal((await add([a, b])).status, 409);
+    assert.equal((await api("PATCH", "/profiles/" + c, { suppressed: true })).status, 200);
+    assert.equal((await change(id, "add", a, c)).status, 409);
+    const current = () => api("GET", "/lists/" + id + "/members");
+    assert.deepEqual((await current()).json.profile_ids, [b]);
+    const results = await Promise.all([add([a]), add([a])]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+    const remove = (ids: string[]) => api("POST", "/lists/" + id + "/members/remove", {
+      profile_ids: ids, require_change: true,
+    });
+    assert.equal((await remove([a, c])).status, 409);
+    assert.deepEqual((await current()).json.profile_ids.sort(), [a, b].sort());
+    assert.equal((await api("PATCH", "/profiles/" + b, { suppressed: true })).status, 200);
+    assert.equal((await remove([a, b])).status, 409);
+    assert.deepEqual((await current()).json.profile_ids, [a]);
+    assert.equal((await api("PATCH", "/profiles/" + b, { suppressed: false })).status, 200);
+    assert.equal((await remove([a, b])).json.removed, 2);
+    assert.deepEqual((await current()).json.profile_ids, []);
   });
 
   it("moves lists onto the surviving profile and collapses overlapping memberships on merge", async () => {

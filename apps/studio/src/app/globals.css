@@ -58,3 +58,8 @@ body {
   max-width: 100%;
   overflow-x: clip;
 }
+
+/* A click on the page moves focus to <main>. The next key press then drew a ring around the whole page. */
+.aui-frame__main:focus-visible {
+  outline: none;
+}

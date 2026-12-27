@@ -125,7 +125,7 @@ For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel
 
 By default, a Console owner or admin with operator access can approve or reject another operator's draft. To restrict both decisions to Console owners, set `CONNECTIONS_RETL_DRAFT_REVIEWERS=owners` on every Connections API instance. The default is `operators`. The policy covers all test sync drafts served by that instance, including pending requests and imported changes. Admins with operator access can still submit and withdraw their own drafts. Nobody can approve or reject their own draft.
 
-Upgrade Studio, CLI and MCP readers before the API so they recognize **Withdrawn** in history. Apply migration `0042_retl_draft_withdrawal.sql` before enabling withdrawals. Use the same review policy across all API instances. To restore the default review policy, set `operators` consistently across instances and restart them. Keep the migration and draft history in place.
+Upgrade Studio, CLI and MCP readers before the API so they recognize **Withdrawn** in history. Apply migration `0043_retl_draft_withdrawal.sql` before enabling withdrawals. Use the same review policy across all API instances. To restore the default review policy, set `operators` consistently across instances and restart them. Keep the migration and draft history in place.
 
 An imported change returns the original v1 submission receipt. Read the draft again for current permissions and review policy. If a client loses confirmation, check the pending history before submitting another change.
 
@@ -155,7 +155,7 @@ An eligible reviewer opens **Sync drafts** and compares the original, proposed a
 
 Removing a mapping omits the field from future writes. A previously sent value can remain in Klaviyo. To roll back, submit the original column as a new draft using the latest sync revision. If the field had no previous column, choose **Remove mapping**. After independent approval, verify the mapping and check the next run. If a field shares its column with another mapping, you cannot replace or remove it here because a draft could not restore it.
 
-Apply migration `0041_retl_profile_mapping_drafts.sql` and upgrade every API instance before allowing mapping submissions in Studio, the CLI or MCP. Older servers can reject a mapping as a stale schedule. Keep a compatible API running during a client rollback. Each mapping decision includes the field and proposed column as well as both review versions. A schedule-only client cannot approve a mapping.
+Apply migration `0042_retl_profile_mapping_drafts.sql` and upgrade every API instance before allowing mapping submissions in Studio, the CLI or MCP. Older servers can reject a mapping as a stale schedule. Keep a compatible API running during a client rollback. Each mapping decision includes the field and proposed column as well as both review versions. A schedule-only client cannot approve a mapping.
 
 If Action Ledger requires a warrant, the owner API returns HTTP 428 until it receives the required warrant. Studio, the CLI and MCP do not forward warrants for this operation. The same operator and version checks apply through the owner API.
 
@@ -179,7 +179,7 @@ Another eligible operator opens **Sync drafts**, **Review draft** and **Review S
 
 Approval keeps the schedule and checkpoint. The next run can send eligible changes. To roll back, open **Draft history** on the sync, filter by **Approved** and choose **View draft**, **Review SQL**, then **Propose previous SQL**. Check the prefilled text and submit a new draft for independent review. Restoring a query does not undo earlier deliveries.
 
-Upgrade readers to recognize SQL drafts and apply migration `0043_retl_query_drafts.sql` before enabling this workflow. Every API instance must support SQL decisions. Keep compatible readers and the schema during rollback.
+Upgrade readers to recognize SQL drafts and apply migration `0044_retl_query_drafts.sql` before enabling this workflow. Every API instance must support SQL decisions. Keep compatible readers and the schema during rollback.
 
 ### Move one approved change to another test sync
 
@@ -203,7 +203,7 @@ Use **Pause sync** if you expect to resume from the same checkpoint. Deleting a 
 
 The [CLI and MCP instructions](../packages/mcp/README.md#delete-a-paused-test-sync) use the same API. Read `GET /admin/v1/workspaces/:ws/retl/syncs/:id/retirement`. When `can_delete` is true, confirm with `DELETE` on that same path and a JSON body containing `confirm: true` and the returned `revision`. The separate `sync_revision` identifies the listed configuration. Never fall back to the older generic delete path on an earlier server.
 
-Apply migration `0039_retl_sync_retirements.sql` and update all API instances before enabling this workflow. Back up the receipt table with the retained sources and destinations. During a rollback, keep the migration and a compatible API in place. Older admin servers cannot recover these receipts or export a workspace with retired bindings. Restore from a snapshot only in isolation and reconcile subsequent consent and erasure before any activation. A worker rollback alone does not undo a deletion.
+Apply migration `0040_retl_sync_retirements.sql` and update all API instances before enabling this workflow. Back up the receipt table with the retained sources and destinations. During a rollback, keep the migration and a compatible API in place. Older admin servers cannot recover these receipts or export a workspace with retired bindings. Restore from a snapshot only in isolation and reconcile subsequent consent and erasure before any activation. A worker rollback alone does not undo a deletion.
 
 ## Compare a Klaviyo list with an audience
 

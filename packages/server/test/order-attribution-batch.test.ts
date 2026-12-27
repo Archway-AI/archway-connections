@@ -44,11 +44,11 @@ describe("a request that holds a message again and a new denial of one visitor",
 
 describe("the same request with the writer that merges the rows of one call by subject and scope", () => {
   it("loses the new denial: the order stays readable, which the test above notices", async () => {
-    h.t.deps.attributionBreak = "reduced";
+    h.t.deps.attributionVariant = "reduced";
     try {
       assert.deepEqual(await sequence([FIRST, SECOND], "batch"), [ORDER]);
     } finally {
-      h.t.deps.attributionBreak = undefined;
+      h.t.deps.attributionVariant = undefined;
     }
   });
 });

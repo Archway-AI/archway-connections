@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { createDb, runWithWorkspaceScope } from "../src/db/client.ts";
 import { forecastPartition, openPartition, runPartition, setPartitionLimit, type ReadPartition } from "../src/sources/partition.ts";
@@ -72,12 +69,10 @@ test("backfill pins an object version, finishes it after replacement and imports
   t.after(() => app.drop());
   const w = await seedWorkspace(app, setup);
   const key = { workspaceId: w.workspaceId, sourceId: w.httpSourceId, partition: "objects" };
-  const dir = await mkdtemp(join(tmpdir(), "connections-versions-"));
-  t.after(() => rm(dir, { recursive: true }));
-  await writeFile(join(dir, "a"), [record("p_object_1"), record("p_object_2")].join("\n"));
+  const objects = new Map<string, string>([["a", [record("p_object_1"), record("p_object_2")].join("\n")]]);
   let latest = "a";
   const fetchRow = async (generation: number, row: number, version: string) => {
-    const data = (await readFile(join(dir, version), "utf8")).split("\n");
+    const data = objects.get(version)!.split("\n");
     return { kind: "object" as const, generation, version, row, last: row === data.length - 1, json: data[row]! };
   };
   const read: ReadPartition = async next => {
@@ -88,7 +83,7 @@ test("backfill pins an object version, finishes it after replacement and imports
   const page = await runPartition(app.deps, key, read, 1);
   assert.equal(page.stop, "batch");
   assert.deepEqual(page.state.next, { kind: "object", generation: 0, version: "a", row: 1 });
-  await writeFile(join(dir, "b"), [record("p_object_1"), record("p_object_3")].join("\n"));
+  objects.set("b", [record("p_object_1"), record("p_object_3")].join("\n"));
   latest = "b";
   const changed = await runPartition(app.deps, key, () => fetchRow(0, 1, latest));
   assert.equal(changed.stop, "gap");

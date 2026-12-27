@@ -23,13 +23,13 @@ const folder = resolve(roots[2], "packages/server/migrations");
 const journal = JSON.parse(await readFile(resolve(folder, "meta/_journal.json"), "utf8"));
 const attribution = journal.entries.find(entry => entry.tag === "0031_attribution_links_key");
 assert.ok(attribution, "The target must include the upstream attribution migration.");
-const stop = journal.entries.find(entry => entry.tag === "0040_retl_warehouse_stop");
+const stop = journal.entries.find(entry => entry.tag === "0041_retl_warehouse_stop");
 assert.ok(stop, "The target must store warehouse cancellation receipts.");
-const mappings = journal.entries.find(entry => entry.tag === "0041_retl_profile_mapping_drafts");
+const mappings = journal.entries.find(entry => entry.tag === "0042_retl_profile_mapping_drafts");
 assert.ok(mappings, "The target must support reviewed profile mappings.");
-const withdrawal = journal.entries.find(entry => entry.tag === "0042_retl_draft_withdrawal");
+const withdrawal = journal.entries.find(entry => entry.tag === "0043_retl_draft_withdrawal");
 assert.ok(withdrawal, "The target must distinguish withdrawn drafts from reviewer decisions.");
-const queries = journal.entries.find(entry => entry.tag === "0043_retl_query_drafts");
+const queries = journal.entries.find(entry => entry.tag === "0044_retl_query_drafts");
 assert.ok(queries, "The target must support reviewed model SQL.");
 const sourceJournal = JSON.parse(await readFile(resolve(roots[0], "packages/server/migrations/meta/_journal.json"), "utf8"));
 const hasReceipts = sourceJournal.entries.some(entry => entry.tag === stop.tag);
@@ -93,8 +93,8 @@ async function verify(pool, cdp) {
   assert.equal(optional.rows[0].enabled, cdp);
   if (cdp) {
     const steps = await pool.query(`SELECT name FROM cdp_schema_migrations
-      WHERE name IN ('0031_cdp_object_feeds.sql', '0037_cdp_klaviyo_test_jobs.sql') ORDER BY name`);
-    assert.deepEqual(steps.rows.map(row => row.name), ["0031_cdp_object_feeds.sql", "0037_cdp_klaviyo_test_jobs.sql"]);
+      WHERE name IN ('0031_cdp_object_feeds.sql', '0038_cdp_klaviyo_test_jobs.sql') ORDER BY name`);
+    assert.deepEqual(steps.rows.map(row => row.name), ["0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql"]);
   }
 }
 

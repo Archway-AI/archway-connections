@@ -1,6 +1,6 @@
 # Restartable queue and object ingestion
 
-Use the [partition runner](../packages/server/src/sources/partition.ts) inside a trusted Connections server process. Apply migration `0034_source_partitions.sql` before enabling any readers. It creates one private PostgreSQL checkpoint per workspace, source and partition. Removing the source removes its checkpoints.
+Use the [partition runner](../packages/server/src/sources/partition.ts) inside a trusted Connections server process. Apply migration `0035_source_partitions.sql` before enabling any readers. It creates one private PostgreSQL checkpoint per workspace, source and partition. Removing the source removes its checkpoints.
 
 The host authenticates to the upstream service and chooses an authorized workspace and enabled HTTP source. It supplies a seekable reader and controls scheduling. Use opaque partition names and version tokens, never credentials, customer identifiers or raw object paths. The host owns its upstream request limits and timeouts. Each run admits at most 100 rows. Each row contains one event of at most 512 KiB with a stable event ID.
 

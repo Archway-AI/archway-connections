@@ -18,6 +18,7 @@ import type { Deps } from "../deps.ts";
 import { inTransaction } from "../deps.ts";
 import { canonicalStoredPersonKeys, ingestRaw } from "../ingest.ts";
 import type { IngestResult, SourceRow } from "../ingest.ts";
+import { attributeRequest, MAX_BATCH } from "../order-attribution.ts";
 import { acquireErasureLocks, erasureGuardsForKeys, hasAnyErasureTombstone } from "../lifecycle.ts";
 import { routeEvent, storedEvent } from "../router.ts";
 import { unseal } from "../secrets.ts";
@@ -240,6 +241,8 @@ export function dbConnectorStore(deps: Deps): ConnectorStore {
           }
         }
         for (const item of events) await reconcileStripeBeforeIngest(deps, source, item, batchOrderByPi, batchEmailByPi);
+        // As on the collection routes: what the events name is recorded before one of them is stored, with the order and the email that the lines above gave them. A failure answers 503, and the sender sends them again.
+        for (let i = 0; i < events.length; i += MAX_BATCH) await attributeRequest(deps, source, events.slice(i, i + MAX_BATCH).map((e) => e.event), {});
         // Chunk contiguous runs by consent scope so batch order is preserved (e.g. email identify before opt-out)
         // while a channel opt-out narrows the scope of its own event only.
         const out = new Array<ConnectorIngestStatus>(events.length);

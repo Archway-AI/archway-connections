@@ -462,8 +462,8 @@ describe("growth packs, governance routes and the links attribution loop on Post
     assert.equal(withdrawal.status, 202, withdrawal.text);
     const afterWithdrawal = row(await report(), "spring-qr");
     assert.deepEqual([afterWithdrawal.attributed_orders, afterWithdrawal.attributed_gross_revenue_minor, afterWithdrawal.attributed_refunds_minor, afterWithdrawal.attributed_net_revenue_minor], [1, 6000, 0, 6000]);
-    const stored = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid AND order_id = '9001'`);
-    assert.equal(stored.rows[0]!.n, 1, "the raw fact is still there: only the view hides it");
+    const stored = await t.db.execute<{ visitor_id: string | null; touches: unknown; click_ids: unknown }>(sql`SELECT visitor_id, touches, click_ids FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid AND order_id = '9001'`);
+    assert.deepEqual(stored.rows, [{ visitor_id: null, touches: null, click_ids: null }], "the withdrawal emptied the fact, with no job in between");
 
     // An erasure of the second shopper hides the second order.
     await erasePerson(t.deps, w.workspaceId, { email: "loop.b@example.test" });

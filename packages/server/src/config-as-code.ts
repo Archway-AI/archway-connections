@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isPlainRecord } from "./plain-record.ts";
 import {
   assertAudienceIrBounds,
   AudienceCompileError,
@@ -18,12 +19,19 @@ import {
   validateSafeLinkUrl,
 } from "@archwayai/connections-links";
 import {
+  assertConfigSchemaAndVersion,
+  assertNoAdapterSecrets,
   assertNoRawSecretsInConfig,
   assertNoRawSecretsInConfigV1,
+  assertPlanPreconditions,
+  assertValidTenantContext,
   canonicalizeConnectionsConfigV1,
   canonicalJsonV1,
   checkConnectionsConfigTreeBounds,
   computeConnectionsConfigDigest,
+  CONFIG_ADAPTER_CONTRACT_VERSION,
+  CONFIG_V1_REVISION_PATTERN,
+  ConfigAdapterError,
   ConfigSecretRejectedError,
   CONNECTIONS_CONFIG_SCHEMA_VERSION,
   CONNECTIONS_CONFIG_V1_SCHEMA_ID,
@@ -41,8 +49,15 @@ import {
   validateConnectionsConfigV1,
 } from "@archwayai/connections-sdk";
 import type {
+  ApplyResult,
   CdpAudienceIrV1,
   CdpJourneyGraphV1,
+  ConfigAdapter,
+  ConfigAdapterBinding,
+  ConfigAdapterErrorCode,
+  ConfigApplyOptions,
+  ConfigPlanEnvelope,
+  ConfigPlanOptions,
   ConnectionsCdpConfigV1,
   ConnectionsConfigDiffResult,
   ConnectionsConfigV1DiffPlan,
@@ -55,6 +70,7 @@ import type {
   ConnectionsTrackingPlanV1,
   ConnectionsWorkspaceConfig,
   SecretRef,
+  TenantContext,
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
@@ -3209,15 +3225,22 @@ export async function diffWorkspaceConfigV1(
   return runWithWorkspaceScope(workspaceId, () => planWorkspaceConfigV1(deps, workspaceId, desiredRaw, options));
 }
 
-export interface ConfigV1DestructiveAuthorization {
-  readonly authorized: boolean;
-}
-
 /**
  * Applies an `archway.connections.config.v1` (or adapted legacy) configuration transactionally.
  * Defaults to `dryRun: true` and `prune: false`. Enforces `expectedRevision`, `expectedPlanHash`,
  * and durable PostgreSQL idempotency receipts (`config_apply_receipts`) inside one serialized transaction.
  */
+export interface ConfigV1DestructiveAuthorization {
+  readonly authorized: boolean;
+}
+
+export interface ConfigV1PlannedSnapshot {
+  readonly plan: ConnectionsConfigV1DiffPlan;
+  readonly desired: ConnectionsConfigV1Document;
+  readonly current: ConnectionsConfigV1Document;
+  readonly adaptedFrom?: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION;
+}
+
 export async function applyWorkspaceConfigV1(
   deps: Deps,
   workspaceId: string,
@@ -3232,6 +3255,7 @@ export async function applyWorkspaceConfigV1(
     readonly auditActor?: ConfigAuditActor;
     readonly independentReview?: boolean;
     readonly destructiveAuthorization?: ConfigV1DestructiveAuthorization;
+    readonly onPlanned?: (planned: ConfigV1PlannedSnapshot) => void;
   } = {},
 ): Promise<
   | { readonly ok: true; readonly receipt: ConnectionsConfigV1ApplyReceipt }
@@ -3263,18 +3287,25 @@ export async function applyWorkspaceConfigV1(
     });
     if (!planned.ok) return planned;
 
+    options.onPlanned?.({
+      plan: planned.plan,
+      desired: planned.desired,
+      current: planned.current,
+      ...(planned.adapted_from ? { adaptedFrom: planned.adapted_from } : {}),
+    });
+
     if (options.expectedRevision !== undefined && options.expectedRevision !== planned.plan.current_revision) {
       throw new ConfigV1ApplyError(
         409,
         "REVISION_MISMATCH",
-        `Expected revision ${options.expectedRevision} but current workspace revision is ${planned.plan.current_revision}`,
+        "Expected config revision does not match the current workspace revision.",
       );
     }
     if (options.expectedPlanHash !== undefined && options.expectedPlanHash !== planned.plan.plan_hash) {
       throw new ConfigV1ApplyError(
         409,
         "PLAN_HASH_MISMATCH",
-        `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
+        "Expected config plan hash does not match the computed plan.",
       );
     }
 
@@ -3384,21 +3415,27 @@ export async function applyWorkspaceConfigV1(
     });
     if (!planned.ok) return planned;
 
+    options.onPlanned?.({
+      plan: planned.plan,
+      desired: planned.desired,
+      current: planned.current,
+      ...(planned.adapted_from ? { adaptedFrom: planned.adapted_from } : {}),
+    });
+
     if (options.expectedRevision !== undefined && options.expectedRevision !== planned.plan.current_revision) {
       throw new ConfigV1ApplyError(
         409,
         "REVISION_MISMATCH",
-        `Expected revision ${options.expectedRevision} but current workspace revision is ${planned.plan.current_revision}`,
+        "Expected config revision does not match the current workspace revision.",
       );
     }
     if (options.expectedPlanHash !== undefined && options.expectedPlanHash !== planned.plan.plan_hash) {
       throw new ConfigV1ApplyError(
         409,
         "PLAN_HASH_MISMATCH",
-        `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
+        "Expected config plan hash does not match the computed plan.",
       );
     }
-
     requireDestructiveAuthorization(planned.plan);
 
     const desired = planned.desired.resources;
@@ -3420,6 +3457,39 @@ export async function applyWorkspaceConfigV1(
       cdpJourneys: 0,
       pruned: 0,
     };
+
+    if (!planned.plan.has_changes) {
+      const receipt: ConnectionsConfigV1ApplyReceipt = {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        dry_run: false,
+        applied: false,
+        idempotent_replay: false,
+        previous_revision: planned.plan.current_revision,
+        revision: planned.plan.current_revision,
+        content_sha256: planned.current.content_sha256,
+        plan_hash: planned.plan.plan_hash,
+        plan: planned.plan,
+        config: planned.current,
+        rollback_snapshot: planned.current,
+        applied_counts: appliedCounts,
+        warnings,
+        ...(planned.adapted_from ? { adapted_from: planned.adapted_from } : {}),
+      };
+      if (idempotencyKey) {
+        await tx.db.insert(configApplyReceipts).values({
+          workspaceId,
+          idempotencyKey,
+          requestFingerprint,
+          planHash: planned.plan.plan_hash,
+          previousRevision: planned.plan.current_revision,
+          revision: planned.plan.current_revision,
+          receiptJson: receipt as unknown as Record<string, unknown>,
+          createdAt: now,
+        });
+      }
+      return { ok: true as const, receipt };
+    }
 
     // 1. Sources (create / update)
     const existingSources = indexByTrimmedKey(
@@ -4070,11 +4140,12 @@ export async function applyWorkspaceConfigV1(
     }
 
     const afterState = await readWorkspaceConfigV1(tx, workspaceId, "plan");
+    const totalApplied = Object.values(appliedCounts).reduce((sum, count) => sum + count, 0);
     const receipt: ConnectionsConfigV1ApplyReceipt = {
       schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
       schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
       dry_run: false,
-      applied: true,
+      applied: totalApplied > 0,
       idempotent_replay: false,
       previous_revision: planned.plan.current_revision,
       revision: afterState.exported.revision,
@@ -4104,4 +4175,571 @@ export async function applyWorkspaceConfigV1(
     return { ok: true as const, receipt };
   });
   });
+}
+
+// =================================================================================================
+// Canonical `archway.config-adapter.v1` Implementation (`createConnectionsConfigAdapter`)
+// =================================================================================================
+
+export type ConnectionsConfigV1 = ConnectionsConfigV1Document;
+
+export interface ConnectionsConfigV1Diff {
+  readonly plan: ConnectionsConfigV1DiffPlan;
+  readonly desired: ConnectionsConfigV1Document;
+  readonly current: ConnectionsConfigV1Document;
+  readonly adaptedFrom?: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION;
+}
+
+export type ConnectionsConfigAdapter = ConfigAdapter<ConnectionsConfigV1, ConnectionsConfigV1Diff>;
+
+const CONNECTIONS_ADAPTER_APP_SLUG = "connections" as const;
+
+const CONNECTIONS_ADAPTER_BINDING: ConfigAdapterBinding = Object.freeze({
+  contractVersion: CONFIG_ADAPTER_CONTRACT_VERSION,
+  appSlug: CONNECTIONS_ADAPTER_APP_SLUG,
+  schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+  configVersion: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+});
+
+function hasLoneUtf16Surrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : -1;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function connectionsValidationError(
+  code: ConnectionsConfigV1ValidationErrorCode,
+  message: string,
+): ConfigAdapterError {
+  return new ConfigAdapterError(code, message, { statusCode: 400 });
+}
+
+function normalizeConnectionsAdapterError(err: unknown): unknown {
+  if (
+    err instanceof ConfigAdapterError &&
+    (err.code === "VALIDATION_FAILED" ||
+      err.code === "UNSUPPORTED_SCHEMA_VERSION" ||
+      err.code === "SECRET_DETECTED") &&
+    err.statusCode !== 400
+  ) {
+    return new ConfigAdapterError(err.code, constantValidationErrorMessage(err.code), {
+      statusCode: 400,
+    });
+  }
+  return err;
+}
+
+function assertValidConnectionsTenantContext(ctx: TenantContext): string {
+  try {
+    assertValidTenantContext(ctx);
+  } catch (err) {
+    throw normalizeConnectionsAdapterError(err);
+  }
+  return assertUuidWorkspaceId(ctx.tenantId);
+}
+
+function assertUuidWorkspaceId(tenantId: unknown): string {
+  if (typeof tenantId !== "string" || hasLoneUtf16Surrogate(tenantId)) {
+    throw connectionsValidationError(
+      "VALIDATION_FAILED",
+      "TenantContext.tenantId must be a valid workspace UUID.",
+    );
+  }
+  const normalized = tenantId.trim().toLowerCase();
+  if (!UUID_RE.test(normalized)) {
+    throw connectionsValidationError(
+      "VALIDATION_FAILED",
+      "TenantContext.tenantId must be a valid workspace UUID.",
+    );
+  }
+  return normalized;
+}
+
+export type ConnectionsConfigV1ValidationErrorCode = Extract<
+  ConfigAdapterErrorCode,
+  "VALIDATION_FAILED" | "UNSUPPORTED_SCHEMA_VERSION" | "SECRET_DETECTED"
+>;
+
+export function classifyConfigV1ValidationError(
+  input: unknown,
+  issues: readonly ConnectionsConfigValidationIssue[],
+): ConnectionsConfigV1ValidationErrorCode {
+  if (issues.some((issue) => issue.code === "raw_secret_forbidden")) {
+    return "SECRET_DETECTED";
+  }
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    if (Object.hasOwn(rec, "schema") && rec.schema !== undefined && rec.schema !== CONNECTIONS_CONFIG_V1_SCHEMA_ID) {
+      return "UNSUPPORTED_SCHEMA_VERSION";
+    }
+    if (
+      Object.hasOwn(rec, "schema_version") &&
+      rec.schema_version !== undefined &&
+      rec.schema_version !== CONNECTIONS_CONFIG_V1_SCHEMA_VERSION
+    ) {
+      return "UNSUPPORTED_SCHEMA_VERSION";
+    }
+    if (
+      Object.hasOwn(rec, "schemaVersion") &&
+      rec.schemaVersion !== undefined &&
+      rec.schemaVersion !== CONNECTIONS_CONFIG_SCHEMA_VERSION
+    ) {
+      return "UNSUPPORTED_SCHEMA_VERSION";
+    }
+  }
+  if (
+    issues.some(
+      (issue) =>
+        (issue.path === "schema" || issue.path === "schema_version") &&
+        (issue.code === "invalid_value" || issue.code === "invalid_literal" || issue.code === "unsupported_schema_version"),
+    )
+  ) {
+    return "UNSUPPORTED_SCHEMA_VERSION";
+  }
+  return "VALIDATION_FAILED";
+}
+
+function constantValidationErrorMessage(code: ConnectionsConfigV1ValidationErrorCode): string {
+  if (code === "SECRET_DETECTED") {
+    return "Plaintext secret or forbidden secret field detected in configuration.";
+  }
+  if (code === "UNSUPPORTED_SCHEMA_VERSION") {
+    return "Unsupported config schema or schema_version.";
+  }
+  return "Configuration failed validation.";
+}
+
+function buildPlanEnvelopeFromSnapshot(
+  tenantId: string,
+  snapshot: ConfigV1PlannedSnapshot,
+): ConfigPlanEnvelope<ConnectionsConfigV1Diff> {
+  return {
+    tenantId,
+    schema: snapshot.plan.schema,
+    configVersion: snapshot.plan.schema_version,
+    observedRevision: snapshot.plan.current_revision,
+    desiredContentSha256: snapshot.desired.content_sha256,
+    planHash: snapshot.plan.plan_hash,
+    prune: snapshot.plan.prune,
+    hasChanges: snapshot.plan.has_changes,
+    destructiveCount: snapshot.plan.summary.delete,
+    raw: {
+      plan: snapshot.plan,
+      desired: snapshot.desired,
+      current: snapshot.current,
+      ...(snapshot.adaptedFrom ? { adaptedFrom: snapshot.adaptedFrom } : {}),
+    },
+  };
+}
+
+function validateConnectionsConfigSyncForAdapter(deps: Deps, input: unknown): ConnectionsConfigV1 {
+  if (!isPlainRecord(input)) {
+    throw connectionsValidationError("VALIDATION_FAILED", "Config input must be a plain JSON object.");
+  }
+
+  // Guard schema and schema_version with constant, non-interpolated error messages before
+  // delegating to canonical guards (prevents reflecting arbitrary untrusted strings in errors).
+  if (
+    Object.hasOwn(input, "schema") &&
+    typeof input.schema === "string" &&
+    input.schema.trim().length > 0 &&
+    input.schema !== CONNECTIONS_CONFIG_V1_SCHEMA_ID
+  ) {
+    throw connectionsValidationError("UNSUPPORTED_SCHEMA_VERSION", "Unsupported config schema or schema_version.");
+  }
+  if (
+    Object.hasOwn(input, "schema_version") &&
+    input.schema_version !== undefined &&
+    input.schema_version !== CONNECTIONS_CONFIG_V1_SCHEMA_VERSION
+  ) {
+    throw connectionsValidationError("UNSUPPORTED_SCHEMA_VERSION", "Unsupported config schema or schema_version.");
+  }
+
+  try {
+    assertConfigSchemaAndVersion(input, CONNECTIONS_ADAPTER_BINDING);
+    assertNoAdapterSecrets(input);
+  } catch (err) {
+    throw normalizeConnectionsAdapterError(err);
+  }
+
+  try {
+    assertNoRawSecretsInConfigV1(input);
+  } catch (err) {
+    if (err instanceof ConfigSecretRejectedError) {
+      throw connectionsValidationError(
+        "SECRET_DETECTED",
+        "Plaintext secret or forbidden secret field detected in configuration.",
+      );
+    }
+    throw err;
+  }
+
+  const offline = validateConnectionsConfigV1(input, { skipAdapterUrlChecks: true });
+  if (!offline.valid || !offline.canonical) {
+    const code = classifyConfigV1ValidationError(input, offline.issues);
+    throw connectionsValidationError(code, constantValidationErrorMessage(code));
+  }
+
+  const res = offline.canonical.resources;
+  if (res.cdp && !deps.cdpEnabled) {
+    throw connectionsValidationError("VALIDATION_FAILED", "CDP configuration is disabled on this server.");
+  }
+
+  let normalizedDestinations: ConnectionsDestinationV1[] | undefined;
+  if (res.destinations !== undefined) {
+    normalizedDestinations = [];
+    for (const dest of res.destinations) {
+      const adapter = adapterOf(deps, dest.type);
+      if (!adapter) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Configuration references an unknown destination type.");
+      }
+      if (Object.hasOwn(dest.config, "money") && !supportsMoney(adapter)) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Destination does not support money mapping.");
+      }
+      const hasTransform = Object.hasOwn(dest.config, "transform") && dest.config.transform !== undefined;
+      let normalizedTransform: unknown;
+      if (hasTransform) {
+        const parsedTransform = parseTransformSpec(dest.config.transform);
+        if (!parsedTransform.ok) {
+          throw connectionsValidationError("VALIDATION_FAILED", "Destination transform specification is invalid.");
+        }
+        normalizedTransform = parsedTransform.spec;
+      }
+      const { transform: _ignoredTransform, ...adapterConfigRaw } = dest.config;
+      const parsedCfg = adapter.configSchema.safeParse(adapterConfigRaw);
+      if (!parsedCfg.success) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Destination adapter configuration is invalid.");
+      }
+      if (adapter.configProblem?.(parsedCfg.data as never)) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Destination adapter configuration is invalid.");
+      }
+      const normalizedData = parsedCfg.data as Record<string, unknown>;
+      normalizedDestinations.push({
+        ...dest,
+        config: hasTransform ? { ...normalizedData, transform: normalizedTransform } : normalizedData,
+      });
+    }
+  }
+
+  let normalizedPlans: ConnectionsTrackingPlanV1[] | undefined;
+  if (res.trackingPlans !== undefined) {
+    normalizedPlans = [];
+    for (const plan of res.trackingPlans) {
+      const parsedPlan = parseTrackingPlan({
+        name: plan.name,
+        status: plan.status,
+        enforcement_mode: plan.enforcementMode,
+        rules: plan.rules,
+      });
+      if (!parsedPlan) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Tracking plan failed contract validation.");
+      }
+      normalizedPlans.push({
+        ...plan,
+        rules: parsedPlan.rules as ConnectionsTrackingPlanV1["rules"],
+      });
+    }
+  }
+
+  let normalizedLinkDomain: ConnectionsLinkDomainV1 | null | undefined = res.linkDomain;
+  if (res.linkDomain) {
+    const ld = res.linkDomain;
+    let iosAppStoreUrl = ld.iosAppStoreUrl;
+    let defaultFallbackUrl = ld.defaultFallbackUrl;
+    if (ld.iosAppStoreUrl !== null) {
+      const check = validateSafeLinkUrl(ld.iosAppStoreUrl);
+      if (!check.ok) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Link domain iosAppStoreUrl is invalid.");
+      }
+      iosAppStoreUrl = check.url;
+    }
+    if (ld.defaultFallbackUrl !== null) {
+      const check = validateSafeLinkUrl(ld.defaultFallbackUrl);
+      if (!check.ok) {
+        throw connectionsValidationError("VALIDATION_FAILED", "Link domain defaultFallbackUrl is invalid.");
+      }
+      defaultFallbackUrl = check.url;
+    }
+    if (ld.appleTeamId && ld.appleBundleIds.length > 0) {
+      try {
+        buildAppleAppSiteAssociation({
+          teamId: ld.appleTeamId,
+          bundleIds: ld.appleBundleIds,
+          appClipIds: ld.appleAppClipIds,
+          paths: ld.applePaths,
+        });
+      } catch {
+        throw connectionsValidationError("VALIDATION_FAILED", "Link domain Apple association configuration is invalid.");
+      }
+    }
+    if (ld.androidPackageName && ld.androidSha256Fingerprints.length > 0) {
+      try {
+        buildAndroidAssetLinks({
+          packageName: ld.androidPackageName,
+          sha256CertFingerprints: ld.androidSha256Fingerprints,
+        });
+      } catch {
+        throw connectionsValidationError("VALIDATION_FAILED", "Link domain Android association configuration is invalid.");
+      }
+    }
+    normalizedLinkDomain = { ...ld, iosAppStoreUrl, defaultFallbackUrl };
+  }
+
+  return canonicalizeConnectionsConfigV1({
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+    resources: {
+      ...(res.sources !== undefined ? { sources: res.sources } : {}),
+      ...(normalizedDestinations !== undefined ? { destinations: normalizedDestinations } : {}),
+      ...(normalizedPlans !== undefined ? { trackingPlans: normalizedPlans } : {}),
+      ...(res.retlSyncs !== undefined ? { retlSyncs: res.retlSyncs } : {}),
+      ...(normalizedLinkDomain !== undefined ? { linkDomain: normalizedLinkDomain } : {}),
+      ...(res.cdp !== undefined ? { cdp: res.cdp } : {}),
+    },
+  });
+}
+
+/**
+ * Creates the single authoritative `archway.config-adapter.v1` implementation for Archway Connections.
+ * Wraps `validateConnectionsConfigV1`, `exportWorkspaceConfigV1`, `diffWorkspaceConfigV1`, and
+ * `applyWorkspaceConfigV1` with fail-closed tenant isolation, stale-plan preconditions, independent
+ * server-side `expectedPlan` reconstruction, secret guards, and unconditional destructive authorization
+ * under PostgreSQL 18 FORCE RLS.
+ */
+export function createConnectionsConfigAdapter(deps: Deps): ConnectionsConfigAdapter {
+  return {
+    contractVersion: CONFIG_ADAPTER_CONTRACT_VERSION,
+    appSlug: CONNECTIONS_ADAPTER_APP_SLUG,
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    configVersion: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+
+    validate(input: unknown): ConnectionsConfigV1 {
+      return validateConnectionsConfigSyncForAdapter(deps, input);
+    },
+
+    async export(ctx: TenantContext): Promise<ConnectionsConfigV1> {
+      const workspaceId = assertValidConnectionsTenantContext(ctx);
+      try {
+        const exported = await exportWorkspaceConfigV1(deps, workspaceId);
+        return exported.config;
+      } catch (err) {
+        if (err instanceof ConfigExportSecretError) {
+          throw connectionsValidationError(
+            "SECRET_DETECTED",
+            "Workspace export blocked because a raw secret was detected.",
+          );
+        }
+        throw err;
+      }
+    },
+
+    async plan(
+      ctx: TenantContext,
+      desired: ConnectionsConfigV1,
+      options: ConfigPlanOptions = {},
+    ): Promise<ConfigPlanEnvelope<ConnectionsConfigV1Diff>> {
+      const workspaceId = assertValidConnectionsTenantContext(ctx);
+      const validated = validateConnectionsConfigSyncForAdapter(deps, desired);
+      const prune = options.prune === true;
+
+      try {
+        const res = await diffWorkspaceConfigV1(deps, workspaceId, validated, { prune });
+        if (!res.ok) {
+          if (res.cdpDisabled) {
+            throw connectionsValidationError(
+              "VALIDATION_FAILED",
+              "CDP configuration is disabled on this server.",
+            );
+          }
+          const code = classifyConfigV1ValidationError(validated, res.issues);
+          throw connectionsValidationError(code, constantValidationErrorMessage(code));
+        }
+
+        return buildPlanEnvelopeFromSnapshot(ctx.tenantId, {
+          plan: res.plan,
+          desired: res.desired,
+          current: res.current,
+          ...(res.adapted_from ? { adaptedFrom: res.adapted_from } : {}),
+        });
+      } catch (err) {
+        if (err instanceof ConfigAdapterError) throw normalizeConnectionsAdapterError(err);
+        if (err instanceof ConfigExportSecretError) {
+          throw connectionsValidationError(
+            "SECRET_DETECTED",
+            "Workspace export blocked because a raw secret was detected.",
+          );
+        }
+        throw err;
+      }
+    },
+
+    async apply(
+      ctx: TenantContext,
+      plan: ConfigPlanEnvelope<ConnectionsConfigV1Diff>,
+      options: ConfigApplyOptions = {},
+    ): Promise<ApplyResult<ConnectionsConfigV1>> {
+      const workspaceId = assertValidConnectionsTenantContext(ctx);
+
+      if (!isPlainRecord(plan)) {
+        throw connectionsValidationError("VALIDATION_FAILED", "ConfigPlanEnvelope must be a plain object.");
+      }
+      if (plan.schema !== CONNECTIONS_CONFIG_V1_SCHEMA_ID || plan.configVersion !== CONNECTIONS_CONFIG_V1_SCHEMA_VERSION) {
+        throw connectionsValidationError(
+          "UNSUPPORTED_SCHEMA_VERSION",
+          "Unsupported plan schema or configVersion.",
+        );
+      }
+      if (
+        typeof plan.tenantId !== "string" ||
+        hasLoneUtf16Surrogate(plan.tenantId) ||
+        plan.tenantId !== ctx.tenantId
+      ) {
+        throw new ConfigAdapterError(
+          "TENANT_MISMATCH",
+          "Plan tenant does not match the active tenant context.",
+        );
+      }
+      if (!ctx.principal.canWrite) {
+        throw new ConfigAdapterError(
+          "WRITE_FORBIDDEN",
+          "Principal does not have write permission.",
+        );
+      }
+      if (
+        typeof plan.observedRevision !== "string" ||
+        hasLoneUtf16Surrogate(plan.observedRevision) ||
+        !CONFIG_V1_REVISION_PATTERN.test(plan.observedRevision)
+      ) {
+        throw new ConfigAdapterError(
+          "STALE_PLAN",
+          "Config plan observedRevision is missing or invalid.",
+        );
+      }
+
+      const dryRun = options.dryRun === true;
+      const authorizeDestructive = options.authorizeDestructive === true;
+
+      try {
+        assertPlanPreconditions(ctx, CONNECTIONS_ADAPTER_BINDING, plan, {
+          dryRun,
+          authorizeDestructive,
+        });
+      } catch (err) {
+        throw normalizeConnectionsAdapterError(err);
+      }
+
+      const rawDesired =
+        plan.raw && typeof plan.raw === "object"
+          ? (plan.raw as { readonly desired?: unknown }).desired
+          : undefined;
+      if (!isPlainRecord(rawDesired)) {
+        throw new ConfigAdapterError(
+          "STALE_PLAN",
+          "Config plan is missing canonical desired configuration.",
+        );
+      }
+
+      const validatedDesired = validateConnectionsConfigSyncForAdapter(deps, rawDesired);
+      if (validatedDesired.content_sha256 !== plan.desiredContentSha256) {
+        throw new ConfigAdapterError(
+          "STALE_PLAN",
+          "Plan desiredContentSha256 does not match the planned desired configuration.",
+        );
+      }
+
+      const destructiveAuthorized =
+        ctx.principal.actorKind === "person" &&
+        ctx.principal.canApplyDestructive === true &&
+        authorizeDestructive;
+
+      const auditActor: ConfigAuditActor = {
+        actorKind: ctx.principal.actorKind === "person" ? "person" : "system",
+        actorId: ctx.principal.actorId,
+      };
+
+      try {
+        const res = await applyWorkspaceConfigV1(deps, workspaceId, validatedDesired, {
+          dryRun,
+          prune: plan.prune,
+          expectedRevision: plan.observedRevision,
+          expectedPlanHash: plan.planHash,
+          ...(ctx.idempotencyKey !== undefined ? { idempotencyKey: ctx.idempotencyKey } : {}),
+          auditActor,
+          destructiveAuthorization: { authorized: destructiveAuthorized },
+          onPlanned: (reconstructed) => {
+            const expectedPlan = buildPlanEnvelopeFromSnapshot(ctx.tenantId, reconstructed);
+            try {
+              assertPlanPreconditions(ctx, CONNECTIONS_ADAPTER_BINDING, plan, {
+                dryRun,
+                authorizeDestructive,
+                expectedPlan,
+              });
+            } catch (err) {
+              throw normalizeConnectionsAdapterError(err);
+            }
+          },
+        });
+        if (!res.ok) {
+          if (res.cdpDisabled) {
+            throw connectionsValidationError(
+              "VALIDATION_FAILED",
+              "CDP configuration is disabled on this server.",
+            );
+          }
+          const code = classifyConfigV1ValidationError(validatedDesired, res.issues);
+          throw connectionsValidationError(code, constantValidationErrorMessage(code));
+        }
+        return {
+          applied: res.receipt.applied,
+          dryRun: res.receipt.dry_run,
+          idempotentReplay: res.receipt.idempotent_replay,
+          beforeRevision: res.receipt.previous_revision,
+          afterRevision: res.receipt.revision,
+          planHash: res.receipt.plan_hash,
+          effectiveConfig: res.receipt.config,
+        };
+      } catch (err) {
+        if (err instanceof ConfigAdapterError) throw normalizeConnectionsAdapterError(err);
+        if (err instanceof ConfigExportSecretError) {
+          throw connectionsValidationError(
+            "SECRET_DETECTED",
+            "Workspace export blocked because a raw secret was detected.",
+          );
+        }
+        if (err instanceof ConfigV1ApplyError) {
+          if (err.code === "REVISION_MISMATCH" || err.code === "PLAN_HASH_MISMATCH") {
+            throw new ConfigAdapterError(
+              "STALE_PLAN",
+              "Config plan is stale and does not match the current workspace state.",
+            );
+          }
+          if (err.code === "DESTRUCTIVE_NOT_AUTHORIZED") {
+            throw new ConfigAdapterError(
+              "DESTRUCTIVE_NOT_AUTHORIZED",
+              "Destructive config apply requires an authorized person principal with explicit confirmation.",
+            );
+          }
+          if (err.code === "IDEMPOTENCY_CONFLICT") {
+            throw new ConfigAdapterError(
+              "IDEMPOTENCY_CONFLICT",
+              "Idempotency key was already used with a different configuration apply payload.",
+            );
+          }
+        }
+        throw err;
+      }
+    },
+  };
 }

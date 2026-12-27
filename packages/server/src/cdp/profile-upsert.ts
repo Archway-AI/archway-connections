@@ -111,34 +111,52 @@ export async function upsertProfile(
             ON CONFLICT (workspace_id, profile_id) DO UPDATE
             SET attributes = cdp_profiles.attributes || EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
       );
-      for (const id of ids) {
+      if (ids.length > 0) {
+        const dedupedIdsMap = new Map<string, (typeof ids)[number]>();
+        for (const id of ids) {
+          const key = `${id.idType}\0${id.idValueNorm}`;
+          if (!dedupedIdsMap.has(key)) dedupedIdsMap.set(key, id);
+        }
+        const orderedIds = [...dedupedIdsMap.values()].sort(
+          (a, b) => a.idType.localeCompare(b.idType) || a.idValueNorm.localeCompare(b.idValueNorm),
+        );
         const idRes = await tx.db.execute<{ profile_id: string }>(
           sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
-              VALUES (${workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+              SELECT ${workspaceId}::uuid, u.id_type, u.id_value_norm, ${profileId}::uuid, u.priority, ${nowIso}::timestamptz, ${nowIso}::timestamptz
+              FROM unnest(
+                ${sql.param(orderedIds.map((id) => id.idType))}::text[],
+                ${sql.param(orderedIds.map((id) => id.idValueNorm))}::text[],
+                ${sql.param(orderedIds.map((id) => id.priority))}::integer[]
+              ) AS u(id_type, id_value_norm, priority)
               ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_identities.profile_id = ${profileId}::uuid
               RETURNING profile_id`,
         );
-        if (!idRes.rows[0]) throw new OwnershipConflict("identity_owned_by_another_profile");
+        if (idRes.rows.length !== orderedIds.length) throw new OwnershipConflict("identity_owned_by_another_profile");
       }
+      const endpoints: Array<{ id: string; channel: "email" | "sms"; address: string; hash: string }> = [];
       if (input.email) {
         const lower = input.email.trim().toLowerCase();
-        const epRes = await tx.db.execute<{ endpoint_id: string }>(
-          sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-              VALUES (${workspaceId}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${lower}, ${sha256Hex(lower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-              RETURNING endpoint_id`,
-        );
-        if (!epRes.rows[0]) throw new OwnershipConflict("endpoint_owned_by_another_profile");
+        endpoints.push({ id: randomUUID(), channel: "email", address: lower, hash: sha256Hex(lower) });
       }
       const digits = input.phone ? canonicalPhoneDigits(input.phone) : undefined;
       if (input.phone && digits) {
+        endpoints.push({ id: randomUUID(), channel: "sms", address: input.phone.trim(), hash: sha256Hex(digits) });
+      }
+      if (endpoints.length > 0) {
+        endpoints.sort((a, b) => a.channel.localeCompare(b.channel) || a.hash.localeCompare(b.hash));
         const epRes = await tx.db.execute<{ endpoint_id: string }>(
           sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-              VALUES (${workspaceId}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${input.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+              SELECT ${workspaceId}::uuid, u.endpoint_id, ${profileId}::uuid, u.channel, u.address_or_token, u.address_hash, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz
+              FROM unnest(
+                ${sql.param(endpoints.map((ep) => ep.id))}::uuid[],
+                ${sql.param(endpoints.map((ep) => ep.channel))}::text[],
+                ${sql.param(endpoints.map((ep) => ep.address))}::text[],
+                ${sql.param(endpoints.map((ep) => ep.hash))}::text[]
+              ) AS u(endpoint_id, channel, address_or_token, address_hash)
               ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
               RETURNING endpoint_id`,
         );
-        if (!epRes.rows[0]) throw new OwnershipConflict("endpoint_owned_by_another_profile");
+        if (epRes.rows.length !== endpoints.length) throw new OwnershipConflict("endpoint_owned_by_another_profile");
       }
       const skippedConsent: Array<{ channel: string; reason: string }> = [];
       let consentToWrite = input.consent ?? [];

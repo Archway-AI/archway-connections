@@ -7,11 +7,13 @@ import {
   identityDenylist,
   extractNormalizedIdentities,
   JourneyGraphSchema,
+  journeyRequiresCorrelation,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt, sanitizeIdentityId } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { projectMetricHistory } from "./metric-history.ts";
 import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
 import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-channels.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
@@ -22,11 +24,10 @@ import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
-import { hasActiveEngineSource, storedEvent } from "../router.ts";
+import { hasActiveEngineSource, isCommerceObservation, PAIRED_COMMERCE_EVENTS, storedEvent } from "../router.ts";
 import type { EventRow } from "../router.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
 const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 const minScope = (a: ConsentScope, b: ConsentScope): ConsentScope => (SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b);
 
@@ -341,6 +342,7 @@ export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedP
 }
 
 type ProjectionOptions = {
+  readonly history?: HistoricalProjection[];
   readonly userIdKind?: "profile";
   readonly sourceKind?: string;
   readonly poison?: PoisonIdentity;
@@ -365,6 +367,8 @@ const PROVENANCE_EVENTS = new Set(["purchase", "refund", "message_opened", "mess
 type CdpEventProjection = {
   row: EventRow; event: ArchwayEvent; profileId: string; effectiveAt: string; createdAt: string;
 };
+
+type HistoricalProjection = CdpEventProjection & { createdProfile: boolean };
 
 async function insertCdpEvents(tx: Deps, workspaceId: string, projections: CdpEventProjection[]): Promise<void> {
   if (projections.length === 0) return;
@@ -432,6 +436,7 @@ type PreparedBulkEntry = {
   readonly index: number;
   readonly row: EventRow;
   readonly event: ArchwayEvent;
+  readonly profileRef: boolean;
   readonly normalizedIds: readonly NormalizedIdentityKey[];
   readonly lookup: { readonly idTypes: string[]; readonly idValues: string[]; readonly directProfileIds: string[] };
   /** The legacy bare 10-digit hash of a US/CA phone. It is looked up in the slice's one identity query; a hit sends the event to the ordered path. */
@@ -445,11 +450,12 @@ function prepareStaticBulkEntry(
   policy: IdentityPolicy,
   blocked: ReadonlySet<string>,
   triggerEvents: ReadonlySet<string>,
+  userIdKind?: "profile",
 ): { kind: "skip" } | { kind: "ordered" } | { kind: "bulk"; entry: PreparedBulkEntry } {
   const { row, withdrawn, poison } = item;
   if (poison || row.type === "group" || row.eventName === "group" || row.type === "alias") return { kind: "ordered" };
   if (row.eventName === "consent_updated" && row.consentStated) return { kind: "ordered" };
-  if (PURCHASE_EVENTS.has(row.eventName) || triggerEvents.has(row.eventName)) return { kind: "ordered" };
+  if (PAIRED_COMMERCE_EVENTS.has(row.eventName) || triggerEvents.has(row.eventName)) return { kind: "ordered" };
   if ((row.consentScope !== "marketing" && row.consentScope !== "analytics") || row.personKeys.length === 0) {
     return { kind: "skip" };
   }
@@ -458,6 +464,23 @@ function prepareStaticBulkEntry(
 
   const event = storedEvent(row.payload);
   if (needsOrderedChannelProjection(event) || shopifyCustomerPersonKeys(event).length > 0) return { kind: "ordered" };
+  const uid = event.identity?.user_id?.trim() ?? "";
+  const profileRef = userIdKind === "profile" && UUID_RE.test(uid);
+  if (profileRef) {
+    return {
+      kind: "bulk",
+      entry: {
+        index,
+        row,
+        event,
+        profileRef: true,
+        normalizedIds: [],
+        lookup: { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] },
+        legacyPhoneHashes: [],
+        attrPatch: extractSafeAttributePatch(event),
+      },
+    };
+  }
   const normalizedIds = extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
@@ -485,6 +508,7 @@ function prepareStaticBulkEntry(
       index,
       row,
       event,
+      profileRef: false,
       normalizedIds,
       lookup,
       legacyPhoneHashes: legacyPhonePersonKeys(event.traits?.phone).map((key) => key.slice(3)),
@@ -660,6 +684,7 @@ async function projectSafeBatchSlice(
 
   type ResolvedItem = { readonly entry: PreparedBulkEntry; readonly profileId: string; readonly isFresh: boolean };
   const resolvedItems: ResolvedItem[] = [];
+  let handledCount = 0;
 
   for (let idx = 0; idx < entries.length; idx++) {
     const entry = entries[idx]!;
@@ -695,6 +720,10 @@ async function projectSafeBatchSlice(
     if (needsFallback) break;
 
     if (matchedPids.size === 0) {
+      if (entry.profileRef) {
+        handledCount += 1;
+        continue;
+      }
       const rawUid = entry.event.identity?.user_id?.trim() ?? "";
       const newProfileId = UUID_RE.test(rawUid) ? canonicalUuid(rawUid) : randomUUID();
       if (inBatchProfileIds.has(newProfileId) || dbDirectProfiles.has(newProfileId)) break;
@@ -710,6 +739,7 @@ async function projectSafeBatchSlice(
         }
       }
       resolvedItems.push({ entry, profileId: newProfileId, isFresh: true });
+      handledCount += 1;
       continue;
     }
 
@@ -742,9 +772,10 @@ async function projectSafeBatchSlice(
     }
 
     resolvedItems.push({ entry, profileId: targetPid, isFresh: freshProfileIds.has(targetPid) });
+    handledCount += 1;
   }
 
-  if (resolvedItems.length === 0) return 0;
+  if (resolvedItems.length === 0) return handledCount;
 
   const freshToLock = [...freshProfileIds].filter((id) => !lockedProfileIds.has(id));
   if (freshToLock.length > 0) {
@@ -914,16 +945,21 @@ async function projectSafeBatchSlice(
   }
 
   await insertCdpEvents(tx, workspaceId, cdpEvents);
-  return resolvedItems.length;
+  return handledCount;
 }
 
 export async function projectEventsToCdpAndJourneys(
-  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile", sourceKind?: string,
+  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile", sourceKind?: string, historyOnly = false,
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
-  if (userIdKind) {
+  if (historyOnly) {
+    const history: HistoricalProjection[] = [];
     for (const { row, withdrawn, poison, pairedShop, revocationKeys } of events) {
-      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind, sourceKind });
+      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind, sourceKind, history });
+    }
+    if (history.length) {
+      await projectMetricHistory(tx.db.$client, workspaceId, nowOf(tx).toISOString(), history,
+        () => insertCdpEvents(tx, workspaceId, history));
     }
     return;
   }
@@ -944,6 +980,7 @@ export async function projectEventsToCdpAndJourneys(
           poison: fallback.poison,
           pairedShop: fallback.pairedShop,
           revocationKeys: fallback.revocationKeys,
+          userIdKind,
           sourceKind,
         });
         offset += 1;
@@ -954,7 +991,7 @@ export async function projectEventsToCdpAndJourneys(
   let bulkRun: PreparedBulkEntry[] = [];
   for (let i = 0; i < events.length; i++) {
     const item = events[i]!;
-    const decision = prepareStaticBulkEntry(item, i, policy, blocked, triggerEvents);
+    const decision = prepareStaticBulkEntry(item, i, policy, blocked, triggerEvents, userIdKind);
     if (decision.kind === "skip") continue;
     if (decision.kind === "bulk") {
       bulkRun.push(decision.entry);
@@ -970,12 +1007,29 @@ export async function projectEventsToCdpAndJourneys(
       poison: item.poison,
       pairedShop: item.pairedShop,
       revocationKeys: item.revocationKeys,
+      userIdKind,
       sourceKind,
     });
   }
   if (bulkRun.length > 0) {
     await flushBulkRun(bulkRun);
   }
+}
+
+async function filterNonTombstonedProfiles(db: Deps["db"], workspaceId: string, profileIds: readonly string[]): Promise<string[]> {
+  if (profileIds.length === 0) return [];
+  const hashes: string[] = [];
+  const entries = profileIds.map((pid) => {
+    const lower = canonicalUuid(pid);
+    const profileHash = erasureHashOf(`profile:${lower}`);
+    const uidHash = erasureHashOf(`uid:${lower}`);
+    hashes.push(profileHash, uidHash);
+    return { pid, profileHash, uidHash };
+  });
+  const tombstones = await findErasureTombstones(db, workspaceId, [...new Set(hashes)]);
+  return entries
+    .filter((entry) => !tombstones.has(entry.profileHash) && !tombstones.has(entry.uidHash))
+    .map((entry) => entry.pid);
 }
 
 export async function recordCdpConsentWithdrawal(tx: Deps, input: {
@@ -996,14 +1050,15 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
   const evidence = JSON.stringify({ event_id: eventId, scope });
   const channels: string[] = [...COOKIE_MARKETING_CHANNELS];
   if (scope !== "analytics") channels.push("analytics");
-  for (const pid of profiles) {
-    if (await isProfileTombstoned(tx.db, workspaceId, pid)) continue;
+  const liveProfiles = [...new Set(await filterNonTombstonedProfiles(tx.db, workspaceId, profiles))].sort();
+  if (liveProfiles.length > 0) {
     await tx.db.execute(sql`INSERT INTO cdp_consent_ledger
       (consent_id,workspace_id,profile_id,channel,purpose,status,source,evidence,effective_at)
-      SELECT uuidv7(),${workspaceId}::uuid,${pid}::uuid,channel,
-        CASE WHEN channel='analytics' THEN 'analytics' ELSE 'marketing' END,
+      SELECT uuidv7(),${workspaceId}::uuid,p.profile_id,ch.channel,
+        CASE WHEN ch.channel='analytics' THEN 'analytics' ELSE 'marketing' END,
         'unsubscribed','v1_consent',${evidence}::jsonb,${effectiveAt}::timestamptz
-      FROM unnest(${sql.param(channels)}::text[]) AS ch(channel)`);
+      FROM unnest(${sql.param(liveProfiles)}::uuid[]) AS p(profile_id)
+      CROSS JOIN unnest(${sql.param(channels)}::text[]) AS ch(channel)`);
   }
   if (Date.parse(effectiveAt) <= nowOf(tx).getTime()) await revokeCohorts(tx, workspaceId, profiles);
 }
@@ -1194,7 +1249,7 @@ export async function projectEventToCdpAndJourneys(
   const effectiveConsent = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
   if (effectiveConsent !== "analytics" && effectiveConsent !== "marketing") return EMPTY_RESULT;
 
-  if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
+  if (isCommerceObservation(row)) {
     if (options?.pairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) return EMPTY_RESULT;
   }
 
@@ -1363,11 +1418,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     activeProfiles.push(created);
   } else {
     await lockProfiles(matchedProfiles);
-    for (const pid of matchedProfiles) {
-      if (!(await isProfileTombstoned(tx.db, row.workspaceId, pid))) {
-        activeProfiles.push(pid);
-      }
-    }
+    activeProfiles.push(...await filterNonTombstonedProfiles(tx.db, row.workspaceId, matchedProfiles));
     if (activeProfiles.length === 0) return EMPTY_RESULT;
     const primary = activeProfiles[0]!;
     const matchedKnown = candidates.some(c => c.profileId === primary && c.fromCurrentKnown);
@@ -1403,16 +1454,41 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     }
   }
 
-  for (const id of normalizedIds) {
+  const observedAt = options?.history ? effectiveAtIso : nowIso;
+  const identityTimes = options?.history
+    ? sql`first_seen_at = least(cdp_identities.first_seen_at, EXCLUDED.first_seen_at),
+          last_seen_at = greatest(cdp_identities.last_seen_at, EXCLUDED.last_seen_at)`
+    : sql`last_seen_at = EXCLUDED.last_seen_at`;
+  if (normalizedIds.length > 0) {
+    const dedupedIdsMap = new Map<string, (typeof normalizedIds)[number]>();
+    for (const id of normalizedIds) {
+      const key = `${id.idType}\0${id.idValueNorm}`;
+      if (!dedupedIdsMap.has(key)) dedupedIdsMap.set(key, id);
+    }
+    const orderedIds = [...dedupedIdsMap.values()].sort(
+      (a, b) => a.idType.localeCompare(b.idType) || a.idValueNorm.localeCompare(b.idValueNorm),
+    );
     await tx.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
-          VALUES (${row.workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${primaryProfile}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${row.eventId})
+          SELECT ${row.workspaceId}::uuid, u.id_type, u.id_value_norm, ${primaryProfile}::uuid, u.priority, ${observedAt}::timestamptz, ${observedAt}::timestamptz, ${row.eventId}
+          FROM unnest(
+            ${sql.param(orderedIds.map((id) => id.idType))}::text[],
+            ${sql.param(orderedIds.map((id) => id.idValueNorm))}::text[],
+            ${sql.param(orderedIds.map((id) => id.priority))}::integer[]
+          ) AS u(id_type, id_value_norm, priority)
           ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
+          SET ${identityTimes}
           WHERE cdp_identities.profile_id = ${primaryProfile}::uuid`,
     );
   }
 
+  if (options?.history) {
+    options.history.push({
+      row, event, profileId: primaryProfile, effectiveAt: effectiveAtIso, createdAt: nowIso,
+      createdProfile: !matchedProfiles.includes(primaryProfile),
+    });
+    return { ...EMPTY_RESULT, projectedProfileIds: [primaryProfile] };
+  }
   if (group) await linkGroups(tx, row.workspaceId, primaryProfile, event, config.policy, config.blocked);
 
   const attrOps = extractSafeAttributeOps(event);
@@ -1464,15 +1540,33 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     }
     const evJson = JSON.stringify({ event_id: row.eventId, scope: effectiveConsent });
     // A cookie grant still grants email. A cookie downgrade ends that grant through the withdrawal it records, and writes only the channels it governs.
-    for (const ch of mktStatus === "subscribed" ? ["email"] : COOKIE_MARKETING_CHANNELS) {
-      await tx.db.execute(
-        sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-            VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, ${COOKIE_CONSENT_SOURCE}, ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
-      );
-    }
+    const marketingChannels = mktStatus === "subscribed" ? ["email"] : [...COOKIE_MARKETING_CHANNELS];
+    const ledgerRows = [
+      ...marketingChannels.map((ch) => ({
+        id: randomUUID(),
+        channel: ch,
+        purpose: "marketing",
+        status: mktStatus,
+        source: COOKIE_CONSENT_SOURCE,
+      })),
+      {
+        id: randomUUID(),
+        channel: "analytics",
+        purpose: "analytics",
+        status: "subscribed",
+        source: "v1_consent",
+      },
+    ];
     await tx.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'analytics', 'analytics', 'subscribed', 'v1_consent', ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
+          SELECT u.consent_id, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, u.channel, u.purpose, u.status, u.source, ${evJson}::jsonb, ${effectiveAtIso}::timestamptz
+          FROM unnest(
+            ${sql.param(ledgerRows.map((r) => r.id))}::uuid[],
+            ${sql.param(ledgerRows.map((r) => r.channel))}::text[],
+            ${sql.param(ledgerRows.map((r) => r.purpose))}::text[],
+            ${sql.param(ledgerRows.map((r) => r.status))}::text[],
+            ${sql.param(ledgerRows.map((r) => r.source))}::text[]
+          ) AS u(consent_id, channel, purpose, status, source)`,
     );
   }
 
@@ -1496,9 +1590,15 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   }
 
   const corrKeys = candidateCorrelationKeys(event.properties);
-  const corrFilter = corrKeys.length > 0
-    ? sql`(s.correlation_key = '' OR s.correlation_key = ANY(${pgTextArray(corrKeys)}))`
-    : sql`s.correlation_key = ''`;
+  // Keep the legacy checkout/cart/order lookup for runs without an explicit field.
+  // Bind string properties only. Numeric IDs must not match a string key by coercion.
+  const eventFields: Record<string, string> = Object.create(null);
+  for (const [field, value] of Object.entries(event.properties ?? {})) {
+    if (typeof value === "string" && value.trim()) eventFields[field] = value.trim();
+  }
+  const matchesRun = sql`CASE WHEN r.context_vars ? '__correlation_field'
+    THEN r.correlation_key = (${JSON.stringify(eventFields)}::jsonb ->> (r.context_vars ->> '__correlation_field'))
+    ELSE r.correlation_key = ANY(${pgTextArray(corrKeys)}) END`;
   const reason = `exit_event:${row.eventName}`;
   const exitedRunIds: string[] = [];
   const retractedMessageIds: string[] = [];
@@ -1527,12 +1627,11 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   for (const profileId of exitProfiles) {
     const exitRes = await tx.db.execute<{ exited_run_ids: string[] | null; retracted_message_ids: string[] | null }>(
       sql`WITH matched AS (
-            SELECT s.run_id
+            SELECT s.run_id, s.correlation_key
             FROM journey_exit_subscriptions s
             WHERE s.workspace_id = ${row.workspaceId}::uuid
               AND s.profile_id = ${profileId}::uuid
               AND s.event_name = ${row.eventName}
-              AND ${corrFilter}
           ),
           exited AS (
             UPDATE journey_runs r
@@ -1540,6 +1639,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
             FROM matched m
             WHERE r.workspace_id = ${row.workspaceId}::uuid
               AND r.run_id = m.run_id
+              AND (m.correlation_key = '' OR ${matchesRun})
               AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
             RETURNING r.run_id
           ),
@@ -1586,16 +1686,23 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
 
     await tx.db.execute(
-      sql`UPDATE journey_runs
+      sql`UPDATE journey_runs r
           SET status = 'waiting_time',
               next_wake_at = ${nowIso}::timestamptz,
               timeout_at = NULL,
-              context_vars = coalesce(context_vars, '{}'::jsonb) || jsonb_build_object('__hold_matched:' || current_node_id, ${row.eventName}::text),
+              context_vars = coalesce(context_vars, '{}'::jsonb) || jsonb_build_object(
+                '__hold_matched:' || current_node_id, ${row.eventName}::text,
+                '__hold_event_id', ${row.eventId}::text
+              ),
               updated_at = ${nowIso}::timestamptz
           WHERE workspace_id = ${row.workspaceId}::uuid
             AND profile_id = ${profileId}::uuid
             AND status = 'waiting_event'
-            AND (context_vars -> '__hold_branches') ? ${row.eventName}::text`,
+            AND ${effectiveAtIso}::timestamptz BETWEEN updated_at AND ${nowIso}::timestamptz
+            AND ${nowIso}::timestamptz <= timeout_at
+            AND (context_vars -> '__hold_branches') ? ${row.eventName}::text
+            AND ((context_vars ->> '__hold_match_correlation') IS DISTINCT FROM 'true'
+              OR ${matchesRun})`,
     );
   }
 
@@ -1609,10 +1716,9 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
         continue;
       }
       const corrField = entryNode.correlationField;
-      const resolvedCorr =
-        corrField && typeof event.properties?.[corrField] === "string" && event.properties[corrField].trim()
-          ? event.properties[corrField].trim()
-          : entryCorrKey;
+      const explicitKey = corrField ? eventFields[corrField] : undefined;
+      if (corrField && !explicitKey && journeyRequiresCorrelation(graph)) continue;
+      const resolvedCorr = explicitKey ?? entryCorrKey;
       const runIds = await enrollJourneyRuns(tx.db, row.workspaceId, graph, [{
         profileId: primaryProfile,
         correlationKey: resolvedCorr,

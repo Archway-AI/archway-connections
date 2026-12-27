@@ -75,13 +75,16 @@ function touchOf(raw: unknown, orderMs: number): { item: Obj; at: number } | und
   const t = obj(raw);
   const at = timeOf(t?.ts);
   if (!t || at === undefined || (t.dir !== 0 && t.dir !== 1) || at > orderMs + MAX_TOUCH_AFTER_ORDER_MS) return undefined;
-  const aid = text(t.aid, 64);
+  const platformId = (value: unknown) => {
+    const id = text(value, 64);
+    return id && AD_PLATFORM_ID_PATTERN.test(id) ? id : undefined;
+  };
   const lp = text(t.lp, 256);
   const item = defined({
     at: new Date(at).toISOString(),
     direct: t.dir === 1,
     utm_source: text(t.us, 256), utm_medium: text(t.um, 256), utm_campaign: text(t.uc, 256), utm_content: text(t.ux, 256), utm_term: text(t.ut, 256),
-    ad_id: aid && AD_PLATFORM_ID_PATTERN.test(aid) ? aid : undefined,
+    campaign_id: platformId(t.cmp), adset_id: platformId(t.aset), ad_id: platformId(t.aid),
     landing_path: lp && !/[?#]/.test(lp) ? lp : undefined,
     referrer_origin: originOf(t.ref),
   });
