@@ -59,7 +59,7 @@ const FORBIDDEN_SECRET_KEY_RE =
   /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
 
 const FORBIDDEN_SECRET_VALUE_RE =
-  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)|(?<=\beyJ[A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
+  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)|\.(?<=\beyJ[A-Za-z0-9_-]{10,}\.)[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 
 export class ConfigSecretRejectedError extends Error {
   readonly fieldPath: string;

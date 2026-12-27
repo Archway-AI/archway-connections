@@ -60,7 +60,7 @@ const RAW_SECRET_VALUE_RULES: ReadonlyArray<{ readonly rule: string; readonly pa
   { rule: "github_fine_grained_token", pattern: /(?:^|\b)github_pat_[A-Za-z0-9_]{20,}/ },
   { rule: "slack_token", pattern: /(?:^|\b)xox[baprs]-[A-Za-z0-9-]{10,}/ },
   { rule: "pem_private_key", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { rule: "jwt_token", pattern: /(?<=\beyJ[A-Za-z0-9_-]{10,})\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { rule: "jwt_token", pattern: /\.(?<=\beyJ[A-Za-z0-9_-]{10,}\.)[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
   { rule: "sealed_envelope", pattern: /(?:^|\b)v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+/ },
   { rule: "archway_api_key", pattern: /(?:^|\b)arch_(?:live|test|sk)_[A-Za-z0-9_-]{16,}/ },
   { rule: "archway_short_token", pattern: /(?:^|\b)(?:aw|al)_(?:live|test)_[A-Za-z0-9_-]{16,}/ },

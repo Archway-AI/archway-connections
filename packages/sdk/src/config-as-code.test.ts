@@ -1097,6 +1097,7 @@ describe("secret values next to other text", () => {
     const shop = "https://shop.example/";
     for (const text of [
       `see ${["https://user", "pass@shop.example"].join(":")},`,
+      [`x${"1".repeat(40)}://user`, "pass@shop.example"].join(":"),
       `${shop}?a&b=1&a&to%6Ben=1`,
       `${shop}?a=1#x ${shop}?api_key=1`,
     ]) assert.equal(containsUriCredential(text), true, text);

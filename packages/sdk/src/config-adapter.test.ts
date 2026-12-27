@@ -421,6 +421,7 @@ describe("adapter secret scan next to other text", () => {
     [key(""), null],
     [key(" rsa "), null],
     [address("", "user:pass"), "url_embedded_credentials"],
+    [[`x${"1".repeat(40)}:`, "", "user:pass@db.example"].join("/"), "url_embedded_credentials"],
     [address("a+b.", ":pass"), "url_embedded_credentials"],
     [address("", "user"), null],
   ] as const) {
