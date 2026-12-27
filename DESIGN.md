@@ -2,17 +2,37 @@
 
 This app follows the [Archway app design guide](https://github.com/Archway-AI/archway-ui/blob/main/DESIGN.md). Read that first. This file holds only what is true for Connections.
 
-## Today, 22 December 2026
+## Today, 27 December 2026
 
-- One admin page, `/admin/money`, with its own key field. There are no other screens and no frame.
-- The server accepts a Console token.
+Studio is a Next.js 16.5 app. Its workspace screens use `AppFrame` from `@archwayai/ui/frame`.
+
+- Overview is at `/`. Follow events in `/debugger` and review a website migration in `/migration`.
+- The lists at `/sources`, `/destinations` and `/profiles` open detail pages at `/sources/[id]`, `/destinations/[id]` and `/profiles/[id]`.
+- The other workspace screens are `/schemas`, `/audiences`, `/objects`, `/suppressions`, `/metrics`, `/settings` and `/syncs` (warehouse syncs).
+- Health checks live at `/healthz` and `/ready`.
+
+Store sign-in (`/auth/store`) and the Console callback (`/auth/callback`) run outside the frame. Studio's auth and frame handlers live at `/api/auth/oidc-discovery`, `/api/auth/oidc-token` and `/api/console/frame`; workspace API proxy routes live under `/api/studio/*`.
+
+The API server has its own standalone Studio at `/studio` and `/studio/*`. The destination amounts page at `/admin/money` is served without server-side auth and includes its own key field. Depending on configuration, the server accepts either a Console OIDC token or a static `CONNECTIONS_ADMIN_KEY` (mutually exclusive at startup).
 
 ## Where it is in the code
 
-| Part                       | Path                                  |
-| -------------------------- | ------------------------------------- |
-| Server settings            | `packages/server/src/config.ts`       |
-| Checking the Console token | `packages/server/src/console-oidc.ts` |
+| Part                       | Path                                                   |
+| -------------------------- | ------------------------------------------------------ |
+| Overview                   | `apps/studio/src/app/page.tsx`                         |
+| Studio layout              | `apps/studio/src/app/layout.tsx`                       |
+| Shared styles              | `apps/studio/src/app/globals.css`                      |
+| Frame and navigation       | `apps/studio/src/components/StudioShell.tsx`           |
+| Console session            | `apps/studio/src/components/StudioProvider.tsx`        |
+| OIDC discovery             | `apps/studio/src/app/api/auth/oidc-discovery/route.ts` |
+| Code exchange              | `apps/studio/src/app/api/auth/oidc-token/route.ts`     |
+| Console frame data         | `apps/studio/src/app/api/console/frame/route.ts`       |
+| Studio requests to the API | `apps/studio/src/lib/studio-backend.ts`                |
+| Server routes              | `packages/server/src/app.ts`                           |
+| Standalone Studio          | `packages/studio/src/render.ts`                        |
+| Destination amounts        | `packages/server/src/admin/money-page.ts`              |
+| Server settings            | `packages/server/src/config.ts`                        |
+| Checking the Console token | `packages/server/src/console-oidc.ts`                  |
 
 ## The design for this app
 
@@ -22,9 +42,14 @@ What the shared design asks of this app and not of every app. It is not a list o
 - A path from a source to a destination is called a "route" on screen. Its timing is part of it.
 - A signed-out account shows how many events signing in will fix, and lists other causes separately.
 - New screens start inside `AppFrame`. Do not build a frame here first.
+- Show loading, empty and failed states separately. Never show zero when a count failed to load.
 
 ## Look at it
 
-`pnpm dev`. See "Run" in the README.
+Follow [Run](README.md#run) in the README to start the API with `pnpm start`. The local API defaults to `http://127.0.0.1:8787`.
+
+Studio needs Console OIDC for sign-in. For workspace data, point `CONNECTIONS_API_URL` at the API and configure Studio to match the API's auth mode.
+
+In another terminal, run `pnpm --dir apps/studio dev` from the repo root. Open `http://localhost:4450`.
 
 Change this file in the same pull request as the screens.
