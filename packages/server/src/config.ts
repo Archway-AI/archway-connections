@@ -173,7 +173,7 @@ export async function depsFromEnv(
 /** Worker tuning from the environment. Every value has a default; set one only to change it. */
 export function workerOptionsFromEnv(env: Record<string, string | undefined> = process.env): WorkerOptions & { pollMs?: number } {
   const pollMs = num(env, "WORKER_POLL_MS");
-  const listen = env.DATABASE_URL && !["0", "false"].includes(env.WORKER_LISTEN_NOTIFY?.trim().toLowerCase() ?? "");
+  const listen = env.DATABASE_URL && !["0", "false", "off", "no"].includes(env.WORKER_LISTEN_NOTIFY?.trim().toLowerCase() ?? "");
   const leaseMs = num(env, "WORKER_LEASE_MS");
   if (leaseMs !== undefined && leaseMs >= ERASURE_SWEEP_DELAY_MS) {
     throw new Error(`WORKER_LEASE_MS must be below ${ERASURE_SWEEP_DELAY_MS}: erasures sweep copies again after that long`);

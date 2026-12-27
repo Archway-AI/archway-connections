@@ -128,7 +128,10 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   process.once("SIGINT", () => stop("SIGINT"));
   console.log(JSON.stringify({ msg: "archway-connections worker started", metrics_port: (ops.address() as { port: number }).port }));
   const wakeup = opts.maxIdlePollMs !== undefined && env.DATABASE_URL
-    ? new PgWakeupListener(env.DATABASE_URL, abort.signal) : undefined;
+    ? new PgWakeupListener(env.DATABASE_URL, abort.signal, (e) =>
+        deps.log?.({ level: "warn", msg: "pg wakeup listener disconnected", ...errorFacts(e) }),
+      )
+    : undefined;
   try {
     await workerLoop(deps, { ...opts, wakeup, state, signal: abort.signal, sendSignal: sendAbort.signal });
   } finally {

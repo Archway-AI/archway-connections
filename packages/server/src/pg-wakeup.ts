@@ -5,6 +5,7 @@ type Wakeup = "notified" | "timeout" | "aborted";
 export class PgWakeupListener {
   readonly #connectionString: string;
   readonly #signal?: AbortSignal;
+  readonly #onError?: (err: unknown) => void;
   readonly #waiters = new Set<(result: Wakeup) => void>();
   #client?: pg.Client;
   #retry?: NodeJS.Timeout;
@@ -16,9 +17,10 @@ export class PgWakeupListener {
   #notificationsReceived = 0;
   #reconnects = 0;
 
-  constructor(connectionString: string, signal?: AbortSignal) {
+  constructor(connectionString: string, signal?: AbortSignal, onError?: (err: unknown) => void) {
     this.#connectionString = connectionString;
     this.#signal = signal;
+    this.#onError = onError;
     if (signal?.aborted) {
       this.#closed = true;
       return;
@@ -55,8 +57,11 @@ export class PgWakeupListener {
 
   async #connect() {
     let client: pg.Client | undefined;
-    const disconnect = () => {
-      if (this.#closed || this.#client !== client) return;
+    const disconnect = (err?: unknown) => {
+      if (this.#closed || (client !== undefined && this.#client !== client)) return;
+      if (err !== undefined) {
+        try { this.#onError?.(err); } catch { /* ignore logger errors */ }
+      }
       this.#detach();
       this.#wake("notified");
       const min = Math.max(1_000, this.#backoffMs * 0.8);
@@ -74,10 +79,11 @@ export class PgWakeupListener {
         connectionTimeoutMillis: 5_000,
         query_timeout: 5_000,
         keepAlive: true,
+        keepAliveInitialDelayMillis: 10_000,
       });
       this.#client = client;
-      client.on("error", disconnect);
-      client.on("end", disconnect);
+      client.on("error", (err) => disconnect(err));
+      client.on("end", () => disconnect());
       client.on("notification", ({ channel }) => {
         if (this.#client !== client || channel !== "archway_connections_deliveries") return;
         this.#notificationsReceived++;
@@ -90,8 +96,8 @@ export class PgWakeupListener {
       this.#connected = true;
       this.#backoffMs = 1_000;
       this.#wake("notified");
-    } catch {
-      disconnect();
+    } catch (err) {
+      disconnect(err);
     }
   }
 
@@ -99,7 +105,12 @@ export class PgWakeupListener {
     const client = this.#client;
     this.#client = undefined;
     this.#connected = false;
-    if (client) this.#closing = client.end().catch(() => {});
+    if (client) {
+      this.#closing = Promise.race([
+        client.end().catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref()),
+      ]);
+    }
   }
 
   #stop = () => { void this.close(); };

@@ -970,22 +970,32 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
   const loops = new Map<string, Promise<void>>();
   const note = (e: unknown) => { state.lastError = errorLabel(e); state.lastErrorAt = new Date(); deps.log?.({ level: "error", msg: "worker cycle failed", ...errorFacts(e) }); };
 
-  const wait = async (idleMs: number, generation: number | undefined, waitMs?: number) => {
+  const wait = async (idleMs: number, generation: number | undefined, lastCycleStartedAt: number, waitMs?: number) => {
     if (!wakeup) {
       await sleep(Math.min(Math.max(waitMs ?? poll, 5), poll), signal);
       return poll;
     }
+    const throttleNotified = async () => {
+      // Bound woken idle loops to at most one cycle per `poll` ms so a busy tenant's
+      // NOTIFY stream cannot multiply idle destination or discovery query rate.
+      // Truly idle loops (> poll ms since last cycle) still wake immediately.
+      const rem = poll - (performance.now() - lastCycleStartedAt);
+      if (rem > 0) await sleep(rem, signal);
+      return signal?.aborted ? undefined : poll;
+    };
     // An insert can commit between starting the snapshot and registering the waiter.
-    if (generation !== wakeup.generation) return poll;
+    if (generation !== wakeup.generation) return throttleNotified();
     const next = wakeup.connected === false ? poll : Math.min(idleMs * 2, maxIdle);
     const result = await wakeup.waitForWakeup(Math.min(Math.max(waitMs ?? next, 5), next), signal);
     if (result === "aborted") return undefined;
-    return result === "notified" ? poll : next;
+    if (result === "notified") return throttleNotified();
+    return next;
   };
 
   const destinationLoop = async (id: string): Promise<void> => {
     let currentIdleMs = poll;
     while (!opts.signal?.aborted) {
+      const cycleStartedAt = performance.now();
       const generation = wakeup?.generation;
       let outcome: CycleOutcome | undefined;
       try { outcome = await runDestinationCycle(deps, id, opts); } catch (e) { note(e); await sleep(1000, opts.signal); continue; }
@@ -998,7 +1008,7 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
         opts.onCycle?.(id, outcome.result);
         continue;
       }
-      const next = await wait(currentIdleMs, generation, outcome.waitMs);
+      const next = await wait(currentIdleMs, generation, cycleStartedAt, outcome.waitMs);
       if (next === undefined) return;
       currentIdleMs = next;
     }
@@ -1006,6 +1016,7 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
 
   let discoveryIdleMs = poll;
   while (!opts.signal?.aborted) {
+    const cycleStartedAt = performance.now();
     const generation = wakeup?.generation;
     try {
       const enabled = await runWithSystemScope(() =>
@@ -1015,7 +1026,7 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
       state.activeDestinations = loops.size;
       state.lastCycleAt = new Date();
     } catch (e) { note(e); await sleep(poll, signal); continue; }
-    const next = await wait(discoveryIdleMs, generation);
+    const next = await wait(discoveryIdleMs, generation, cycleStartedAt);
     if (next === undefined) break;
     discoveryIdleMs = next;
   }
