@@ -68,6 +68,11 @@ async function verify(pool, cdp) {
   assert.equal(bindings.rowCount, cdp ? 2 : 1);
   const optional = await pool.query("SELECT to_regclass('public.cdp_custom_object_types') IS NOT NULL AS enabled");
   assert.equal(optional.rows[0].enabled, cdp);
+  if (cdp) {
+    const steps = await pool.query(`SELECT name FROM cdp_schema_migrations
+      WHERE name IN ('0031_cdp_object_feeds.sql', '0037_cdp_klaviyo_test_jobs.sql') ORDER BY name`);
+    assert.deepEqual(steps.rows.map(row => row.name), ["0031_cdp_object_feeds.sql", "0037_cdp_klaviyo_test_jobs.sql"]);
+  }
 }
 
 async function restart(url, cdp) {
@@ -139,7 +144,8 @@ for (const cdp of [false, true]) {
       await source.pool.query("insert into cdp_profiles(workspace_id,profile_id) values ($1,$2)", [workspaceId, person]);
       await source.pool.query("insert into cdp_custom_object_types(workspace_id,slug,name) values ($1,'visits','Visits'), ($1,'times','Times')", [workspaceId]);
       await source.pool.query(`insert into cdp_custom_object_records (workspace_id,object_type_id,record_id,profile_id)
-        select workspace_id,object_type_id,'linked',$2 from cdp_custom_object_types where workspace_id=$1 and slug='visits'`, [workspaceId, person]);
+        select workspace_id,object_type_id,slug,case when slug='visits' then $2::uuid end
+        from cdp_custom_object_types where workspace_id=$1 and slug in ('visits','times')`, [workspaceId, person]);
     }
     const original = await history(source.pool);
     const canonical = await history(target.pool);
@@ -160,8 +166,13 @@ for (const cdp of [false, true]) {
     assert.deepEqual(await history(source.pool), original);
     assert.deepEqual(await state(source.pool), before);
     if (cdp) {
-      const types = await target.pool.query("select slug,has_profile_link from cdp_custom_object_types order by slug");
-      assert.deepEqual(types.rows, [{ slug: "times", has_profile_link: false }, { slug: "visits", has_profile_link: true }]);
+      const types = await target.pool.query(`select t.slug, t.has_profile_link, r.profile_id is not null as linked
+        from cdp_custom_object_types t join cdp_custom_object_records r using (workspace_id, object_type_id) order by t.slug`);
+      assert.deepEqual(types.rows, [
+        { slug: "times", has_profile_link: false, linked: false },
+        { slug: "visits", has_profile_link: true, linked: true },
+      ]);
+      ctx.diagnostic("Both optional migrations recorded. The linked and unlinked rows retained distinct visibility.");
     }
     const { withdrawalFor } = await next("src/consent-withdrawal.ts");
     const { hasAnyErasureTombstone, erasureGuardsForKeys } = await next("src/lifecycle.ts");
