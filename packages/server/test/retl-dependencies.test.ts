@@ -238,6 +238,11 @@ test("a busy parent refuses admin and config edits, tied edits require a new run
   const next = "SELECT user_id FROM updated_people";
   const first = await hold();
   try {
+    const history = api + "/" + parent + "/runs";
+    const [attempt] = (await t.call("GET", history, { admin: true })).json.runs;
+    assert.equal(attempt.status, "reading");
+    assert.equal(attempt.can_cancel, false);
+    assert.equal((await t.call("POST", history + "/" + attempt.id + "/cancel", { admin: true, body: {} })).status, 409);
     assert.equal((await patch({ query_sql: next })).status, 409);
     const legacy = (await t.call("GET", admin + "/config", { admin: true })).json.config;
     legacy.retlSyncs.find((s: { name: string }) => s.name === "people").querySql = next;
@@ -309,4 +314,50 @@ test("concurrent PATCH requests cannot leave a diff sync without its removal eve
   const [sync] = (await t.call("GET", api, { admin: true })).json;
   assert.deepEqual([sync.sync_mode, sync.removed_event_name],
     results[0].status === 200 ? ["diff", "person_removed"] : ["upsert", null]);
+});
+
+test("keeps scoped attempt history in claim order across equal timestamps, failures and new inserts", async ctx => {
+  const t = await createTestApp({ now: () => new Date("2026-03-03T00:00:00Z") });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const api = "/admin/v1/workspaces/" + w.slug + "/retl/syncs";
+  const create = async (name: string) => (await t.call("POST", api, { admin: true, body: { ...definition, name } })).json.id;
+  const id = await create("people");
+  const url = api + "/" + id + "/runs";
+  const get = (path: string) => t.call("GET", path, { admin: true });
+  const driver = { query: async () => [{ user_id: "private_customer" }] };
+  const poll = await runDueRetlSyncs(t.deps, { driver });
+  assert.equal(poll.executed, 1);
+  const first = (await get(url)).json.runs[0];
+  assert.equal(first.trigger, "scheduled");
+  assert.equal(first.status, "completed");
+  assert.equal(first.summary.added, 1);
+  assert.ok(!first.can_cancel);
+  await assert.rejects(runRetlSync(t.deps, id, { driver: { query: async () => { throw new Error("private_query"); } } }));
+  await runRetlSync(t.deps, id, { driver });
+  const page = await get(url + "?limit=2");
+  assert.equal(page.status, 200);
+  assert.ok(!/private_customer|private_query|previous|running_token|connection_ref|query_sql/.test(page.text));
+  const [latest, failure] = page.json.runs;
+  assert.equal(latest.trigger, "manual");
+  assert.equal(latest.summary.unchanged, 1);
+  assert.equal(failure.status, "failed");
+  assert.equal(failure.summary, null);
+  assert.equal((await t.call("POST", url + "/" + latest.id + "/cancel", { admin: true, body: {} })).status, 409);
+  await runRetlSync(t.deps, id, { driver });
+  const older = await get(url + "?limit=2&cursor=" + page.json.next_cursor);
+  assert.deepEqual(older.json, { runs: [first], next_cursor: null });
+  assert.deepEqual((await get(url + "/" + failure.id)).json, failure);
+  const other = api + "/" + await create("another") + "/runs";
+  assert.equal((await get(other + "/" + first.id)).status, 404);
+  assert.equal((await get(other + "?cursor=" + first.id)).status, 400);
+  for (const invalid of ["limit=0", "limit=101", "limit=1.5", "cursor=no", "cursor="]) {
+    assert.equal((await get(url + "?" + invalid)).status, 400);
+  }
+  await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "foreign", name: "Foreign" } });
+  const foreign = url.replace("/" + w.slug + "/", "/foreign/");
+  assert.equal((await get(foreign)).status, 404);
+  assert.equal((await get(foreign + "/" + latest.id)).status, 404);
+  assert.equal((await t.call("POST", foreign + "/" + latest.id + "/cancel", { admin: true, body: {} })).status, 404);
+  assert.equal((await t.runtimePool.query("SELECT * FROM retl_sync_runs")).rowCount, 0);
 });

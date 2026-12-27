@@ -7,6 +7,7 @@ import { createApp } from "../src/app.ts";
 import { consentWithdrawals, deliveries, destinations, events, retlSyncs, retlSyncState, sources } from "../src/db/schema.ts";
 import { createActionLedgerBridge, type GovernedMutationRequest } from "../src/governance/action-ledger-bridge.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
+import { runRetlSync } from "../src/retl/runner.ts";
 import { runDueRetlSyncs } from "../src/retl/scheduler.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb } from "./helpers.ts";
@@ -380,4 +381,153 @@ it("withdraws all three queued profiles even if the warehouse returns malformed 
   assert.equal((await run()).json.unchanged, 3);
   await warehouse.query("UPDATE profiles SET scope = 'marketing' WHERE id = 'u1'");
   assert.equal((await run()).json.events_rejected, 1);
+});
+
+it("cancels only the reviewed test read, with no checkpoint change or late write after a new run", async ctx => {
+  const { t, id, now, action, list, changes } = await profiles(ctx);
+  const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
+  const history = async () => (await t.call("GET", path, { admin: true })).json;
+  await changes();
+  await runRetlSync(t.deps, id, { dryRun: true });
+  assert.deepEqual(await history(), { runs: [], next_cursor: null });
+  const first = await action({ action: "run", id });
+  assert.equal(first.status, 200);
+  const checkpoint = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const pending = runRetlSync(t.deps, id, { driver: { async query() {
+    entered.resolve();
+    await release.promise;
+    return [{ id: "late", name: "Late", email: "late@example.test", scope: "marketing" }];
+  } } });
+  await entered.promise;
+  const { runs: [run] } = await history();
+  const detail = path + "/" + run.id;
+  const cancel = () => t.call("POST", detail + "/cancel", { admin: true, body: {} });
+  assert.equal(run.status, "reading");
+  assert.ok(run.can_cancel);
+  assert.equal(run.finished_at, null);
+  const [lease] = await t.db.select().from(retlSyncs);
+  assert.ok(lease?.runningToken);
+  assert.ok(!JSON.stringify(run).includes(lease.runningToken));
+  assert.equal((await t.call("POST", detail + "/cancel", { body: {} })).status, 401);
+  const proposals: GovernedMutationRequest[] = [];
+  const app = createApp({ ...t.deps, actionLedgerBridge: {
+    ...createActionLedgerBridge({ mode: "off" }), mode: "enforced",
+    async govern(request) {
+      proposals.push(request);
+      return { status: "refused", code: "warrant_required", httpStatus: 428, actionId: null, decisionCardUrl: null };
+    },
+  } });
+  const refused = await app.request(detail + "/cancel", {
+    method: "POST", body: "{}",
+    headers: { authorization: "Bearer " + t.deps.adminKey, "content-type": "application/json" },
+  });
+  assert.equal(refused.status, 428);
+  assert.equal(proposals[0]?.impactPreview.run_id, run.id);
+  assert.deepEqual((await history()).runs[0], run);
+  const [one, two] = await Promise.all([cancel(), cancel()]);
+  assert.equal(one.status, 200, one.text);
+  assert.deepEqual(one.json, { ...run, status: "cancelled", finished_at: now.toISOString(), can_cancel: false });
+  assert.deepEqual(two.json, one.json);
+  assert.equal((await list()).last_run_status, "error");
+  assert.equal((await list()).last_completed_summary.unchanged, 2);
+  assert.equal((await runDueRetlSyncs(t.deps)).checked, 0);
+  const replacement = await action({ action: "run", id });
+  assert.equal(replacement.status, 200);
+  assert.equal(replacement.json.unchanged, 2);
+  release.resolve();
+  await assert.rejects(pending, /lease expired|cancelled/);
+  assert.equal((await list()).last_run_status, "ok");
+  assert.equal((await history()).runs.length, 3);
+  assert.deepEqual((await t.call("GET", detail, { admin: true })).json, one.json);
+  assert.deepEqual((await cancel()).json, one.json);
+  assert.equal((await list()).last_run_status, "ok");
+  assert.deepEqual(await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey), checkpoint);
+  assert.deepEqual(await t.db.select().from(events), []);
+});
+
+it("refuses cancellation once a worker starts applying and keeps its completion", async ctx => {
+  const { t, id } = await profiles(ctx);
+  const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
+  const lock = await t.pool.connect();
+  await lock.query("BEGIN");
+  await lock.query("LOCK TABLE retl_sync_state IN ACCESS EXCLUSIVE MODE");
+  const run = runRetlSync(t.deps, id);
+  try {
+    // The lock holds the worker on its first checkpoint read after the phase transition.
+    const deadline = Date.now() + 5000;
+    const latest = async () => (await t.call("GET", path, { admin: true })).json.runs[0];
+    let row = await latest();
+    while (row?.status !== "applying" && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      row = await latest();
+    }
+    assert.equal(row?.status, "applying");
+    assert.equal(row.can_cancel, false);
+    const cancel = await t.call("POST", path + "/" + row.id + "/cancel", { admin: true, body: {} });
+    assert.equal(cancel.status, 409);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await run;
+  }
+  const [complete] = (await t.call("GET", path, { admin: true })).json.runs;
+  assert.equal(complete.status, "completed");
+  assert.equal(complete.summary.unchanged, 2);
+});
+
+it("rejects an expired reader even without a competing claim and lets the next scheduled run recover", async ctx => {
+  const { t, id, now } = await profiles(ctx);
+  const path = "/admin/v1/workspaces/isolated/retl/syncs/" + id + "/runs";
+  const latest = async () => (await t.call("GET", path, { admin: true })).json.runs;
+  now.setMinutes(now.getMinutes() + 15);
+  await assert.rejects(runRetlSync(t.deps, id, { requireScheduleDue: true, driver: { async query() {
+    const [reading] = await latest();
+    assert.equal(reading.status, "reading");
+    assert.equal(reading.can_cancel, true);
+    now.setMinutes(now.getMinutes() + 6);
+    const [expired] = await latest();
+    assert.equal(expired.status, "expired");
+    assert.equal(expired.can_cancel, false);
+    const cancel = await t.call("POST", path + "/" + expired.id + "/cancel", { admin: true, body: {} });
+    assert.equal(cancel.status, 409);
+    return [{ id: "late", name: "Late", email: "late@example.test", scope: "marketing" }];
+  } } }), /lease expired/);
+  assert.deepEqual(await t.db.select().from(events), []);
+  assert.equal((await runDueRetlSyncs(t.deps)).executed, 1);
+  const [current, prior] = await latest();
+  assert.equal(current.status, "completed");
+  assert.equal(current.trigger, "scheduled");
+  assert.equal(current.summary.unchanged, 2);
+  assert.equal(prior.status, "expired");
+  assert.equal(prior.summary, null);
+});
+
+it("rolls back a blocked batch if the lease expires while writing it", async ctx => {
+  const { t, warehouse, id, now } = await profiles(ctx);
+  await warehouse.query("UPDATE profiles SET name = 'Change' WHERE id = 'one'");
+  const checkpoint = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  const lock = await t.pool.connect();
+  await lock.query("BEGIN");
+  await lock.query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE");
+  const attempt = runRetlSync(t.deps, id);
+  try {
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const waiting = await t.pool.query(`SELECT 1 FROM pg_locks
+        WHERE relation = 'events'::regclass AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND NOT granted`);
+      if (waiting.rowCount) break;
+      assert.ok(Date.now() < deadline, "the applying worker must be waiting on events");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    now.setMinutes(now.getMinutes() + 6);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await assert.rejects(attempt, /lease expired/);
+  }
+  assert.equal((await t.db.select().from(events)).length, 0);
+  assert.deepEqual(await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey), checkpoint);
+  assert.equal((await runRetlSync(t.deps, id)).queued_for_test, 1);
 });

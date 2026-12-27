@@ -363,6 +363,23 @@ export const retlSyncs = pgTable("retl_syncs", {
   index("retl_syncs_dependency_ix").on(t.workspaceId, t.dependsOnSyncId).where(sql`${t.dependsOnSyncId} IS NOT NULL`),
 ]);
 
+export const retlSyncRuns = pgTable("retl_sync_runs", {
+  id: id(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  workspaceId: uuid("workspace_id").notNull(),
+  syncId: uuid("sync_id").notNull(),
+  leaseToken: uuid("lease_token").notNull(),
+  status: text("status", { enum: ["reading", "applying", "completed", "failed", "cancelled", "expired"] }).notNull(),
+  trigger: text("trigger", { enum: ["manual", "scheduled"] }).notNull(),
+  startedAt: ts("started_at").notNull(),
+  finishedAt: ts("finished_at"),
+  summary: jsonb("summary").$type<Omit<RetlRunSummaryRecord, "previous">>(),
+}, (t) => [
+  foreignKey({ name: "retl_sync_runs_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_runs_history_ix").on(t.workspaceId, t.syncId, t.position),
+  uniqueIndex("retl_sync_runs_open_ix").on(t.workspaceId, t.syncId).where(sql`${t.finishedAt} IS NULL`),
+]);
+
 export type RetlRowIdentityRecord = {
   user_id?: string;
   instance_id?: string;

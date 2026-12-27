@@ -26,6 +26,7 @@ import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
+import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -2622,6 +2623,55 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       ...retlView(sync),
       ...(environment === "test" && { klaviyo_test_revision: syncRevision(sync) }),
     })));
+  });
+
+  const runPage = z.strictObject({
+    limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(10),
+    cursor: z.uuid().optional(),
+  });
+  admin.get("/workspaces/:ws/retl/syncs/:id/runs", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const sync = w && await retlOf(w.id, c.req.param("id"));
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    const page = runPage.safeParse(c.req.query());
+    if (!page.success || Object.values(c.req.queries()).some(values => values.length > 1)) {
+      return c.json({ error: "invalid_page" }, 400);
+    }
+    const result = await listRetlRuns(deps, sync, page.data.limit, page.data.cursor);
+    return result ? c.json(result) : c.json({ error: "invalid_cursor" }, 400);
+  });
+
+  admin.get("/workspaces/:ws/retl/syncs/:id/runs/:runId", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const { id, runId } = c.req.param();
+    if (!w || !UUID_RE.test(id) || !UUID_RE.test(runId)) return c.json({ error: "not_found" }, 404);
+    const run = await getRetlRun(deps, { workspaceId: w.id, id }, runId);
+    return run ? c.json(run) : c.json({ error: "not_found" }, 404);
+  });
+
+  admin.post("/workspaces/:ws/retl/syncs/:id/runs/:runId/cancel", async (c) => {
+    c.header("cache-control", "no-store");
+    const w = await workspaceOf(c.req.param("ws"));
+    const { id, runId } = c.req.param();
+    if (!w || !UUID_RE.test(id) || !UUID_RE.test(runId)) return c.json({ error: "not_found" }, 404);
+    if (!z.strictObject({}).safeParse(await c.req.json().catch(() => null)).success) return c.json({ error: "invalid_body" }, 400);
+    const sync = { workspaceId: w.id, id };
+    const run = await getRetlRun(deps, sync, runId);
+    if (!run) return c.json({ error: "not_found" }, 404);
+    if (run.status === "cancelled") return c.json(run);
+    if (!run.can_cancel) return c.json({ error: "run_not_cancellable" }, 409);
+    return governAdminMutation(c, deps, {
+      workspaceId: w.id, actionType: "connections.config.apply", riskTier: "medium",
+      summary: "Cancel a test warehouse run before applying changes",
+      impactPreview: { operation: "cancel", test_mode: true, sync_id: run.sync_id, run_id: run.id },
+      idempotencyKey: "warehouse-cancel-" + run.id,
+    }, async () => {
+      const cancelled = await cancelRetlRun(deps, sync, runId);
+      if (cancelled === undefined) return c.json({ error: "not_found" }, 404);
+      return cancelled ? c.json(cancelled) : c.json({ error: "run_not_cancellable" }, 409);
+    });
   });
 
   admin.get("/workspaces/:ws/retl/syncs/:id/diagnosis", async (c) => {

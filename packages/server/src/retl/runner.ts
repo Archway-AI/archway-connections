@@ -4,13 +4,13 @@ import { ConsentScope, EventName, Identity, Traits, parseEvent, satisfies } from
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinations";
-import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import pg from "pg";
 import { z } from "zod";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { RETL_DRIVERS, destinations, retlSyncState, retlSyncs, sources, workspaces } from "../db/schema.ts";
+import { RETL_DRIVERS, destinations, retlSyncRuns, retlSyncState, retlSyncs, sources, workspaces } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
 import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
@@ -448,15 +448,32 @@ const safeErrorText = (err: unknown): string => {
   return `warehouse query failed (${errorLabel(err)})`;
 };
 
-async function assertAndRenewLease(deps: Deps, syncId: string, leaseToken: string): Promise<void> {
+function liveLease(syncId: string, leaseToken: string, now: Date) {
+  return and(eq(retlSyncs.id, syncId), eq(retlSyncs.runningToken, leaseToken), gt(retlSyncs.runningUntil, now));
+}
+
+async function recordRun(
+  tx: Deps, sync: RetlSyncRow, leaseToken: string,
+  update: { status: "applying" } | { status: "completed"; summary: RetlRunSummaryRecord; finishedAt: Date }
+    | { status: "failed"; finishedAt: Date },
+) {
+  const [recorded] = await tx.db.update(retlSyncRuns).set(update).where(and(
+    eq(retlSyncRuns.workspaceId, sync.workspaceId), eq(retlSyncRuns.syncId, sync.id),
+    eq(retlSyncRuns.leaseToken, leaseToken), isNull(retlSyncRuns.finishedAt),
+  )).returning({ id: retlSyncRuns.id });
+  if (!recorded) throw new RetlSafeError("Reverse ETL run no longer active");
+}
+
+async function assertAndRenewLease(deps: Deps, syncId: string, leaseToken: string) {
   const leaseNow = nowOf(deps);
   const renewedUntil = new Date(leaseNow.getTime() + SYNC_LEASE_MS);
   const [held] = await deps.db
     .update(retlSyncs)
     .set({ runningUntil: renewedUntil })
-    .where(and(eq(retlSyncs.id, syncId), eq(retlSyncs.runningToken, leaseToken)))
+    .where(liveLease(syncId, leaseToken, leaseNow))
     .returning({ id: retlSyncs.id });
   if (!held) throw new RetlSafeError("Reverse ETL sync lease expired or was superseded by another run");
+  return renewedUntil;
 }
 
 // Keep exactly one comparison in the existing JSON column, even across intervening failures.
@@ -539,9 +556,9 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     opts.workspaceId ? runWithWorkspaceScope(opts.workspaceId, fn) : runWithSystemScope(fn);
 
   let sync: RetlSyncRow | undefined;
-  let leaseToken: string | undefined;
+  const leaseToken = dryRun ? undefined : randomUUID();
 
-  if (dryRun) {
+  if (!leaseToken) {
     [sync] = await runLookupScope(() =>
       deps.db
         .select()
@@ -551,12 +568,11 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     );
     if (!sync) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
   } else {
-    leaseToken = randomUUID();
     const until = new Date(now.getTime() + SYNC_LEASE_MS);
     const dueAt = opts.observedAt ?? now;
     const nowIso = dueAt.toISOString();
-    [sync] = await runLookupScope(() =>
-      deps.db
+    sync = await runLookupScope(() => inTransaction(deps, async (tx) => {
+      const [claimed] = await tx.db
         .update(retlSyncs)
         .set({ runningToken: leaseToken, runningUntil: until })
         .where(
@@ -578,8 +594,18 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
               : []),
           ),
         )
-        .returning(),
-    );
+        .returning();
+      if (!claimed) return undefined;
+      const { workspaceId } = claimed;
+      await tx.db.update(retlSyncRuns).set({ status: "expired", finishedAt: now }).where(and(
+        eq(retlSyncRuns.workspaceId, workspaceId), eq(retlSyncRuns.syncId, syncId), isNull(retlSyncRuns.finishedAt),
+      ));
+      await tx.db.insert(retlSyncRuns).values({
+        workspaceId, syncId, leaseToken, startedAt: now,
+        trigger: opts.requireScheduleDue ? "scheduled" : "manual", status: "reading",
+      });
+      return claimed;
+    }));
     if (!sync) {
       const [exists] = await runLookupScope(() =>
         deps.db
@@ -629,7 +655,12 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       throw new RetlSafeError(`Reverse ETL query returned more than maxRows (${maxRows}); add a filter or raise maxRows`);
     }
 
-    if (!dryRun) await assertAndRenewLease(deps, activeSync.id, leaseToken!);
+    if (leaseToken) {
+      await inTransaction(deps, async tx => {
+        await assertAndRenewLease(tx, activeSync.id, leaseToken);
+        await recordRun(tx, activeSync, leaseToken, { status: "applying" });
+      });
+    }
 
     const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, activeSync.id));
     const existing = new Map(existingRows.map((r) => [r.rowKey, r]));
@@ -723,7 +754,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       }
     }
 
-    if (dryRun) {
+    if (!leaseToken) {
       return {
         sync_id: sync.id,
         dry_run: true,
@@ -813,7 +844,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
           await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, activeSync.workspaceId)).for("share");
           testDestinationId = (await checkTestWarehouse(tx, activeSync.workspaceId, activeSync))?.id;
         }
-        await assertAndRenewLease(tx, sync.id, leaseToken!);
+        const deadline = await assertAndRenewLease(tx, sync.id, leaseToken);
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
         const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
         const results =
@@ -857,6 +888,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
               },
             });
         }
+        if (nowOf(tx) >= deadline) throw new RetlSafeError("Reverse ETL sync lease expired during batch");
         return { accepted, rejected };
       });
 
@@ -881,22 +913,27 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       duration_ms: Math.round(performance.now() - started),
     };
 
-    const [released] = await deps.db
-      .update(retlSyncs)
-      .set({ lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: { ...summary, previous: lastCompletion(sync) }, runningToken: null, runningUntil: null, updatedAt: now })
-      .where(and(eq(retlSyncs.id, sync.id), eq(retlSyncs.runningToken, leaseToken!)))
-      .returning({ id: retlSyncs.id });
-    if (!released) throw new RetlSafeError("Reverse ETL sync lease expired or was superseded by another run");
-
-    return { sync_id: sync.id, ...summary };
-  } catch (e) {
-    const safeMsg = safeErrorText(e);
-    if (!dryRun && leaseToken) {
-      await deps.db
+    await inTransaction(deps, async tx => {
+      const finishedAt = nowOf(tx);
+      const [released] = await tx.db
         .update(retlSyncs)
-        .set({ lastRunAt: nowOf(deps), lastRunStatus: "error", lastRunError: safeMsg, runningToken: null, runningUntil: null, updatedAt: nowOf(deps) })
-        .where(and(eq(retlSyncs.id, activeSync.id), eq(retlSyncs.runningToken, leaseToken)))
-        .catch(() => {});
+        .set({ lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: { ...summary, previous: lastCompletion(activeSync) }, runningToken: null, runningUntil: null, updatedAt: now })
+        .where(liveLease(activeSync.id, leaseToken, finishedAt))
+        .returning({ id: retlSyncs.id });
+      if (!released) throw new RetlSafeError("Reverse ETL sync lease expired or was superseded by another run");
+      await recordRun(tx, activeSync, leaseToken, { status: "completed", finishedAt, summary });
+    });
+    return { sync_id: activeSync.id, ...summary };
+  } catch (e) {
+    if (leaseToken) {
+      await inTransaction(deps, async tx => {
+        const finishedAt = nowOf(tx);
+        const [released] = await tx.db.update(retlSyncs)
+          .set({ lastRunAt: finishedAt, lastRunStatus: "error", lastRunError: safeErrorText(e), runningToken: null, runningUntil: null, updatedAt: finishedAt })
+          .where(liveLease(activeSync.id, leaseToken, finishedAt))
+          .returning({ id: retlSyncs.id });
+        if (released) await recordRun(tx, activeSync, leaseToken, { status: "failed", finishedAt });
+      });
     }
     throw e;
   }
