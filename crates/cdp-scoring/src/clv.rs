@@ -234,6 +234,10 @@ pub(super) fn score_page(
 struct Grid {
     nodes: Vec<(f64, f64)>,
     denominator: f64,
+    prefix_len: usize,
+    prefix_sum_bound: f64,
+    suffix_len: usize,
+    suffix_term_bound: f64,
 }
 
 #[derive(Default)]
@@ -364,28 +368,96 @@ impl Grid {
                 }
             }
         }
+        self.prepare_bounds();
+    }
+
+    fn prepare_bounds(&mut self) {
+        // Both horizons have nonnegative terms bounded by weight * (1 / p),
+        // since -expm1(-x) <= 1 for x >= 0. Preserve the division order.
+        // These cutoffs only choose how many nodes to try skipping. A prefix
+        // must disappear as a whole, a suffix only one term at a time.
+        let scale = self.denominator * f64::EPSILON;
+        self.prefix_len = 0;
+        self.prefix_sum_bound = 0.;
+        for &(p, weight) in &self.nodes {
+            let bound = self.prefix_sum_bound + weight * (1. / p);
+            if bound > scale / 2048. {
+                break;
+            }
+            self.prefix_len += 1;
+            self.prefix_sum_bound = bound;
+        }
+        self.suffix_len = 0;
+        self.suffix_term_bound = 0.;
+        for &(p, weight) in self.nodes[self.prefix_len..].iter().rev() {
+            let bound = weight * (1. / p);
+            if bound > scale / 16. {
+                break;
+            }
+            self.suffix_len += 1;
+            self.suffix_term_bound = self.suffix_term_bound.max(bound);
+        }
     }
 
     fn integrate(&self, shape: f64, rate: f64) -> [f64; 2] {
         let horizons = [90. / rate, 365. / rate];
-        let mut integrals = [0.; 2];
+        // At low activity even the first-order 90-day forecast falls below
+        // 1/8. The suffix cutoff (epsilon / 16) then risks a full replay.
+        if shape * horizons[0] < 0.125 {
+            let (sum, _) = Self::accumulate(&self.nodes, shape, horizons, [0.; 2], [0.; 2]);
+            return sum.map(|sum| sum / self.denominator);
+        }
+        let end = self.nodes.len() - self.suffix_len;
+        let (mut sum, upper) = Self::accumulate(
+            &self.nodes[self.prefix_len..end],
+            shape,
+            horizons,
+            [0.; 2],
+            [self.prefix_sum_bound; 2],
+        );
+        // Floating addition is monotone. If the two endpoints agree, every
+        // possible prefix rounds to the same sum after these additions.
+        if sum != upper {
+            sum = Self::accumulate(&self.nodes[..end], shape, horizons, [0.; 2], [0.; 2]).0;
+        }
+        // If the largest remaining term rounds away, so does each successor.
+        if sum.iter().any(|&x| x + self.suffix_term_bound != x) {
+            sum = Self::accumulate(&self.nodes[end..], shape, horizons, sum, sum).0;
+        }
+        sum.map(|sum| sum / self.denominator)
+    }
+
+    fn accumulate(
+        nodes: &[(f64, f64)],
+        shape: f64,
+        horizons: [f64; 2],
+        mut sum: [f64; 2],
+        mut upper: [f64; 2],
+    ) -> ([f64; 2], [f64; 2]) {
+        let mut add = |(p, weight): (f64, f64), orders: [f64; 2]| {
+            for i in 0..2 {
+                let term = weight * (orders[i] / p);
+                sum[i] += term;
+                upper[i] += term;
+            }
+        };
         // Stage independent logarithms and exponentials together, but add each
         // contribution in the original order to keep forecast rounding unchanged.
-        let (blocks, tail) = self.nodes.as_chunks::<8>();
+        let (blocks, tail) = nodes.as_chunks::<8>();
         for block in blocks {
             let logs = block.map(|(p, _)| horizons.map(|t| (p * t).ln_1p()));
             let numerators = logs.map(|row| row.map(|log| -(-shape * log).exp_m1()));
-            for (&(p, weight), [orders_90, orders_365]) in block.iter().zip(numerators) {
-                integrals[0] += weight * (orders_90 / p);
-                integrals[1] += weight * (orders_365 / p);
+            for (&node, orders) in block.iter().zip(numerators) {
+                add(node, orders);
             }
         }
         for &(p, weight) in tail {
-            for (integral, &horizon) in integrals.iter_mut().zip(&horizons) {
-                *integral += weight * (-(-shape * (p * horizon).ln_1p()).exp_m1() / p);
-            }
+            add(
+                (p, weight),
+                horizons.map(|t| -(-shape * (p * t).ln_1p()).exp_m1()),
+            );
         }
-        integrals.map(|sum| sum / self.denominator)
+        (sum, upper)
     }
 }
 
@@ -849,6 +921,21 @@ mod tests {
         assert_eq!(work.integrations, 2 * frequencies);
     }
 
+    fn assert_scalar_forecast(grid: &Grid, shape: f64, rate: f64) {
+        let expected = [90., 365.].map(|days| {
+            let mut sum = 0.;
+            for &(p, w) in &grid.nodes {
+                let conditional = -(-shape * (p * (days / rate)).ln_1p()).exp_m1() / p;
+                sum += w * conditional;
+            }
+            sum / grid.denominator
+        });
+        assert_eq!(
+            grid.integrate(shape, rate).map(f64::to_bits),
+            expected.map(f64::to_bits)
+        );
+    }
+
     #[test]
     fn forecasts_match_scalar_sums_for_full_and_partial_blocks() {
         let mut grid = Grid::default();
@@ -856,17 +943,42 @@ mod tests {
             let weight = 1. / i as f64;
             grid.nodes.push((i as f64 / 20., weight));
             grid.denominator += weight;
-
-            let expected = [90., 365.].map(|days| {
-                let mut sum = 0.;
-                for &(p, w) in &grid.nodes {
-                    let conditional = -(-3.5 * (p * (days / 38.)).ln_1p()).exp_m1() / p;
-                    sum += w * conditional;
-                }
-                sum / grid.denominator
-            });
-            assert_eq!(grid.integrate(3.5, 38.), expected);
+            assert_scalar_forecast(&grid, 3.5, 38.);
         }
+    }
+
+    #[test]
+    fn skipping_grid_tails_preserves_each_bit_across_models_and_rates() {
+        let mut grid = Grid::default();
+        grid.prepare(19., 32.);
+        assert!(grid.prefix_len > 0 && grid.suffix_len > 0);
+        for (a, b) in [
+            (19., 32.),
+            (0.25, 0.25),
+            (128., 128.),
+            (1.5, 8.),
+            (128., 1_000_128.),
+        ] {
+            grid.prepare(a, b);
+            for shape in [0.25, 0.5, 3.5, 128., 1_000_128.] {
+                for rate in [0.25, 38., 180., 180.01, 73050.] {
+                    assert_scalar_forecast(&grid, shape, rate);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_bounds_replay_the_skipped_nodes_in_order() {
+        let grid = Grid {
+            nodes: vec![(0.25, 0.25), (0.5, 0.25), (0.75, 0.5)],
+            denominator: 1.,
+            prefix_len: 1,
+            prefix_sum_bound: 1.,
+            suffix_len: 1,
+            suffix_term_bound: 1.,
+        };
+        assert_scalar_forecast(&grid, 3.5, 38.);
     }
 
     #[test]
