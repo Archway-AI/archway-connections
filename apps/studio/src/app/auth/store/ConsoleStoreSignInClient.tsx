@@ -1,7 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { ArchwayMark } from "@archwayai/ui/brand";
+import { Button } from "@archwayai/ui/ui";
 import Link from "next/link";
+import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
 import {
   clearOidcSession,
   getActiveOidcSession,
@@ -13,7 +16,7 @@ import { buildConsoleSignInUrl, safeReturnTo } from "../../../lib/oidc-sso.ts";
 
 class InvalidConsoleStoreError extends Error {
   constructor() {
-    super("Console link did not include a valid store ID.");
+    super("Open the store again in Console. The link needs a valid store ID.");
   }
 }
 
@@ -65,59 +68,56 @@ export function ConsoleStoreSignInClient({
   }, [oidcConfig, unconfigured]);
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-ds-ground px-6 py-12">
-      <section
-        className="w-full max-w-md space-y-4 rounded-ds-lg border border-ds-line bg-ds-card p-6 shadow-sm"
-        aria-labelledby="console-store-title"
-      >
-        <h1
-          className="text-lg font-semibold tracking-tight text-ds-foreground"
-          id="console-store-title"
-        >
-          Opening your workspace
+    <main className="grid min-h-dvh place-items-center px-4 py-10">
+      <section className="grid w-full max-w-md justify-items-center gap-3 text-center" aria-labelledby="console-store-title">
+        <span className="grid size-10 place-items-center rounded-ds-sm bg-ds-foreground text-ds-background">
+          <ArchwayMark size={24} />
+        </span>
+        <h1 className="text-lg font-semibold tracking-tight text-ds-foreground" id="console-store-title">
+          {unconfigured ? "Console sign-in is unavailable" : invalidStore ? "This store link is invalid" : failed ? "Console did not answer" : "Opening your workspace"}
         </h1>
         {unconfigured ? (
           <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-danger">
-              Console sign-in is not configured for this environment.
+            <p role="alert" className="text-sm text-ds-muted">
+              This workspace has no Console sign-in.
             </p>
-            <Link href="/" className="text-sm font-medium text-ds-accent underline">
+            <Link href="/" className={LINK_BUTTON.primary}>
               Back to Connections
             </Link>
           </div>
         ) : invalidStore ? (
           <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-danger">
-              Console link did not include a valid store ID.
+            <p role="alert" className="text-sm text-ds-muted">
+              Open the store again in Console. The link needs a valid store ID.
             </p>
-            <Link href="/?auth_error=1" className="text-sm font-medium text-ds-accent underline">
+            <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
               Back to Connections
             </Link>
           </div>
         ) : failed ? (
           <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-danger">
-              Console did not answer.
+            <p role="alert" className="text-sm text-ds-muted">
+              Try opening your workspace again.
             </p>
-            <div className="flex items-center gap-4">
-              <button
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
                 type="button"
-                className="cursor-pointer text-sm font-medium text-ds-accent underline"
-                onClick={() => window.location.reload()}
+                size="sm"
+                variant="primary" onClick={() => window.location.reload()}
               >
                 Try again
-              </button>
-              <Link href="/?auth_error=1" className="text-sm font-medium text-ds-muted underline">
+              </Button>
+              <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>
                 Back to Connections
               </Link>
             </div>
           </div>
         ) : (
           <p role="status" className="text-sm text-ds-muted">
-            Signing in with Console…
+            Connecting this store to Console…<span className="mx-auto mt-3 block h-1.5 w-[180px] max-w-full rounded-full bg-ds-line motion-safe:animate-pulse" />
           </p>
         )}
       </section>
-    </div>
+    </main>
   );
 }

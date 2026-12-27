@@ -1,28 +1,29 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { brokenRuleLabel, eventLabel, ruleOutcomeLabel } from "../../../../../packages/studio/src/model/operator-labels.ts";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { MoreActions } from "../../components/MoreActions.tsx";
+import { PageActions } from "@archwayai/ui/frame";
+import { FilterPopover } from "../../components/InventoryControls.tsx";
+
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Plus,
-  RefreshCw,
-  Search,
-  ShieldAlert,
   Trash2,
+  Search,
+
 } from "lucide-react";
 import {
   Badge,
   Button,
   Card,
   CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
   Checkbox,
+  DataTable,
+  Disclosure,
   Dialog,
+  DialogFooter,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -31,6 +32,7 @@ import {
   Input,
   Label,
   SelectField,
+  RadioGroup,
   Switch,
   Tabs,
   TabsContent,
@@ -38,11 +40,13 @@ import {
   TabsTrigger,
   type BadgeTone,
 } from "@archwayai/ui/ui";
+import { DraftGuard, type DraftRef } from "../../components/DraftGuard.tsx";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { parseTrackingPlanRateLimit } from "../../lib/studio-ui-helpers.ts";
+import { MAX_TRACKING_PLAN_PER_MINUTE, parseTrackingPlanRateLimit } from "../../lib/studio-ui-helpers.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import {
+  formatCalendarDate,
   formatCount,
   formatRelativeTime,
   formatTimestamp,
@@ -72,9 +76,9 @@ function parseTab(value: string | null): SchemasTab {
 type CoverageStatus = "covered" | "unlisted" | "violating";
 
 const COVERAGE_META: Readonly<Record<CoverageStatus, { readonly label: string; readonly tone: BadgeTone }>> = {
-  covered: { label: "Covered", tone: "ok" },
-  unlisted: { label: "Unlisted", tone: "neutral" },
-  violating: { label: "Violating", tone: "err" },
+  covered: { label: "Has a rule", tone: "ok" },
+  unlisted: { label: "No rule", tone: "neutral" },
+  violating: { label: "Breaks a rule", tone: "warn" },
 };
 
 type ObservedType = "string" | "number" | "boolean" | "object" | "array" | "null";
@@ -174,6 +178,16 @@ type EnumValue = string | number | boolean | null;
 
 const PLAN_STATUSES = ["active", "draft", "disabled"] as const;
 const ENFORCEMENT_MODES = ["observe", "quarantine", "drop"] as const;
+const ENFORCEMENT_LABELS = {
+  observe: "Keep it and note it",
+  quarantine: "Hold it for review",
+  drop: "Drop it",
+} as const;
+
+const PROPERTY_LABELS: Readonly<Record<PropertyType, string>> = {
+  any: "Any kind", string: "Text", number: "Number", integer: "Whole number",
+  boolean: "Yes or no", null: "Empty",
+};
 
 const PLAN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
 const EVENT_NAME_RE = /^[a-z][a-z0-9_]*$/;
@@ -456,16 +470,16 @@ function describeSaveError(err: unknown): string {
 /* ── Page ── */
 
 interface EditorSeed {
-  readonly key: number;
   readonly draft: PlanDraft;
   readonly isNew: boolean;
 }
 
 const textareaClass =
-  "aui-mono min-h-[18rem] w-full rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] leading-relaxed text-ds-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-accent";
+  "min-h-20 w-full rounded-ds-sm border border-ds-line bg-ds-card p-3 text-sm leading-relaxed text-ds-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-accent";
 
 function SchemasInner() {
   const searchParams = useSearchParams();
+  const router = useRouter();
   const { fetchJson, mutateJson, canWrite, refreshOverview, overview } = useStudio();
   const [activeTab, setActiveTab] = useState<string>(parseTab(searchParams.get("tab")));
   const [data, setData] = useState<SchemasResponse | null>(null);
@@ -474,16 +488,18 @@ function SchemasInner() {
   const [events, setEvents] = useState<readonly EventRecord[]>([]);
   const [eventsLoading, setEventsLoading] = useState(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
-  const [catalogSearch, setCatalogSearch] = useState("");
+  const eventQuery = searchParams.get("event") ?? "";
+  const [catalogSource, setCatalogSource] = useState("all");
+  const [catalogSearch, setCatalogSearch] = useState(eventQuery);
   const [catalogStatus, setCatalogStatus] = useState<"all" | CoverageStatus>("all");
-  const [showOpen, setShowOpen] = useState(true);
-  const [expandedPlanId, setExpandedPlanId] = useState<string | null>(null);
-  const [editor, setEditor] = useState<EditorSeed | null>(null);
+  const edit = searchParams.get("edit");
+  const ruleName = searchParams.get("rule");
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveTab(parseTab(searchParams.get("tab")));
   }, [searchParams]);
+  useEffect(() => setCatalogSearch(eventQuery), [eventQuery]);
 
   const loadSchemas = useCallback(async () => {
     setLoading(true);
@@ -517,7 +533,9 @@ function SchemasInner() {
   }, [loadSchemas, loadEvents]);
 
   const plans = data?.tracking_plans ?? [];
+  const [limit, setLimit] = useState(6);
   const violations = data?.violations ?? [];
+  const [showOpen, setShowOpen] = useState(true);
   const quarantine = error || loading ? null : data?.quarantine;
   const reviewing = showOpen && quarantine !== null && quarantine !== undefined && quarantine.open_events > 0;
   const rows = reviewing ? quarantine.violations : violations;
@@ -535,38 +553,42 @@ function SchemasInner() {
     return buildCatalog(events, plans, violations, names);
   }, [events, plans, violations, overview?.sources_summary]);
 
-  const catalogCounts = useMemo(() => {
-    const counts = { all: catalog.length, covered: 0, unlisted: 0, violating: 0 };
-    for (const row of catalog) counts[row.status] += 1;
-    return counts;
-  }, [catalog]);
+
 
   const visibleCatalog = useMemo(() => {
     const needle = catalogSearch.trim().toLowerCase();
-    return catalog.filter(
+    const sample = catalogSource === "all" ? catalog :
+      buildCatalog(events.filter(event => event.source_id === catalogSource), plans, violations.filter(v => v.source_id === catalogSource), new Map(overview?.sources_summary.map(source => [source.id, source.name])));
+    return sample.filter(
       (row) =>
         (catalogStatus === "all" || row.status === catalogStatus) &&
         (!needle ||
           row.name.toLowerCase().includes(needle) ||
           row.properties.some((p) => p.key.toLowerCase().includes(needle))),
     );
-  }, [catalog, catalogSearch, catalogStatus]);
+  }, [catalog, catalogSearch, catalogSource, catalogStatus, events, plans, violations, overview?.sources_summary]);
 
-  const openEditor = (draft: PlanDraft, isNew: boolean) => {
+  const editorBack = activeTab === "catalog"
+    ? `/schemas${eventQuery ? `?event=${encodeURIComponent(eventQuery)}` : ""}`
+    : `/schemas?tab=${encodeURIComponent(activeTab)}`;
+  const openEditor = (params: Record<string, string>) => {
     setNotice(null);
-    setEditor({ key: Date.now(), draft, isNew });
+    router.push(`/schemas?${new URLSearchParams({ tab: activeTab, ...(eventQuery ? { event: eventQuery } : {}), ...params })}`);
   };
 
-  const openRuleEditor = (row: CatalogRow) => {
-    if (row.coveringPlan) {
-      openEditor(planToDraft(row.coveringPlan), false);
-      return;
+  function editorSeed(): EditorSeed | null {
+    if (edit === "new") return { draft: emptyPlanDraft(), isNew: true };
+    if (edit) {
+      const plan = plans.find((item) => item.id === edit);
+      return plan ? { draft: planToDraft(plan), isNew: false } : null;
     }
+    const row = catalog.find((item) => item.name === ruleName);
+    if (!row) return null;
+    if (row.coveringPlan) return { draft: planToDraft(row.coveringPlan), isNew: false };
     const target = enforcedPlans(plans)[0] ?? null;
     const base = target ? planToDraft(target) : emptyPlanDraft();
     if (base.rawRules) {
-      openEditor(base, false);
-      return;
+      return { draft: base, isNew: false };
     }
     const rule: EventRuleDraft = {
       id: nextDraftId(),
@@ -584,11 +606,11 @@ function SchemasInner() {
           enumText: "",
         })),
     };
-    openEditor({ ...base, events: [...base.events, rule] }, target === null);
-  };
+    return { draft: { ...base, events: [...base.events, rule] }, isNew: target === null };
+  }
 
   const handleSaved = (saved: TrackingPlanRecord | null, name: string) => {
-    setEditor(null);
+    router.replace(editorBack);
     setNotice(
       saved && typeof saved.version === "number"
         ? `Saved tracking plan "${saved.name}" as version ${saved.version}.`
@@ -598,50 +620,60 @@ function SchemasInner() {
     void refreshOverview();
   };
 
-  const tabCount = (n: number) => <span className="aui-num ml-1">({formatCount(n)})</span>;
+
+  if (edit || ruleName) {
+    const editor = editorSeed();
+    if (!editor) {
+      return (
+        <>
+          <PageActions title="Rule set" back={{ label: "Event rules", href: editorBack }} />
+          {loading || (ruleName && eventsLoading) ? <p role="status">Loading rules…</p> : (
+            <EmptyState title="Could not open this rule set" description={error ?? eventsError ?? "The rule set is no longer available."}
+              secondaryLabel="Back to event rules" secondaryHref={editorBack} />
+          )}
+        </>
+      );
+    }
+    return (
+      <TrackingPlanEditor
+        key={edit ?? ruleName}
+        seed={editor}
+        canWrite={canWrite}
+        backHref={editorBack}
+        onClose={() => router.replace(editorBack)}
+        onSave={(payload) => mutateJson<TrackingPlanRecord | null>("/api/studio/schemas/plans", {
+          method: "PUT", body: payload,
+        })}
+        onSaved={handleSaved}
+      />
+    );
+  }
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 max-w-full overflow-x-auto">
-          <TabsList className="flex flex-wrap [&>button]:whitespace-nowrap">
-            <TabsTrigger value="catalog">Event catalog{tabCount(catalog.length)}</TabsTrigger>
-            <TabsTrigger value="plans">Tracking plans{tabCount(plans.length)}</TabsTrigger>
-            <TabsTrigger value="violations">
-              Contract violations{tabCount(violations.length)}
-            </TabsTrigger>
-            <TabsTrigger value="rejections">
-              Engine rejections{tabCount(data?.engine_rejections.length ?? 0)}
-            </TabsTrigger>
-            <TabsTrigger value="erasures">
-              Privacy erasures{tabCount(data?.erasures.length ?? 0)}
-            </TabsTrigger>
-          </TabsList>
-        </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={loading || eventsLoading}
-          onClick={() => {
-            void loadSchemas();
-            void loadEvents();
-          }}
-          className="gap-1.5"
-        >
-          <RefreshCw
-            className={`size-3.5 ${loading || eventsLoading ? "animate-spin" : ""}`}
-            aria-hidden="true"
-          />
-          <span>Refresh</span>
-        </Button>
-      </div>
+      <PageActions>
+        <MoreActions refreshing={loading || eventsLoading} onRefresh={() => {
+          void loadSchemas();
+          void loadEvents();
+        }} />
+        {(activeTab === "plans" || activeTab === "catalog") && canWrite && (
+          <Button variant="primary" size="sm" onClick={() => openEditor({ edit: "new" })}>New rule set</Button>
+        )}
+      </PageActions>
+      <TabsList variant="page">
+        <TabsTrigger value="catalog" count={eventsError || eventsLoading ? undefined : catalog.length}>Events</TabsTrigger>
+        <TabsTrigger value="plans" count={data?.tracking_plans.length}>Rule sets</TabsTrigger>
+        <TabsTrigger value="violations" count={data?.violations.length}>Did not match</TabsTrigger>
+        <TabsTrigger value="rejections" count={data?.engine_rejections.length}>Rejected</TabsTrigger>
+        <TabsTrigger value="erasures" count={data?.erasures.length}>Deletion requests</TabsTrigger>
+      </TabsList>
 
       {error ? (
         <div
           role="alert"
           className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
         >
-          {error}
+          {error} <Button variant="secondary" size="sm" onClick={() => void loadSchemas()}>Try again</Button>
         </div>
       ) : null}
 
@@ -656,17 +688,13 @@ function SchemasInner() {
       ) : null}
 
       <TabsContent value="catalog" className="m-0 min-w-0">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Event catalog</CardTitle>
-            <CardDescription>
-              Events observed in the latest <span className="aui-num">200</span> workspace events,
-              with inferred property types and tracking plan coverage.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="min-w-0 space-y-4">
+        {eventsError && <p role="alert">
+          {eventsError} <Button variant="secondary" size="sm" onClick={() => void loadEvents()}>Try again</Button>
+        </p>}
+        {data && !eventsError && <section className="min-w-0 space-y-5">
+            <h2 className="sr-only">Event catalog</h2>
             <div className="flex min-w-0 flex-wrap items-center gap-3">
-              <div className="relative min-w-0 flex-1 basis-56">
+              <div className="relative order-last ml-auto w-full min-w-0 sm:w-[300px]">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
                   aria-hidden="true"
@@ -674,10 +702,18 @@ function SchemasInner() {
                 <Input
                   value={catalogSearch}
                   onChange={(e) => setCatalogSearch(e.target.value)}
-                  placeholder="Search event names or property keys…"
+                  placeholder="Search events or fields"
                   aria-label="Search event catalog"
                   className="pl-8"
                 />
+              </div>
+              <div className="order-last flex items-center gap-2">
+                {catalogSource !== "all" && <span className="text-sm">{sourceNames.get(catalogSource) ?? "Not known"}</span>}
+                <FilterPopover title="Filter events" onClear={() => setCatalogSource("all")}>
+                  <SelectField aria-label="Source" value={catalogSource} onValueChange={setCatalogSource}
+                    options={[{ value: "all", label: "All sources" },
+                      ...Array.from(sourceNames, ([value, label]) => ({ value, label }))]} />
+                </FilterPopover>
               </div>
               <div role="group" aria-label="Filter by plan status" className="flex flex-wrap gap-1.5">
                 {(["all", "covered", "unlisted", "violating"] as const).map((s) => (
@@ -686,24 +722,18 @@ function SchemasInner() {
                     type="button"
                     aria-pressed={catalogStatus === s}
                     onClick={() => setCatalogStatus(s)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-[13px] transition-colors ${
                       catalogStatus === s
-                        ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
+                        ? "bg-ds-subtle font-medium text-ds-foreground"
                         : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
                     }`}
                   >
                     <span>{s === "all" ? "All" : COVERAGE_META[s].label}</span>
-                    <span className="aui-num text-[0.6875rem]">{formatCount(catalogCounts[s])}</span>
+
                   </button>
                 ))}
               </div>
             </div>
-
-            {eventsError ? (
-              <p role="alert" className="text-xs text-ds-danger">
-                {eventsError}
-              </p>
-            ) : null}
 
             {!eventsLoading && visibleCatalog.length === 0 ? (
               <EmptyState
@@ -715,70 +745,53 @@ function SchemasInner() {
                 }
               />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[60rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Event</th>
-                      <th className="py-2 pr-3 text-right font-medium">Observed</th>
-                      <th className="py-2 pr-3 font-medium">Sources</th>
-                      <th className="py-2 pr-3 font-medium">Properties</th>
-                      <th className="py-2 pr-3 text-right font-medium">Last seen</th>
-                      <th className="py-2 pr-3 font-medium">Plan status</th>
-                      <th className="py-2 text-right font-medium">Actions</th>
+              <div className="relative overflow-x-auto rounded-ds-md border border-ds-line">
+                <table className="w-full min-w-[44rem] text-left text-sm [&_td]:h-12 [&_td]:px-2 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4">
+                  <thead className="text-xs text-ds-dim [&_th]:h-9 [&_th]:px-2 [&_th]:font-normal">
+                    <tr className="border-b border-ds-line">
+                      <th className="w-[25%] pl-4!">Event</th>
+                      <th className="w-[7.5%] text-right">Seen</th>
+                      <th>Sources</th>
+                      <th className="w-[8%] text-right">Fields</th>
+                      <th className="w-[11%]">Last seen</th>
+                      <th className="w-[15%]">Rule</th>
+                      <th className="w-[10%]"><span className="sr-only">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-ds-line-soft">
                     {visibleCatalog.map((row) => (
-                      <tr key={row.name} className="align-top">
-                        <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.name}</td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(row.count)}
+                      <tr key={row.name} className="align-middle">
+                        <td className="py-1 font-medium text-ds-foreground">
+                          <Link href={`/debugger?event=${encodeURIComponent(row.name)}`} className="hover:underline"
+                            aria-label={`Open ${eventLabel(row.name)} in Activity`}>{eventLabel(row.name)}</Link>
                         </td>
-                        <td className="py-2.5 pr-3 text-ds-muted">
-                          {row.sourceIds.map((id) => sourceNames.get(id) ?? id).join(", ")}
+                        <td className="aui-num py-1 text-right">{formatCount(row.count)}</td>
+                        <td className="py-1">
+                          {row.sourceIds.map((id) => sourceNames.get(id) ?? "Not known").join(", ")}
                         </td>
-                        <td className="max-w-[22rem] py-2.5 pr-3">
-                          {row.properties.length === 0 ? (
-                            <span className="text-ds-dim">-</span>
-                          ) : (
-                            <div className="flex flex-wrap gap-1">
-                              {row.properties.slice(0, 10).map((p) => (
-                                <span
-                                  key={p.key}
-                                  className="aui-mono rounded bg-ds-subtle px-1.5 py-0.5 text-[0.6875rem] text-ds-foreground"
-                                >
-                                  {p.key}
-                                  <span className="text-ds-muted">: {p.types.join(" | ")}</span>
-                                </span>
-                              ))}
-                              {row.properties.length > 10 ? (
-                                <span className="text-[0.6875rem] text-ds-muted">
-                                  +<span className="aui-num">{row.properties.length - 10}</span> more
-                                </span>
-                              ) : null}
-                            </div>
-                          )}
+                        <td className="aui-num py-1 text-right">
+                          {row.properties.length === 0 && "0"}
+                          {row.properties.length > 0 && <Disclosure className="[&_summary]:text-sm! [&_summary]:text-ds-foreground! [&_summary]:justify-end [&_summary_svg]:hidden" summary={String(row.properties.length)}>
+                            {row.properties.slice(0, 10).map((p) => (
+                              <p className="break-all" key={p.key}>{p.key}: {p.types.join(" | ")}</p>
+                            ))}
+                            {row.properties.length > 10 && <p>+{row.properties.length - 10} more</p>}
+                          </Disclosure>}
                         </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
+                        <td className="aui-num py-1">
                           {formatRelativeTime(row.lastSeen)}
                         </td>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone={COVERAGE_META[row.status].tone}>
+                        <td className="py-1">
+                          <span className="inline-flex items-center gap-1.5 text-[13px] text-ds-muted">
+                            <span aria-hidden className={`size-1.5 rounded-full ${row.status === "covered" ? "bg-ds-success" : row.status === "violating" ? "bg-ds-warning" : "bg-ds-dim"}`} />
                             {COVERAGE_META[row.status].label}
-                          </Badge>
+                          </span>
                         </td>
-                        <td className="py-2.5 text-right">
+                        <td className="py-1 text-right">
                           <div className="flex flex-wrap items-center justify-end gap-2">
-                            <Link
-                              href={`/debugger?event=${encodeURIComponent(row.name)}`}
-                              className="font-medium text-ds-accent hover:underline"
-                            >
-                              Inspect in Debugger
-                            </Link>
                             {canWrite ? (
-                              <Button variant="secondary" size="sm" onClick={() => openRuleEditor(row)}>
-                                {row.coveringPlan ? "Edit rule" : "Add rule to plan"}
+                              <Button variant="ghost" size="sm" onClick={() => openEditor({ rule: row.name })}>
+                                {row.coveringPlan ? "Edit rule" : "Add rule"}
                               </Button>
                             ) : null}
                           </div>
@@ -790,333 +803,108 @@ function SchemasInner() {
               </div>
             )}
             {!canWrite ? <ReadOnlyHint /> : null}
-          </CardContent>
-        </Card>
+          <p className="text-[13px] text-ds-muted">Counts are from the last 200 events.</p>
+        </section>}
       </TabsContent>
 
       <TabsContent value="plans" className="m-0 min-w-0">
-        <Card className="min-w-0">
-          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <CardTitle>Tracking plans</CardTitle>
-              <CardDescription>
-                Versioned event contracts enforced at ingress before events route to destinations.
-              </CardDescription>
-            </div>
-            {canWrite ? (
-              <Button
-                variant="primary"
-                size="sm"
-                className="gap-1.5"
-                onClick={() => openEditor(emptyPlanDraft(), true)}
-              >
-                <Plus className="size-3.5" aria-hidden="true" />
-                New tracking plan
-              </Button>
-            ) : (
-              <ReadOnlyHint />
-            )}
-          </CardHeader>
-          <CardContent className="min-w-0">
-            {!loading && plans.length === 0 ? (
-              <EmptyState
-                icon={<CheckCircle2 className="size-5 text-ds-muted" aria-hidden="true" />}
-                title="No tracking plans configured"
-                description={
-                  canWrite
-                    ? "Create a tracking plan here, or define one through the Connections config-as-code CLI."
-                    : "Define a tracking plan via the Connections config-as-code CLI to enforce event schemas."
-                }
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[46rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Plan name</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 font-medium">Enforcement</th>
-                      <th className="py-2 pr-3 text-right font-medium">Event rules</th>
-                      <th className="py-2 pr-3 text-right font-medium">Version</th>
-                      <th className="py-2 pr-3 text-right font-medium">Updated</th>
-                      <th className="py-2 text-right font-medium">Actions</th>
-                    </tr>
-                  </thead>
-                  {plans.map((plan) => {
-                    const expanded = expandedPlanId === plan.id;
-                    return (
-                      <tbody key={plan.id} className="border-b border-ds-line-soft">
-                        <tr className="hover:bg-ds-subtle">
-                          <td className="py-2.5 pr-3 font-medium text-ds-foreground">
-                            <button
-                              type="button"
-                              aria-expanded={expanded}
-                              onClick={() => setExpandedPlanId(expanded ? null : plan.id)}
-                              className="inline-flex cursor-pointer items-center gap-1 text-left hover:text-ds-accent"
-                            >
-                              {expanded ? (
-                                <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-                              ) : (
-                                <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-                              )}
-                              {plan.name}
-                            </button>
-                          </td>
-                          <td className="py-2.5 pr-3">
-                            <StatusPill status={plan.status} />
-                          </td>
-                          <td className="py-2.5 pr-3">
-                            <Badge tone="neutral">{plan.enforcement_mode}</Badge>
-                          </td>
-                          <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                            {formatCount(new Set([plan.rules, ...Object.values(plan.rules.versions ?? {})]
-                              .flatMap((contract) => Object.keys(contract.events ?? {}))).size)}
-                          </td>
-                          <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                            v{plan.version}
-                          </td>
-                          <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                            {formatRelativeTime(plan.updated_at)}
-                          </td>
-                          <td className="py-2.5 text-right">
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={!canWrite}
-                              title={canWrite ? undefined : "Read-only console role"}
-                              onClick={() => openEditor(planToDraft(plan), false)}
-                            >
-                              Edit plan
-                            </Button>
-                          </td>
-                        </tr>
-                        {expanded ? (
-                          <tr>
-                            <td colSpan={7} className="pb-4">
-                              <PlanRulesPreview plan={plan} />
-                            </td>
-                          </tr>
-                        ) : null}
-                      </tbody>
-                    );
-                  })}
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        <DataTable<TrackingPlanRecord>
+          label="Rule sets"
+          rows={plans}
+          rowId={(plan) => plan.id}
+          state={error && !data ? "failed" : loading && !data ? "loading" : "ready"}
+          loadingRows={3}
+          keyboardNavigation
+          onRetry={loadSchemas}
+          columns={[
+            { id: "name", label: "Rule set", width: "26%", phone: "primary", cell: (plan) => plan.name },
+            { id: "state", label: "Status", width: "12%", phone: "state", cell: (plan) => plan.status === "draft" ? <Badge tone="idle">Draft</Badge> : <StatusPill status={plan.status} label={plan.status === "active" ? "On" : eventLabel(plan.status)} /> },
+            { id: "enforcement", label: "When an event breaks a rule", width: "23%", phone: "secondary", cell: (plan) =>
+              plan.enforcement_mode === "observe" ? "Keep it and note it" :
+                plan.enforcement_mode === "quarantine" ? "Hold it for review" :
+                  plan.enforcement_mode === "drop" ? "Drop it" : plan.enforcement_mode },
+            { id: "rules", label: "Events", align: "right", cell: (plan) => formatCount(Object.keys(plan.rules?.events ?? {}).length) },
+            { id: "version", label: "Version", align: "right", cell: (plan) => plan.version },
+            { id: "updated", label: "Updated", phone: "value", cell: (plan) => formatCalendarDate(plan.updated_at, new Date(plan.updated_at).getFullYear() !== new Date().getFullYear()) },
+          ]}
+          rowExpansion={(plan) => ({ content: <PlanRulesPreview plan={plan} /> })}
+          {...(canWrite ? { rowActions: (plan) => (
+            <Button variant="secondary" size="sm" onClick={() => openEditor({ edit: plan.id })}>Edit</Button>
+          ) } : {})}
+        />
       </TabsContent>
 
-      <TabsContent value="violations" className="m-0 min-w-0">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Contract violations</CardTitle>
-            <CardDescription>
+      <TabsContent value="violations" className="m-0 min-w-0 [--aui-table-actions-width:7rem] [&_td]:h-12!">
+            <p className="text-[13px] text-ds-muted">
               {loading ? "Checking quarantine…" : !quarantine ? "Quarantine status unavailable." :
                 quarantine.open_events === 0 ? "No open events in the tracked quarantine." :
                   `${formatCount(quarantine.open_events)} ${quarantine.open_events === 1 ? "event needs" : "events need"} correction.`}
               {" "}Resubmit through the original source with the same event ID and plan revision. Only a newly accepted correction closes the review.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
+            </p>
+
             <div className="mb-3 flex flex-wrap items-center gap-2">
               {quarantine && quarantine.open_events > 0 && (
                 <Button size="sm" variant="secondary" onClick={() => setShowOpen(!showOpen)}>
                   {reviewing ? "Show recent history" : "Show open violations"}
                 </Button>
               )}
-              <Button size="sm" variant="secondary" disabled={loading} onClick={() => void loadSchemas()}>Refresh violations</Button>
               <span className="text-xs text-ds-muted">{reviewing ? "Open rules" : "Recent history"} · Up to 100 rows</span>
             </div>
-            {!loading && rows.length === 0 ? (
-              <EmptyState
-                title="No contract violations"
-                description="No recent rule failures were returned."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="block w-full text-left text-xs lg:table">
-                  <thead className="hidden lg:table-header-group">
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Event</th>
-                      <th className="py-2 pr-3 font-medium">Rule code</th>
-                      <th className="py-2 pr-3 font-medium">Action</th>
-                      <th className="py-2 pr-3 font-medium">Sample path</th>
-                      <th className="py-2 pr-3 text-right font-medium">Occurred</th>
-                      <th className="py-2 text-right font-medium">Debugger</th>
-                    </tr>
-                  </thead>
-                  <tbody className="block divide-y divide-ds-line-soft lg:table-row-group">
-                    {rows.map((v) => (
-                      <tr key={String(v.id)} className="grid min-w-0 grid-cols-2 gap-x-2 py-3 lg:table-row">
-                        <td className="col-span-2 min-w-0 break-all py-1 lg:py-2.5 lg:pr-3">
-                          <div className="font-medium text-ds-foreground">
-                            {v.event_name.startsWith("custom:") ? "Custom event" : v.event_name}
-                          </div>
-                          {v.source_id && <div className="text-ds-muted">{sourceNames.get(v.source_id) ?? v.source_id}</div>}
-                          <details className="aui-mono max-w-64 text-[0.6875rem] text-ds-muted">
-                            <summary className="cursor-pointer">ID {v.event_id.slice(0, 12)}…</summary>
-                            {v.event_name.startsWith("custom:") && <div>{v.event_name}</div>}
-                            {v.event_id}
-                          </details>
-                        </td>
-                        <td className="aui-mono break-words py-2 lg:pr-3 text-ds-danger">{v.rule_code}</td>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone={v.resolved_at ? "ok" : v.action_taken === "quarantined" ? "err" : "warn"}>
-                            {v.resolved_at ? "Corrected" : v.action_taken}
-                          </Badge>
-                          {v.resolved_at && <div className="mt-1 text-ds-muted">{formatTimestamp(v.resolved_at)}</div>}
-                          {v.plan_version != null && <div className="mt-1 text-ds-muted">Revision {v.plan_version}</div>}
-                        </td>
-                        <td className="aui-mono break-all py-1 lg:pr-3 text-ds-muted">
-                          {v.sample_path ?? "-"}
-                        </td>
-                        <td className="aui-num py-1 text-left lg:pr-3 lg:text-right text-ds-muted">
-                          {formatTimestamp(v.occurred_at)}
-                        </td>
-                        <td className="col-span-2 py-1 text-left lg:text-right">
-                          {v.event_name.startsWith("custom:") ? null : <Link
-                            href={`/debugger?event=${encodeURIComponent(v.event_name)}`}
-                            className="font-medium text-ds-accent hover:underline"
-                          >
-                            Inspect in Debugger
-                          </Link>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </TabsContent>
-
-      <TabsContent value="rejections" className="m-0 min-w-0">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Engine rejections</CardTitle>
-            <CardDescription>
-              Commerce engine webhooks rejected during HMAC, replay window, or schema validation.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!loading && (data?.engine_rejections.length ?? 0) === 0 ? (
-              <EmptyState
-                icon={<ShieldAlert className="size-5 text-ds-muted" aria-hidden="true" />}
-                title="No engine rejections"
-                description="All verified commerce webhooks passed signature and schema verification."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Topic</th>
-                      <th className="py-2 pr-3 font-medium">Code</th>
-                      <th className="py-2 pr-3 font-medium">Order / Refund</th>
-                      <th className="py-2 pr-3 font-medium">Error</th>
-                      <th className="py-2 text-right font-medium">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {(data?.engine_rejections ?? []).map((rej) => (
-                      <tr key={String(rej.id)}>
-                        <td className="py-2.5 pr-3 font-medium text-ds-foreground">{rej.topic}</td>
-                        <td className="aui-mono py-2.5 pr-3 text-ds-danger">{rej.code}</td>
-                        <td className="aui-mono py-2.5 pr-3 text-ds-muted">
-                          {rej.order_id ?? rej.refund_id ?? "-"}
-                        </td>
-                        <td className="max-w-xs py-2.5 pr-3 text-ds-muted">{rej.error}</td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatTimestamp(rej.created_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </TabsContent>
-
-      <TabsContent value="erasures" className="m-0 min-w-0">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Privacy erasures</CardTitle>
-            <CardDescription>
-              Completed and in-progress GDPR / CCPA right-to-erasure requests and tombstone audits.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!loading && (data?.erasures.length ?? 0) === 0 ? (
-              <EmptyState
-                title="No erasure requests recorded"
-                description="Privacy erasure requests submitted for this workspace will appear here."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Reference / ID</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Keys</th>
-                      <th className="py-2 pr-3 text-right font-medium">Events deleted</th>
-                      <th className="py-2 pr-3 text-right font-medium">Deliveries cancelled</th>
-                      <th className="py-2 text-right font-medium">Requested</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {(data?.erasures ?? []).map((er) => (
-                      <tr key={er.id}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">
-                            {er.reference ?? "Erasure request"}
-                          </div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">{er.id}</div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <StatusPill status={er.status} />
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(er.key_count)}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(er.events_deleted)}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(er.deliveries_cancelled)}
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatTimestamp(er.requested_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </TabsContent>
-
-      {editor ? (
-        <TrackingPlanEditor
-          key={editor.key}
-          seed={editor}
-          canWrite={canWrite}
-          onClose={() => setEditor(null)}
-          onSave={(payload) =>
-            mutateJson<TrackingPlanRecord | null>("/api/studio/schemas/plans", {
-              method: "PUT",
-              body: payload,
-            })
-          }
-          onSaved={handleSaved}
+        <DataTable label="Did not match" rows={rows.slice(0, limit)} total={rows.length}
+          onShowMore={limit < rows.length ? () => setLimit(limit + 6) : undefined} rowId={(row) => String(row.id)}
+          state={error && !data ? "failed" : loading && !data ? "loading" : rows.length ? "ready" : "empty"}
+          onRetry={loadSchemas} message={error ?? "No rule misses recorded."}
+          columns={[
+            { id: "event", width: "23%", label: "Event", phone: "primary", cell: (row) => <><span className="font-medium">{row.event_name.startsWith("custom:") ? "Custom event" : eventLabel(row.event_name)}</span>
+              {row.source_id && <div className="text-[13px] text-ds-muted">{sourceNames.get(row.source_id) ?? row.source_id}</div>}</> },
+            { id: "reason", width: "27%", label: "What was wrong", phone: "secondary", cell: (row) => brokenRuleLabel(row.rule_code) },
+            { id: "field", width: "12%", label: "Field", cell: (row) => row.sample_path ? <code className="text-[13px]">{row.sample_path.replace(/^properties\./, "")}</code> : "—" },
+            { id: "outcome", width: "17%", label: "What happened", phone: "state", cell: (row) => (
+              <>{row.resolved_at ? <span>Corrected {formatTimestamp(row.resolved_at)}</span> : <Badge className="text-[13px]! font-normal!" tone={["block", "blocked", "drop", "dropped"].includes(row.action_taken) ? "err" : "warn"}>{ruleOutcomeLabel(row.action_taken)}</Badge>}{row.plan_version != null && <span> Revision {row.plan_version}</span>}</>
+            ) },
+            { id: "time", label: "When", align: "right", phone: "value", cell: (row) => formatRelativeTime(row.occurred_at) },
+          ]}
+          rowActions={(row) => row.event_name.startsWith("custom:") ? null : <Link href={`/debugger?source=${encodeURIComponent(row.source_id ?? "")}&event_id=${encodeURIComponent(row.event_id)}`}
+            className="text-[13px] font-medium text-ds-muted hover:underline">Open event</Link>}
         />
-      ) : null}
+        {rows.length > 0 && <Disclosure summary="For developers">
+          <ul className="grid gap-2 break-all">
+            {rows.map((row) => <li key={row.id}>{row.event_name} · {row.event_id} · {row.rule_code}
+              {row.sample_path ? ` · ${row.sample_path}` : ""}</li>)}
+          </ul>
+        </Disclosure>}
+      </TabsContent>
+
+      <TabsContent value="rejections" className="m-0 min-w-0 sm:[&_td]:h-[60px]!">
+        <DataTable label="Rejected" rows={data?.engine_rejections ?? []} rowId={(row) => String(row.id)}
+          state={error && !data ? "failed" : !data ? "loading" : data.engine_rejections.length ? "ready" : "empty"}
+          message={error ?? "No rejected events recorded."} onRetry={loadSchemas}
+          columns={[
+            { id: "topic", width: "45%", label: "From your store", phone: "primary", cell: (row) => <><span className="font-medium">{eventLabel(row.topic)}</span><span className="block text-[13px] text-ds-muted">{row.source_id && sourceNames.get(row.source_id) || "Not known"}</span></> },
+            { id: "error", width: "29%", label: "Why it was refused", phone: "secondary", cell: (row) => row.error },
+            { id: "reference", width: "12%", label: "Order", phone: "state", cell: (row) => row.order_id ?? (row.refund_id ? `Refund ${row.refund_id}` : "—") },
+            { id: "time", label: "When", align: "right", phone: "value", cell: (row) => formatTimestamp(row.created_at) },
+          ]} />
+        {!!data?.engine_rejections.length && <Disclosure summary="For developers">
+          {data.engine_rejections.map((row) => <p key={row.id}>{row.topic} · {row.id} · {row.code}</p>)}
+        </Disclosure>}
+      </TabsContent>
+      <TabsContent value="erasures" className="m-0 min-w-0">
+        <DataTable label="Deletion requests" rows={data?.erasures ?? []} rowId={(row) => row.id}
+          state={error && !data ? "failed" : !data ? "loading" : data.erasures.length ? "ready" : "empty"}
+          message={error ?? "No deletion requests recorded."} onRetry={loadSchemas}
+          columns={[
+            { id: "request", label: "Request", phone: "primary", cell: (row) => row.reference ?? row.id },
+            { id: "keys", label: "Keys", phone: "extra", cell: (row) => formatCount(row.key_count) },
+            { id: "events", label: "Events deleted", phone: "value", cell: (row) => formatCount(row.events_deleted) },
+            { id: "deliveries", label: "Sends stopped", phone: "extra", cell: (row) => formatCount(row.deliveries_cancelled) },
+            { id: "time", label: "Asked", phone: "secondary", cell: (row) => formatTimestamp(row.requested_at) },
+            { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "completed" ? "Done" : eventLabel(row.status)} /> },
+          ]} />
+        {!!data?.erasures.length && <Disclosure summary="For developers">
+          {data.erasures.map((row) => <p key={row.id}>{row.reference} · {row.id}</p>)}
+        </Disclosure>}
+      </TabsContent>
     </Tabs>
   );
 }
@@ -1150,10 +938,10 @@ function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
     );
   }
   return (
-    <div className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
+    <div className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4">
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="aui-mono text-ds-muted">allow_unlisted_events</span>
-        <Badge tone={allowUnlisted ? "ok" : "warn"}>{allowUnlisted ? "true" : "false"}</Badge>
+        <span className="text-ds-muted">Allow events with no rule</span>
+        <Badge tone={allowUnlisted ? "ok" : "warn"}>{allowUnlisted ? "Yes" : "No"}</Badge>
       </div>
       {events.length === 0 ? (
         <p className="text-xs text-ds-muted">This plan has no event rules.</p>
@@ -1161,13 +949,13 @@ function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
         events.map((ev) => (
           <div key={ev.id} className="min-w-0 space-y-1.5 rounded-ds-sm border border-ds-line bg-ds-card p-3">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-              <span className="aui-mono font-semibold text-ds-foreground">{ev.name}</span>
+              <span className="font-semibold text-ds-foreground">{eventLabel(ev.name)}</span>
               <span className="text-ds-muted">
                 Max per minute:{" "}
                 <span className="aui-num text-ds-foreground">{ev.maxPerMinute || "-"}</span>
               </span>
               <span className="text-ds-muted">
-                Strip unknown properties:{" "}
+                Remove fields outside the rule:{" "}
                 <span className="text-ds-foreground">{ev.stripUnknown ? "Yes" : "No"}</span>
               </span>
             </div>
@@ -1186,8 +974,8 @@ function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
                 <tbody className="divide-y divide-ds-line-soft">
                   {ev.properties.map((p) => (
                     <tr key={p.id}>
-                      <td className="aui-mono py-1 pr-3 text-ds-foreground">{p.name}</td>
-                      <td className="aui-mono py-1 pr-3 text-ds-muted">{p.type}</td>
+                      <td className="py-1 pr-3 text-ds-foreground">{eventLabel(p.name)}</td>
+                      <td className="aui-mono py-1 pr-3 text-ds-muted">{PROPERTY_LABELS[p.type]}</td>
                       <td className="py-1 pr-3 text-ds-foreground">{p.required ? "Yes" : "No"}</td>
                       <td className="aui-mono py-1 text-ds-muted">{p.enumText || "-"}</td>
                     </tr>
@@ -1198,6 +986,7 @@ function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
           </div>
         ))
       )}
+      <Disclosure summary="For developers"><pre className="whitespace-pre-wrap break-all">{JSON.stringify(plan.rules, null, 2)}</pre></Disclosure>
     </div>
   );
 }
@@ -1205,12 +994,14 @@ function PlanRulesPreview({ plan }: { readonly plan: TrackingPlanRecord }) {
 function TrackingPlanEditor({
   seed,
   canWrite,
+  backHref,
   onClose,
   onSave,
   onSaved,
 }: {
   readonly seed: EditorSeed;
   readonly canWrite: boolean;
+  readonly backHref: string;
   readonly onClose: () => void;
   readonly onSave: (payload: Omit<TrackingPlanPutPayload, "rules"> & { rules: unknown }) => Promise<TrackingPlanRecord | null>;
   readonly onSaved: (saved: TrackingPlanRecord | null, name: string) => void;
@@ -1220,6 +1011,12 @@ function TrackingPlanEditor({
   const [rawText, setRawText] = useState(() => JSON.stringify(seed.draft.rawRules ?? {}, null, 2));
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [confirmDrop, setConfirmDrop] = useState(false);
+  const pending = useRef(false);
+  const guard: DraftRef = useRef(null);
+  const initialDraft = useRef(seed.draft);
+  const rawBaseline = useRef(rawText);
+  const dirty = draft !== initialDraft.current || (mode === "raw" && rawText !== rawBaseline.current);
 
   const updateEvent = (id: string, patch: Partial<EventRuleDraft>) =>
     setDraft((d) => ({ ...d, events: d.events.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
@@ -1238,12 +1035,12 @@ function TrackingPlanEditor({
     try {
       const parsed: unknown = JSON.parse(rawText);
       if (!isPlainObject(parsed) || !isPlainObject(parsed["events"])) {
-        setFormError('Rules JSON must be an object with an "events" object.');
+        setFormError("Rules JSON must contain an object with the event definitions.");
         return null;
       }
       return parsed;
-    } catch (err) {
-      setFormError(`Rules JSON is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`);
+    } catch {
+      setFormError(/[[{]\s*$/.test(rawText) ? "Check the closing bracket." : "Check the brackets, commas and double quotes in the rules JSON.");
       return null;
     }
   };
@@ -1251,7 +1048,8 @@ function TrackingPlanEditor({
   const switchMode = (next: string) => {
     setFormError(null);
     if (next === "raw" && mode === "visual") {
-      setRawText(JSON.stringify(draftToLooseRules(draft), null, 2));
+      rawBaseline.current = JSON.stringify(draftToLooseRules(draft), null, 2);
+      setRawText(rawBaseline.current);
       setMode("raw");
     } else if (next === "visual" && mode === "raw") {
       const parsed = readRaw();
@@ -1265,7 +1063,8 @@ function TrackingPlanEditor({
     }
   };
 
-  const save = async () => {
+  const save = async (confirmed = false) => {
+    if (!canWrite || pending.current) return;
     setFormError(null);
     const raw = mode === "raw" ? readRaw() : null;
     if (mode === "raw" && !raw) return;
@@ -1274,6 +1073,12 @@ function TrackingPlanEditor({
       setFormError(checked.error);
       return;
     }
+    if (checked.payload.status === "active" && checked.payload.enforcement_mode === "drop" && !confirmed) {
+      setConfirmDrop(true);
+      return;
+    }
+    setConfirmDrop(false);
+    pending.current = true;
     setSaving(true);
     try {
       const saved = await onSave(raw ? { ...checked.payload, rules: raw } : checked.payload);
@@ -1281,6 +1086,7 @@ function TrackingPlanEditor({
     } catch (err) {
       setFormError(describeSaveError(err));
     } finally {
+      pending.current = false;
       setSaving(false);
     }
   };
@@ -1294,256 +1100,235 @@ function TrackingPlanEditor({
       ],
     }));
 
+  const title = seed.isNew ? "New rule set" : seed.draft.name;
   return (
-    <Dialog open onOpenChange={(open) => (!open && !saving ? onClose() : undefined)}>
-      <DialogContent className="max-h-[90vh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{seed.isNew ? "New tracking plan" : `Edit ${seed.draft.name}`}</DialogTitle>
-          <DialogDescription>
-            {seed.draft.rawRules?.versions
-              ? "Add a version and update its source binding. Default rules only apply to sources without a binding."
-              : "Observe records rule failures. Quarantine requires a corrected submission. Drop discards invalid events."}
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="mt-4 min-w-0 space-y-4">
-          <div className="grid min-w-0 gap-3 sm:grid-cols-3">
-            <div className="min-w-0 space-y-1.5 sm:col-span-3">
-              <Label htmlFor="plan-name">Plan name</Label>
-              <Input
-                id="plan-name"
-                value={draft.name}
-                maxLength={80}
-                disabled={!seed.isNew}
-                onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
-                placeholder="Storefront events"
-              />
-              {!seed.isNew ? (
-                <p className="text-[0.6875rem] text-ds-muted">
-                  The plan name is its key. Create a new plan to use a different name.
-                </p>
-              ) : null}
-            </div>
-            <div className="min-w-0 space-y-1.5">
-              <Label>Status</Label>
-              <SelectField
-                aria-label="Plan status"
-                value={draft.status}
-                onValueChange={(v) => setDraft((d) => ({ ...d, status: pickOne(PLAN_STATUSES, v, d.status) }))}
-                options={PLAN_STATUSES.map((s) => ({ value: s, label: s }))}
-              />
-            </div>
-            <div className="min-w-0 space-y-1.5">
-              <Label>Enforcement mode</Label>
-              <SelectField
-                aria-label="Enforcement mode"
-                value={draft.enforcement}
-                onValueChange={(v) =>
-                  setDraft((d) => ({ ...d, enforcement: pickOne(ENFORCEMENT_MODES, v, d.enforcement) }))
-                }
-                options={ENFORCEMENT_MODES.map((m) => ({ value: m, label: m }))}
-              />
-            </div>
-            <div className="flex min-w-0 items-end gap-2 pb-2">
-              <Switch
-                id="plan-allow-unlisted"
-                checked={draft.allowUnlisted}
-                disabled={mode === "raw"}
-                onCheckedChange={(v) => setDraft((d) => ({ ...d, allowUnlisted: v }))}
-              />
-              <Label htmlFor="plan-allow-unlisted" className="aui-mono text-xs">
-                allow_unlisted_events
-              </Label>
-            </div>
-          </div>
-
-          <Tabs value={mode} onValueChange={switchMode} className="min-w-0">
-            <TabsList>
-              <TabsTrigger value="visual">Event rules</TabsTrigger>
-              <TabsTrigger value="raw">Raw rules JSON</TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="visual" className="mt-3 min-w-0 space-y-3">
-              {draft.events.length === 0 ? (
-                <p className="text-xs text-ds-muted">No event rules yet. Add one to start the contract.</p>
-              ) : null}
-              {draft.events.map((ev) => (
-                <div key={ev.id} className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
-                  <div className="flex min-w-0 flex-wrap items-end gap-3">
-                    <div className="min-w-0 flex-1 basis-48 space-y-1">
-                      <Label htmlFor={`ev-${ev.id}`} className="text-xs">
-                        Canonical event name
-                      </Label>
-                      <Input
-                        id={`ev-${ev.id}`}
-                        value={ev.name}
-                        onChange={(e) => updateEvent(ev.id, { name: e.target.value })}
-                        placeholder="purchase"
-                        className="aui-mono"
-                      />
-                    </div>
-                    <div className="w-32 space-y-1">
-                      <Label htmlFor={`max-${ev.id}`} className="text-xs">
-                        Max per minute
-                      </Label>
-                      <Input
-                        id={`max-${ev.id}`}
-                        inputMode="numeric"
-                        value={ev.maxPerMinute}
-                        onChange={(e) => updateEvent(ev.id, { maxPerMinute: e.target.value })}
-                        placeholder="-"
-                        className="aui-num"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2 pb-2">
-                      <Switch
-                        id={`strip-${ev.id}`}
-                        checked={ev.stripUnknown}
-                        onCheckedChange={(v) => updateEvent(ev.id, { stripUnknown: v })}
-                      />
-                      <Label htmlFor={`strip-${ev.id}`} className="text-xs">
-                        Strip unknown properties
-                      </Label>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`Remove event rule ${ev.name}`}
-                      onClick={() => setDraft((d) => ({ ...d, events: d.events.filter((e) => e.id !== ev.id) }))}
-                    >
-                      <Trash2 className="size-3.5" aria-hidden="true" />
-                    </Button>
-                  </div>
-
-                  {ev.properties.length > 0 ? (
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-[34rem] text-left text-xs">
-                        <thead>
-                          <tr className="text-ds-muted">
-                            <th className="py-1 pr-2 font-medium">Property</th>
-                            <th className="py-1 pr-2 font-medium">Type</th>
-                            <th className="py-1 pr-2 font-medium">Required</th>
-                            <th className="py-1 pr-2 font-medium">Enum (comma-separated)</th>
-                            <th className="py-1" aria-label="Remove" />
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {ev.properties.map((p) => (
-                            <tr key={p.id}>
-                              <td className="py-1 pr-2">
-                                <Input
-                                  aria-label="Property name"
-                                  value={p.name}
-                                  onChange={(e) => updateProperty(ev.id, p.id, { name: e.target.value })}
-                                  placeholder="order_id"
-                                  className="aui-mono"
-                                />
-                              </td>
-                              <td className="w-32 py-1 pr-2">
-                                <SelectField
-                                  aria-label="Property type"
-                                  value={p.type}
-                                  onValueChange={(v) =>
-                                    updateProperty(ev.id, p.id, { type: pickOne(PROPERTY_TYPES, v, p.type) })
-                                  }
-                                  options={PROPERTY_TYPES.map((t) => ({ value: t, label: t }))}
-                                />
-                              </td>
-                              <td className="py-1 pr-2 text-center">
-                                <Checkbox
-                                  aria-label="Required"
-                                  checked={p.required}
-                                  onCheckedChange={(v) => updateProperty(ev.id, p.id, { required: v === true })}
-                                />
-                              </td>
-                              <td className="py-1 pr-2">
-                                <Input
-                                  aria-label="Enum values"
-                                  value={p.enumText}
-                                  onChange={(e) => updateProperty(ev.id, p.id, { enumText: e.target.value })}
-                                  placeholder="optional"
-                                  className="aui-mono"
-                                />
-                              </td>
-                              <td className="py-1 text-right">
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  aria-label={`Remove property ${p.name}`}
-                                  onClick={() =>
-                                    updateEvent(ev.id, {
-                                      properties: ev.properties.filter((x) => x.id !== p.id),
-                                    })
-                                  }
-                                >
-                                  <Trash2 className="size-3.5" aria-hidden="true" />
-                                </Button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : null}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="gap-1.5"
-                    onClick={() =>
-                      updateEvent(ev.id, {
-                        properties: [
-                          ...ev.properties,
-                          { id: nextDraftId(), name: "", type: "any", required: false, enumText: "" },
-                        ],
-                      })
-                    }
-                  >
-                    <Plus className="size-3.5" aria-hidden="true" />
-                    Add property rule
-                  </Button>
-                </div>
-              ))}
-              <Button variant="secondary" size="sm" className="gap-1.5" onClick={addEvent}>
-                <Plus className="size-3.5" aria-hidden="true" />
-                Add event rule
-              </Button>
-            </TabsContent>
-
-            <TabsContent value="raw" className="mt-3 min-w-0 space-y-2">
-              <p className="text-xs text-ds-muted">
-                Edit the complete contract here. Use versions and sources to roll out rules by source. The server validates the saved document.
-              </p>
-              <textarea
-                aria-label="Raw rules JSON"
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                spellCheck={false}
-                className={textareaClass}
-              />
-            </TabsContent>
-          </Tabs>
-
-          {formError ? (
-            <div
-              role="alert"
-              className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-            >
-              {formError}
-            </div>
+    <section className="grid min-w-0 gap-4">
+      <PageActions title={title} back={{ label: "Event rules", href: backHref }}>
+        <Button variant="secondary" size="sm" disabled={saving} onClick={() => {
+          if (guard.current) guard.current.requestLeave(onClose);
+          else onClose();
+        }}>Cancel</Button>
+        <Button variant="primary" size="sm" disabled={saving || !canWrite} onClick={() => void save()}>
+          {saving ? "Saving…" : "Save rules"}
+        </Button>
+      </PageActions>
+      <DraftGuard guard={guard} dirty={dirty && !saving} discard={() => {}} />
+      {!canWrite && <ReadOnlyHint />}
+      {mode === "visual" && formError && <p role="alert" className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft p-3 text-sm text-ds-danger">{formError}</p>}
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_min(33%,360px)]">
+        <fieldset className="grid min-w-0 gap-3" disabled={saving || mode === "raw"}>
+          {draft.events.length === 0 ? (
+            <p className="text-xs text-ds-muted">No event rules yet. Add one to start the contract.</p>
           ) : null}
+          {draft.events.map((ev) => (
+            <div key={ev.id} className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4">
+              <div className="-mx-4 flex items-center justify-between border-b border-ds-line px-4 pb-2">
+              <h2 className="font-medium">{ev.name ? eventLabel(ev.name) : "New event"}</h2>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Remove event rule ${ev.name}`}
+                  onClick={() => setDraft((d) => ({ ...d, events: d.events.filter((e) => e.id !== ev.id) }))}
+                >
+                  Remove
+                </Button>
+              </div>
+              <div className="flex min-w-0 flex-wrap items-start gap-3">
+                <div className="min-w-0 flex-1 basis-48 space-y-1.5">
+                  <Label htmlFor={`ev-${ev.id}`} className="text-[13px]">
+                    Event name
+                  </Label>
+                  <Input
+                    id={`ev-${ev.id}`}
+                    value={ev.name}
+                    onChange={(e) => updateEvent(ev.id, { name: e.target.value })}
+                    placeholder="purchase"
+                    className="font-sans"
+                  />
+                </div>
+                <div className="min-w-0 flex-1 basis-48 space-y-1.5">
+                  <Label htmlFor={`max-${ev.id}`} className="text-[13px]">
+                    Most a minute
+                  </Label>
+                  <Input
+                    id={`max-${ev.id}`}
+                    inputMode="numeric"
+                    aria-describedby={`rate-hint-${ev.id}`}
+                    value={ev.maxPerMinute}
+                    onChange={(e) => updateEvent(ev.id, { maxPerMinute: e.target.value })}
+                    placeholder="No limit"
+                    className="aui-num"
+                  />
+                  <p id={`rate-hint-${ev.id}`} className="text-[13px] text-ds-dim">
+                    Blank or 1 to {formatCount(MAX_TRACKING_PLAN_PER_MINUTE)}
+                  </p>
+                </div>
+              </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-ds-line pt-4">
-            {!canWrite ? <ReadOnlyHint /> : null}
-            <Button variant="secondary" size="sm" disabled={saving} onClick={onClose}>
-              Cancel
-            </Button>
-            <Button variant="primary" size="sm" disabled={saving || !canWrite} onClick={() => void save()}>
-              {saving ? "Saving…" : "Save plan"}
-            </Button>
-          </div>
+              {ev.properties.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sr-only">
+                      <tr className="text-ds-muted">
+                        <th className="py-1 pr-2 font-medium">Name</th>
+                        <th className="py-1 pr-2 font-medium">Kind</th>
+                        <th className="py-1 pr-2 font-medium">Allowed values</th>
+                        <th className="py-1 pr-2 font-medium"><span className="sr-only">Required</span></th>
+                        <th className="py-1" aria-label="Remove" />
+                      </tr>
+                    </thead>
+                    <tbody className="max-sm:grid max-sm:gap-2 sm:[&_td]:h-[50px]">
+                      {ev.properties.map((p) => (
+                        <tr key={p.id} className="max-sm:grid max-sm:grid-cols-2 max-sm:gap-x-2 max-sm:border-t max-sm:border-ds-line">
+                          <td className="py-1 pr-2">
+                            <span aria-hidden="true" className="block pb-1 text-ds-muted sm:hidden">Name</span>
+                            <Input
+                              aria-label="Property name"
+                              value={p.name}
+                              onChange={(e) => updateProperty(ev.id, p.id, { name: e.target.value })}
+                              placeholder="order_id"
+                              className="font-sans"
+                            />
+                          </td>
+                          <td className="py-1 pr-2 sm:w-32">
+                            <span aria-hidden="true" className="block pb-1 text-ds-muted sm:hidden">Kind</span>
+                            <SelectField
+                              aria-label="Field kind"
+                              value={p.type}
+                              onValueChange={(v) =>
+                                updateProperty(ev.id, p.id, { type: pickOne(PROPERTY_TYPES, v, p.type) })
+                              }
+                              options={PROPERTY_TYPES.map((t) => ({ value: t, label: PROPERTY_LABELS[t] }))}
+                            />
+                          </td>
+                          <td className="py-1 pr-2">
+                            <span aria-hidden="true" className="block pb-1 text-ds-muted sm:hidden">Allowed values</span>
+                            <Input
+                              aria-label="Allowed values"
+                              value={p.enumText}
+                              onChange={(e) => updateProperty(ev.id, p.id, { enumText: e.target.value })}
+                              placeholder="Any value"
+                              className="font-sans"
+                            />
+                          </td>
+                          <td className="py-1 pr-2 sm:text-center">
+                            <Checkbox
+                              aria-label="Required"
+                              checked={p.required}
+                              onCheckedChange={(v) => updateProperty(ev.id, p.id, { required: v === true })}
+                            />
+                            <span aria-hidden="true" className="ml-2 text-[13px] text-ds-muted">Required</span>
+                          </td>
+                          <td className="py-1 text-right max-sm:col-span-2">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="size-8 px-0!"
+                              title="Remove field"
+                              aria-label={`Remove property ${p.name}`}
+                              onClick={() =>
+                                updateEvent(ev.id, {
+                                  properties: ev.properties.filter((x) => x.id !== p.id),
+                                })
+                              }
+                            >
+                              <Trash2 aria-hidden className="size-4" />
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  updateEvent(ev.id, {
+                    properties: [
+                      ...ev.properties,
+                      { id: nextDraftId(), name: "", type: "any", required: false, enumText: "" },
+                    ],
+                  })
+                }
+              >
+                Add field
+              </Button>
+                <div className="flex items-center gap-2 pb-2">
+                  <Switch
+                    id={`strip-${ev.id}`}
+                    checked={ev.stripUnknown}
+                    onCheckedChange={(v) => updateEvent(ev.id, { stripUnknown: v })}
+                  />
+                  <Label htmlFor={`strip-${ev.id}`} className="text-xs">
+                    Remove fields outside the rule
+                  </Label>
+                </div>
+
+            </div>
+          ))}
+          <Button variant="ghost" size="sm" className="justify-self-start" onClick={addEvent}>
+            Add event rule
+          </Button>
+        </fieldset>
+        <div className={mode === "raw" ? "contents" : "grid min-w-0 gap-3"}>
+          <Card>
+            <CardContent className="grid gap-4 p-4 [&_legend]:text-[13px]!">
+              <div className="grid gap-1.5">
+                <Label htmlFor="plan-name">Name</Label>
+                <Input id="plan-name" value={draft.name} maxLength={80} disabled={!seed.isNew}
+                  onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} placeholder="Storefront events" />
+                {!seed.isNew && <p className="text-xs text-ds-muted">Create a new rule set to use a different name.</p>}
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="plan-status">Status</Label>
+                <SelectField id="plan-status" value={draft.status}
+                  onValueChange={(v) => setDraft((d) => ({ ...d, status: pickOne(PLAN_STATUSES, v, d.status) }))}
+                  options={[{ value: "draft", label: "Draft" }, { value: "active", label: "On" }, { value: "disabled", label: "Off" }]} />
+              </div>
+              <RadioGroup legend="When an event breaks a rule" name="plan-enforcement" value={draft.enforcement}
+                options={ENFORCEMENT_MODES.map((value) => ({ value, label: ENFORCEMENT_LABELS[value] }))}
+                onValueChange={(v) => setDraft((d) => ({ ...d, enforcement: pickOne(ENFORCEMENT_MODES, v, d.enforcement) }))} />
+              <div className="flex items-center gap-2">
+                <Checkbox id="plan-allow-unlisted" checked={draft.allowUnlisted} disabled={mode === "raw"}
+                  onCheckedChange={(value) => setDraft((d) => ({ ...d, allowUnlisted: value === true }))} />
+                <Label htmlFor="plan-allow-unlisted" className="text-sm! font-normal!">Allow events with no rule</Label>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Disclosure open={mode === "raw" || undefined} openOnError summary="For developers" className={mode === "raw"
+            ? "min-w-0 lg:col-start-1 [&_summary]:px-4 [&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground! [&_summary]:flex-row-reverse [&_summary]:justify-between open:[&_summary]:border-b open:[&_summary]:border-ds-line"
+            : "min-w-0"}>
+            {mode === "visual" ? (
+              <Button variant="secondary" size="sm" onClick={() => switchMode("raw")}>Edit rules JSON</Button>
+            ) : (
+              <div className="grid gap-2 pt-4">
+                <p className="text-[13px] text-ds-muted">The field editor is read-only while you edit rules as JSON.</p>
+                <Label htmlFor="raw-rules">Rules JSON</Label>
+                <textarea id="raw-rules" aria-label="Raw rules JSON" value={rawText} aria-invalid={!!formError} aria-describedby={formError ? "raw-rule-error" : undefined} onChange={(e) => { setRawText(e.target.value); setFormError(null); }}
+                  spellCheck={false} className={textareaClass + (formError ? " border-ds-danger!" : "")} />
+                {formError && <p id="raw-rule-error" role="alert" className="text-[13px] text-ds-danger">{formError}</p>}
+                <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => switchMode("visual")}>Use field editor</Button>
+              </div>
+            )}
+          </Disclosure>
         </div>
-      </DialogContent>
-    </Dialog>
+      </div>
+      <Dialog open={confirmDrop} onOpenChange={setConfirmDrop}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Drop events that break these rules?</DialogTitle>
+            <DialogDescription>Events that break this active rule set will be dropped and will never be sent to destinations.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" size="sm" onClick={() => setConfirmDrop(false)}>Keep editing</Button>
+            <Button variant="danger" size="sm" onClick={() => void save(true)}>Save and drop events</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
   );
 }
 

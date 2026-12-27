@@ -128,6 +128,9 @@ describe("StudioApiClient against a loopback Admin API", () => {
       [() => api.simulateJourney({ graph: { entryNodeId: "e" }, profiles: [{ profileId: "p" }], horizon_sec: 2_592_000 }), "POST", `${W}/cdp/journeys/simulate`, { graph: { entryNodeId: "e" }, profiles: [{ profileId: "p" }], horizon_sec: 2_592_000 }],
       [() => api.journeyRuns("j1", { limit: 50 }), "GET", `${W}/cdp/journeys/j1/runs?limit=50`],
       [() => api.setJourneyNodeStatus("j1", "send email", "live"), "PATCH", `${W}/cdp/journeys/j1/nodes/send%20email/status`, { status: "live" }],
+      [() => api.getJourney("j/1"), "GET", `${W}/cdp/journeys/j%2F1`],
+      [() => api.setJourneyNodeStatus("j1", "send email", "live", 3), "PATCH", `${W}/cdp/journeys/j1/nodes/send%20email/status`,
+        { status: "live", expected_version_num: 3 }],
       [() => api.journeyHoldoutLift("j/1", { currency: "USD", windowDays: 30, cupedLookbackDays: 30, sequentialAlpha: 0.05, splitNodeId: "split a" }), "GET",
         `${W}/cdp/journeys/j%2F1/lift?currency=USD&windowDays=30&cupedLookbackDays=30&sequentialAlpha=0.05&splitNodeId=split+a`],
       // Decisions and frequency caps
@@ -308,4 +311,13 @@ describe("StudioApiClient against a loopback Admin API", () => {
     assert.throws(() => new StudioApiClient({ token: "two words", workspace: "acme" }), StudioApiError);
     assert.throws(() => new StudioApiClient({ token: "", workspace: "acme" }), StudioApiError);
   });
+});
+
+it("uses the destination response to distinguish reader sessions from operators", async () => {
+  for (const role of ["read_only", "operator"]) {
+    const api = new StudioApiClient({ workspace: "acme", token: TOKEN,
+      fetch: async () => Response.json([], { headers: { "X-Connections-Role": role } }) });
+    await api.listDestinations();
+    assert.equal(api.readOnly, role === "read_only");
+  }
 });

@@ -1,51 +1,44 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import {
-  Activity,
-  ArrowRight,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Circle,
-  Database,
-  RefreshCw,
-  ShieldCheck,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, TriangleAlert } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
 import {
   Badge,
   Button,
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
-  EmptyState,
-  KpiCard,
+  Chart,
+  Disclosure,
+  Facts,
+  MetricStrip,
 } from "@archwayai/ui/ui";
 import { AddSourceModal } from "../components/AddSourceModal.tsx";
-import { PipelineTopologyMap } from "../components/PipelineTopologyMap.tsx";
-import { ConsentPill, StatusPill } from "../components/StatusPill.tsx";
+import { MoreActions } from "../components/MoreActions.tsx";
+import { OverviewLoading, OverviewRange } from "../components/OverviewLoading.tsx";
+import { ProviderMark } from "../components/ProviderMark.tsx";
+import { DestinationStatus } from "../components/StatusPill.tsx";
 import { useStudio } from "../components/StudioProvider.tsx";
 import {
   deriveDay0Lifecycle,
+  eventLabel,
   formatCount,
   formatRate,
-  formatRelativeTime,
-  humanizeConsentScope,
-  humanizeDestinationType,
-  humanizeSourceKind,
   humanizeSourceName,
+  humanizeSourceKind,
+  humanizeConsentScope,
 } from "../lib/format.ts";
 import type { DestinationRecord } from "../lib/types.ts";
 
 export default function StudioOverviewPage() {
   const { overview, overviewLoading, refreshOverview, canWrite, fetchJson } = useStudio();
-  const [setupExpanded, setSetupExpanded] = useState(false);
   const [addSourceOpen, setAddSourceOpen] = useState(false);
-  const [destinations, setDestinations] = useState<readonly DestinationRecord[]>([]);
+  const [destinations, setDestinations] = useState<readonly DestinationRecord[] | null>(null);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
+  const [retryingDestinations, setRetryingDestinations] = useState(false);
 
   const loadDestinations = useCallback(
     async (signal?: AbortSignal) => {
@@ -56,6 +49,8 @@ export default function StudioOverviewPage() {
       } catch (err) {
         if (signal?.aborted) return;
         setDestinationsError(err instanceof Error ? err.message : "Failed to load destinations.");
+      } finally {
+        if (!signal) setRetryingDestinations(false);
       }
     },
     [fetchJson],
@@ -69,588 +64,268 @@ export default function StudioOverviewPage() {
     return () => controller.abort();
   }, [overview, loadDestinations]);
 
-  const lifecycle = useMemo(
-    () => deriveDay0Lifecycle(overview?.counts ?? null),
-    [overview?.counts],
-  );
+  const lifecycle = useMemo(() => deriveDay0Lifecycle(overview?.counts ?? null), [overview?.counts]);
 
-  const volumeBars = useMemo(() => {
-    const raw = overview?.event_volume_daily ?? [];
-    const maxVal = raw.reduce((m, item) => (item.events > m ? item.events : m), 0);
-    return { items: raw, maxVal };
-  }, [overview?.event_volume_daily]);
-
-  const topEventsMax = useMemo(() => {
-    const items = overview?.top_event_names ?? [];
-    return items.reduce((m, item) => (item.count > m ? item.count : m), 0);
-  }, [overview?.top_event_names]);
-
-  const consentTotal = useMemo(() => {
-    return (overview?.consent_breakdown ?? []).reduce((sum, item) => sum + item.count, 0);
-  }, [overview?.consent_breakdown]);
-
-  if (!overview && overviewLoading) {
-    return (
-      <div className="space-y-6" aria-label="Loading overview">
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <div
-              key={i}
-              className="space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
-            >
-              <div className="h-3 w-24 rounded bg-ds-surface-strong" />
-              <div className="h-7 w-20 rounded bg-ds-surface-strong" />
-            </div>
-          ))}
-        </div>
-        <div className="h-44 rounded-ds-md border border-ds-line bg-ds-card" />
-      </div>
-    );
-  }
-
-  if (!overview) {
-    return (
-      <EmptyState
-        eyebrow="Connections Studio"
-        title="Workspace snapshot unavailable"
-        description="We could not retrieve pipeline telemetry for this workspace yet."
-        primaryLabel="Retry"
-        onPrimary={() => void refreshOverview()}
-      />
-    );
-  }
-
+  if (!overview) return overviewLoading ? <OverviewLoading message="Loading Connections…" /> : null;
   const c = overview.counts;
-  const showExpandedSetup = lifecycle.isDay0 || setupExpanded;
-
-  return (
-    <div className="flex min-w-0 flex-col gap-6">
-      {/* Quiet Day-0 -> Active Lifecycle Banner */}
-      {lifecycle.isDay0 ? (
-        <Card>
-          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Badge tone="accent">Day-0 setup</Badge>
-                <span className="aui-num text-xs text-ds-muted">
-                  {lifecycle.completedCount} of {lifecycle.totalSteps} complete
-                </span>
-              </div>
-              <CardTitle>Activate your Connections pipeline</CardTitle>
-              <CardDescription>
-                Complete these three checks to verify end-to-end event ingestion and downstream
-                delivery.
-              </CardDescription>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void refreshOverview()}
-              disabled={overviewLoading}
-              className="gap-1.5"
-            >
-              <RefreshCw
-                className={`size-3.5 ${overviewLoading ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              />
-              <span>Refresh</span>
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <div className="grid gap-3 md:grid-cols-3">
-              {lifecycle.steps.map((step, index) => (
-                <div
-                  key={step.id}
-                  className="flex flex-col justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4"
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="aui-num text-xs font-medium text-ds-muted">
-                        Step {index + 1}
-                      </span>
-                      {step.completed ? (
-                        <CheckCircle2
-                          className="size-4 text-ds-success"
-                          aria-label="Completed"
-                        />
-                      ) : (
-                        <Circle className="size-4 text-ds-dim" aria-label="Pending" />
-                      )}
-                    </div>
-                    <h4 className="text-sm font-semibold text-ds-foreground">{step.title}</h4>
-                    <p className="text-xs leading-relaxed text-ds-muted">{step.description}</p>
-                  </div>
-                  <Link
-                    href={step.href}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-ds-accent hover:underline"
-                  >
-                    <span>{step.actionLabel}</span>
-                    <ArrowRight className="size-3.5" aria-hidden="true" />
-                  </Link>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="rounded-ds-md border border-ds-line bg-ds-card">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-            <div className="flex min-w-0 items-center gap-2.5 text-xs">
-              <span
-                aria-hidden="true"
-                className="size-2 shrink-0 rounded-full bg-ds-success"
-              />
-              <span className="font-medium text-ds-foreground">Pipeline active</span>
-              <span className="text-ds-dim" aria-hidden="true">
-                ·
-              </span>
-              <span className="aui-num text-ds-muted">
-                {formatCount(c.sources_active)} active{" "}
-                {c.sources_active === 1 ? "source" : "sources"}
-              </span>
-              <span className="text-ds-dim" aria-hidden="true">
-                ·
-              </span>
-              <span className="aui-num text-ds-muted">
-                {formatCount(c.events_total)} events
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void refreshOverview()}
-                disabled={overviewLoading}
-                className="gap-1.5"
-              >
-                <RefreshCw
-                  className={`size-3.5 ${overviewLoading ? "animate-spin" : ""}`}
-                  aria-hidden="true"
-                />
-                <span>Refresh</span>
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-expanded={showExpandedSetup}
-                onClick={() => setSetupExpanded((prev) => !prev)}
-                className="gap-1 text-ds-muted"
-              >
-                <span>{setupExpanded ? "Hide setup" : "View setup"}</span>
-                {setupExpanded ? (
-                  <ChevronUp className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                )}
-              </Button>
-            </div>
-          </div>
-          {setupExpanded ? (
-            <div className="grid gap-3 border-t border-ds-line p-4 md:grid-cols-3">
-              {lifecycle.steps.map((step) => (
-                <div
-                  key={step.id}
-                  className="flex items-start justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-ds-foreground">
-                      {step.completed ? (
-                        <CheckCircle2 className="size-3.5 text-ds-success" aria-hidden="true" />
-                      ) : (
-                        <Circle className="size-3.5 text-ds-dim" aria-hidden="true" />
-                      )}
-                      <span>{step.title}</span>
-                    </div>
-                    <p className="text-[0.75rem] text-ds-muted">{step.description}</p>
-                  </div>
-                  <Link
-                    href={step.href}
-                    className="shrink-0 text-xs font-medium text-ds-accent hover:underline"
-                  >
-                    Open
-                  </Link>
-                </div>
-              ))}
-            </div>
-          ) : null}
+  const shownDestinations = destinations ?? overview.destinations_summary;
+  const attention = shownDestinations.filter((destination) => destination.needs_reauth || destination.paused_reason);
+  const failedForGood = c.deliveries_dead_total > 0 && (
+    <Link className="text-ds-muted hover:underline" aria-label="View queue" href="/destinations?tab=dlq">
+      Failed for good {formatCount(c.deliveries_dead_total)}
+    </Link>
+  );
+  const byId = new Map(overview.destinations_summary.map((item) => [item.id, item]));
+  const queueDestination = c.deliveries_pending > 0
+    ? shownDestinations.find(d => byId.get(d.id)?.pending === c.deliveries_pending)
+    : undefined;
+  const deliveryNotices = (attention.length > 0 || (lifecycle.isDay0 && failedForGood)) && (
+    <section aria-label="Delivery notices" className="divide-y divide-ds-line rounded-ds-md border border-ds-line bg-ds-subtle text-sm">
+      {attention.map((destination) => {
+        const pending = byId.get(destination.id)?.pending;
+        return (
+        <div key={destination.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+          <TriangleAlert className="size-4 shrink-0 text-ds-danger" aria-hidden="true" />
+          <span className="font-medium">{destination.name}{destination.needs_reauth && " signed out."}</span>
+          {destination.needs_reauth ? pending != null && <span className="text-[13px] text-ds-muted">
+            {formatCount(pending)} {pending === 1 ? "event is" : "events are"} waiting to send.
+          </span> : <DestinationStatus destination={destination} />}
+          {destination.paused_reason && <span className="break-words text-[13px] text-ds-muted">{destination.paused_reason}</span>}
+          <Link className="ml-auto rounded-ds-sm border border-ds-line bg-ds-card px-3 py-1.5 text-[13px] font-medium"
+            href={`/destinations/${encodeURIComponent(destination.id)}${destination.needs_reauth ? "?tab=settings" : ""}`}>
+            {destination.needs_reauth ? "Review connection" : "View destination"}
+          </Link>
         </div>
-      )}
-
-      {/* Hero KPI Grid (Instrument Sans tabular-nums; unavailable renders "-") */}
-      <section aria-label="Workspace metrics">
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <KpiCard
-            label="CDP Profiles"
-            value={overview.cdp_enabled ? formatCount(c.cdp_profiles_total) : undefined}
-            unavailable={!overview.cdp_enabled || c.cdp_profiles_total === null}
-            caption={
-              overview.cdp_enabled
-                ? `${formatCount(c.cdp_commerce_orders_total)} commerce orders`
-                : "CDP module disabled"
-            }
-          />
-          <KpiCard
-            label="Identities"
-            value={overview.cdp_enabled ? formatCount(c.cdp_identities_total) : undefined}
-            unavailable={!overview.cdp_enabled || c.cdp_identities_total === null}
-            caption={
-              overview.cdp_enabled
-                ? `${formatCount(c.cdp_consent_total)} consent ledger entries`
-                : "CDP module disabled"
-            }
-          />
-          <KpiCard
-            label="Events"
-            value={formatCount(c.events_total)}
-            caption={`${formatCount(c.events_24h)} in last 24h`}
-          />
-          <KpiCard
-            label="Attributed Orders"
-            value={formatCount(c.order_attribution_total)}
-            caption={`${formatCount(c.retl_syncs_enabled)} active warehouse syncs`}
-          />
-          <KpiCard
-            label="Active Sources"
-            value={formatCount(c.sources_active)}
-            caption={`of ${formatCount(c.sources_total)} configured`}
-          />
-          <KpiCard
-            label="Destinations"
-            value={formatCount(c.destinations_enabled)}
-            caption={
-              c.destinations_paused > 0
-                ? `of ${formatCount(c.destinations_total)} · ${formatCount(c.destinations_paused)} paused`
-                : `of ${formatCount(c.destinations_total)} configured`
-            }
-          />
-          <KpiCard
-            label="Failed / DLQ"
-            value={formatCount(c.deliveries_dead_total)}
-            delta={c.deliveries_failed_24h > 0 ? `${formatCount(c.deliveries_failed_24h)} in 24h` : "0 in 24h"}
-            deltaTone={c.deliveries_failed_24h > 0 || c.deliveries_dead_total > 0 ? "err" : "ok"}
-            caption={`${formatCount(c.deliveries_pending)} pending · ${formatCount(c.deliveries_blocked_consent_24h)} consent-blocked`}
-          />
-          <KpiCard
-            label="Accepted (24h)"
-            delta={c.deliveries_uncertain_24h > 0 ? `${formatCount(c.deliveries_uncertain_24h)} uncertain` : undefined}
-            deltaTone="warn"
-            value={formatCount(c.deliveries_delivered_24h)}
-            caption={`${formatCount(c.tracking_plans_active)} active tracking ${c.tracking_plans_active === 1 ? "plan" : "plans"}`}
-          />
-        </div>
-      </section>
-
-      {/* Visual Pipeline Flow */}
+      ); })}
+      {lifecycle.isDay0 && failedForGood && <p className="px-4 py-2.5">{failedForGood}</p>}
+    </section>
+  );
+  const currentStep = lifecycle.steps.findIndex((step) => !step.completed);
+  const setup = (
+    <section className="grid max-w-[760px] gap-4">
+      <h2 className="font-semibold">Set up Connections</h2>
       <Card>
-        <CardHeader>
-          <CardTitle>Pipeline flow</CardTitle>
-          <CardDescription>
-            How each source routes through consent and identity unification to its connected
-            destinations.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {destinationsError ? (
-            <p role="alert" className="mb-3 text-xs text-ds-warning">
-              Destination routing filters unavailable: {destinationsError}
-            </p>
-          ) : null}
-          <PipelineTopologyMap
-            sources={overview.sources_summary}
-            destinations={destinations}
-            destinationSummaries={overview.destinations_summary}
-            counts={c}
-            cdpEnabled={overview.cdp_enabled}
-            dryRunMode={overview.dry_run_mode}
-            canWrite={canWrite}
-            onAddSource={() => setAddSourceOpen(true)}
-            onAddDestinationHref="/destinations?add=1"
-          />
-        </CardContent>
-      </Card>
-      <AddSourceModal open={addSourceOpen} onOpenChange={setAddSourceOpen} />
-
-      {/* 14-Day Volume + Top Event Names + Consent Breakdown */}
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row items-center justify-between gap-2">
-            <div>
-              <CardTitle>14-day event volume</CardTitle>
-              <CardDescription>Daily UTC event ingestion across active sources.</CardDescription>
-            </div>
-            <Activity className="size-4 text-ds-muted" aria-hidden="true" />
-          </CardHeader>
-          <CardContent>
-            {volumeBars.items.length === 0 ? (
-              <div className="flex h-44 items-center justify-center rounded-ds-sm border border-dashed border-ds-line text-xs text-ds-muted">
-                No events recorded in the last 14 days.
+        <ol className="divide-y divide-ds-line">
+          {lifecycle.steps.map((step, i) => (
+            <li className="flex flex-wrap items-center gap-3 p-4 text-sm" key={step.id}>
+              <span aria-hidden="true" className={
+                "grid size-6 shrink-0 place-items-center rounded-full border border-ds-edge " +
+                (step.completed ? "bg-ds-foreground text-ds-ground" : "text-ds-muted")
+              }>{step.completed ? <Check className="size-3" /> : i + 1}</span>
+              <div className="min-w-36 flex-1">
+                <p className="font-medium">
+                  {["Connect a source", "Check that events arrive", "Add a destination"][i]}
+                </p>
+                <p className="text-[13px] text-ds-muted">
+                  {
+                    [
+                      "Your Shopify store, your website or your own server",
+                      "Place a test order or open a page on your store",
+                      "Send events to ads, analytics or your customer tools",
+                    ][i]
+                  }
+                </p>
               </div>
-            ) : (
-              <div className="space-y-3">
-                <div
-                  className="flex h-44 items-end gap-1.5 pt-4"
-                  role="img"
-                  aria-label="14-day daily event volume bar chart"
+              {step.completed ? (
+                <Link className="text-[13px] text-ds-muted" href={step.href}>Done</Link>
+              ) : canWrite && step.id === "source" ? (
+                <Button variant={i === currentStep ? "primary" : "secondary"} size="sm" onClick={() => setAddSourceOpen(true)}>
+                  Add source
+                </Button>
+              ) : (
+                <Link
+                  className={
+                    "rounded-ds-sm border border-ds-line px-3 py-1.5 text-[13px] " +
+                    (i === currentStep
+                      ? "bg-ds-foreground text-ds-ground"
+                      : "")
+                  }
+                  href={canWrite && step.id === "destination" ? "/destinations?add=1" : step.href}
                 >
-                  {volumeBars.items.map((item) => {
-                    const pct =
-                      volumeBars.maxVal > 0
-                        ? Math.max(6, Math.round((item.events / volumeBars.maxVal) * 100))
-                        : 6;
-                    return (
-                      <div
-                        key={item.day}
-                        className="group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1.5"
-                        title={`${item.day}: ${formatCount(item.events)} events`}
-                      >
-                        <span className="aui-num hidden text-[0.6875rem] text-ds-muted group-hover:inline">
-                          {formatCount(item.events)}
-                        </span>
-                        <div
-                          className="w-full max-w-9 rounded-t-sm bg-ds-accent/85 transition-opacity group-hover:bg-ds-accent"
-                          style={{ height: `${pct}%` }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="flex items-center justify-between border-t border-ds-line pt-2 text-[0.6875rem] text-ds-muted">
-                  <span className="aui-num">{volumeBars.items[0]?.day ?? "-"}</span>
-                  <span className="aui-num">
-                    Peak: {formatCount(volumeBars.maxVal)} / day
-                  </span>
-                  <span className="aui-num">
-                    {volumeBars.items[volumeBars.items.length - 1]?.day ?? "-"}
-                  </span>
-                </div>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <div className="flex min-w-0 flex-col gap-6">
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between gap-2">
-              <div>
-                <CardTitle>Consent scope (30d)</CardTitle>
-                <CardDescription>Enforced on every event before routing.</CardDescription>
-              </div>
-              <ShieldCheck className="size-4 text-ds-muted" aria-hidden="true" />
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {overview.consent_breakdown.length === 0 ? (
-                <p className="text-xs text-ds-muted">No recent consent telemetry.</p>
-              ) : (
-                overview.consent_breakdown.map((row) => {
-                  const share = consentTotal > 0 ? row.count / consentTotal : 0;
-                  return (
-                    <div key={row.scope} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-ds-foreground">
-                          {humanizeConsentScope(row.scope)}
-                        </span>
-                        <span className="aui-num text-ds-muted">
-                          {formatCount(row.count)} ({formatRate(share)})
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-ds-subtle">
-                        <div
-                          className="h-full rounded-full bg-ds-accent"
-                          style={{ width: `${Math.max(2, Math.round(share * 100))}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })
+                  {step.id === "events"
+                    ? "Open activity"
+                    : step.id === "destination" && canWrite
+                      ? "Add destination"
+                      : step.actionLabel}
+                </Link>
               )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between gap-2">
-              <div>
-                <CardTitle>Top event names (30d)</CardTitle>
-                <CardDescription>Most frequent incoming event types.</CardDescription>
-              </div>
-              <Database className="size-4 text-ds-muted" aria-hidden="true" />
-            </CardHeader>
-            <CardContent className="space-y-2.5">
-              {overview.top_event_names.length === 0 ? (
-                <p className="text-xs text-ds-muted">No events recorded in the last 30 days.</p>
-              ) : (
-                overview.top_event_names.slice(0, 6).map((item) => {
-                  const widthPct =
-                    topEventsMax > 0
-                      ? Math.max(4, Math.round((item.count / topEventsMax) * 100))
-                      : 4;
-                  return (
-                    <div key={item.event_name} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <Link
-                          href={`/debugger?event=${encodeURIComponent(item.event_name)}`}
-                          className="truncate font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                        >
-                          {item.event_name}
-                        </Link>
-                        <span className="aui-num shrink-0 text-ds-muted">
-                          {formatCount(item.count)}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-ds-subtle">
-                        <div
-                          className="h-full rounded-full bg-ds-accent/70"
-                          style={{ width: `${widthPct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </CardContent>
-          </Card>
-        </div>
-      </div>
-
-      {/* Quick Summary Tables: Sources & Destinations */}
-      <div className="grid gap-6 lg:grid-cols-2">
+            </li>
+          ))}
+        </ol>
+      </Card>
+      <p className="text-sm text-ds-muted">
+        {lifecycle.completedCount} of {lifecycle.totalSteps} done
+      </p>
+    </section>
+  );
+  const total = overview.consent_breakdown.reduce((n, e) => n + e.count, 0);
+  const modal = <AddSourceModal open={addSourceOpen} onOpenChange={setAddSourceOpen} />;
+  const refresh = <MoreActions onRefresh={() => void refreshOverview()} refreshing={overviewLoading} />;
+  if (lifecycle.isDay0)
+    return (
+      <>
+        {deliveryNotices}
+      {c.deliveries_uncertain_24h > 0 && <p role="status">{formatCount(c.deliveries_uncertain_24h)} uncertain deliveries in the last 24 hours.</p>}
+        {setup}
+        <Button size="sm" variant="ghost" className="self-start" disabled={overviewLoading}
+          onClick={() => void refreshOverview()}>Refresh</Button>
+        {modal}
+      </>
+    );
+  const list = "flex min-w-0 flex-wrap items-center gap-3 border-t border-ds-line first-of-type:border-t-0 px-4 text-sm hover:bg-ds-hover";
+  return (
+    <div className="grid min-w-0 gap-5">
+      <PageActions>
+        {refresh}
+        <OverviewRange />
+      </PageActions>
+      {deliveryNotices}
+      {c.deliveries_uncertain_24h > 0 && <p role="status">{formatCount(c.deliveries_uncertain_24h)} uncertain deliveries in the last 24 hours.</p>}
+      <MetricStrip
+        label="Store activity"
+        items={[
+          { label: "Events received", value: formatCount(c.events_24h), caption: <span className="text-[13px] text-ds-dim">{formatCount(c.sources_active)} active {c.sources_active === 1 ? "source" : "sources"}</span> },
+          { label: "Failed to send", value: formatCount(c.deliveries_failed_24h), caption: failedForGood },
+          { label: "Waiting to send", value: formatCount(c.deliveries_pending), caption: <span className="text-[13px] text-ds-dim">{queueDestination ? "All for " + queueDestination.name : "Current queue"}</span> },
+          {
+            label: "People",
+            value:
+              overview.cdp_enabled && c.cdp_profiles_total != null ? formatCount(c.cdp_profiles_total) : null,
+            caption:
+              overview.cdp_enabled && c.cdp_identities_total != null
+                ? <span className="text-[13px] text-ds-dim">{formatCount(c.cdp_identities_total)} identities</span>
+                : undefined,
+          },
+        ]}
+      />
+      <div className="grid min-w-0 items-start gap-5 md:grid-cols-2">
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2">
-            <div>
-              <CardTitle>Active sources</CardTitle>
-              <CardDescription>Highest-volume ingest sources in this workspace.</CardDescription>
-            </div>
-            <Link
-              href="/sources"
-              className="text-xs font-medium text-ds-accent hover:underline"
-            >
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>From</CardTitle>
+            <Link className="text-[13px] font-medium text-ds-muted" href="/sources">
               All sources
             </Link>
           </CardHeader>
-          <CardContent>
-            {overview.sources_summary.length === 0 ? (
-              <p className="text-xs text-ds-muted">No sources configured yet.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Source</th>
-                      <th className="py-2 pr-3 font-medium">Consent</th>
-                      <th className="py-2 pr-3 text-right font-medium">24h</th>
-                      <th className="py-2 text-right font-medium">Last event</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {overview.sources_summary.slice(0, 6).map((src) => (
-                      <tr key={src.id} className="hover:bg-ds-subtle/60">
-                        <td className="py-2.5 pr-3">
-                          <Link
-                            href={`/sources/${encodeURIComponent(src.id)}`}
-                            className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                          >
-                            {humanizeSourceName(src.name, src.kind)}
-                          </Link>
-                          <div className="text-[0.6875rem] text-ds-muted">
-                            {humanizeSourceKind(src.kind)}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <ConsentPill scope={src.default_consent_scope} />
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
-                          {formatCount(src.events_24h)}
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatRelativeTime(src.last_event_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
+          {overview.sources_summary.map((r) => (
+            <Link key={r.id} href={"/sources/" + encodeURIComponent(r.id)} className={list + " py-2"}>
+              <ProviderMark kind={r.kind} />
+              <span className="min-w-0 flex-1 break-words font-medium">{humanizeSourceName(r.name, r.kind)}
+                <span className="block text-[13px] font-normal text-ds-muted">{humanizeSourceKind(r.kind)}</span>
+              </span>
+              {r.disabled && <Badge tone="idle">Off</Badge>}
+              <span className="aui-num font-medium">{formatCount(r.events_24h)}</span>
+            </Link>
+          ))}
         </Card>
-
         <Card>
-          <CardHeader className="flex flex-row items-center justify-between gap-2">
-            <div>
-              <CardTitle>Destinations</CardTitle>
-              <CardDescription>24h delivery outcomes and circuit breaker state.</CardDescription>
-            </div>
-            <Link
-              href="/destinations"
-              className="text-xs font-medium text-ds-accent hover:underline"
-            >
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>To</CardTitle>
+            <Link className="text-[13px] font-medium text-ds-muted" href="/destinations">
               All destinations
             </Link>
           </CardHeader>
-          <CardContent>
-            {overview.destinations_summary.length === 0 ? (
-              <p className="text-xs text-ds-muted">No destinations configured yet.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Destination</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Accepted</th>
-                      <th className="py-2 text-right font-medium">Success</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {overview.destinations_summary.slice(0, 6).map((dest) => (
-                      <tr key={dest.id} className="hover:bg-ds-subtle/60">
-                        <td className="py-2.5 pr-3">
-                          <Link
-                            href={`/destinations/${encodeURIComponent(dest.id)}`}
-                            className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                          >
-                            {dest.name}
-                          </Link>
-                          <div className="text-[0.6875rem] text-ds-muted">
-                            {humanizeDestinationType(dest.type)}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <StatusPill
-                            status={
-                              dest.needs_reauth
-                                ? "reauth"
-                                : dest.paused_reason
-                                  ? "paused"
-                                  : dest.enabled
-                                    ? "active"
-                                    : "disabled"
-                            }
-                            label={
-                              dest.needs_reauth
-                                ? "Needs reauth"
-                                : dest.paused_reason
-                                  ? "Paused"
-                                  : dest.enabled
-                                    ? "Enabled"
-                                    : "Disabled"
-                            }
-                          />
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
-                          {formatCount(dest.delivered_24h)}
-                          {dest.uncertain_24h > 0 && <div className="text-xs text-ds-muted">{formatCount(dest.uncertain_24h)} uncertain</div>}
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatRate(dest.success_rate_24h)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
+          {destinationsError ? (
+            <div role="alert" className="m-4 flex flex-wrap items-center gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
+              <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1">Could not load destinations. {destinationsError === "The request failed. Try again." ? null : destinationsError}</span>
+              <Button variant="secondary" size="sm" disabled={retryingDestinations} onClick={() => {
+                setRetryingDestinations(true);
+                void loadDestinations();
+              }}>Try again</Button>
+            </div>
+          ) : shownDestinations.map((d) => (
+            <Link key={d.id} href={"/destinations/" + encodeURIComponent(d.id)} className={list + " min-h-[34px]"}>
+              <ProviderMark kind={d.type} />
+              <span className="min-w-0 flex-1 break-words font-medium">{d.name}</span>
+              <DestinationStatus destination={d} />
+              <span className={d.needs_reauth ? "aui-num text-ds-danger" : "aui-num"} title="Success, 24 h">{formatRate(byId.get(d.id)?.success_rate_24h)}</span>
+            </Link>
+          ))}
+          {!destinationsError && !shownDestinations.length && (
+            <Link href={canWrite ? "/destinations?add=1" : "/destinations"} className={list + " py-3"}>
+              {canWrite ? "Add destination" : "No destinations yet"}
+            </Link>
+          )}
         </Card>
       </div>
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>Events a day</CardTitle>
+            <span className="text-[13px] text-ds-muted">Last 14 days</span>
+          </CardHeader>
+          <CardContent>
+            <Chart
+              kind="bars"
+              label="Events per day"
+              data={overview.event_volume_daily.map((d) => ({
+                label: new Date(d.day).toLocaleDateString("en-GB", {
+                  day: "numeric",
+                  month: "short",
+                  timeZone: "UTC",
+                }),
+                value: d.events,
+              }))}
+            />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>Consent on events</CardTitle>
+            <span className="text-[13px] text-ds-muted">Last 30 days</span>
+          </CardHeader>
+          {total ? <ul aria-label="Consent" className="divide-y divide-ds-line text-sm">
+            {overview.consent_breakdown.map(({scope, count}) => (
+              <li key={scope} className="flex items-center gap-3 px-4 py-3">
+                <span className="flex-1">{scope === "analytics" ? "Analytics only" :
+                  scope === "unknown" ? "Not known" : scope === "denied" ? "Refused" : humanizeConsentScope(scope)}</span>
+                <span aria-hidden className="h-1.5 w-1/4 rounded-full bg-ds-subtle">
+                  <span className="block h-full rounded-full bg-[var(--ds-chart-teal)]" style={{width: 100 * count / total + "%"}} />
+                </span>
+                <span className="aui-num w-12 text-right font-medium">{formatRate(count / total)}</span>
+              </li>
+            ))}
+          </ul> : <p className="p-4">No events yet</p>}
+        </Card>
+      </div>
+      <div className="flex flex-wrap items-start gap-5">
+      <Disclosure className="min-w-0 open:w-full open:rounded-ds-md open:border open:border-ds-line [&_summary]:flex-row-reverse open:[&>summary]:justify-between open:[&>summary]:px-4 [&>summary]:font-medium! open:[&>summary]:min-h-11 open:[&>summary]:text-sm! open:[&>summary]:text-ds-foreground!" summary="More numbers">
+        <div className="grid min-w-0 gap-4 border-t border-ds-line md:grid-cols-2 [&_dd]:text-[13px]!">
+        <Facts
+          items={[
+            { label: "Events received in total", value: formatCount(c.events_total) },
+            { label: "Delivered, 24 h", value: formatCount(c.deliveries_delivered_24h) },
+            { label: "No consent, 24 h", value: formatCount(c.deliveries_blocked_consent_24h) },
+            { label: "Failed for good", value: formatCount(c.deliveries_dead_total) },
+
+            {
+              label: "Active sources",
+              value: formatCount(c.sources_active) + " of " + formatCount(c.sources_total),
+            },
+            {
+              label: "Active destinations",
+              value: formatCount(c.destinations_enabled) + " of " + formatCount(c.destinations_total),
+            },
+          ]} />
+        <Facts items={[
+            { label: "Paused destinations", value: formatCount(c.destinations_paused) },
+            { label: "Attributed orders", value: formatCount(c.order_attribution_total) },
+            { label: "Store orders", value: formatCount(c.cdp_commerce_orders_total) },
+            { label: "Consent entries", value: formatCount(c.cdp_consent_total) },
+            { label: "Active warehouse syncs", value: formatCount(c.retl_syncs_enabled) },
+            { label: "Active rule sets", value: formatCount(c.tracking_plans_active) },
+          ]}
+        />
+        </div>
+        {overview.top_event_names.length > 0 && <Disclosure className="px-4" summary="For developers">
+          <Facts items={overview.top_event_names.map((e) => ({
+            label: eventLabel(e.event_name) + " in 30 days", value: formatCount(e.count),
+          }))} />
+        </Disclosure>}
+      </Disclosure>
+      <Disclosure className="min-w-0 open:w-full [&_summary]:flex-row-reverse [&_summary]:font-medium!" summary="Setup">{setup}</Disclosure>
+      </div>
+      {modal}
     </div>
   );
 }

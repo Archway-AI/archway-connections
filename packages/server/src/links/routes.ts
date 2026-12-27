@@ -40,6 +40,7 @@ import { errorFacts } from "../safe-error.ts";
 import { sha256Hex } from "../secrets.ts";
 import { profileOfClickToken } from "./attribution-loop.ts";
 import { isCountedClick, withIncomingClickIds } from "./visitor.ts";
+import { unavailableLink } from "./unavailable.ts";
 
 const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
 const CLICK_FLUSH_INTERVAL_MS = 250;
@@ -401,7 +402,7 @@ export function mountPublicLinkRoutes(
 
   app.get("/l/:code", async (c) => {
     const code = c.req.param("code");
-    if (!SHORT_CODE_RE.test(code)) return c.json({ error: "not_found" }, 404);
+    if (!SHORT_CODE_RE.test(code)) return unavailableLink(c);
     const now = nowOf(deps);
     const host = requestHostname(c);
 
@@ -411,7 +412,7 @@ export function mountPublicLinkRoutes(
       sharedHost: deps.linksSharedHost ?? null,
       now,
     });
-    if (!resolved) return c.json({ error: "not_found" }, 404);
+    if (!resolved) return unavailableLink(c);
     const { link, cfg } = resolved;
 
     const platform = detectCoarsePlatform(c.req.query("platform"), c.req.header("user-agent"));
@@ -546,7 +547,7 @@ export function mountPublicLinkRoutes(
         "cache-control": "no-store",
         "referrer-policy": "no-referrer",
         "content-security-policy":
-          `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+          `default-src 'none'; style-src 'unsafe-inline'; font-src data:; script-src 'nonce-${scriptNonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       });
     }
 

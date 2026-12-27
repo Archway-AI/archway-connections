@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { formatCalendarDate, formatRelativeTime } from "../src/lib/format.ts";
 import { studioJsonResponse } from "../src/lib/studio-backend.ts";
 import { parseSseBuffer, prependStreamEvents, resumeCursor } from "../src/lib/studio-sse.ts";
 import {
@@ -21,6 +22,16 @@ import {
   type FieldMappingRow,
 } from "../src/lib/transform-mapper.ts";
 import type { EventRecord } from "../src/lib/types.ts";
+
+describe("Operator dates", () => {
+  it("uses words for recent dates and a day, month and year for older dates", () => {
+    const today = Date.parse("2026-12-27T12:00:00Z");
+    assert.equal(formatRelativeTime("2026-12-18T12:00:00Z", today), "9 days ago");
+    assert.equal(formatRelativeTime("2026-11-02T12:00:00Z", today), "2\u00a0Nov\u00a02026");
+    assert.equal(formatCalendarDate("2026-11-02"), "2\u00a0Nov\u00a02026");
+    assert.equal(formatCalendarDate("2026-11-02", false), "2\u00a0Nov");
+  });
+});
 
 describe("Visual Event Trigger Builder AST compiler & hydrator", () => {
   it("compiles single and multi-condition triggers with typed scalar coercion and prototype-key blocking", () => {
@@ -335,4 +346,11 @@ describe("Wave 4 archway.transform/1 visual field mapper", () => {
     });
     assert.equal(conditionalHydrated.kind, "complex");
   });
+});
+
+it("preserves strict order total thresholds when reopening a destination filter", () => {
+  const rule = { op: "gt", path: "properties.order_total_minor", value: 0 };
+  const result = hydrateVisualTriggerFromAst(rule);
+  assert.equal(result.kind, "hydrated");
+  if (result.kind === "hydrated") assert.deepEqual(buildAstFromTriggerRows(result.combinator, result.rows), rule);
 });

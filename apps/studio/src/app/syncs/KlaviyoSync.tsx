@@ -25,9 +25,9 @@ type Refresh = { refresh: () => Promise<void> };
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
 const maxProperties = 32;
 
-export function KlaviyoSetup({ refresh }: Refresh) {
+export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boolean; onClose: () => void }) {
   const { mutateJson, refreshOverview } = useStudio();
-  const [open, setOpen] = useState(false);
+
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,8 +82,9 @@ export function KlaviyoSetup({ refresh }: Refresh) {
         return;
       }
       setPreview(null);
+      changeRows([]);
       setReceipt(`Silent baseline saved. ${formatCount(result.rows)} ${result.rows === 1 ? "row" : "rows"}, 0 events emitted.`);
-      setOpen(false);
+      onClose();
       await Promise.all([refresh(), refreshOverview()]);
     } catch (err) {
       setPreview(null);
@@ -93,6 +94,8 @@ export function KlaviyoSetup({ refresh }: Refresh) {
     }
   }
 
+  if (!open) return receipt ? <p role="status" className="text-sm">{receipt}</p> : null;
+
   return (
     <Card>
       <CardHeader>
@@ -101,139 +104,135 @@ export function KlaviyoSetup({ refresh }: Refresh) {
             <CardTitle>Warehouse → Klaviyo</CardTitle>
             <Badge tone="neutral">Test mode</Badge>
           </div>
-          <Button size="sm" variant={open ? "secondary" : "ink"} disabled={busy} aria-expanded={open}
+          <Button size="sm" variant="secondary" disabled={busy}
             onClick={() => {
-              setOpen(!open);
               setReceipt(null);
+              onClose();
               changeRows([]);
-            }}>
-            {open ? "Cancel" : "New Klaviyo sync"}
-          </Button>
+            }}>Cancel</Button>
         </div>
         <p className="text-sm text-ds-muted">
           Preview a local PostgreSQL model or BigQuery fixture. Test runs leave production routing unchanged.
         </p>
-        {receipt ? <p role="status" className="text-sm font-medium text-ds-foreground">{receipt}</p> : null}
+
       </CardHeader>
-      {open ? (
-        <CardContent>
-          <form onSubmit={submit} onChange={invalidatePreview}>
-            <fieldset disabled={busy} className="min-w-0 space-y-4">
-              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2 lg:grid-cols-4">
-                <label className="min-w-0 space-y-1">
-                  <span>Sync name</span>
-                  <Input name="name" required maxLength={96} defaultValue="Warehouse profiles" />
-                </label>
-                <label className="min-w-0 space-y-1">
-                  <span>Warehouse driver</span>
-                  <select name="driver" className={fieldStyle}>
-                    <option value="postgres">PostgreSQL</option>
-                    <option value="bigquery">BigQuery</option>
-                  </select>
-                </label>
-                <label className="min-w-0 space-y-1">
-                  <span>Warehouse connection</span>
-                  <Input readOnly value="test_warehouse" />
-                </label>
-                <label className="min-w-0 space-y-1">
-                  <span>Schedule</span>
-                  <select name="schedule" className={fieldStyle}>
-                    <ScheduleOptions />
-                  </select>
-                </label>
-              </div>
-              <label className="block space-y-1 text-xs font-medium">
-                <span>Model SQL</span>
-                <textarea name="sql" required rows={3} maxLength={16384} className={`${fieldStyle} aui-mono`}
-                  defaultValue="SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles" />
+      <CardContent>
+        <form onSubmit={submit} onChange={invalidatePreview}>
+          <fieldset disabled={busy} className="min-w-0 space-y-4">
+            <div className="grid gap-3 text-xs font-medium sm:grid-cols-2 lg:grid-cols-4">
+              <label className="min-w-0 space-y-1">
+                <span>Sync name</span>
+                <Input name="name" required maxLength={96} defaultValue="Warehouse profiles" />
               </label>
-              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
-                <label className="min-w-0 space-y-1">
-                  <span>Primary key</span>
-                  <Input name="primary_key" required defaultValue="user_id" maxLength={128} />
-                </label>
-                <label className="min-w-0 space-y-1">
-                  <span>Klaviyo external ID column</span>
-                  <Input name="user_id" placeholder="Use primary key" maxLength={128} />
-                </label>
-              </div>
+              <label className="min-w-0 space-y-1">
+                <span>Warehouse driver</span>
+                <select name="driver" className={fieldStyle}>
+                  <option value="postgres">PostgreSQL</option>
+                  <option value="bigquery">BigQuery</option>
+                </select>
+              </label>
+              <label className="min-w-0 space-y-1">
+                <span>Warehouse connection</span>
+                <Input readOnly value="test_warehouse" />
+              </label>
+              <label className="min-w-0 space-y-1">
+                <span>Schedule</span>
+                <select name="schedule" className={fieldStyle}>
+                  <ScheduleOptions />
+                </select>
+              </label>
+            </div>
+            <label className="block space-y-1 text-xs font-medium">
+              <span>Model SQL</span>
+              <textarea name="sql" required rows={3} maxLength={16384} className={`${fieldStyle} aui-mono`}
+                defaultValue="SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles" />
+            </label>
+            <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
+              <label className="min-w-0 space-y-1">
+                <span>Primary key</span>
+                <Input name="primary_key" required defaultValue="user_id" maxLength={128} />
+              </label>
+              <label className="min-w-0 space-y-1">
+                <span>Klaviyo external ID column</span>
+                <Input name="user_id" placeholder="Use primary key" maxLength={128} />
+              </label>
+            </div>
+            <p className="text-xs text-ds-muted">
+              The primary key tracks changes to each row. Klaviyo matches customers by external ID.
+              Use a unique, stable value for each. Leave the external ID column blank to use the primary key for both.
+            </p>
+            <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
+              <label className="min-w-0 space-y-1">
+                <span>Email column</span>
+                <Input name="email" defaultValue="email" required maxLength={128} />
+              </label>
+              <label className="min-w-0 space-y-1">
+                <span>Consent column</span>
+                <Input name="consent_scope" defaultValue="consent_scope" required maxLength={128} />
+              </label>
+            </div>
+            <p className="text-xs text-ds-muted">Only marketing consent qualifies for Klaviyo.</p>
+            <fieldset className="min-w-0 space-y-2">
+              <legend className="text-sm font-semibold">Optional profile fields</legend>
               <p className="text-xs text-ds-muted">
-                The primary key tracks changes to each row. Klaviyo matches customers by external ID.
-                Use a unique, stable value for each. Leave the external ID column blank to use the primary key for both.
+                Enter column names from your query. Leave a field blank to omit it. Use text for postal codes to keep leading zeros.
               </p>
-              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
-                <label className="min-w-0 space-y-1">
-                  <span>Email column</span>
-                  <Input name="email" defaultValue="email" required maxLength={128} />
-                </label>
-                <label className="min-w-0 space-y-1">
-                  <span>Consent column</span>
-                  <Input name="consent_scope" defaultValue="consent_scope" required maxLength={128} />
-                </label>
-              </div>
-              <p className="text-xs text-ds-muted">Only marketing consent qualifies for Klaviyo.</p>
-              <fieldset className="min-w-0 space-y-2">
-                <legend className="text-sm font-semibold">Optional profile fields</legend>
-                <p className="text-xs text-ds-muted">
-                  Enter column names from your query. Leave a field blank to omit it. Use text for postal codes to keep leading zeros.
-                </p>
-                <div className="grid gap-3 text-xs font-medium sm:grid-cols-3">
-                  {optionalColumns.map(([label, name]) => (
-                    <label className="min-w-0 space-y-1" key={name}>
-                      <span>{label} column</span>
-                      <Input name={name} defaultValue={name === "first_name" ? name : ""} maxLength={128} />
-                    </label>
-                  ))}
-                </div>
-              </fieldset>
-              <fieldset className="min-w-0 space-y-3">
-                <legend className="text-sm font-semibold">Custom profile properties</legend>
-                <p className="text-xs text-ds-muted">
-                  Map up to {maxProperties} extra columns from your query. Keep IDs, consent and standard profile fields separate.
-                  Null values leave existing properties unchanged.
-                </p>
-                {propertyRows.map((id, index) => (
-                  <div key={id} className="grid items-end gap-2 text-xs font-medium sm:grid-cols-[1fr_1fr_auto]">
-                    <label className="min-w-0 space-y-1">
-                      <span>Warehouse column {index + 1}</span>
-                      <Input name={`column_${id}`} required autoFocus maxLength={128} placeholder="tier" pattern=".*\S.*" />
-                    </label>
-                    <label className="min-w-0 space-y-1">
-                      <span>Klaviyo property {index + 1}</span>
-                      <Input name={`property_${id}`} required maxLength={64} placeholder="Loyalty tier"
-                        pattern="[A-Za-z][A-Za-z0-9 _\-]*"
-                        title="Start with a letter. Use letters, numbers, spaces, underscores or hyphens." />
-                    </label>
-                    <Button type="button" size="sm" variant="ghost" className="justify-self-end"
-                      aria-label={`Remove property ${index + 1}`}
-                      onClick={() => changeRows(propertyRows.filter(row => row !== id))}>
-                      Remove
-                    </Button>
-                  </div>
+              <div className="grid gap-3 text-xs font-medium sm:grid-cols-3">
+                {optionalColumns.map(([label, name]) => (
+                  <label className="min-w-0 space-y-1" key={name}>
+                    <span>{label} column</span>
+                    <Input name={name} defaultValue={name === "first_name" ? name : ""} maxLength={128} />
+                  </label>
                 ))}
-                <Button type="button" size="sm" variant="secondary" disabled={propertyRows.length >= maxProperties}
-                  onClick={() => changeRows([...propertyRows, (propertyRows.at(-1) ?? 0) + 1])}>
-                  Add property
-                </Button>
-              </fieldset>
-              {preview ? (
-                <div role="status" className="space-y-1 rounded-ds-sm bg-ds-subtle p-3 text-sm">
-                  <p className="aui-num font-semibold">
-                    {formatCount(preview.rows)} {preview.rows === 1 ? "row" : "rows"} · {formatCount(preview.marketing)} marketing · {formatCount(preview.held)} held by consent
-                  </p>
-                  <p className="text-xs text-ds-muted">
-                    The baseline records these rows without sending anything. Future runs test new and changed profiles only.
-                  </p>
+              </div>
+            </fieldset>
+            <fieldset className="min-w-0 space-y-3">
+              <legend className="text-sm font-semibold">Custom profile properties</legend>
+              <p className="text-xs text-ds-muted">
+                Map up to {maxProperties} extra columns from your query. Keep IDs, consent and standard profile fields separate.
+                Null values leave existing properties unchanged.
+              </p>
+              {propertyRows.map((id, index) => (
+                <div key={id} className="grid items-end gap-2 text-xs font-medium sm:grid-cols-[1fr_1fr_auto]">
+                  <label className="min-w-0 space-y-1">
+                    <span>Warehouse column {index + 1}</span>
+                    <Input name={`column_${id}`} required autoFocus maxLength={128} placeholder="tier" pattern=".*\S.*" />
+                  </label>
+                  <label className="min-w-0 space-y-1">
+                    <span>Klaviyo property {index + 1}</span>
+                    <Input name={`property_${id}`} required maxLength={64} placeholder="Loyalty tier"
+                      pattern="[A-Za-z][A-Za-z0-9 _\-]*"
+                      title="Start with a letter. Use letters, numbers, spaces, underscores or hyphens." />
+                  </label>
+                  <Button type="button" size="sm" variant="ghost" className="justify-self-end"
+                    aria-label={`Remove property ${index + 1}`}
+                    onClick={() => changeRows(propertyRows.filter(row => row !== id))}>
+                    Remove
+                  </Button>
                 </div>
-              ) : null}
-              {error ? <p role="alert" className="text-xs text-ds-danger">{error}</p> : null}
-              <Button type="submit" size="sm" variant="ink" disabled={busy}>
-                {busy ? "Working…" : preview ? "Start with silent baseline" : "Preview profiles"}
+              ))}
+              <Button type="button" size="sm" variant="secondary" disabled={propertyRows.length >= maxProperties}
+                onClick={() => changeRows([...propertyRows, (propertyRows.at(-1) ?? 0) + 1])}>
+                Add property
               </Button>
             </fieldset>
-          </form>
-        </CardContent>
-      ) : null}
+            {preview ? (
+              <div role="status" className="space-y-1 rounded-ds-sm bg-ds-subtle p-3 text-sm">
+                <p className="aui-num font-semibold">
+                  {formatCount(preview.rows)} {preview.rows === 1 ? "row" : "rows"} · {formatCount(preview.marketing)} marketing · {formatCount(preview.held)} held by consent
+                </p>
+                <p className="text-xs text-ds-muted">
+                  The baseline records these rows without sending anything. Future runs test new and changed profiles only.
+                </p>
+              </div>
+            ) : null}
+            {error ? <p role="alert" className="text-xs text-ds-danger">{error}</p> : null}
+            <Button type="submit" size="sm" variant="ink" disabled={busy}>
+              {busy ? "Working…" : preview ? "Start with silent baseline" : "Preview profiles"}
+            </Button>
+          </fieldset>
+        </form>
+      </CardContent>
     </Card>
   );
 }

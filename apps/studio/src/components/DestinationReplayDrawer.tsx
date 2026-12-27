@@ -1,21 +1,22 @@
 "use client";
 
+import { TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
-import { AlertTriangle, RotateCcw } from "lucide-react";
 import {
-  Badge,
   Button,
   Dialog,
   DialogContent,
   DialogDescription,
   DialogHeader,
+  DialogFooter,
   DialogTitle,
   Input,
   Label,
+  RadioGroup,
+  SelectField,
 } from "@archwayai/ui/ui";
 import { useStudio } from "./StudioProvider.tsx";
 import {
-  ErrorAlert,
   READ_ONLY_HINT,
   ReadOnlyHint,
   describeStudioError,
@@ -25,24 +26,26 @@ import { formatCount } from "../lib/format.ts";
 import type { DestinationRecord, ReplayPayload, ReplayResponse } from "../lib/types.ts";
 
 const RANGE_PRESETS = [
-  { id: "1h", label: "Last 1h", hours: 1 },
-  { id: "6h", label: "Last 6h", hours: 6 },
-  { id: "24h", label: "Last 24h", hours: 24 },
-  { id: "7d", label: "Last 7d", hours: 24 * 7 },
+  { id: "1h", label: "Last hour", hours: 1 },
+  { id: "6h", label: "Last 6 hours", hours: 6 },
+  { id: "24h", label: "Last 24 hours", hours: 24 },
+  { id: "7d", label: "Last 7 days", hours: 24 * 7 },
 ] as const;
 
 type ReplayMode = ReplayPayload["mode"];
 
 const CONFIRM_PHRASE = "REPLAY ALL";
 
-/** Matches the server's `z.iso.datetime({ offset: true })`: a date, a time, and `Z` or an offset. */
-const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+function localDateTime(date: Date): string {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 16);
+}
 
 function rangeEndingNow(hours: number): { from: string; to: string } {
   const to = new Date();
   to.setSeconds(0, 0);
   const from = new Date(to.getTime() - hours * 3_600_000);
-  return { from: from.toISOString(), to: to.toISOString() };
+  return { from: localDateTime(from), to: localDateTime(to) };
 }
 
 type RangeCheck =
@@ -50,18 +53,14 @@ type RangeCheck =
   | { readonly ok: false; readonly message: string };
 
 function checkRange(from: string, to: string): RangeCheck {
-  const f = from.trim();
-  const t = to.trim();
-  if (!ISO_WITH_OFFSET.test(f) || !ISO_WITH_OFFSET.test(t)) {
-    return { ok: false, message: "Use ISO-8601 with a timezone, e.g. 2026-12-24T09:00:00Z." };
+  if ([from, to].some(value => !value || value.startsWith("T") || value.endsWith("T"))) return { ok: false, message: "Enter both dates and times." };
+  const start = new Date(from);
+  const end = new Date(to);
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || localDateTime(start) !== from || localDateTime(end) !== to) {
+    return { ok: false, message: "Choose a date and time that exists in your time zone." };
   }
-  const fromMs = Date.parse(f);
-  const toMs = Date.parse(t);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) {
-    return { ok: false, message: "One of the timestamps is not a real date." };
-  }
-  if (fromMs >= toMs) return { ok: false, message: "From must be earlier than To." };
-  return { ok: true, from: f, to: t };
+  if (start >= end) return { ok: false, message: "From must be earlier than To." };
+  return { ok: true, from: start.toISOString(), to: end.toISOString() };
 }
 
 /** Labels for the counts the replay endpoint returns. Unknown numeric keys still render. */
@@ -70,15 +69,18 @@ const RECEIPT_LABELS: Readonly<Record<string, string>> = {
   requeued: "Requeued",
   queued: "Queued",
   reset: "Reset",
-  blocked_consent: "Blocked by consent",
   skipped: "Skipped",
+  blocked_consent: "Blocked by consent",
   filtered: "Filtered",
   left_alone: "Left alone",
   past_retention: "Past retention",
 };
 
 function receiptRows(response: ReplayResponse): readonly { key: string; label: string; value: number }[] {
+  const order = Object.keys(RECEIPT_LABELS);
+  const rank = (key: string) => key in RECEIPT_LABELS ? order.indexOf(key) : order.length;
   return Object.entries(response)
+    .sort(([a], [b]) => rank(a) - rank(b))
     .filter((entry): entry is [string, number] => typeof entry[1] === "number")
     .map(([key, value]) => ({
       key,
@@ -99,7 +101,7 @@ export function DestinationReplayDrawer({
   readonly onReplayed: () => void;
 }) {
   const { mutateJson, canWrite } = useStudio();
-  const [presetId, setPresetId] = useState<string | null>("24h");
+  const [presetId, setPresetId] = useState("24h");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [mode, setMode] = useState<ReplayMode>("failed");
@@ -122,10 +124,10 @@ export function DestinationReplayDrawer({
 
   const range = checkRange(from, to);
   const confirmed = mode === "failed" || confirmText.trim() === CONFIRM_PHRASE;
-  const canSubmit = canWrite && !submitting && range.ok && confirmed;
+  const canSubmit = canWrite && !submitting && !receipt && range.ok && confirmed;
 
   const submit = async () => {
-    if (!range.ok || !confirmed) return;
+    if (!canSubmit || !range.ok) return;
     const body: ReplayPayload = { from: range.from, to: range.to, mode };
     setSubmitting(true);
     setError(null);
@@ -143,148 +145,134 @@ export function DestinationReplayDrawer({
     }
   };
 
+  const showRange = presetId === "custom" || submitting || Boolean(receipt) || Boolean(error);
   const rows = receipt ? receiptRows(receipt) : [];
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[90vh] w-[calc(100vw-1.5rem)] max-w-xl flex-col gap-4 overflow-y-auto">
-        <DialogHeader className="pr-8">
-          <DialogTitle>Replay deliveries</DialogTitle>
+    <Dialog open={open} onOpenChange={(next) => { if (!submitting) onOpenChange(next); }}>
+      <DialogContent className={`flex max-h-[90vh] w-[calc(100vw-1.5rem)] ${showRange ? "max-w-[560px]" : "max-w-[480px]"} flex-col gap-2.5 overflow-y-auto [&_input[type=text]:disabled]:opacity-100! [&_label:has(:disabled)]:opacity-100! `}>
+        <DialogHeader className="gap-2 pb-0">
+          <DialogTitle className={showRange && mode === "failed" ? "border-b border-ds-line pb-3 pr-8 text-sm! font-medium!" : "pr-8"}>{mode === "all" ? `Replay all events to ${destination.name}?` : showRange ? "Replay deliveries" : `Replay deliveries to ${destination.name}`}</DialogTitle>
           <DialogDescription>
-            Re-route events in a time window to {destination.name}. Routing, consent, and filters
-            are evaluated again.
+            {mode === "all" && <span className="mb-2 block">{destination.name} may count delivered events twice.</span>}
+            <span className={showRange ? "text-[13px]" : undefined}>
+              {destination.needs_reauth && `Sign in to ${destination.name} first. `}
+              Connections checks routing, consent and filters again{showRange && mode === "failed" ? ` for ${destination.name}` : ""}.
+            </span>
           </DialogDescription>
         </DialogHeader>
 
         {!canWrite ? <ReadOnlyHint /> : null}
 
         <div className="min-w-0 space-y-2">
-          <p className="text-xs font-semibold text-ds-foreground">Time range</p>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Range presets">
-            {RANGE_PRESETS.map((preset) => (
-              <Button
-                key={preset.id}
-                type="button"
-                size="sm"
-                variant={presetId === preset.id ? "ink" : "secondary"}
-                aria-pressed={presetId === preset.id}
-                onClick={() => {
-                  const next = rangeEndingNow(preset.hours);
-                  setPresetId(preset.id);
-                  setFrom(next.from);
-                  setTo(next.to);
-                }}
-              >
-                {preset.label}
-              </Button>
-            ))}
-          </div>
-          <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-            <div className="min-w-0 space-y-1.5">
-              <Label htmlFor="replay-from">From</Label>
-              <Input
-                id="replay-from"
-                value={from}
-                onChange={(e) => {
-                  setFrom(e.target.value);
-                  setPresetId(null);
-                }}
-                className="aui-num"
-              />
+          {showRange ? (
+            <div role="group" aria-label="Time range" className="flex flex-wrap gap-1">
+              {RANGE_PRESETS.map(({ id, hours }) => (
+                <Button type="button" key={id} variant="ghost" size="sm" className="font-normal! text-ds-muted! disabled:opacity-100!" disabled={submitting || Boolean(receipt)}
+                  onClick={() => {
+                    const next = rangeEndingNow(hours);
+                    setFrom(next.from);
+                    setTo(next.to);
+                  }}>{hours === 168 ? "7 days" : `${hours} h`}</Button>
+              ))}
             </div>
-            <div className="min-w-0 space-y-1.5">
-              <Label htmlFor="replay-to">To</Label>
-              <Input
-                id="replay-to"
-                value={to}
-                onChange={(e) => {
-                  setTo(e.target.value);
-                  setPresetId(null);
-                }}
-                className="aui-num"
-              />
+          ) : <>
+          <Label htmlFor="replay-range">Time range</Label>
+          <SelectField
+            id="replay-range"
+            aria-label="Time range"
+            options={[...RANGE_PRESETS.map(({ id, label }) => ({ value: id, label })), { value: "custom", label: "Choose dates" }]}
+            value={presetId}
+            disabled={submitting || Boolean(receipt)}
+            onValueChange={(id) => {
+              setPresetId(id);
+              const preset = RANGE_PRESETS.find((item) => item.id === id);
+              if (preset) {
+                const next = rangeEndingNow(preset.hours);
+                setFrom(next.from);
+                setTo(next.to);
+              }
+            }}
+          />
+          </>}
+          {showRange && (
+            <div className="grid min-w-0 gap-3">
+              {([["From", from, setFrom], ["To", to, setTo]] as const).map(([label, value, update]) => {
+                const [date = "", time = ""] = value.split("T");
+                return (
+                  <div className="min-w-0 space-y-1.5" key={label}>
+                    <Label>{label} · <span className="relative">{date ? new Date(date + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}
+                      <Input aria-label={`${label} date`} type="date" className="absolute inset-0 h-full cursor-pointer opacity-0 disabled:opacity-0! focus-visible:relative focus-visible:w-40 focus-visible:opacity-100" value={date} disabled={submitting || Boolean(receipt)}
+                        onChange={(e) => update(`${e.target.value}T${time}`)} />
+                    </span></Label>
+                    <Input aria-label={`${label} time`} type="text" maxLength={5} placeholder="HH:mm" className={label === "From" && !range.ok ? "border-ds-danger!" : ""} value={time} disabled={submitting || Boolean(receipt)}
+                      aria-invalid={label === "From" && !range.ok} aria-describedby={!range.ok ? "replay-range-error" : "replay-time-zone"}
+                      onChange={(e) => update(`${date}T${e.target.value}`)} />
+                    {label === "From" && !range.ok && <p id="replay-range-error" className="text-[13px] text-ds-danger">{range.message}</p>}
+                  </div>
+                );
+              })}
+              <p id="replay-time-zone" className="text-[13px] text-ds-muted">
+                Time zone · {Intl.DateTimeFormat().resolvedOptions().timeZone}
+              </p>
             </div>
-          </div>
-          {!range.ok ? <p className="text-[0.6875rem] text-ds-danger">{range.message}</p> : null}
+          )}
         </div>
 
-        <div className="min-w-0 space-y-2">
-          <p className="text-xs font-semibold text-ds-foreground">Replay mode</p>
-          <div className="grid min-w-0 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Replay mode">
-            {(
-              [
-                {
-                  id: "failed",
-                  title: "Failed only",
-                  body: "Events with no delivery yet, and deliveries that ended dead, dropped, skipped, or blocked.",
-                },
-                {
-                  id: "all",
-                  title: "All events",
-                  body: "Also re-sends events already delivered. Vendors may count them twice.",
-                },
-              ] as const
-            ).map((option) => {
-              const selected = mode === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => {
-                    setMode(option.id);
-                    setConfirmText("");
-                  }}
-                  className={`min-w-0 rounded-ds-sm border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground ${
-                    selected
-                      ? "border-ds-accent bg-ds-accent-soft"
-                      : "border-ds-line bg-ds-card hover:bg-ds-subtle"
-                  }`}
-                >
-                  <span className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-ds-foreground">
-                    {option.title}
-                    {option.id === "failed" ? <Badge tone="ok">Recommended</Badge> : null}
-                  </span>
-                  <span className="mt-1 block text-[0.6875rem] text-ds-muted">{option.body}</span>
-                </button>
-              );
-            })}
-          </div>
+        <div className={showRange ? "[&_label>span]:text-[13px] [&_label>span]:text-ds-muted" : undefined}>
+          <RadioGroup
+            legend={<span className={showRange ? "text-sm font-medium" : "sr-only"}>Replay mode</span>}
+            name="replay-mode"
+            value={mode}
+            disabled={submitting || Boolean(receipt)}
+            options={[
+              { value: "failed", label: "Failed only", ...(showRange ? { description: `Includes events that did not reach ${destination.name}.` } : {}) },
+              { value: "all", label: "All events", description: showRange ? `${destination.name} may count delivered events twice.` : `Includes delivered events. ${destination.name} may count them twice.` },
+            ]}
+            onValueChange={(value) => {
+              setMode(value === "all" ? "all" : "failed");
+              setConfirmText("");
+            }}
+          />
         </div>
 
         {mode === "all" ? (
-          <div className="min-w-0 space-y-2 rounded-ds-sm border border-ds-warning/40 bg-ds-warning-soft p-3">
-            <p className="flex items-center gap-1.5 text-xs font-medium text-ds-warning">
-              <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
-              This replays every event in the range, including ones already delivered.
-            </p>
-            <Label htmlFor="replay-confirm" className="text-xs">
-              Type <span className="aui-mono">{CONFIRM_PHRASE}</span> to confirm
+          <div className="min-w-0 space-y-2">
+            <Label htmlFor="replay-confirm" className="block text-[13px]">
+              Type {CONFIRM_PHRASE} to confirm
             </Label>
             <Input
               id="replay-confirm"
+              className="focus-visible:outline-none! focus-visible:ring-1! focus-visible:ring-offset-0!"
               value={confirmText}
+              disabled={submitting || Boolean(receipt)}
               autoComplete="off"
               onChange={(e) => setConfirmText(e.target.value)}
-              className="aui-mono"
             />
           </div>
         ) : null}
 
-        <ErrorAlert error={error} />
+        {error && <div role="alert" className="rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2 text-sm">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="inline-flex items-center gap-2 font-medium">
+              <TriangleAlert className="size-4 text-ds-danger" aria-hidden />Replay failed
+            </span>
+            <span className="text-[13px] text-ds-muted">{error.message}</span>
+          </div>
+          {error.issues.map((issue, index) => <p key={index}>{issue}</p>)}
+        </div>}
 
         {receipt ? (
-          <div role="status" className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
-            <p className="text-xs font-semibold text-ds-foreground">Replay receipt</p>
+          <div role="status" className="min-w-0 rounded-ds-md border border-ds-line">
+            <p className="border-b border-ds-line px-4 py-3 text-sm font-medium text-ds-foreground">Replay result</p>
             {rows.length === 0 ? (
-              <p className="text-xs text-ds-muted">The server returned no counts.</p>
+              <p className="p-4 text-xs text-ds-muted">The server returned no counts.</p>
             ) : (
-              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <dl className="grid gap-2 p-4">
                 {rows.map((row) => (
-                  <div key={row.key} className="min-w-0">
-                    <dt className="truncate text-[0.6875rem] text-ds-muted">{row.label}</dt>
-                    <dd className="aui-num text-base font-semibold text-ds-foreground">
+                  <div key={row.key} className="flex min-w-0 justify-between gap-3">
+                    <dt className="text-[13px] text-ds-muted">{row.label}</dt>
+                    <dd className="aui-num text-[13px] text-ds-foreground">
                       {formatCount(row.value)}
                     </dd>
                   </div>
@@ -294,23 +282,22 @@ export function DestinationReplayDrawer({
           </div>
         ) : null}
 
-        <div className="flex flex-wrap justify-end gap-2 border-t border-ds-line pt-4">
-          <Button type="button" variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
+        <DialogFooter>
+          <Button type="button" variant="secondary" size="sm" disabled={submitting} onClick={() => onOpenChange(false)}>
             {receipt ? "Done" : "Cancel"}
           </Button>
-          <Button
+          {!receipt && <Button
             type="button"
             size="sm"
-            variant={mode === "all" ? "danger" : "primary"}
+            variant="primary"
             className="gap-1.5"
             disabled={!canSubmit}
             title={!canWrite ? READ_ONLY_HINT : undefined}
             onClick={() => void submit()}
           >
-            <RotateCcw className="size-3.5" aria-hidden="true" />
             {submitting ? "Replaying…" : mode === "all" ? "Replay all events" : "Replay failed"}
-          </Button>
-        </div>
+          </Button>}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

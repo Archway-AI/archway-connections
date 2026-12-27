@@ -1,14 +1,14 @@
 // The operator surfaces. Shared by the server renderer and the page shell.
 
 export const STUDIO_TAB_LABELS = {
-  inspector: "Events & orders",
-  destinations: "Destinations & money",
-  governance: "Governance",
-  audiences: "Audiences",
+  destinations: "Destinations",
+  audiences: "Groups",
   journeys: "Journeys",
-  objects: "Custom objects",
-  suppressions: "Suppressions",
-  metrics: "Metrics",
+  metrics: "Events",
+  suppressions: "Do not contact",
+  objects: "Record types",
+  inspector: "Activity",
+  governance: "Event rules",
 } as const;
 
 export type StudioTab = keyof typeof STUDIO_TAB_LABELS;

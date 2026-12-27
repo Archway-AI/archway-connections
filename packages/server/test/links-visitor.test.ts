@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { Hono } from "hono";
+import { unavailableLink } from "../src/links/unavailable.ts";
 import { isCountedClick, withIncomingClickIds } from "../src/links/visitor.ts";
 
 const add = (stored: string, query: string): string => withIncomingClickIds(stored, new URLSearchParams(query));
+
+it("keeps the JSON 404 for API clients and serves a generic 404 to browsers", async () => {
+  const app = new Hono().get("/l/:code", unavailableLink);
+  const browser = await app.request("/l/sample", { headers: { Accept: "text/html, */*;q=0.8" } });
+  assert.equal(browser.status, 404);
+  assert.match(browser.headers.get("content-type") ?? "", /^text\/html/);
+  assert.match(await browser.text(), /This link is not available/);
+  const api = await app.request("/l/sample", { headers: { Accept: "application/json, text/html;q=0" } });
+  assert.equal(api.status, 404);
+  assert.deepEqual(await api.json(), { error: "not_found" });
+});
 
 describe("withIncomingClickIds", () => {
   it("adds allowlisted click IDs and nothing else", () => {

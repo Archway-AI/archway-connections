@@ -150,7 +150,7 @@ export function buildMetricsCatalog(input: {
 
 /** Reads `12` as exact and `≥ 12` as a lower bound. */
 export function formatMetricCount(c: MetricCount): string {
-  return c.exact ? c.count.toLocaleString("en-US") : `≥ ${c.count.toLocaleString("en-US")}`;
+  return c.exact ? c.count.toLocaleString("en-US") : `At least ${c.count.toLocaleString("en-US")}`;
 }
 
 const EVENT_NAME = /^[a-z_][a-z0-9_]*$/;

@@ -1,14 +1,19 @@
 "use client";
+import { useDialogFocus } from "./useDialogFocus.ts";
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, Check, KeyRound, Plus, Search } from "lucide-react";
+import { KeyRound, Search } from "lucide-react";
 import {
   Badge,
   Button,
   Checkbox,
+  RadioGroup,
+  Disclosure,
   Dialog,
   DialogContent,
+  DialogFooter,
+  FilterChips,
   DialogDescription,
   DialogHeader,
   DialogTitle,
@@ -17,10 +22,10 @@ import {
   SelectField,
   Switch,
 } from "@archwayai/ui/ui";
-import { ConsentPill } from "./StatusPill.tsx";
+import { ProviderMark } from "./ProviderMark.tsx";
 import { useStudio } from "./StudioProvider.tsx";
 import { sanitizeConfigRecord } from "../lib/studio-ui-helpers.ts";
-import { humanizeSourceName } from "../lib/format.ts";
+import { eventLabel, humanizeSourceName } from "../lib/format.ts";
 import { StudioApiError } from "../lib/studio-client.ts";
 import type {
   CreateDestinationPayload,
@@ -55,7 +60,7 @@ const ERROR_COPY: Readonly<Record<string, string>> = {
   unsupported_money_destination: "This destination does not support money mapping.",
   unsettled_deliveries: "Deliveries are still pending for this destination. Wait for them to settle.",
   stale_preview: "The preview is out of date. Run the preview again.",
-  ingest_in_progress: "Events are being ingested right now. Retry in a moment.",
+  ingest_in_progress: "Events are being ingested right now. Try again in a moment.",
   conflict: "A destination with this name already exists.",
   forbidden: "Your console role cannot make this change.",
 };
@@ -84,7 +89,8 @@ export function describeStudioError(err: unknown, fallback: string): StudioError
   if (err instanceof StudioApiError) {
     const friendly = ERROR_COPY[err.code];
     const message = friendly ?? (err.message && err.message !== err.code ? err.message : fallback);
-    const detail = err.message && err.message !== err.code && friendly ? err.message : null;
+    const detail = friendly && (typeof err.payload?.["detail"] === "string" || typeof err.payload?.["message"] === "string")
+      ? err.message : null;
     return {
       code: err.code,
       message: detail ? `${message} (${detail})` : message,
@@ -99,9 +105,10 @@ export function ErrorAlert({ error }: { readonly error: StudioErrorView | null }
   return (
     <div
       role="alert"
-      className="min-w-0 rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
+      className="min-w-0 rounded-ds-sm border border-ds-line px-3 py-2 text-sm [&>p:first-child]:before:content-['⚠_']"
     >
       <p className="font-medium">{error.message}</p>
+      {error.code !== "error" && <details><summary>For developers</summary><code>{error.code}</code></details>}
       {error.issues.length > 0 ? (
         <ul className="mt-1.5 list-disc space-y-0.5 pl-4">
           {error.issues.map((issue) => (
@@ -264,7 +271,9 @@ export function buildConfigFromDraft(
 /** Parses the raw JSON editor. Returns the object without managed keys, or an error message. */
 export function parseRawConfig(
   text: string,
-): { readonly ok: true; readonly config: Record<string, unknown> } | { readonly ok: false; readonly message: string } {
+):
+  | { readonly ok: true; readonly config: Record<string, unknown> }
+  | { readonly ok: false; readonly message: string } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text.trim() || "{}");
@@ -286,12 +295,14 @@ export function ConfigFieldsEditor({
   errors,
   disabled,
   onChange,
+  columns = 2,
 }: {
   readonly fields: readonly ConfigField[];
   readonly draft: ConfigDraft;
   readonly errors: Readonly<Record<string, string>>;
   readonly disabled: boolean;
   readonly onChange: (key: string, value: string | boolean) => void;
+  readonly columns?: 2 | 3;
 }) {
   if (fields.length === 0) {
     return (
@@ -301,19 +312,20 @@ export function ConfigFieldsEditor({
     );
   }
   return (
-    <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+    <div className={`grid min-w-0 gap-3 ${columns === 3 ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
       {fields.map((field) => {
         const id = `config-${field.key}`;
         const value = draft[field.key];
         const error = errors[field.key];
-        const wide = field.kind === "json";
+        const wide = field.kind === "json" || field.key === "pixelCode" || (columns !== 3 && field.key === "defaultCountry");
+        const label = field.key === "adAccountId" ? "Ad account ID" :
+          eventLabel(field.key.replace(/([a-z])([A-Z])/g, "$1 $2")).replace(/ .+/g, rest => rest.toLowerCase().replace(/\bid\b/g, "ID"));
         return (
           <div key={field.key} className={`min-w-0 space-y-1.5 ${wide ? "sm:col-span-2" : ""}`}>
             <div className="flex flex-wrap items-center gap-1.5">
-              <Label htmlFor={id} className="aui-mono text-xs">
-                {field.key}
+              <Label htmlFor={id}>
+                {label}
               </Label>
-              {field.required ? <Badge tone="warn">Required</Badge> : null}
               {field.kind === "json" ? <Badge>JSON</Badge> : null}
             </div>
             {field.kind === "boolean" ? (
@@ -326,7 +338,9 @@ export function ConfigFieldsEditor({
             ) : field.kind === "enum" ? (
               <SelectField
                 id={id}
-                aria-label={field.key}
+                aria-label={label}
+                aria-invalid={Boolean(error)}
+                aria-required={field.required}
                 disabled={disabled}
                 value={typeof value === "string" && value ? value : UNSET}
                 onValueChange={(next) => onChange(field.key, next === UNSET ? "" : next)}
@@ -335,16 +349,18 @@ export function ConfigFieldsEditor({
                     value: UNSET,
                     label:
                       field.defaultValue !== undefined
-                        ? `Default (${String(field.defaultValue)})`
+                        ? `Default (${eventLabel(String(field.defaultValue))})`
                         : "Not set",
                   },
-                  ...field.options.map((option) => ({ value: option, label: option })),
+                  ...field.options.map((option) => ({ value: option, label: option === "web" ? "Website" : eventLabel(option) })),
                 ]}
               />
             ) : field.kind === "json" ? (
               <textarea
                 id={id}
                 rows={4}
+                aria-invalid={Boolean(error)}
+                aria-required={field.required}
                 spellCheck={false}
                 disabled={disabled}
                 value={typeof value === "string" ? value : ""}
@@ -356,20 +372,20 @@ export function ConfigFieldsEditor({
               <Input
                 id={id}
                 type={field.kind === "number" ? "number" : "text"}
+                aria-invalid={Boolean(error)}
+                aria-required={field.required}
                 inputMode={field.kind === "number" ? "numeric" : undefined}
                 disabled={disabled}
                 value={typeof value === "string" ? value : ""}
-                placeholder={
-                  field.defaultValue !== undefined ? String(field.defaultValue) : undefined
-                }
+                placeholder={field.defaultValue !== undefined ? String(field.defaultValue) : field.key === "testEventCode" ? "Optional" : undefined}
                 onChange={(e) => onChange(field.key, e.target.value)}
-                className={field.kind === "number" ? "aui-num" : ""}
+                className={`aria-invalid:border-ds-danger ${field.kind === "number" ? "aui-num" : ""}`}
               />
             )}
             {error ? (
-              <p className="text-[0.6875rem] text-ds-danger">{error}</p>
-            ) : field.description ? (
-              <p className="text-[0.6875rem] text-ds-muted">{field.description}</p>
+              <p className="text-[13px] text-ds-danger">{error}</p>
+            ) : field.required || field.description ? (
+              <p className="text-[13px] text-ds-dim">{field.required && "Required. "}{field.key === "adAccountId" ? "1 to 20 digits." : field.description}</p>
             ) : null}
           </div>
         );
@@ -384,8 +400,8 @@ export type ConsentOverride = "default" | "marketing" | "analytics";
 
 export const CONSENT_OVERRIDE_OPTIONS: readonly { value: ConsentOverride; label: string }[] = [
   { value: "default", label: "Default (catalog category)" },
-  { value: "marketing", label: "marketing" },
-  { value: "analytics", label: "analytics" },
+  { value: "marketing", label: "Marketing" },
+  { value: "analytics", label: "Analytics" },
 ];
 
 export function consentOverrideOf(category: string | null): ConsentOverride {
@@ -451,7 +467,7 @@ export function CredentialKeyChips({ keys }: { readonly keys: readonly string[] 
   if (keys.length === 0) return null;
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <span className="flex items-center gap-1 text-[0.6875rem] text-ds-muted">
+      <span className="flex items-center gap-1 text-[13px] text-ds-muted">
         <KeyRound className="size-3" aria-hidden="true" />
         Keys required under this ref:
       </span>
@@ -465,26 +481,30 @@ export function CredentialKeyChips({ keys }: { readonly keys: readonly string[] 
 }
 
 export function GeneralFields({
+  provider,
   draft,
   errors,
   disabled,
-  credentialKeys,
   catalogCategory,
+  config,
+  sourceScope,
   onChange,
 }: {
   readonly draft: GeneralDraft;
   readonly errors: Readonly<Record<string, string>>;
   readonly disabled: boolean;
-  readonly credentialKeys: readonly string[];
+  readonly provider: string;
   readonly catalogCategory: string | null;
+  readonly config: ReactNode;
+  readonly sourceScope: ReactNode;
   readonly onChange: (next: GeneralDraft) => void;
 }) {
   const set = <K extends keyof GeneralDraft>(key: K, value: GeneralDraft[K]) =>
     onChange({ ...draft, [key]: value });
   return (
-    <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-      <div className="min-w-0 space-y-1.5 sm:col-span-2">
-        <Label htmlFor="dest-name">Destination name</Label>
+    <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <div className="min-w-0 space-y-1.5">
+        <Label htmlFor="dest-name">Name</Label>
         <Input
           id="dest-name"
           value={draft.name}
@@ -493,68 +513,40 @@ export function GeneralFields({
           onChange={(e) => set("name", e.target.value)}
         />
         <FieldError message={errors["name"]} />
+        <p className="text-[13px] text-ds-dim">Up to 128 characters</p>
       </div>
-      <div className="flex min-w-0 items-start justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
-        <div className="min-w-0">
-          <Label htmlFor="dest-enabled">Enabled</Label>
-          <p className="text-[0.6875rem] text-ds-muted">
-            Route live events to this destination.
-          </p>
-        </div>
-        <Switch
-          id="dest-enabled"
-          checked={draft.enabled}
-          disabled={disabled}
-          onCheckedChange={(checked) => set("enabled", checked)}
-        />
-      </div>
-      <div className="flex min-w-0 items-start justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
-        <div className="min-w-0">
-          <Label htmlFor="dest-test-mode">Test mode</Label>
-          <p className="text-[0.6875rem] text-ds-muted">
-            Send with the vendor&apos;s test flag where supported.
-          </p>
-        </div>
-        <Switch
-          id="dest-test-mode"
-          checked={draft.testMode}
-          disabled={disabled}
-          onCheckedChange={(checked) => set("testMode", checked)}
-        />
-      </div>
-      <div className="min-w-0 space-y-1.5 sm:col-span-2">
-        <Label htmlFor="dest-credential-ref">Credential ref</Label>
+      <div className="min-w-0 space-y-1.5">
+        <Label htmlFor="dest-credential-ref">Connected account</Label>
         <Input
           id="dest-credential-ref"
           value={draft.credentialRef}
           disabled={disabled}
-          placeholder="e.g. meta_main"
           onChange={(e) => set("credentialRef", e.target.value)}
-          className="aui-mono"
         />
         <FieldError message={errors["credentialRef"]} />
-        <CredentialKeyChips keys={credentialKeys} />
+        {provider === "Pinterest" && <p className="text-[13px] text-ds-dim">Requires a Pinterest access token.</p>}
       </div>
+      <div className="min-w-0 sm:col-span-2">{config}</div>
       <div className="min-w-0 space-y-1.5">
-        <Label htmlFor="dest-consent">Consent category override</Label>
+        <Label htmlFor="dest-consent">Consent it needs</Label>
         <SelectField
           id="dest-consent"
-          aria-label="Consent category override"
+          aria-label="Consent it needs"
           disabled={disabled}
           value={draft.consent}
           onValueChange={(next) => set("consent", consentOverrideOf(next))}
           options={CONSENT_OVERRIDE_OPTIONS.map((o) =>
             o.value === "default" && catalogCategory
-              ? { value: o.value, label: `Default (${catalogCategory})` }
+              ? { value: o.value, label: eventLabel(catalogCategory) }
               : o,
           )}
         />
-        <p className="text-[0.6875rem] text-ds-muted">
+        <p className="text-[13px] text-ds-muted">
           The stricter of the catalog category and the override applies.
         </p>
       </div>
       <div className="min-w-0 space-y-1.5">
-        <Label htmlFor="dest-retry">Retry window (hours)</Label>
+        <Label htmlFor="dest-retry">Keep retrying for (hours)</Label>
         <Input
           id="dest-retry"
           type="number"
@@ -567,6 +559,18 @@ export function GeneralFields({
           className="aui-num"
         />
         <FieldError message={errors["retryHours"]} />
+        <p className="text-[13px] text-ds-dim">1 to 336 hours</p>
+      </div>
+      <div className="grid min-w-0 gap-3 sm:col-span-2">
+        {sourceScope}
+        <div className="flex items-start gap-2">
+          <Checkbox id="dest-enabled" checked={draft.enabled} disabled={disabled} onCheckedChange={(value) => set("enabled", value === true)} />
+          <div><Label className="text-sm font-normal" htmlFor="dest-enabled">Enabled</Label><p className="text-[13px] text-ds-muted">Starts off</p></div>
+        </div>
+        <div className="flex items-start gap-2">
+          <Checkbox id="dest-test-mode" checked={draft.testMode} disabled={disabled} onCheckedChange={(value) => set("testMode", value === true)} />
+          <div><Label className="text-sm font-normal" htmlFor="dest-test-mode">Test mode</Label><p className="text-[13px] text-ds-muted">{provider} may still receive test events.</p></div>
+        </div>
       </div>
     </div>
   );
@@ -575,8 +579,7 @@ export function GeneralFields({
 /* ── Source scope picker (create wizard and Mappings tab) ── */
 
 export type SourceScope =
-  | { readonly mode: "all" }
-  | { readonly mode: "selected"; readonly ids: ReadonlySet<string> };
+  { readonly mode: "all" } | { readonly mode: "selected"; readonly ids: ReadonlySet<string> };
 
 export function sourceScopeOf(eventFilter: Readonly<Record<string, unknown>>): SourceScope {
   const ids = eventFilter["source_ids"];
@@ -591,12 +594,14 @@ export function sourceIdsOf(scope: SourceScope): readonly string[] | null {
 }
 
 export function SourceScopePicker({
+  compact = false,
   sources,
   scope,
   disabled,
   onChange,
 }: {
   readonly sources: readonly SourceRecord[];
+  readonly compact?: boolean;
   readonly scope: SourceScope;
   readonly disabled: boolean;
   readonly onChange: (next: SourceScope) => void;
@@ -610,42 +615,31 @@ export function SourceScopePicker({
   };
   return (
     <div className="min-w-0 space-y-3">
-      <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Source scope">
-        <Button
-          type="button"
-          size="sm"
-          role="radio"
-          aria-checked={scope.mode === "all"}
-          variant={scope.mode === "all" ? "ink" : "secondary"}
-          disabled={disabled}
-          onClick={() => onChange({ mode: "all" })}
-        >
-          All workspace sources
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          role="radio"
-          aria-checked={scope.mode === "selected"}
-          variant={scope.mode === "selected" ? "ink" : "secondary"}
-          disabled={disabled || sources.length === 0}
-          onClick={() => onChange({ mode: "selected", ids: selectedIds })}
-        >
-          Selected sources only
-        </Button>
-      </div>
+      <RadioGroup
+        name="source-scope"
+        legend={<span className="sr-only">Send events from</span>}
+        disabled={disabled}
+        value={scope.mode}
+        options={[
+          { value: "all", label: "All sources" },
+          { value: "selected", label: "Only these sources", disabled: !sources.length },
+        ]}
+        onValueChange={(mode) =>
+          onChange(mode === "all" ? { mode: "all" } : { mode: "selected", ids: selectedIds })
+        }
+      />
       {scope.mode === "selected" ? (
         sources.length === 0 ? (
-          <p className="text-xs text-ds-muted">This workspace has no sources yet.</p>
+          <p className="text-xs text-ds-muted">This store has no sources yet.</p>
         ) : (
           <>
-            <ul className="grid min-w-0 gap-1.5 sm:grid-cols-2">
+            <ul className={compact ? "grid min-w-0 gap-2 pl-6 pt-2" : "grid min-w-0 gap-1.5 sm:grid-cols-2"}>
               {sources.map((source) => {
                 const id = `source-scope-${source.id}`;
                 return (
                   <li
                     key={source.id}
-                    className="flex min-w-0 items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-2"
+                    className={`flex min-w-0 items-center gap-2 ${compact ? "" : "rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-2"}`}
                   >
                     <Checkbox
                       id={id}
@@ -654,11 +648,8 @@ export function SourceScopePicker({
                       onCheckedChange={(checked) => toggle(source.id, checked === true)}
                     />
                     <Label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
-                      <span className="block truncate text-xs">
+                      <span className={compact ? "block truncate text-sm font-normal" : "block truncate text-xs"}>
                         {humanizeSourceName(source.name, source.kind)}
-                      </span>
-                      <span className="aui-mono block truncate text-[0.6875rem] font-normal text-ds-muted">
-                        {source.id}
                       </span>
                     </Label>
                     {source.disabled ? <Badge>Disabled</Badge> : null}
@@ -666,10 +657,17 @@ export function SourceScopePicker({
                 );
               })}
             </ul>
+            {!compact && <Disclosure summary="For developers">
+              {sources.map((source) => (
+                <p key={source.id} className="break-all">
+                  {source.name} · {source.id}
+                </p>
+              ))}
+            </Disclosure>}
             {selectedIds.size === 0 ? (
               <p className="text-[0.6875rem] text-ds-danger">Select at least one source.</p>
             ) : (
-              <p className="aui-num text-[0.6875rem] text-ds-muted">
+              <p className={compact ? "sr-only" : "aui-num text-[13px] text-ds-muted"}>
                 {selectedIds.size} of {sources.length} sources selected
               </p>
             )}
@@ -684,12 +682,29 @@ export function SourceScopePicker({
 
 const CATEGORY_FILTERS = [
   { id: "all", label: "All" },
-  { id: "marketing", label: "Marketing" },
+  { id: "marketing", label: "Ads" },
   { id: "analytics", label: "Analytics" },
-  { id: "service", label: "Service" },
+  { id: "service", label: "Customer tools" },
+  { id: "system", label: "Your systems" },
 ] as const;
 
 type CategoryFilter = (typeof CATEGORY_FILTERS)[number]["id"];
+
+const CATALOG_NAMES: Readonly<Record<string, readonly [string, string]>> = {
+  meta: ["Meta", "Conversions API"],
+  google_ads: ["Google Ads", "Conversions"],
+  tiktok: ["TikTok", "Events API"],
+  pinterest_ads: ["Pinterest", "Conversions API"],
+  snapchat_ads: ["Snapchat", "Conversions API"],
+  ga4: ["Google Analytics 4", "Web and server"],
+  klaviyo: ["Klaviyo", "Profiles and events"],
+  hubspot: ["HubSpot", "Contacts"],
+  webhook: ["Webhook", "Signed, to your system"],
+};
+
+function catalogName(item: DestinationCatalogItem): string {
+  return CATALOG_NAMES[item.type]?.[0] ?? item.label;
+}
 
 type WizardStep =
   | { readonly kind: "catalog" }
@@ -707,31 +722,6 @@ function initialGeneral(item: DestinationCatalogItem): GeneralDraft {
   };
 }
 
-function Section({
-  title,
-  description,
-  aside,
-  children,
-}: {
-  readonly title: string;
-  readonly description?: string | undefined;
-  readonly aside?: ReactNode;
-  readonly children: ReactNode;
-}) {
-  return (
-    <section className="min-w-0 space-y-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-ds-foreground">{title}</h3>
-          {description ? <p className="text-xs text-ds-muted">{description}</p> : null}
-        </div>
-        {aside}
-      </div>
-      {children}
-    </section>
-  );
-}
-
 export function AddDestinationModal({
   open,
   onOpenChange,
@@ -741,11 +731,13 @@ export function AddDestinationModal({
   readonly onOpenChange: (open: boolean) => void;
   readonly onCreated: (destination: DestinationRecord) => void;
 }) {
+  const focus = useDialogFocus();
   const { fetchJson, mutateJson, canWrite } = useStudio();
   const [catalog, setCatalog] = useState<readonly DestinationCatalogItem[] | null>(null);
   const [sources, setSources] = useState<readonly SourceRecord[]>([]);
   const [loadError, setLoadError] = useState<StudioErrorView | null>(null);
   const [step, setStep] = useState<WizardStep>({ kind: "catalog" });
+  const [selectedType, setSelectedType] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<CategoryFilter>("all");
 
@@ -767,9 +759,7 @@ export function AddDestinationModal({
         fetchJson<DestinationCatalogResponse>("/api/studio/catalog"),
         fetchJson<readonly SourceRecord[]>("/api/studio/sources"),
       ]);
-      setCatalog(
-        [...(catalogData.destinations ?? [])].sort((a, b) => a.label.localeCompare(b.label)),
-      );
+      setCatalog([...(catalogData.destinations ?? [])].sort((a, b) => a.label.localeCompare(b.label)));
       setSources(Array.isArray(sourceData) ? sourceData : []);
     } catch (err) {
       setLoadError(describeStudioError(err, "Failed to load the destination catalog."));
@@ -783,18 +773,44 @@ export function AddDestinationModal({
   useEffect(() => {
     if (!open) {
       setStep({ kind: "catalog" });
+      setSelectedType(null);
       setSubmitError(null);
     }
   }, [open]);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (catalog ?? []).filter(
-      (item) =>
-        (category === "all" || item.category === category) &&
-        (!q || item.label.toLowerCase().includes(q) || item.type.toLowerCase().includes(q)),
-    );
+    const priority = Object.keys(CATALOG_NAMES);
+    const rank = (item: DestinationCatalogItem) => priority.includes(item.type) ? priority.indexOf(item.type) : priority.length;
+    return (catalog ?? []).filter((item) => {
+      const kind = item.type === "webhook" || item.type.endsWith("_sink") ? "system" :
+        ["klaviyo", "hubspot", "slack", "braze", "customer_io"].includes(item.type) ? "service" : item.category;
+      return (category === "all" || kind === category) &&
+        (!q || catalogName(item).toLowerCase().includes(q) || item.label.toLowerCase().includes(q) || item.type.toLowerCase().includes(q));
+    }).sort((a, b) => rank(a) - rank(b));
   }, [catalog, query, category]);
+  const selected = visible.find((item) => item.type === selectedType) ?? (selectedType === null ? visible[0] : undefined);
+  const showMore = category === "all" && !query.trim() && visible.some((item) => Object.hasOwn(CATALOG_NAMES, item.type)) &&
+    visible.some((item) => !Object.hasOwn(CATALOG_NAMES, item.type));
+  const mainItems = showMore ? visible.filter((item) => Object.hasOwn(CATALOG_NAMES, item.type)) : visible;
+  const catalogCards = (items: readonly DestinationCatalogItem[]) => (
+    <ul className="grid min-w-0 gap-2.5 sm:grid-cols-3">
+      {items.map((item) => (
+        <li key={item.type} className="min-w-0">
+          <button type="button" aria-pressed={selected?.type === item.type}
+            onClick={() => setSelectedType(item.type)}
+            className="flex h-full w-full min-w-0 flex-col gap-1 rounded-ds-sm border border-ds-line bg-ds-card p-3 text-left transition-colors hover:border-ds-accent aria-pressed:border-ds-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground"
+          >
+            <span className="flex w-full min-w-0 items-center gap-1.5">
+              <ProviderMark kind={item.type} compact />
+              <span className="truncate text-sm font-medium text-ds-foreground" title={catalogName(item)}>{catalogName(item)}</span>
+            </span>
+            {CATALOG_NAMES[item.type]?.[1] && <span className="text-xs text-ds-muted">{CATALOG_NAMES[item.type]?.[1]}</span>}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
 
   const fields = useMemo(
     () => (step.kind === "configure" ? parseConfigFields(step.item.config_schema) : []),
@@ -872,30 +888,33 @@ export function AddDestinationModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[90vh] w-[calc(100vw-1.5rem)] max-w-3xl flex-col gap-4 overflow-hidden p-0">
-        <DialogHeader className="border-b border-ds-line px-5 pb-4 pt-5 pr-12">
+      <DialogContent
+        {...focus}
+        className={step.kind === "created" ? "max-w-[560px]" : `flex max-h-[94dvh] flex-col gap-2 overflow-hidden ${step.kind === "catalog" ? "max-w-[640px]" : "max-w-[560px]"}`}
+      >
+        <DialogHeader>
           <DialogTitle>
             {step.kind === "catalog"
               ? "Add destination"
               : step.kind === "configure"
-                ? `Connect ${step.item.label}`
-                : "Destination created"}
+                ? `Add ${catalogName(step.item)}`
+                : `${step.destination.name} is ready`}
           </DialogTitle>
           <DialogDescription>
             {step.kind === "catalog"
-              ? "Step 1 of 2. Pick a destination from the catalog."
+              ? "Step 1 of 2. Choose where events go."
               : step.kind === "configure"
-                ? "Step 2 of 2. Configure and connect. New destinations start disabled so you can test first."
-                : "Send a test event before you enable live delivery."}
+                ? "Send a test event before you turn on live sending."
+                : `It is ${step.destination.enabled ? "on" : "off"} and test mode is ${step.destination.test_mode ? "on" : "off"}.`}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="min-w-0 flex-1 overflow-y-auto px-5 pb-5">
+        <div className={step.kind === "created" ? "contents" : "-mx-1 min-h-0 min-w-0 overflow-y-auto p-1"}>
           {step.kind === "catalog" ? (
-            <div className="min-w-0 space-y-4">
+            <div className="min-w-0 space-y-2.5">
               <ErrorAlert error={loadError} />
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <div className="relative min-w-[12rem] flex-1">
+              <div className="grid min-w-0 gap-2">
+                <div className="relative min-w-0">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ds-dim"
                     aria-hidden="true"
@@ -908,20 +927,12 @@ export function AddDestinationModal({
                     className="pl-8"
                   />
                 </div>
-                <div className="flex flex-wrap gap-1.5" role="group" aria-label="Category">
-                  {CATEGORY_FILTERS.map((option) => (
-                    <Button
-                      key={option.id}
-                      type="button"
-                      size="sm"
-                      variant={category === option.id ? "ink" : "secondary"}
-                      aria-pressed={category === option.id}
-                      onClick={() => setCategory(option.id)}
-                    >
-                      {option.label}
-                    </Button>
-                  ))}
-                </div>
+                <FilterChips
+                  label="Category"
+                  value={category}
+                  onValueChange={setCategory}
+                  options={CATEGORY_FILTERS.map(({ id, label }) => ({ value: id, label }))}
+                />
               </div>
               {catalog === null && !loadError ? (
                 <p className="text-xs text-ds-muted">Loading catalog…</p>
@@ -930,171 +941,119 @@ export function AddDestinationModal({
                   No catalog destinations match this search.
                 </p>
               ) : (
-                <ul className="grid min-w-0 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  {visible.map((item) => (
-                    <li key={item.type} className="min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => choose(item)}
-                        className="flex h-full w-full min-w-0 flex-col gap-2 rounded-ds-md border border-ds-line bg-ds-card p-3.5 text-left transition-colors hover:border-ds-accent hover:bg-ds-accent-soft focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground"
-                      >
-                        <span className="text-sm font-medium text-ds-foreground">{item.label}</span>
-                        <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">
-                          {item.type}
-                        </span>
-                        <span className="mt-auto flex flex-wrap gap-1">
-                          <ConsentPill scope={item.category} />
-                          {item.actions.length > 0 ? (
-                            <Badge tone="accent">
-                              <span className="aui-num">{item.actions.length}</span>&nbsp;
-                              {item.actions.length === 1 ? "action" : "actions"}
-                            </Badge>
-                          ) : null}
-                          <Badge>
-                            <span className="aui-num">{item.credential_keys.length}</span>&nbsp;
-                            {item.credential_keys.length === 1 ? "credential" : "credentials"}
-                          </Badge>
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  {catalogCards(mainItems)}
+                  {showMore && <Disclosure summary="More destinations">{catalogCards(visible.filter((item) => !Object.hasOwn(CATALOG_NAMES, item.type)))}</Disclosure>}
+                </>
               )}
             </div>
           ) : step.kind === "configure" && general ? (
-            <div className="min-w-0 space-y-6">
+            <div className="min-w-0 space-y-2">
               {!canWrite ? <ReadOnlyHint /> : null}
-              <Section title="General & safety">
-                <GeneralFields
-                  draft={general}
-                  errors={generalErrors}
+              {step.item.type === "google_ads" && <p className="text-sm text-ds-muted">Use Google Ads only with a project that already has ClickConversion API access.</p>}
+              <GeneralFields
+                provider={catalogName(step.item)}
+                draft={general}
+                errors={generalErrors}
+                disabled={!canWrite || submitting}
+                catalogCategory={step.item.category}
+                onChange={setGeneral}
+                config={!rawMode && <ConfigFieldsEditor
+                  fields={step.item.type === "pinterest_ads" ? fields.filter((field) => field.key !== "eventMap") : fields}
+                  columns={step.item.type === "pinterest_ads" ? 3 : 2}
+                  draft={configDraft}
+                  errors={configErrors}
                   disabled={!canWrite || submitting}
-                  credentialKeys={step.item.credential_keys}
-                  catalogCategory={step.item.category}
-                  onChange={setGeneral}
-                />
-              </Section>
-
-              <Section
-                title="Destination config"
-                description="Fields come from the catalog config schema. Money mapping is set later from the destination's Settings tab."
-                aside={
-                  <label className="flex items-center gap-2 text-xs text-ds-muted">
-                    <Switch
-                      checked={rawMode}
-                      disabled={submitting}
-                      onCheckedChange={toggleRaw}
-                      aria-label="Edit raw config JSON"
-                    />
-                    Edit raw config JSON
-                  </label>
-                }
-              >
-                {rawMode ? (
-                  <div className="space-y-1.5">
-                    <textarea
-                      rows={10}
-                      spellCheck={false}
-                      value={rawText}
-                      disabled={!canWrite || submitting}
-                      onChange={(e) => {
-                        setRawText(e.target.value);
-                        const parsed = parseRawConfig(e.target.value);
-                        setRawError(parsed.ok ? null : parsed.message);
-                      }}
-                      aria-label="Raw config JSON"
-                      className={TEXTAREA_CLASS}
-                    />
-                    {rawError ? (
-                      <p className="text-[0.6875rem] text-ds-danger">{rawError}</p>
-                    ) : (
-                      <p className="text-[0.6875rem] text-ds-muted">
-                        A <span className="aui-mono">money</span> key is ignored here.
-                      </p>
-                    )}
-                  </div>
-                ) : (
-                  <ConfigFieldsEditor
-                    fields={fields}
-                    draft={configDraft}
-                    errors={configErrors}
+                  onChange={(key, value) => setConfigDraft((draft) => ({ ...draft, [key]: value }))}
+                />}
+                sourceScope={<div className="grid gap-2">
+                  <h3 className="text-[13px] font-medium">Gets data from</h3>
+                  <SourceScopePicker
+                    compact
+                    sources={sources}
+                    scope={scope}
                     disabled={!canWrite || submitting}
-                    onChange={(key, value) => setConfigDraft((d) => ({ ...d, [key]: value }))}
+                    onChange={setScope}
                   />
-                )}
-              </Section>
-
-              <Section
-                title="Sources"
-                description="Choose which sources can send events to this destination."
-              >
-                <SourceScopePicker
-                  sources={sources}
-                  scope={scope}
+                </div>}
+              />
+              <Disclosure summary="For developers">
+                {step.item.credential_keys.length > 0 && <>
+                  <p>Required credential keys</p>
+                  <CredentialKeyChips keys={step.item.credential_keys} />
+                </>}
+                {scope.mode === "selected" && sources.map((source) => (
+                  <p key={source.id} className="break-all">{source.name} · {source.id}</p>
+                ))}
+                <label className="flex items-center gap-2 text-xs text-ds-muted">
+                  <Switch checked={rawMode} disabled={submitting} onCheckedChange={toggleRaw} aria-label="Edit raw config JSON" />
+                  Edit raw config JSON
+                </label>
+                {rawMode ? <textarea
+                  rows={8}
+                  spellCheck={false}
+                  value={rawText}
                   disabled={!canWrite || submitting}
-                  onChange={setScope}
-                />
-              </Section>
+                  onChange={(event) => {
+                    setRawText(event.target.value);
+                    const parsed = parseRawConfig(event.target.value);
+                    setRawError(parsed.ok ? null : parsed.message);
+                  }}
+                  aria-label="Raw config JSON"
+                  className={TEXTAREA_CLASS}
+                /> : step.item.type === "pinterest_ads" && <ConfigFieldsEditor
+                  fields={fields.filter((field) => field.key === "eventMap")}
+                  draft={configDraft}
+                  errors={configErrors}
+                  disabled={!canWrite || submitting}
+                  onChange={(key, value) => setConfigDraft((draft) => ({ ...draft, [key]: value }))}
+                />}
+              </Disclosure>
+              {rawError && <p role="alert" className="text-sm text-ds-danger">{rawError}</p>}
+              {!rawMode && configErrors["eventMap"] && step.item.type === "pinterest_ads" &&
+                <p role="alert" className="text-sm text-ds-danger">Event map. {configErrors["eventMap"]}</p>}
 
               <ErrorAlert error={submitError} />
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ds-line pt-4">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="gap-1.5"
-                  disabled={submitting}
-                  onClick={() => setStep({ kind: "catalog" })}
-                >
-                  <ArrowLeft className="size-3.5" aria-hidden="true" />
-                  Back to catalog
-                </Button>
-                <Button
-                  type="button"
-                  className="gap-1.5"
-                  disabled={!canWrite || submitting}
-                  title={!canWrite ? READ_ONLY_HINT : undefined}
-                  onClick={() => void submit()}
-                >
-                  <Plus className="size-3.5" aria-hidden="true" />
-                  {submitting ? "Creating…" : "Create destination"}
-                </Button>
-              </div>
-            </div>
-          ) : step.kind === "created" ? (
-            <div className="min-w-0 space-y-4">
-              <div className="flex items-start gap-3 rounded-ds-sm border border-ds-line bg-ds-accent-soft p-4">
-                <Check className="mt-0.5 size-4 shrink-0 text-ds-success" aria-hidden="true" />
-                <div className="min-w-0 space-y-1 text-xs">
-                  <p className="font-medium text-ds-foreground">{step.destination.name} is connected.</p>
-                  <p className="text-ds-muted">
-                    It is {step.destination.enabled ? "enabled" : "disabled"}
-                    {step.destination.test_mode ? " and in test mode" : ""}.
-                  </p>
-                  <p className="aui-mono break-all text-[0.6875rem] text-ds-muted">
-                    {step.destination.id}
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap justify-end gap-2">
-                <Button type="button" variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-                  Close
-                </Button>
-                <Link
-                  href={`/destinations/${step.destination.id}?tab=tester`}
-                  className={LINK_BUTTON.secondary}
-                >
-                  Send a test event
-                </Link>
-                <Link href={`/destinations/${step.destination.id}`} className={LINK_BUTTON.primary}>
-                  Open destination
-                  <ArrowRight className="size-3.5" aria-hidden="true" />
-                </Link>
-              </div>
             </div>
           ) : null}
         </div>
+        {step.kind === "catalog" ? (
+          <DialogFooter>
+            <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button variant="primary" size="sm" disabled={!selected || !canWrite} onClick={() => selected && choose(selected)}>Next</Button>
+          </DialogFooter>
+        ) : step.kind === "configure" && general ? (
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="gap-1.5"
+              disabled={submitting}
+              onClick={() => setStep({ kind: "catalog" })}
+            >
+              Back
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={!canWrite || submitting}
+              title={!canWrite ? READ_ONLY_HINT : undefined}
+              onClick={() => void submit()}
+            >
+              {submitting ? "Creating…" : "Create destination"}
+            </Button>
+          </DialogFooter>
+        ) : step.kind === "created" ? (
+          <DialogFooter>
+            <Button type="button" variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
+              Close
+            </Button>
+            <Link href={`/destinations/${step.destination.id}`} className={LINK_BUTTON.secondary}>Open destination</Link>
+            <Link href={`/destinations/${step.destination.id}?tab=tester`} className={LINK_BUTTON.primary}>Send a test event</Link>
+          </DialogFooter>
+        ) : null}
       </DialogContent>
     </Dialog>
   );

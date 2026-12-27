@@ -7,7 +7,10 @@
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
-    "rewriteRelativeImportExtensions": true
+    "rewriteRelativeImportExtensions": true,
+    "paths": {
+      "@archwayai/connections-spec": ["../spec/dist/index.d.ts"]
+    }
   },
   "include": ["src/**/*.ts"],
   "exclude": ["src/**/*.test.ts", "src/bundle.ts"]

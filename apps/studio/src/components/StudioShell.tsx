@@ -1,134 +1,88 @@
 "use client";
 
-import {
-  Children,
-  Fragment,
-  isValidElement,
-  useEffect,
-  useMemo,
-  useState,
-  type ComponentProps,
-  type ReactNode,
-} from "react";
-import dynamic from "next/dynamic";
+import { Fragment, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { AlertTriangle, Info, RefreshCw } from "lucide-react";
-import { AppFrame, type FrameNavItem, type FrameStoreControl } from "@archwayai/ui/frame";
+import { navigateFromSearch } from "./DraftGuard.tsx";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { ArchwayMark } from "@archwayai/ui/brand";
+import { Activity, AlertTriangle, ArrowUpRight, Route, Users } from "lucide-react";
+import {
+  AppFrame,
+  PageActions,
+  AppIcon,
+  type FrameNavGroup,
+  type FrameSearchResult,
+  type FrameStoreControl,
+} from "@archwayai/ui/frame";
 import type { ArchwayShellLinkProps } from "@archwayai/ui/shell";
 import type { ArchwayMode } from "@archwayai/ui/tokens";
-import { Badge, Button } from "@archwayai/ui/ui";
+import { Button, Disclosure, EmptyState } from "@archwayai/ui/ui";
 import { useConsoleFrame } from "../lib/console-frame.ts";
-import { formatCount } from "../lib/format.ts";
+import { humanizeSourceName } from "../lib/format.ts";
+import { settingsSection, settingsSections } from "../lib/settings-navigation.ts";
 import type { ClientOidcConfig } from "../lib/oidc-session.ts";
 import {
-  resolveAccountDisplayName,
+  resolveAccount,
   resolveActiveStoreDisplay,
   resolveShadowBadge,
 } from "../lib/shell-chrome.ts";
 import { StudioProvider, useStudio } from "./StudioProvider.tsx";
-
-const StudioCommandPalette = dynamic(
-  () => import("./StudioCommandPalette.tsx").then((m) => m.StudioCommandPalette),
-  { ssr: false },
-);
+import { OverviewLoading, OverviewRange } from "./OverviewLoading.tsx";
 
 const THEME_STORAGE_KEY = "archway_connections_theme";
-
-function formatFrameLinkChildren(children: ReactNode): ReactNode {
-  return Children.map(children, (child) => {
-    if (!isValidElement(child) || typeof child.type !== "function") return child;
-    const props = child.props as Record<string, unknown>;
-    if (
-      typeof props["value"] === "number" &&
-      Number.isFinite(props["value"]) &&
-      props["value"] > 0 &&
-      !("href" in props) &&
-      !("name" in props) &&
-      !("slug" in props) &&
-      !("kind" in props)
-    ) {
-      const formatted = formatCount(props["value"]);
-      const atLeast = props["atLeast"] === true;
-      return (
-        <span className="aui-frame-count">
-          {atLeast ? (
-            <>
-              <span aria-hidden="true">{formatted}+</span>
-              <span className="aui-frame-sr">at least {formatted}</span>
-            </>
-          ) : (
-            formatted
-          )}
-        </span>
-      );
-    }
-    return child;
-  });
-}
+type ThemePreference = ArchwayMode | "auto";
 
 function FrameLink({ href, children, ...rest }: ArchwayShellLinkProps) {
-  const formattedChildren = formatFrameLinkChildren(children);
-  if (!href.startsWith("/")) {
+  if (!href.startsWith("/") || href.startsWith("//")) {
     return (
       <a {...rest} href={href}>
-        {formattedChildren}
+        {children}
       </a>
     );
   }
   return (
     <Link {...(rest as Omit<ComponentProps<typeof Link>, "href">)} href={href}>
-      {formattedChildren}
+      {children}
     </Link>
   );
 }
 
-function resolveActiveNavId(pathname: string): string {
-  if (pathname.startsWith("/sources")) return "sources";
-  if (pathname.startsWith("/debugger")) return "debugger";
-  if (pathname.startsWith("/destinations")) return "destinations";
-  if (pathname.startsWith("/migration")) return "migration";
-  if (pathname.startsWith("/profiles")) return "profiles";
-  if (pathname.startsWith("/schemas")) return "schemas";
-  if (pathname.startsWith("/audiences")) return "audiences";
-  if (pathname.startsWith("/objects")) return "objects";
-  if (pathname.startsWith("/suppressions")) return "suppressions";
-  if (pathname.startsWith("/metrics")) return "metrics";
-  if (pathname.startsWith("/syncs")) return "syncs";
-  if (pathname.startsWith("/settings")) return "settings";
-  return "overview";
-}
-
-function resolveSectionTitle(activeId: string): string {
-  switch (activeId) {
-    case "sources":
-      return "Sources";
-    case "debugger":
-      return "Live Event Debugger";
-    case "destinations":
-      return "Destinations";
-    case "migration":
-      return "Website migration";
-    case "profiles":
-      return "Profiles & Identity";
-    case "schemas":
-      return "Schemas & Governance";
-    case "audiences":
-      return "Audiences & Journeys";
-    case "objects":
-      return "Custom objects";
-    case "suppressions":
-      return "Suppressions";
-    case "metrics":
-      return "Metrics";
-    case "syncs":
-      return "Warehouse syncs";
-    case "settings":
-      return "Settings";
-    default:
-      return "Overview";
-  }
-}
+const groups: readonly FrameNavGroup[] = [
+  {
+    items: [
+      { id: "overview", label: "Overview", href: "/", icon: "home" },
+      { id: "sources", label: "Sources", href: "/sources", icon: "inbox" },
+      { id: "destinations", label: "Destinations", href: "/destinations", icon: "arrow" },
+    ],
+  },
+  {
+    label: "People",
+    items: [
+      { id: "profiles", label: "Profiles", href: "/profiles", icon: "people" },
+      { id: "audiences", label: "Groups", href: "/audiences", icon: "target" },
+      { id: "metrics", label: "Events", href: "/metrics", icon: "star" },
+      { id: "suppressions", label: "Do not contact", href: "/suppressions", icon: "lock" },
+    ],
+  },
+  {
+    label: "Data",
+    items: [
+      { id: "objects", label: "Record types", href: "/objects", icon: "grid" },
+      { id: "migration", label: "Website migration", href: "/migration", icon: "flow" },
+      { id: "syncs", label: "Warehouse syncs", href: "/syncs", icon: "refresh" },
+    ],
+  },
+  {
+    label: "Check",
+    items: [
+      { id: "debugger", label: "Activity", href: "/debugger", icon: "clock" },
+      { id: "schemas", label: "Event rules", href: "/schemas", icon: "check" },
+    ],
+  },
+];
+const settings = { id: "settings", label: "Connections settings", href: "/settings", icon: "gear" } as const;
+const pages = [...groups.flatMap((group) => group.items), settings];
 
 export function StudioShell({
   children,
@@ -137,49 +91,79 @@ export function StudioShell({
   readonly children: ReactNode;
   readonly oidcConfig?: ClientOidcConfig | null | undefined;
 }) {
+  const [theme, setTheme] = useState<ThemePreference>("auto");
+  const [prefersDark, setPrefersDark] = useState(false);
+  useEffect(() => {
+    const root = document.documentElement;
+    const pointer = () => { root.dataset.studioInput = "pointer"; };
+    const keyboard = () => { delete root.dataset.studioInput; };
+    document.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("keydown", keyboard, true);
+    return () => {
+      document.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("keydown", keyboard, true);
+      keyboard();
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (stored === "dark" || stored === "light") setTheme(stored);
+    } catch {
+      // Ignore storage access errors in restricted browsing contexts.
+    }
+    const preference = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () => setPrefersDark(preference.matches);
+    sync();
+    preference.addEventListener("change", sync);
+    return () => preference.removeEventListener("change", sync);
+  }, []);
+
+  const colorMode = theme === "auto" ? (prefersDark ? "dark" : "light") : theme;
+  useEffect(() => {
+    document.documentElement.setAttribute("data-ds-mode", colorMode);
+  }, [colorMode]);
+
+  function changeTheme(next: ThemePreference) {
+    setTheme(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // The current choice still applies in this tab.
+    }
+  }
+
   const pathname = usePathname() ?? "/";
   if (pathname === "/auth/callback" || pathname === "/auth/store") {
-    return <main>{children}</main>;
+    return <>{children}</>;
   }
   return (
     <StudioProvider oidcConfig={oidcConfig}>
-      <StudioWorkspaceFrame pathname={pathname}>{children}</StudioWorkspaceFrame>
+      <StudioWorkspaceFrame colorMode={colorMode} theme={theme} changeTheme={changeTheme} pathname={pathname}>
+        {children}
+      </StudioWorkspaceFrame>
     </StudioProvider>
   );
 }
 
 function StudioWorkspaceFrame({
+  colorMode,
+  theme,
+  changeTheme,
   children,
   pathname,
 }: {
   readonly children: ReactNode;
   readonly pathname: string;
+  readonly colorMode: ArchwayMode;
+  readonly theme: ThemePreference;
+  readonly changeTheme: (value: ThemePreference) => void;
 }) {
-  const [colorMode, setColorMode] = useState<ArchwayMode>("light");
-  const [searchOpen, setSearchOpen] = useState(false);
+  const router = useRouter();
+  const params = useSearchParams();
   const [signInBusy, setSignInBusy] = useState(false);
   const [signInLocalError, setSignInLocalError] = useState<string | null>(null);
-
-  useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (stored === "dark" || stored === "light") {
-        setColorMode(stored);
-        document.documentElement.setAttribute("data-ds-mode", stored);
-        return;
-      }
-    } catch {
-      // Ignore storage access errors in restricted browsing contexts.
-    }
-    if (window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
-      setColorMode("dark");
-      document.documentElement.setAttribute("data-ds-mode", "dark");
-    }
-  }, []);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-ds-mode", colorMode);
-  }, [colorMode]);
 
   const {
     authStatus,
@@ -188,70 +172,96 @@ function StudioWorkspaceFrame({
     launchStoreId,
     consoleSession,
     activeWorkspaceId,
-    canUseDefaultWorkspace,
-    selectWorkspaceId,
     overview,
+    canWrite,
     overviewError,
-    refreshOverview,
+    refreshOverview, canUseDefaultWorkspace, selectWorkspaceId,
     signInWithConsole,
     signOutConsole,
   } = useStudio();
 
-  const workspaceReady = authStatus === "authenticated" && activeWorkspaceId !== null;
-  useEffect(() => {
-    if (!workspaceReady) {
-      setSearchOpen(false);
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setSearchOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [workspaceReady]);
-
   const consoleFrame = useConsoleFrame(consoleSession?.expiresAt ?? null);
-  const activeId = resolveActiveNavId(pathname);
-  const sectionTitle = resolveSectionTitle(activeId);
 
-  const navItems: readonly FrameNavItem[] = useMemo(() => {
-    const sourcesCount =
-      overview && overview.counts.sources_active > 0 ? overview.counts.sources_active : undefined;
-    const dlqCount =
-      overview && overview.counts.deliveries_dead_total > 0
-        ? overview.counts.deliveries_dead_total
-        : undefined;
-    return [
-      { id: "overview", label: "Overview", href: "/", icon: "home" },
-      {
-        id: "sources",
-        label: "Sources",
-        href: "/sources",
-        icon: "inbox",
-        ...(sourcesCount !== undefined ? { count: sourcesCount } : {}),
-      },
-      { id: "debugger", label: "Debugger", href: "/debugger", icon: "flow" },
-      {
-        id: "destinations",
-        label: "Destinations",
-        href: "/destinations",
-        icon: "route",
-        ...(dlqCount !== undefined ? { count: dlqCount } : {}),
-      },
-      { id: "migration", label: "Website migration", href: "/migration", icon: "flow" },
-      { id: "profiles", label: "Profiles", href: "/profiles", icon: "people" },
-      { id: "schemas", label: "Schemas", href: "/schemas", icon: "check" },
-      { id: "audiences", label: "Audiences", href: "/audiences", icon: "pie" },
-      { id: "objects", label: "Objects", href: "/objects", icon: "box" },
-      { id: "suppressions", label: "Suppressions", href: "/suppressions", icon: "warning" },
-      { id: "metrics", label: "Metrics", href: "/metrics", icon: "trend" },
-      { id: "syncs", label: "Warehouse syncs", href: "/syncs", icon: "refresh" },
-    ];
-  }, [overview]);
+  const current =
+    pages.find((page) => page.href === pathname || pathname.startsWith(page.href + "/")) ?? pages[0]!;
+  const currentSettings = current.id === "settings" ? settingsSection(params.get("section")) : null;
+  const subject = consoleSession?.claims.sub;
+  const historyKey = authStatus === "authenticated" && subject && activeWorkspaceId
+    ? "connections.recent." + JSON.stringify([subject, consoleSession.claims.orgId, activeWorkspaceId])
+    : null;
 
+  function recentPages() {
+    if (!historyKey) return [];
+    try {
+      const ids = sessionStorage.getItem(historyKey)?.split(",") ?? [];
+      return ids.flatMap(id => pages.filter(page => page.id === id));
+    } catch {
+      return [];
+    }
+  }
+
+  useEffect(() => {
+    if (!historyKey) return;
+    try {
+      const previous = sessionStorage.getItem(historyKey)?.split(",") ?? [];
+      const ids = [current.id, ...previous.filter(id => id !== current.id)].slice(0, 5);
+      sessionStorage.setItem(historyKey, ids.join(","));
+    } catch {
+      // Search actions remain available when the browser blocks storage.
+    }
+  }, [historyKey, current.id]);
+
+  function search(query: string) {
+    const q = query.trim(),
+      encoded = encodeURIComponent(q),
+      results: FrameSearchResult[] = [];
+    function add(label: string, href: string, group: string, always = false, detail?: string, icon?: ReactNode) {
+      if (always || label.toLowerCase().includes(q.toLowerCase()))
+        results.push({
+          label,
+          id: href,
+          group,
+          detail,
+          icon,
+          onSelect: () => navigateFromSearch(() => router.push(href)),
+        });
+    }
+    if (!q) {
+      for (const page of recentPages()) add(page.label, page.href, "Recent");
+      add("Follow an order", "/debugger?tab=trace", "Do");
+      if (canWrite) {
+        add("Add source", "/sources?add=1", "Do");
+        add("Add destination", "/destinations?add=1", "Do");
+      }
+      return results;
+    }
+    add("Follow order " + q, "/debugger?tab=trace&order=" + encoded, "Orders", true, "Purchase, refunds and sends", <Route size={16} />);
+    add("Follow an order", "/debugger?tab=trace", "Orders");
+    add("Search profiles for " + q, "/profiles?search=" + encoded, "Profiles", true,
+      /^\d+$/.test(q) ? "Customer number" : "Email, external ID, profile ID or name", <Users size={16} />);
+    if (/^[a-z0-9._-]+$/i.test(q))
+      add("Activity named " + q, "/debugger?event=" + encoded, "Events", true, "Filter activity by event name", <Activity size={16} />);
+    if (/^\d+$/.test(q)) add("Destinations", "/destinations", "Go to", true, undefined, <ArrowUpRight size={16} />);
+    const aliases: Record<string, string> = {
+      "/debugger": "debugger",
+      "/schemas": "schemas",
+      "/audiences": "audiences",
+      "/sources": "write key",
+    };
+    for (const page of pages)
+      add(page.label, page.href, "Pages", aliases[page.href]?.includes(q.toLowerCase()));
+    add("Delivery queue", "/destinations?tab=dlq", "Pages", "dlq".includes(q.toLowerCase()));
+    for (const section of settingsSections) {
+      if (section.id !== "general") add(section.label, section.href, "Settings");
+    }
+    if (canWrite) add("Add source", "/sources?add=1", "Sources");
+    for (const item of overview?.sources_summary ?? [])
+      add(humanizeSourceName(item.name, item.kind), "/sources/" + encodeURIComponent(item.id), "Sources");
+    if (canWrite) add("Add destination", "/destinations?add=1", "Destinations");
+    for (const item of overview?.destinations_summary ?? [])
+      add(item.name, "/destinations/" + encodeURIComponent(item.id), "Destinations");
+    return results;
+  }
   const activeStoreDisplay = resolveActiveStoreDisplay({
     consoleSession,
     consoleFrame,
@@ -262,20 +272,7 @@ function StudioWorkspaceFrame({
     isBlocked: authStatus === "sign_in_required" || authStatus === "unconfigured",
   });
 
-  const accountDisplayName = resolveAccountDisplayName(consoleSession, consoleFrame);
   const shadowBadge = resolveShadowBadge(overview?.dry_run_mode);
-
-  const toggleColorMode = () => {
-    setColorMode((prev) => {
-      const next = prev === "light" ? "dark" : "light";
-      try {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
-      } catch {
-        // Ignore storage write errors in restricted browsing contexts.
-      }
-      return next;
-    });
-  };
 
   async function handleStartSignIn(storeId?: string) {
     setSignInLocalError(null);
@@ -283,13 +280,12 @@ function StudioWorkspaceFrame({
     try {
       await signInWithConsole(storeId);
     } catch (err) {
-      setSignInLocalError(
-        err instanceof Error ? err.message : "Could not start Archway Console sign-in.",
-      );
+      setSignInLocalError(err instanceof Error ? err.message : "Could not start Archway Console sign-in.");
       setSignInBusy(false);
     }
   }
 
+  const workspaceReady = authStatus === "authenticated" && activeWorkspaceId !== null;
   const storeControl: FrameStoreControl | undefined =
     workspaceReady
       ? {
@@ -302,187 +298,153 @@ function StudioWorkspaceFrame({
   const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting" ||
     (authStatus === "authenticated" && !workspaceReady && !overviewError);
 
-  return (
-    <>
-      <AppFrame
-        appSlug="connections"
-        appName="Connections"
-        console={consoleFrame}
-        title={sectionTitle}
-        nav={{
-          kind: "menu",
-          currentId: activeId,
-          groups: [{ items: navItems }],
-          settings: {
-            id: "settings",
-            label: "Settings",
-            href: "/settings",
-            icon: "gear",
-          },
-        }}
-        {...(storeControl ? { store: storeControl } : {})}
-        {...(workspaceReady ? { search: {
-          label: "Search",
-          shortcut: "⌘K",
-          onOpen: () => setSearchOpen(true),
-        } } : {})}
-        account={{
-          name: accountDisplayName,
-          items: [
-            {
-              label: colorMode === "light" ? "Use dark mode" : "Use light mode",
-              onSelect: toggleColorMode,
-            },
-            ...(authStatus === "authenticated"
-              ? [
-                  {
-                    label: "Refresh workspace",
-                    onSelect: () => void refreshOverview(),
-                  },
-                  {
-                    label: "Sign out",
-                    onSelect: signOutConsole,
-                  },
-                ]
-              : []),
-          ],
-        }}
-        LinkComponent={FrameLink}
-        mode={colorMode}
-      >
-        {/* Lists, tables and split views use the full page. Settings are forms, so their lines stay short. */}
-        <div className={`flex w-full min-w-0 flex-col gap-6 ${activeId === "settings" ? "max-w-6xl" : ""}`}>
-          {authStatus === "authenticated" && shadowBadge ? (
-            <div
-              role="status"
-              aria-label="Shadow dry-run mode"
-              className="flex flex-wrap items-center gap-2.5 rounded-ds-md border border-ds-line bg-ds-subtle px-3.5 py-2 text-xs"
-            >
-              <Badge tone={shadowBadge.tone} className="shrink-0 whitespace-nowrap">
-                <span aria-hidden="true" className="size-1.5 rounded-full bg-ds-warning" />
-                <span>{shadowBadge.label}</span>
-              </Badge>
-              <span className="text-ds-muted">{shadowBadge.description}</span>
-            </div>
-          ) : null}
-
-          {authStatus === "authenticated" && overviewError ? (
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-danger/40 bg-ds-danger-soft px-4 py-2.5 text-xs text-ds-danger"
-            >
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                <span>{overviewError}</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" size="sm" onClick={() => void refreshOverview()} className="gap-1.5">
-                  <RefreshCw className="size-3.5" aria-hidden="true" />
-                  <span>Retry</span>
-                </Button>
-                {canUseDefaultWorkspace && (
-                  <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>
-                    Use default workspace
-                  </Button>
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {isLoadingShell ? (
-            <div
-              role="status"
-              aria-live="polite"
-              aria-label="Connecting to Archway Console"
-              className="space-y-4"
-            >
-              <div className="flex items-center gap-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-2.5 text-sm text-ds-muted">
-                <Info className="size-4 shrink-0 text-ds-accent" aria-hidden="true" />
-                <span>
-                  {authStatus === "redirecting"
-                    ? "Connecting to Archway Console…"
-                    : "Loading Connections Studio…"}
-                </span>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {[0, 1, 2, 3].map((idx) => (
-                  <div
-                    key={idx}
-                    aria-hidden="true"
-                    className="space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
-                  >
-                    <div className="h-3 w-24 rounded bg-ds-surface-strong" />
-                    <div className="h-7 w-28 rounded bg-ds-surface-strong" />
-                  </div>
-                ))}
-                <div
-                  aria-hidden="true"
-                  className="col-span-full h-48 rounded-ds-md border border-ds-line bg-ds-card"
-                />
-              </div>
-            </div>
-          ) : authStatus === "unconfigured" ? (
-            <div
-              role="alert"
-              className="flex flex-col gap-3 rounded-ds-md border border-ds-line bg-ds-card p-6"
-            >
-              <div className="flex items-start gap-2.5">
-                <AlertTriangle
-                  className="mt-0.5 size-4 shrink-0 text-ds-warning"
-                  aria-hidden="true"
-                />
-                <div className="space-y-1">
-                  <p className="text-sm font-semibold text-ds-foreground">
-                    Console sign-in is not configured for this environment
-                  </p>
-                  <p className="text-xs text-ds-muted">
-                    Configure <span className="aui-mono">CONSOLE_OIDC_ISSUER</span>,{" "}
-                    <span className="aui-mono">CONSOLE_OIDC_CLIENT_ID</span>, and{" "}
-                    <span className="aui-mono">CONSOLE_OIDC_AUDIENCE</span> to enable Archway
-                    Console authentication for Connections Studio.
-                  </p>
+  if (authStatus === "sign_in_required" || authStatus === "unconfigured") {
+    const unavailable = authStatus === "unconfigured";
+    const error = signInLocalError ?? authError;
+    const expired = error === "Your session expired. Sign in again to continue.";
+    return (
+      <main className="grid min-h-dvh place-items-center px-4 py-12">
+        <div className={`grid w-full justify-items-center gap-3 text-center ${expired || unavailable ? "max-w-[27.5rem] min-h-[342px] content-center rounded-ds-md border border-ds-line px-4 py-8" : "max-w-[25rem]"}`}>
+          {error || unavailable ? <span className={`grid size-10 place-items-center rounded-ds-md ${expired || unavailable ? "bg-black text-white" : "bg-ds-subtle text-ds-foreground"}`}>
+            {error && !expired && !unavailable ? <AlertTriangle aria-hidden className="size-5" /> : <ArchwayMark size={24} />}
+          </span> : <AppIcon slug="connections" size="lg" />}
+          <h1 className="text-lg font-semibold">
+            {unavailable
+              ? "Sign-in is unavailable"
+              : error
+                ? expired ? "Your session expired" : "Sign-in did not finish"
+                : authReason === "signed_out"
+                  ? "You are signed out of Connections"
+                  : "Sign in to Connections"}
+          </h1>
+          {unavailable ? (
+            <>
+              <p role="alert" className="text-sm text-ds-muted">Console sign-in has not been set up.</p>
+              <Disclosure className="w-full text-left [&_summary]:px-4 [&_summary]:font-medium! [&_summary]:flex-row-reverse [&_summary]:justify-between [&_summary]:text-sm! [&_summary]:text-ds-foreground! open:[&_summary]:border-b open:[&_summary]:border-ds-line" summary="For developers">
+                <div className="grid gap-3 pt-3 text-center text-[13px]">
+                  <code>CONSOLE_OIDC_ISSUER</code>
+                  <code>CONSOLE_OIDC_CLIENT_ID</code>
+                  <code>CONSOLE_OIDC_AUDIENCE</code>
                 </div>
-              </div>
-            </div>
-          ) : authStatus === "sign_in_required" ? (
-            <div className="mx-auto flex w-full max-w-lg flex-col gap-4 rounded-ds-lg border border-ds-line bg-ds-card p-6">
-              <div className="space-y-1.5">
-                <h2 className="text-base font-semibold tracking-tight text-ds-foreground">
-                  {authReason === "signed_out"
-                    ? "You are signed out of Archway Connections"
-                    : "Sign in with Archway Console"}
-                </h2>
-                <p className="text-xs leading-relaxed text-ds-muted">
-                  {authReason === "signed_out"
-                    ? "Your Connections Studio session has ended. Sign in with Archway Console whenever you are ready to inspect your event pipelines and identity graph."
-                    : "Verify your Archway Console session to access live event debugging, delivery queues, profiles, and governance controls."}
-                </p>
-              </div>
-              {signInLocalError || authError ? (
-                <p role="alert" className="text-xs font-medium text-ds-danger">
-                  {signInLocalError ?? authError}
-                </p>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={signInBusy}
-                  onClick={() => void handleStartSignIn(launchStoreId ?? undefined)}
-                >
-                  {signInBusy ? "Opening Console…" : "Sign in with Archway Console"}
-                </Button>
-              </div>
-            </div>
-          ) : workspaceReady ? (
-            <Fragment key={activeWorkspaceId}>{children}</Fragment>
-          ) : null}
+              </Disclosure>
+            </>
+          ) : (
+            <>
+              {error ? <p role="alert" className="text-sm text-ds-muted">{expired ? "Sign in again to continue." : error}</p> : <p>Sign in to go on.</p>}
+              <Button
+                variant="primary"
+                disabled={signInBusy}
+                onClick={() => void handleStartSignIn(launchStoreId ?? undefined)}
+              >
+                {signInBusy ? "Opening Console…" : error ? "Try again" : "Continue with Archway"}
+              </Button>
+            </>
+          )}
         </div>
-      </AppFrame>
+      </main>
+    );
+  }
+  const counts: Record<string, number | undefined> = {
+    destinations: overview?.counts.deliveries_dead_total,
+  };
+  const menu = groups.map((group) => ({
+    ...group,
+    items: group.items.map((item) => {
+      const count = counts[item.id];
+      return count && count > 0 ? { ...item, count } : item;
+    }),
+  }));
+  return (
+    <AppFrame
+      appSlug="connections"
+      appName={
+        typeof consoleFrame === "object"
+          ? (consoleFrame.apps.find((app) => app.slug === "connections")?.name ?? "Connections")
+          : "Connections"
+      }
+      keepPrimaryOnPanel={pathname === "/debugger" || (pathname.startsWith("/destinations/") && params.get("tab") === "mappings")}
+      console={consoleFrame}
+      title={currentSettings?.label ?? current.label}
+      appHome="/"
+      nav={currentSettings ? {
+        kind: "menu",
+        currentId: currentSettings.id,
+        back: { label: "Connections", href: "/" },
+        groups: [{ items: settingsSections }],
+      } : { kind: "menu", currentId: current.id, groups: menu, settings }}
+      {...(storeControl ? { store: storeControl } : {})}
+      {...(workspaceReady
+        ? { search: { label: "Search Connections", onSearchApp: search } }
+        : {})}
+      account={{
+        ...resolveAccount(consoleSession, consoleFrame),
+        theme: { value: theme, onChange: changeTheme },
+        items: [
+          ...(authStatus === "authenticated"
+            ? [
+                {
+                  label: "Sign out",
+                  icon: "arrow" as const,
+                  onSelect: signOutConsole,
+                },
+              ]
+            : []),
+        ],
+      }}
+      LinkComponent={FrameLink}
+      mode={colorMode}
+    >
+      {/* Lists, tables and split views use the full page. Settings are forms, so their lines stay short. */}
+      <div className={`flex w-full min-w-0 flex-col gap-6 ${current.id === "settings" ? "max-w-6xl" : ""}`}>
+        {authStatus === "authenticated" && (shadowBadge || overviewError) && <div className={shadowBadge && overviewError && current.id !== "overview" ? "grid items-center gap-4 lg:grid-cols-2" : "grid gap-3"}>
+        {authStatus === "authenticated" && shadowBadge ? (
+          <div
+            role="status"
+            aria-label="Shadow dry-run mode"
+            className="flex flex-wrap items-center gap-2.5 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-[13px]"
+          >
+            <AlertTriangle className="size-4 shrink-0 text-ds-warning" aria-hidden="true" />
+            <strong className="text-sm font-medium">{shadowBadge.label}</strong>
+            <span className="text-ds-muted">{shadowBadge.description}</span>
+          </div>
+        ) : null}
 
-      {workspaceReady && searchOpen ? (
-        <StudioCommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
-      ) : null}
-    </>
+        {authStatus === "authenticated" && overviewError && current.id === "overview" ? (
+          <>
+          <PageActions><OverviewRange /></PageActions>
+          <EmptyState
+            icon={<AlertTriangle aria-hidden="true" />}
+            role="alert"
+            title="Could not load overview"
+            description={["unavailable", "The request failed. Try again."].includes(overviewError) ? "Workspace figures are unavailable." : overviewError}
+            primaryLabel="Try again"
+            onPrimary={() => void refreshOverview()}
+          />
+          </>
+        ) : authStatus === "authenticated" && overviewError ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-sm"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <AlertTriangle className="size-4 shrink-0 text-ds-danger" aria-hidden="true" />
+              <strong className="font-medium">Could not load overview</strong>
+              <span className="text-[13px] text-ds-muted">{["The request failed. Try again.", "Could not load the workspace overview."].includes(overviewError) ? "Try again in a moment." : overviewError}</span>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => void refreshOverview()} className="gap-1.5">
+              <span>Try again</span>
+            </Button>
+          </div>
+        ) : null}
+
+        {canUseDefaultWorkspace && <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>Use default workspace</Button>}
+        </div>}
+        {isLoadingShell ? (
+          <OverviewLoading waiting={authStatus === "redirecting"} message={authStatus === "redirecting" ? "Waiting for Console" : "Loading Connections…"} />
+        ) : workspaceReady ? (
+          <Fragment key={activeWorkspaceId}>{children}</Fragment>
+        ) : null}
+      </div>
+    </AppFrame>
   );
 }

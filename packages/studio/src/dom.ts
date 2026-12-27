@@ -59,7 +59,24 @@ export function badge(text: string, tone: "ok" | "warn" | "danger" | "accent" | 
   return el("span", { class: tone === "neutral" ? "badge" : `badge ${tone}` }, text);
 }
 
+/** Keep the original date or offset timestamp editable without rounding the submitted value. */
+export function dateField(label: string, control: HTMLInputElement): HTMLLabelElement {
+  const caption = el("span", { "aria-hidden": true });
+  const refresh = () => {
+    const date = new Date(control.value);
+    if (!control.value) return replace(caption, "Choose date");
+    if (!Number.isFinite(date.getTime())) return replace(caption, control.value);
+    const day = date.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    replace(caption, control.value.includes("T") ? day + ", " + date.toISOString().slice(11, 16) + " UTC" : day);
+  };
+  control.setAttribute("aria-label", label);
+  control.addEventListener("input", refresh);
+  refresh();
+  return field(label, el("span", { class: "date-display" }, control, caption));
+}
+
 export function field(label: string, control: HTMLElement, hint?: string): HTMLLabelElement {
+  if (control.tagName === "SELECT" && !control.getAttribute("aria-label")) control.setAttribute("aria-label", label);
   return el("label", undefined, label, control, hint ? el("span", { class: "muted" }, hint) : null);
 }
 
@@ -144,35 +161,63 @@ export function empty(text: string): HTMLParagraphElement {
 }
 
 export function when(iso: string | null | undefined): string {
-  if (!iso) return "—";
+  if (!iso) return "Not known";
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+  if (Number.isNaN(d.getTime())) return "Not known";
+  if (iso.length === 10) return d.toLocaleDateString("en-GB", { timeZone: "UTC", dateStyle: "medium" });
+  const now = new Date();
+  const time = `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (d.toDateString() === now.toDateString()) return time;
+  const day = d.toLocaleDateString("en-GB", { day: "numeric", month: "short",
+    ...(now.getFullYear() === d.getFullYear() ? {} : { year: "numeric" as const }) });
+  return `${day}, ${time}`;
 }
 
 /**
  * A modal confirmation. Resolves true only when the operator presses the confirm button.
  * With `typeToConfirm`, the button stays disabled until the operator types that exact text.
  */
-export function confirmDialog(title: string, body: Child, confirmLabel: string, opts: { readonly tone?: "danger" | "accent"; readonly typeToConfirm?: string } = {}): Promise<boolean> {
+export function confirmDialog(title: string, body: Child, confirmLabel: string, opts: { readonly tone?: "danger" | "accent"; readonly typeToConfirm?: string; readonly confirmPrompt?: string; readonly contextLabel?: string; readonly details?: Child; readonly validate?: () => boolean } = {}): Promise<boolean> {
   return new Promise((resolve) => {
-    const dialog = el("dialog", { "aria-labelledby": "confirm-title" });
+    const dialog = el("dialog", { class: "editor-dialog confirm-dialog", "aria-labelledby": "confirm-title" });
     const finish = (ok: boolean) => {
       dialog.close();
       dialog.remove();
       resolve(ok);
     };
     dialog.addEventListener("cancel", () => finish(false));
-    const confirm = button(confirmLabel, () => finish(true), { class: opts.tone === "danger" ? "danger" : undefined, disabled: opts.typeToConfirm !== undefined });
-    const typed = opts.typeToConfirm === undefined ? null : input({ class: "mono", autocomplete: "off", spellcheck: "false" }, (v) => {
+    const confirm = button(confirmLabel, () => { if (!opts.validate || opts.validate()) finish(true); }, { class: opts.tone === "danger" ? "danger" : "primary", disabled: opts.typeToConfirm !== undefined });
+    const typed = opts.typeToConfirm === undefined ? null : input({ autocomplete: "off", spellcheck: "false" }, (v) => {
       confirm.disabled = v !== opts.typeToConfirm;
     });
     append(dialog, [
+      opts.contextLabel ? el("p", { class: "confirm-context" }, opts.contextLabel) : null,
       el("h2", { id: "confirm-title" }, title),
-      el("div", { class: "stack" }, body, typed ? field(`Type ${opts.typeToConfirm} to confirm`, typed) : null),
-      el("div", { class: "row" }, button("Cancel", () => finish(false), { class: "ghost" }), confirm),
+      el("div", { class: "stack" }, body, typed ? field(opts.confirmPrompt ?? `Type ${opts.typeToConfirm} to confirm`, typed) : null, opts.details),
+      el("div", { class: "row dialog-actions" }, button("Cancel", () => finish(false), { class: "ghost" }), confirm),
     ]);
     document.body.appendChild(dialog);
     dialog.showModal();
     (typed ?? confirm).focus();
   });
+}
+
+
+export function tableLoading(headers: readonly string[], rows = 4): HTMLElement {
+  const placeholder = () => el("span", { class: "table-skeleton" });
+  return el("div", { class: "inventory-frame", role: "status", "aria-label": `Loading ${headers[0]?.toLowerCase() ?? "rows"}` },
+    Array.from({ length: rows }, () => el("div", { class: "loading-row", "aria-hidden": "true" },
+      el("span", { class: "loading-mark" }),
+      el("span", { class: "loading-caption" }, placeholder(), placeholder()),
+      placeholder(), placeholder())));
+}
+
+export function providerLabel(type: string, name: string, showType = false): HTMLElement {
+  const providers: Record<string, [string, string]> = {
+    meta_capi: ["∞", "Conversions API"], google_analytics: ["▟", "Web and server"],
+    tiktok_events: ["♪", "Events API"], klaviyo: ["K", "Event profiles"], webhook: ["↗", "Webhook"],
+  };
+  const [mark, description] = Object.hasOwn(providers, type) ? providers[type]! : [name.slice(0, 1), type.replaceAll("_", " ")];
+  return el("div", { class: "row" }, el("span", { class: "provider", "data-kind": type, "aria-hidden": "true" }, mark),
+    el("div", undefined, name, showType ? el("small", undefined, description) : null));
 }

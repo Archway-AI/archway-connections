@@ -262,6 +262,7 @@ export function mountAdminCdpCrudRoutes(
     const res = await deps.db.execute<{
       profile_id: string;
       collection: string;
+      identity_count: number;
       attributes: Record<string, unknown>;
       traits_cache: Record<string, unknown>;
       audiences_cache: Record<string, unknown>;
@@ -270,6 +271,8 @@ export function mountAdminCdpCrudRoutes(
       updated_at: Date | string;
     }>(
       sql`SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+            (SELECT count(*)::integer FROM cdp_identities i
+              WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id) AS identity_count,
             CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
             p.suppressed_at, p.created_at, p.updated_at
           FROM cdp_profiles p
@@ -281,6 +284,7 @@ export function mountAdminCdpCrudRoutes(
     const profiles = res.rows.map((r) => ({
       profile_id: String(r.profile_id),
       collection: String(r.collection),
+      identity_count: r.identity_count,
       attributes: filterRowByPrivacy(graph, graph.parentModel, r.attributes ?? {}, "internal_personalization").row,
       traits: isDefault ? r.traits_cache ?? {} : filterTraitsByPrivacy(graph, r.traits_cache ?? {}, "personalization"),
       audiences: r.audiences_cache ?? {},
@@ -1241,6 +1245,35 @@ export function mountAdminCdpCrudRoutes(
       next_offset: res.rows.length > limit ? offset + limit : null });
   });
 
+  admin.get("/workspaces/:ws/cdp/journeys/:journeyId", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("journeyId");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const journeyId = canonicalUuid(id);
+    const res = await deps.db.execute<{
+      journey_id: string;
+      name: string;
+      version_num: number | null;
+      graph_json: unknown;
+      node_statuses: Record<string, string>;
+    }>(sql`
+      SELECT j.journey_id, j.name, saved.version_num, saved.graph_json,
+        coalesce((SELECT jsonb_object_agg(ns.node_id, ns.status) FROM journey_node_status ns
+          WHERE ns.workspace_id = j.workspace_id AND ns.journey_id = j.journey_id), '{}'::jsonb) AS node_statuses
+      FROM journeys j
+      LEFT JOIN LATERAL (
+        SELECT version_num, graph_json FROM journey_versions
+        WHERE workspace_id = j.workspace_id AND journey_id = j.journey_id
+        ORDER BY version_num DESC LIMIT 1
+      ) saved ON true
+      WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+    `);
+    const row = res.rows[0];
+    if (!row) return c.json({ error: "not_found" }, 404);
+    return c.json({ journey_id: row.journey_id, name: row.name, version_num: row.version_num,
+      graph: row.graph_json ?? null, node_statuses: row.node_statuses });
+  });
+
   admin.post("/workspaces/:ws/cdp/journeys", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -1465,7 +1498,7 @@ export function mountAdminCdpCrudRoutes(
     if (!UUID_RE.test(rawJid) || !nodeId || nodeId.length > 128) return c.json({ error: "not_found" }, 404);
     const journeyId = canonicalUuid(rawJid);
     const body = z
-      .object({ status: z.enum(["draft", "live", "manual", "disabled"]) })
+      .object({ status: z.enum(["draft", "live", "manual", "disabled"]), expected_version_num: z.number().int().positive().optional() })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
     const runStatus = async () => {
@@ -1475,15 +1508,27 @@ export function mountAdminCdpCrudRoutes(
         const exists = await tx.db.execute<{ hit: number }>(
           sql`SELECT 1 AS hit FROM journeys WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid LIMIT 1`,
         );
-        if (exists.rows.length === 0) return false;
+        if (exists.rows.length === 0) return "missing";
+        if (body.data.expected_version_num !== undefined) {
+          const current = await tx.db.execute<{ version_num: number; graph_json: unknown }>(sql`
+            SELECT version_num, graph_json FROM journey_versions
+            WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
+            ORDER BY version_num DESC LIMIT 1
+          `);
+          const version = current.rows[0];
+          if (version?.version_num !== body.data.expected_version_num) return "changed";
+          const graph = JourneyGraphSchema.safeParse(version.graph_json);
+          if (!graph.success || !graph.data.nodes.some((node) => node.id === nodeId)) return "missing";
+        }
         await tx.db.execute(
           sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
               VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${body.data.status}, ${nowIso}::timestamptz)
               ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
         );
-        return true;
+        return "saved";
       });
-      if (!found) return c.json({ error: "not_found" }, 404);
+      if (found === "missing") return c.json({ error: "not_found" }, 404);
+      if (found === "changed") return c.json({ error: "journey_changed", detail: "This journey changed. Reopen it before updating a step." }, 409);
       return c.json({ journey_id: journeyId, node_id: nodeId, status: body.data.status });
     };
     if (body.data.status === "live") {
@@ -1495,7 +1540,8 @@ export function mountAdminCdpCrudRoutes(
           actionType: "connections.journey.go_live",
           riskTier: "high",
           summary: `Promote journey ${journeyId} node ${nodeId} to live`,
-          impactPreview: { journey_id: journeyId, node_id: nodeId, status: "live" },
+          impactPreview: { journey_id: journeyId, node_id: nodeId, status: "live",
+            ...(body.data.expected_version_num === undefined ? {} : { expected_version_num: body.data.expected_version_num }) },
         },
         runStatus,
       );

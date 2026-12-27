@@ -127,7 +127,7 @@ export function KlaviyoListComparison({ sync, disabled }: { sync: CohortSyncReco
   return (
     <Dialog open={comparison !== null} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
-        <Button className="mt-1" size="sm" variant="secondary" disabled={disabled}>Compare list</Button>
+        <Button size="sm" variant="ghost" disabled={disabled}>Compare list</Button>
       </DialogTrigger>
       {comparison && (
         <DialogContent className="max-h-[88vh] overflow-y-auto">

@@ -89,6 +89,10 @@ export const CDP_WRITE_ROUTES = {
     params: ["syncId"],
     body: "none",
   }),
+  warehouseRun: spec("POST", (p) => `/retl/syncs/${p["syncId"]}/run`, {
+    params: ["syncId"],
+    body: "none",
+  }),
   objectTypeUpsert: spec("POST", () => "/cdp/objects/types"),
   objectRecordsUpsert: spec("POST", (p) => `/cdp/objects/${p["slug"]}/records`, {
     params: ["slug"],

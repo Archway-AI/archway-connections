@@ -1,19 +1,20 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, TrendingUp } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { PageActions } from "@archwayai/ui/frame";
+import { MoreActions } from "../../components/MoreActions.tsx";
 import {
-  Badge,
+  DataTable,
+  Disclosure,
+  Facts,
   Button,
   Card,
-  CardContent,
-  CardDescription,
+
   CardHeader,
   CardTitle,
-  EmptyState,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatCount, formatRelativeTime } from "../../lib/format.ts";
+import { eventLabel, formatCount, formatRelativeTime } from "../../lib/format.ts";
 import { formatMetricCount, METRIC_WINDOWS, type MetricEntry, type MetricsResponse } from "../../lib/cdp-types.ts";
 import { errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { ErrorAlert, ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
@@ -26,7 +27,7 @@ export default function MetricsPage() {
   const [data, setData] = useState<MetricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const [selectedEvent, setSelectedEvent] = useState<string | null>(null);
   const [segmentFor, setSegmentFor] = useState<MetricEntry | null>(null);
 
   const load = useCallback(async () => {
@@ -45,147 +46,96 @@ export default function MetricsPage() {
     void load();
   }, [load]);
 
-  const toggle = (name: string) =>
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-
   const metrics = data?.metrics ?? [];
+  const selected = metrics.find((metric) => metric.event_name === selectedEvent) ?? metrics[0];
+  const state = error && !data ? "failed" : loading && !data ? "loading" : "ready";
+  const fieldName = (name: string) => {
+    const words = name.replaceAll("_", " ");
+    return words.slice(0, 1).toUpperCase() + words.slice(1);
+  };
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-          <div>
-            <CardTitle>Event metrics</CardTitle>
-            <CardDescription>
-              Volume per event name. A leading &ldquo;≥&rdquo; means the sample of the latest{" "}
-              {data ? formatCount(data.sample.limit) : "200"} events does not reach that far back, so the
-              count is a lower bound. The 30d count is exact for the top 10 events from the overview.
-            </CardDescription>
-          </div>
-          <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load()} className="gap-1.5">
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>Refresh</span>
-          </Button>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <ErrorAlert message={error ?? access.error} />
-          {!loading && metrics.length === 0 ? (
-            <EmptyState
-              icon={<TrendingUp className="size-5 text-ds-muted" aria-hidden="true" />}
-              title="No events yet"
-              description="Metrics appear once this workspace receives events."
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[44rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line text-ds-muted">
-                    <th className="py-2 pr-3 font-medium">Event</th>
-                    {METRIC_WINDOWS.map((w) => (
-                      <th key={w} className="py-2 pr-3 text-right font-medium">
-                        {w}
-                      </th>
-                    ))}
-                    <th className="py-2 pr-3 text-right font-medium">Last seen</th>
-                    <th className="py-2 text-right font-medium">Segment</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft">
-                  {metrics.map((m) => {
-                    const open = expanded.has(m.event_name);
-                    return (
-                      <Fragment key={m.event_name}>
-                        <tr>
-                          <td className="py-2.5 pr-3">
-                            <button
-                              type="button"
-                              className="flex items-center gap-1 font-medium text-ds-foreground"
-                              aria-expanded={open}
-                              aria-label={`${open ? "Hide" : "Show"} sampled properties of ${m.event_name}`}
-                              onClick={() => toggle(m.event_name)}
-                            >
-                              {open ? (
-                                <ChevronDown className="size-3.5" aria-hidden="true" />
-                              ) : (
-                                <ChevronRight className="size-3.5" aria-hidden="true" />
-                              )}
-                              <span className="aui-mono">{m.event_name}</span>
-                            </button>
-                          </td>
-                          {METRIC_WINDOWS.map((w) => (
-                            <td key={w} className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                              {formatMetricCount(m.volume[w])}
-                            </td>
-                          ))}
-                          <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                            {formatRelativeTime(m.last_seen_at)}
-                          </td>
-                          <td className="py-2.5 text-right">
-                            <WriteButton
-                              canWrite={access.canWrite}
-                              variant="secondary"
-                              size="sm"
-                              aria-label={`Build segment from ${m.event_name}`}
-                              onClick={() => setSegmentFor(m)}
-                            >
-                              Build segment
-                            </WriteButton>
-                          </td>
-                        </tr>
-                        {open ? (
-                          <tr>
-                            <td colSpan={METRIC_WINDOWS.length + 3} className="bg-ds-subtle/40 px-3 py-2">
-                              {m.properties.length === 0 ? (
-                                <p className="text-ds-muted">No properties in the sampled events.</p>
-                              ) : (
-                                <table className="w-full max-w-xl text-left">
-                                  <thead>
-                                    <tr className="text-ds-muted">
-                                      <th className="py-1 pr-3 font-medium">Property</th>
-                                      <th className="py-1 pr-3 font-medium">Types</th>
-                                      <th className="py-1 text-right font-medium">Seen (of {formatCount(m.sampled)})</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {m.properties.map((p) => (
-                                      <tr key={p.key}>
-                                        <td className="aui-mono py-1 pr-3 text-ds-foreground">{p.key}</td>
-                                        <td className="py-1 pr-3">
-                                          {p.types.map((t) => (
-                                            <Badge key={t} tone="neutral" className="mr-1">
-                                              {t}
-                                            </Badge>
-                                          ))}
-                                        </td>
-                                        <td className="aui-num py-1 text-right text-ds-muted">{formatCount(p.seen)}</td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              )}
-                            </td>
-                          </tr>
-                        ) : null}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+    <div className="grid min-w-0 gap-5">
+      <PageActions><MoreActions onRefresh={() => void load()} refreshing={loading} /></PageActions>
       {activeWorkspaceId && <JourneyLift key={activeWorkspaceId} />}
-
-      {segmentFor ? (
-        <BuildSegmentDialog metric={segmentFor} workspaceId={activeWorkspaceId} onClose={() => setSegmentFor(null)} />
-      ) : null}
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ErrorAlert message={access.error ?? (data ? error : null)} />
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_340px] [--aui-table-actions-width:8rem]">
+        <DataTable<MetricEntry>
+          label="Events"
+          rows={metrics}
+          rowId={(metric) => metric.event_name}
+          rowLabel={(metric) => eventLabel(metric.event_name)}
+          currentId={selected?.event_name}
+          onOpen={(metric) => setSelectedEvent(metric.event_name)}
+          keyboardNavigation
+          state={state}
+          loadingRows={4}
+          message={error ?? undefined}
+          onRetry={load}
+          columns={[
+            { id: "event", label: "Event", phone: "primary", cell: (metric) => eventLabel(metric.event_name) },
+            { id: "count", label: "Count, 30 days", phone: "value", align: "right", cell: (metric) => formatMetricCount(metric.volume["30d"]) },
+            { id: "last", width: "27%", label: "Last seen", phone: "secondary", cell: (metric) => formatRelativeTime(metric.last_seen_at) },
+          ]}
+          {...(access.canWrite ? { rowActions: (metric) => (
+            <WriteButton canWrite variant="secondary" size="sm" onClick={() => setSegmentFor(metric)}>Build group</WriteButton>
+          ) } : {})}
+        />
+        {selected && (
+          <Card>
+            <CardHeader><CardTitle>{eventLabel(selected.event_name)} fields</CardTitle></CardHeader>
+            <div className="divide-y divide-ds-line">
+              {selected.properties.length ? (
+                <dl className="divide-y divide-ds-line">
+                  {selected.properties.map(property => (
+                    <div key={property.key} className="flex min-h-10 items-center justify-between gap-2 px-4 py-2 text-sm">
+                      <dt>{property.key === "order_id" ? "Order number" : fieldName(property.key)}</dt>
+                      <dd className="text-[13px] text-ds-muted">{property.types.map(type => type === "string" ? "Text" : type === "array" ? "List" : fieldName(type)).join(", ")}</dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : <p className="text-sm text-ds-muted">No fields in the sampled events.</p>}
+              <Disclosure summary="For developers" className="px-4 [&_summary]:min-h-11 [&_summary]:flex-row-reverse [&_summary]:justify-between [&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground!">
+                <Facts items={selected.properties.map((property) => ({
+                  label: property.key, value: `${formatCount(property.seen)} of ${formatCount(selected.sampled)} sampled events`,
+                }))} />
+              </Disclosure>
+            </div>
+          </Card>
+        )}
+      </div>
+      {data && (
+        <section className="grid min-w-0 overflow-hidden [--aui-table-actions-width:11.75rem] rounded-ds-md border border-ds-line [&>[data-slot=data-table]]:border-0! [&>[data-slot=data-table]]:rounded-none!">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line px-4 py-3">
+            <h2 className="font-medium">Recent event sample</h2>
+            <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load()}>Refresh</Button>
+          </div>
+          <DataTable<MetricEntry>
+            label="Recent event sample"
+            rows={metrics}
+            rowId={(metric) => metric.event_name}
+            columns={[
+              { id: "event", label: "Event", phone: "primary", cell: (metric) => eventLabel(metric.event_name) },
+              ...METRIC_WINDOWS.map((window) => ({
+                id: window,
+                width: "8.5rem",
+                phone: window === "24h" ? "value" as const : "secondary" as const,
+                label: { "24h": "24 h sample", "7d": "7 days", "30d": "30 days" }[window],
+                align: "right" as const,
+                cell: (metric: MetricEntry) => formatMetricCount(metric.volume[window]),
+              })),
+            ]}
+            {...(access.canWrite ? { rowActions: (metric) => (
+              <WriteButton canWrite variant="secondary" size="sm" className="max-w-full whitespace-normal" onClick={() => setSegmentFor(metric)}>Open in group builder</WriteButton>
+            ) } : {})}
+          />
+          <p className="border-t border-ds-line px-4 py-3.5 text-[13px] text-ds-muted">
+            Latest {formatCount(data.sample.size)} events and available totals{data.sample.size < data.sample.limit && ` (up to ${formatCount(data.sample.limit)})`}.
+          </p>
+        </section>
+      )}
+      {segmentFor && <BuildSegmentDialog metric={segmentFor} workspaceId={activeWorkspaceId} onClose={() => setSegmentFor(null)} />}
     </div>
   );
 }

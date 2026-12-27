@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
-import { Button, Input } from "@archwayai/ui/ui";
+import { useRef, useState } from "react";
+import { Lock } from "lucide-react";
+import { Button, DialogFooter, Disclosure, Input } from "@archwayai/ui/ui";
 import {
   CONSENT_DEFAULTS,
   previewProfileCsv,
@@ -24,7 +25,7 @@ function ConsentOptions() {
       <option value="">Leave unchanged</option>
       {CONSENT_DEFAULTS.map((c) => (
         <option key={c} value={c}>
-          {c}
+          {c === "subscribed" ? "Subscribed" : c === "unsubscribed" ? "Unsubscribed" : "Not subscribed"}
         </option>
       ))}
     </>
@@ -32,30 +33,36 @@ function ConsentOptions() {
 }
 
 function IssueTable({ title, rows, tone }: { readonly title: string; readonly rows: readonly { row: number; message: string }[]; readonly tone: "err" | "warn" }) {
+  const [limit, setLimit] = useState(tone === "err" ? 2 : 3);
   if (rows.length === 0) return null;
   return (
-    <div className="space-y-1">
-      <h4 className={`text-xs font-medium ${tone === "err" ? "text-ds-danger" : "text-ds-foreground"}`}>
+    <div className={tone === "err" ? "grid overflow-hidden rounded-ds-md border border-ds-line [&>div]:border-0 [&>button]:border-t [&>button]:border-ds-line [&>button]:p-3" : "grid gap-2"}>
+      <h4 className={`sr-only ${tone}`}>
         {title} ({rows.length})
       </h4>
-      <div className="max-h-40 overflow-y-auto">
-        <table className="w-full text-left text-xs">
-          <thead>
-            <tr className="text-ds-muted">
-              <th className="pr-3 font-medium">Row</th>
-              <th className="font-medium">Message</th>
+      <div className="max-h-60 overflow-y-auto rounded-ds-md border border-ds-line">
+        <table className="w-full text-left text-[14px]! [&_th]:px-4 [&_th]:h-9 [&_td]:px-4 [&_td]:h-12 [&_td]:text-[14px]!">
+          <thead className="border-b border-ds-line text-xs">
+            <tr className="text-ds-dim">
+              <th className="w-20 font-normal">Row</th>
+              <th className="font-normal">Problem</th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((r, i) => (
+          <tbody className="divide-y divide-ds-line [&_td]:py-2">
+            {rows.slice(0, limit).map((r, i) => (
               <tr key={`${r.row}-${i}`}>
-                <td className="aui-num pr-3 text-ds-muted">{r.row}</td>
+                <td className="aui-num pr-3 text-ds-foreground">{r.row}</td>
                 <td className="text-ds-foreground">{r.message}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <button type="button" disabled={limit >= rows.length} onClick={() => setLimit(limit + 10)}
+        title={limit < rows.length ? "Show more" : undefined}
+        className="text-left text-[13px]! font-normal text-ds-muted enabled:cursor-pointer enabled:hover:underline">
+        {Math.min(limit, rows.length)} of {rows.length} {title === "Rows that will be skipped" ? "shown. These rows are skipped." : `${title.toLowerCase()} shown`}
+      </button>
     </div>
   );
 }
@@ -70,10 +77,13 @@ export function ImportCsvDialog({
   readonly onImported: () => void;
 }) {
   const action = useAction();
+  const fileRead = useRef(0);
+  const [reading, setReading] = useState(false);
   const [text, setText] = useState<string | null>(null);
   const [fileName, setFileName] = useState("");
   const [preview, setPreview] = useState<CsvPreview | null>(null);
-  const [source, setSource] = useState("csv_import");
+  const [source, setSource] = useState<"csv_import" | "BigQuery" | "custom">("csv_import");
+  const [sourceName, setSourceName] = useState("");
   const [emailConsent, setEmailConsent] = useState<ConsentDefault>("");
   const [smsConsent, setSmsConsent] = useState<ConsentDefault>("");
   const [tcpaSenderId, setTcpaSenderId] = useState("");
@@ -82,14 +92,17 @@ export function ImportCsvDialog({
   const [result, setResult] = useState<ProfileImportResponse | null>(null);
   const [failedRows, setFailedRows] = useState<readonly { row: number; message: string }[]>([]);
 
-  const needsTcpaProof =
-    smsConsent === "subscribed" ||
-    Boolean(preview?.columns.some((c) => c.name.toLowerCase() === "sms_consent"));
+  const needsTcpaProof = Boolean(preview?.hasTextSubscriptions ||
+    (smsConsent === "subscribed" && preview?.hasPhonesWithoutTextConsent));
+  const proofMissing = needsTcpaProof && (!tcpaSenderId.trim() || !/^[a-f0-9]{64}$/i.test(tcpaDisclosureHash.trim()));
+  const importableRows = preview ? preview.rowCount - preview.rowIssues.length : 0;
 
   const onFile = async (file: File | null) => {
+    const read = ++fileRead.current;
     setResult(null);
     setFailedRows([]);
     setReadError(null);
+    setReading(false);
     if (!file) {
       setText(null);
       setPreview(null);
@@ -103,20 +116,25 @@ export function ImportCsvDialog({
       setReadError("CSV file exceeds the 8 MiB limit.");
       return;
     }
+    setReading(true);
     try {
       const content = await file.text();
+      if (read !== fileRead.current) return;
       setText(content);
       setFileName(file.name);
       setPreview(previewProfileCsv(content));
     } catch (err) {
+      if (read !== fileRead.current) return;
       setText(null);
       setPreview(null);
       setReadError(errorText(err, "Could not read the file."));
+    } finally {
+      if (read === fileRead.current) setReading(false);
     }
   };
 
   const upload = async () => {
-    if (text === null || !preview || preview.fatal) return;
+    if (reading || proofMissing || !importableRows || text === null || !preview || preview.fatal) return;
     setResult(null);
     setFailedRows([]);
     const res = await action.run(async () => {
@@ -126,8 +144,8 @@ export function ImportCsvDialog({
           workspaceId,
           csv: text,
           query: {
-            source: source.trim() || undefined,
             report: "skips",
+            source: source === "custom" ? sourceName.trim() || undefined : source,
             default_email_consent: emailConsent || undefined,
             default_sms_consent: smsConsent || undefined,
             tcpa_sender_id: tcpaSenderId.trim() || undefined,
@@ -145,132 +163,124 @@ export function ImportCsvDialog({
     }
   };
 
+  if (result) return (
+    <Modal open onClose={onClose} width="max-w-[40rem]" title="Import results" description={fileName}>
+      <div className="grid gap-4">
+        <dl role="status" className="grid grid-cols-3 divide-x divide-ds-line rounded-ds-md border border-ds-line">
+          {([["Imported", result.imported], ["Updated", result.updated], ["Skipped", result.skipped]] as const).map(([label, count]) => (
+            <div key={label} className="p-4">
+              <dt className="text-[13px] text-ds-muted">{label}</dt>
+              <dd className="aui-num text-2xl font-semibold">{count.toLocaleString("en-US")}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="text-sm">Invalid rows {result.errors.length}{result.skip_counts && result.skipped > 0 &&
+          <> · Duplicates {result.skip_counts.duplicate} · Unchanged {result.skip_counts.unchanged} · Refused {result.skip_counts.refused}</>}</p>
+        <IssueTable title="Errors" rows={result.errors} tone="err" />
+        {result.warnings.length === 1 && result.warnings[0] ? (
+          <p className="break-words text-[13px] text-ds-muted">
+            Row {result.warnings[0].row} · {result.warnings[0].message}
+          </p>
+        ) : <IssueTable title="Warnings" rows={result.warnings} tone="warn" />}
+      </div>
+      <DialogFooter><Button variant="primary" size="sm" onClick={onClose}>Close</Button></DialogFooter>
+    </Modal>
+  );
+
+  const columnDetails = preview?.columns.length ? (
+    <Disclosure summary="For developers">
+      {preview.columns.map((column) => <p key={column.name}>{column.name} · {column.role}</p>)}
+    </Disclosure>
+  ) : null;
+
   return (
-    <Modal open onClose={onClose} wide title="Import profiles from CSV" description="Upload a CSV with at least one identifier column: email, phone, external_id or customer_id.">
+    <Modal open onClose={() => { if (!action.pending) onClose(); }} width="max-w-[40rem]" title="Import people from a CSV file" description="Use a CSV up to 8 MiB and 10,000 rows. Include an email, phone, customer number or external ID.">
       <div className="space-y-3">
-        <Field label="CSV file" htmlFor="import-file" hint="Up to 8 MiB and 10,000 rows. Other columns become traits.">
-          <input
+        <Field label="File" htmlFor="import-file">
+          <label className="relative flex w-full cursor-pointer items-center rounded-ds-sm border border-ds-muted px-3 py-2 text-sm has-[:focus-visible]:ring-2">
+            <span className="truncate">{fileName || "Choose file"}</span>
+            <input
             id="import-file"
             type="file"
             accept=".csv,text/csv"
-            className="block text-xs text-ds-muted"
+            disabled={action.pending}
+            className="absolute inset-0 w-full cursor-pointer opacity-0"
             onChange={(e) => void onFile(e.target.files?.[0] ?? null)}
           />
+          </label>
         </Field>
         <ErrorAlert message={readError} />
 
-        {preview ? (
-          <div className="space-y-2 rounded-ds-sm border border-ds-line p-3 text-xs">
-            <p className="text-ds-foreground">
-              {fileName}: {preview.rowCount.toLocaleString("en-US")} rows, {preview.columns.length} columns.
-            </p>
-            {preview.fatal ? (
-              <p role="alert" className="text-ds-danger">
-                {preview.fatal}
-              </p>
-            ) : null}
-            {preview.columns.length > 0 ? (
-              <ul className="flex flex-wrap gap-1.5">
-                {preview.columns.map((c) => (
-                  <li key={c.name} className="rounded-ds-sm bg-ds-subtle px-2 py-0.5">
-                    <span className="aui-mono text-ds-foreground">{c.name}</span>{" "}
-                    <span className="text-ds-muted">{c.role}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            {preview.widthMismatches.length > 0 ? (
-              <p className="text-ds-danger">
-                Rows with a different number of columns than the header: {preview.widthMismatches.join(", ")}
-              </p>
-            ) : null}
-            {preview.sample.length > 0 ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left">
-                  <thead>
-                    <tr className="text-ds-muted">
-                      {preview.columns.map((c) => (
-                        <th key={c.name} className="pr-3 font-medium">
-                          {c.name}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.sample.map((row, i) => (
-                      <tr key={i}>
-                        {row.map((cell, j) => (
-                          <td key={j} className="max-w-[10rem] truncate pr-3 text-ds-foreground">
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+        {reading && <p role="status" className="text-[13px]! text-ds-muted">Reading file…</p>}
+        {preview && !reading && <div className="grid gap-1 text-[13px] text-ds-dim">
+          <p>{preview.rowCount.toLocaleString("en-US")} rows{preview.rowIssues.length ?
+            `, ${preview.rowIssues.length.toLocaleString("en-US")} with errors` : ""}</p>
+          {preview.fatal && <p role="alert" className="text-ds-danger">{preview.fatal}</p>}
+        </div>}
 
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="Source" htmlFor="import-source">
-            <Input id="import-source" value={source} maxLength={48} onChange={(e) => setSource(e.target.value)} />
+            <NativeSelect className="text-sm!" id="import-source" value={source} disabled={action.pending}
+              onChange={e => {
+                const value = e.target.value;
+                setSource(value === "custom" || value === "BigQuery" ? value : "csv_import");
+                setSourceName("");
+              }}>
+              <option value="csv_import">CSV import</option>
+              <option value="BigQuery">BigQuery</option>
+              <option value="custom">Other source</option>
+            </NativeSelect>
+            {source === "custom" && <Input aria-label="Source name" placeholder="Source" value={sourceName} maxLength={48} disabled={action.pending} onChange={(e) => setSourceName(e.target.value)} />}
           </Field>
-          <Field label="Default email consent" htmlFor="import-email-consent">
-            <NativeSelect id="import-email-consent" value={emailConsent} onChange={(e) => setEmailConsent(consentFrom(e.target.value))}>
+          <Field label="Email consent" htmlFor="import-email-consent">
+            <NativeSelect className="text-sm!" id="import-email-consent" value={emailConsent} disabled={action.pending} onChange={(e) => setEmailConsent(consentFrom(e.target.value))}>
               <ConsentOptions />
             </NativeSelect>
           </Field>
-          <Field label="Default SMS consent" htmlFor="import-sms-consent">
-            <NativeSelect id="import-sms-consent" value={smsConsent} onChange={(e) => setSmsConsent(consentFrom(e.target.value))}>
+          <Field label="Text consent" htmlFor="import-sms-consent">
+            <NativeSelect className="text-sm!" id="import-sms-consent" value={smsConsent} disabled={action.pending} onChange={(e) => setSmsConsent(consentFrom(e.target.value))}>
               <ConsentOptions />
             </NativeSelect>
           </Field>
         </div>
-        {needsTcpaProof ? (
+        <p className="text-[13px]! text-ds-muted">
+          Defaults fill blank consent cells. Subscribe someone only when they agreed to receive messages.
+        </p>
+        {needsTcpaProof ? <>
+          <p className="text-[13px]! text-ds-muted">Text subscriptions need proof of consent.</p>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="TCPA sender ID" htmlFor="import-tcpa-sender" hint="Required when importing SMS subscribed rows.">
-              <Input id="import-tcpa-sender" value={tcpaSenderId} maxLength={64} placeholder="+18005550100" onChange={(e) => setTcpaSenderId(e.target.value)} />
+            <Field label="Text sender ID" htmlFor="import-tcpa-sender" hint="Required. Up to 64 characters.">
+              <Input id="import-tcpa-sender" value={tcpaSenderId} maxLength={64} placeholder="Enter sender ID"
+                disabled={action.pending} onChange={(event) => setTcpaSenderId(event.target.value)} />
             </Field>
-            <Field label="TCPA disclosure SHA-256" htmlFor="import-tcpa-hash" hint="64-character hex SHA-256 of the opt-in disclosure.">
-              <Input id="import-tcpa-hash" value={tcpaDisclosureHash} maxLength={64} placeholder="64-hex SHA-256" onChange={(e) => setTcpaDisclosureHash(e.target.value)} />
+            <Field label="Opt-in proof" htmlFor="import-tcpa-hash" hint="Required. Use the proof from your sign-up form (64 hexadecimal characters, SHA-256).">
+              <Input id="import-tcpa-hash" value={tcpaDisclosureHash} maxLength={64} placeholder="Enter proof"
+                disabled={action.pending} onChange={(event) => setTcpaDisclosureHash(event.target.value)} />
             </Field>
           </div>
-        ) : null}
-        <p className="text-[0.6875rem] text-ds-muted">
-          Defaults apply to rows without an email_consent or sms_consent column value. Only mark rows subscribed when you hold that consent.
-        </p>
+        </> : <p className="text-[13px]! text-ds-muted">Subscribing people to texts requires a sender ID and proof of their opt-in.</p>}
+        {needsTcpaProof && columnDetails}
+        {preview && <IssueTable title="Rows that will be skipped" rows={preview.rowIssues} tone="warn" />}
 
-        <ErrorAlert message={action.error} />
-        {result ? (
-          <p role="status" className="rounded-ds-sm border border-ds-ok/40 bg-ds-ok-soft px-3 py-2 text-xs text-ds-foreground">
-            Imported {result.imported}, updated {result.updated}, skipped {result.skipped}. Invalid rows {result.errors.length}.
-            {result.skip_counts && result.skipped > 0 ? (
-              <span className="mt-1 block">
-                Duplicates {result.skip_counts.duplicate} · Unchanged {result.skip_counts.unchanged} · Refused {result.skip_counts.refused}
-              </span>
-            ) : null}
-          </p>
-        ) : null}
-        <IssueTable title="Errors" rows={result?.errors ?? failedRows} tone="err" />
-        <IssueTable title="Warnings" rows={result?.warnings ?? []} tone="warn" />
-
-        <div className="flex justify-end gap-2">
+        <ErrorAlert code={action.code} message={action.error} />
+        <IssueTable title="Errors" rows={failedRows} tone="err" />
+        {!needsTcpaProof && columnDetails}
+      </div>
+      <DialogFooter>
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
-            {result ? "Close" : "Cancel"}
+            Cancel
           </Button>
           <Button
             type="button"
             variant="primary"
             size="sm"
             onClick={() => void upload()}
-            disabled={action.pending || !preview || preview.fatal !== null || result !== null}
+            disabled={reading || action.pending || !preview || preview.fatal !== null || !importableRows || proofMissing}
           >
-            {action.pending ? "Importing…" : "Import"}
+            {proofMissing && <Lock aria-hidden className="size-3.5" />}
+            {action.pending ? "Importing…" : importableRows ? `Import ${importableRows.toLocaleString("en-US")} rows` : "Import"}
           </Button>
-        </div>
-      </div>
+      </DialogFooter>
     </Modal>
   );
 }

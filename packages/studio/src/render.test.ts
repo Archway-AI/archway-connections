@@ -7,7 +7,6 @@ import vm from "node:vm";
 import { buildClientBundle, generatedSource } from "./bundle.ts";
 import { CLIENT_BUNDLE } from "./client-bundle.generated.ts";
 import { createStudioRouter, renderStudioHtml, studioResponse } from "./render.ts";
-import { STUDIO_TABS } from "./tabs.ts";
 
 const SRC = fileURLToPath(new URL(".", import.meta.url));
 
@@ -57,7 +56,8 @@ describe("renderStudioHtml", () => {
   it("sends the strict security headers", () => {
     const { headers } = renderStudioHtml();
     const csp = cspOf(headers);
-    assert.deepEqual([...csp.keys()], ["default-src", "connect-src", "frame-ancestors", "base-uri", "form-action", "script-src", "style-src"]);
+    assert.deepEqual([...csp.keys()], ["default-src", "connect-src", "frame-ancestors", "base-uri", "form-action", "script-src", "style-src", "font-src"]);
+    assert.equal(csp.get("font-src"), "data:");
     assert.equal(csp.get("default-src"), "'none'");
     assert.equal(csp.get("connect-src"), "'self'");
     assert.equal(csp.get("frame-ancestors"), "'none'");
@@ -275,11 +275,12 @@ describe("the page script in a browser-like DOM", () => {
       [`${W}/sources`]: [{ id: "s1", name: "Pixel", kind: "pixel" }],
       [`${W}/events`]: [{ id: 1, event_id: "e1", event_name: hostile, source_id: "s1", occurred_at: "2026-01-01T00:00:00Z", received_at: "2026-01-01T00:00:00Z", consent_scope: "marketing", payload: {}, deliveries: [{ destination_id: "d1", status: "delivered", attempts: 1, last_error: null }] }],
       [`${W}/destination-money`]: { destinations: [] },
-      [`${W}/analytics/overview`]: { consent: [{ scope: "marketing", events: 4 }], destinations: [] },
+      [`${W}/analytics/overview`]: { consent: [{ scope: "marketing", events: 4 }], destinations: [{ name: "Ads", delivered: 1, failed: 3, blocked_consent: 0, pending: 0, success_rate: 0.25 }] },
       [`${W}/destinations/d1/health`]: { destination_id: "d1", type: "meta", enabled: true, test_mode: false, window_hours: 24, needs_reauth: false, paused: true, paused_reason: hostile, counts: { delivered: 3 }, success_rate: 1, queue: { pending: 0, in_flight: 0 }, last_error: null, last_success_at: null, match_inputs: { events: 3, present: { em: 3 } } },
       [`${W}/tracking-plans`]: { tracking_plans: [] },
       [`${W}/tracking-plans/violations`]: { violations: [] },
       [`${W}/log`]: { entries: [], next_before_id: null },
+      [`${W}/engine-rejections`]: [],
       [`${W}/erasures`]: [],
       [`${W}/cdp/data-graph`]: { graph: { parentModel: "customers", models: { customers: { name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id", columns: { country: { name: "country", valueType: "string", privacy: "sync_blocked", sensitivity: "internal" } } } } }, version: 1, isDefault: false },
       [`${W}/cdp/audiences`]: { audiences: [] },
@@ -290,6 +291,8 @@ describe("the page script in a browser-like DOM", () => {
       [`${W}/cdp/suppressions`]: { suppressions: [], next_cursor: null },
       [`${W}/studio/overview`]: { top_event_names: [] },
       [`${W}/cdp/journeys`]: { journeys: [{ journey_id: JOURNEY, name: "Winback", status: "active", updated_at: "2026-01-01T00:00:00Z", latest_version_num: 2, active_runs: 4 }] },
+      [`${W}/cdp/journeys/${JOURNEY}`]: { journey_id: JOURNEY, name: "Winback", version_num: 2,
+        graph: { entryNodeId: "saved-entry", nodes: [{ id: "saved-entry", type: "end" }] }, node_statuses: { "saved-entry": "manual" } },
       [`${W}/cdp/journeys/${JOURNEY}/runs`]: { journey_id: JOURNEY, runs: [] },
       [`${W}/cdp/journeys/${JOURNEY}/lift`]: LIFT_WITH_SRM,
       [`${W}/cdp/profiles/decision`]: {
@@ -332,7 +335,7 @@ describe("the page script in a browser-like DOM", () => {
     vm.runInContext(script, context);
 
     const text = () => root.textContent;
-    assert.match(text(), /Connect a workspace/);
+    assert.match(text(), /Sign in to Connections/);
     const nav = all(root, (e) => e.tagName === "NAV")[0]!;
     assert.equal(nav.hidden, true);
     const form = all(root, (e) => e.tagName === "FORM")[0]!;
@@ -355,31 +358,45 @@ describe("the page script in a browser-like DOM", () => {
     assert.ok(text().includes(hostile), "hostile text is shown verbatim");
     assert.equal(all(root, (e) => e.tagName === "IMG").length, 0, "and never becomes markup");
     const tabs = all(nav, (e) => e.tagName === "BUTTON");
-    assert.deepEqual(tabs.map((b) => b.getAttribute("data-tab")), [...STUDIO_TABS]);
+    assert.deepEqual(tabs.map((b) => b.getAttribute("data-tab")), ["destinations", "audiences", "metrics", "suppressions", "objects", "inspector", "governance"]);
 
     // Every surface renders against the API without an error, and API text stays text everywhere.
     const statusLine = all(root, (e) => e.getAttribute("role") === "status")[0]!;
     const expectations: Record<string, RegExp> = {
-      inspector: /Live events[\s\S]*Order trace[\s\S]*Profile Decision API[\s\S]*Source connectors \(preview & replay\)[\s\S]*invoice_paid/,
-      destinations: /Ads[\s\S]*circuit open[\s\S]*Reconciliation and signal quality/,
-      governance: /Tracking plan[\s\S]*Contract violations[\s\S]*Consent audit[\s\S]*Erasure requests/,
-      audiences: /Audience builder[\s\S]*audience-ir\/1[\s\S]*sync blocked[\s\S]*Static lists[\s\S]*Import profiles from CSV[\s\S]*Cohort syncs[\s\S]*No cohort syncs/,
-      objects: /Custom object types[\s\S]*No custom object types yet/,
-      suppressions: /Suppressions[\s\S]*No suppressions match[\s\S]*Suppress contacts/,
+      inspector: /Live[\s\S]*Order trace[\s\S]*Source connectors[\s\S]*Event data[\s\S]*invoice_paid[\s\S]*Profile decision/,
+      destinations: /Destination[\s\S]*Success, 24 h[\s\S]*Failed, 24 h[\s\S]*Ads[\s\S]*circuit open[\s\S]*More numbers/,
+      governance: /Events 1[\s\S]*Rule sets[\s\S]*Did not match[\s\S]*Rejected 0[\s\S]*Deletion requests[\s\S]*Consent history/,
+      audiences: /Edit group[\s\S]*audience-ir\/1[\s\S]*sync blocked[\s\S]*No static lists[\s\S]*Import profiles from CSV[\s\S]*Cohort syncs[\s\S]*No cohort syncs/,
+      objects: /Record types[\s\S]*No record types yet/,
+      suppressions: /Do not contact[\s\S]*Add contacts[\s\S]*No contact blocks match/,
       metrics: /Event metrics[\s\S]*lower bound[\s\S]*Build segment/,
-      journeys: /Journey canvas[\s\S]*30-day virtual clock[\s\S]*Holdout lift \(CUPED · mSPRT · SRM\)[\s\S]*Frequency caps & quiet hours[\s\S]*does not serve frequency caps yet/,
+      journeys: /Steps[\s\S]*Simulate journey[\s\S]*Compare outcomes[\s\S]*Sending limits[\s\S]*does not serve frequency caps yet/,
     };
     for (const tab of tabs) {
       tab.fire("click");
+      if (tab.getAttribute("data-tab") === "audiences") assert.match(text(), /New list/, "create a list while reads are pending");
       await settle();
       const name = tab.getAttribute("data-tab")!;
       assert.match(text(), expectations[name]!, name);
+      if (name === "destinations") {
+        assert.match(text(), /success rate 25\.0%/i);
+        assert.equal(all(root, e => e.tagName === "DETAILS" && /success rate 25\.0%/i.test(e.textContent)).length, 0);
+      }
       assert.equal(statusLine.textContent, "", `${name}: ${statusLine.textContent}`);
       assert.equal(tab.getAttribute("aria-selected"), "true");
       assert.equal(all(root, (e) => e.tagName === "IMG").length, 0);
     }
-    tabs.find((t) => t.getAttribute("data-tab") === "journeys")!.fire("click");
+    const openJourneys = async () => {
+      tabs.find((t) => t.getAttribute("data-tab") === "audiences")!.fire("click");
+      await settle();
+      const journeys = all(root, (e) => e.getAttribute("role") === "tab" && e.textContent.startsWith("Journeys"))[0]!;
+      journeys.fire("click");
+      await settle();
+      assert.equal(journeys.getAttribute("aria-selected"), "true");
+    };
+    await openJourneys();
     await settle();
+    assert.match(text(), expectations.journeys!);
     assert.equal(all(root, (e) => e.tagName === "G" && e.className.startsWith("tile")).length, 13, "the sample journey draws 13 tiles");
 
     const buttonNamed = (label: string, scope: FakeNode = body) => all(scope, (e) => e.tagName === "BUTTON" && e.textContent === label)[0]!;
@@ -390,23 +407,47 @@ describe("the page script in a browser-like DOM", () => {
       await settle();
     };
 
+    const checkTime = labelled("Check at");
+    assert.match(checkTime.parentNode!.textContent, /15 Jan.*12:00 UTC/);
+    checkTime.value = "2026-01-15T09:00:00-05:00";
+    checkTime.fire("input");
+    assert.match(checkTime.parentNode!.textContent, /15 Jan.*14:00 UTC/);
+    checkTime.value = "2026-01-15T12:00:00Z";
+    checkTime.fire("input");
+
+    const count = labelled("Number of sample profiles");
+    count.value = "5";
+    count.fire("input");
+    const profiles = JSON.parse(labelled("Simulation profiles JSON").value) as { profileId: string }[];
+    assert.equal(new Set(profiles.map(p => p.profileId)).size, 5);
+    const custom = labelled("Simulation profiles JSON");
+    custom.value = '[{"profileId":"custom"}]';
+    custom.fire("input");
+    assert.equal(count.disabled, true, "do not overwrite custom profiles");
+
     // Frequency caps on a server without the routes: the editor still validates, and the server buttons are off.
     assert.match(labelled("Frequency cap policy JSON").value, /"all-daily"/, "the starter draft fills the editor");
     assert.equal(buttonNamed("Save policy").disabled, true);
     const editor = labelled("Frequency cap policy JSON");
     editor.value = JSON.stringify({ rules: [{ id: "a", scope: "fax", maxSends: 0, windowSec: 60 }], quietHours: { startHour: 5, endHour: 5, timezone: "Mars/Base" } });
     editor.fire("input");
+    assert.equal(all(root, (node) => node.tagName === "LABEL" && node.textContent === "Time zone").length, 0,
+      "invalid policy JSON cannot leave a stale time zone editor");
     assert.match(text(), /scope is one of[\s\S]*maxSends is a whole number[\s\S]*distinct start and end hours[\s\S]*IANA timezone/);
 
     // Holdout lift for the selected saved journey, with the SRM alarm raised.
-    all(root, (e) => e.tagName === "TR" && e.textContent.includes("Winback"))[0]!.fire("click");
+    labelled("Open Winback").fire("click");
     await settle();
-    buttonNamed("Measure lift").fire("click");
+    assert.match(labelled("Journey graph JSON").value, /saved-entry/);
+    assert.match(labelled("Steps").textContent, /Manual/);
+    buttonNamed("Compare outcomes").fire("click");
     await settle();
     const [lift] = sent("/lift");
     assert.equal(new URL(lift!.url, "https://x").search, "?currency=USD&windowDays=30&sequentialAlpha=0.05&cupedLookbackDays=30");
     assert.match(text(), /Sample ratio mismatch: holdout is 5\.0% of profiles, expected 10\.0%/);
-    assert.equal(all(root, (e) => e.getAttribute("role") === "alert").length, 1, "SRM is announced as an alert");
+    const ratioAlert = all(root, (e) => e.getAttribute("role") === "alert" && e.textContent.includes("Sample ratio mismatch"));
+    assert.equal(ratioAlert.length, 1, "SRM is announced as an alert");
+    assert.match(text(), /Sample share differs from expected/);
     assert.match(text(), /mSPRT significant at α=0\.05, but SRM voids it[\s\S]*void \(SRM\)[\s\S]*Variance reduction38\.0%/);
     assert.doesNotMatch(statusLine.textContent, /Could not/);
 
@@ -417,22 +458,27 @@ describe("the page script in a browser-like DOM", () => {
     answers[`PUT ${caps}`] = { policy: saved };
     answers[`DELETE ${caps}`] = { deleted: true };
     answers[`${caps}/evaluate`] = { verdict: { allowed: false, reason: "channel_cap", retryAfterSec: 3_600, matchedRuleId: "email-daily" }, policy_applied: true, prior_send_count: 2, at: "2026-01-15T12:00:00Z" };
-    await openTab("journeys");
-    assert.match(text(), /The saved workspace policy[\s\S]*email-daily: at most 1 email send per 1d/);
+    await openJourneys();
+    assert.match(text(), /The saved workspace policy[\s\S]*Most emails a day[\s\S]*1 a day/);
     buttonNamed("Save policy").fire("click");
     await settle();
     assert.deepEqual(JSON.parse(String(sent("/frequency-caps").find((r) => r.init.method === "PUT")!.init.body)), saved);
-    buttonNamed("Dry-run this draft").fire("click");
+    const maximum = all(root, (node) => node.tagName === "LABEL" && node.textContent === "Most emails a day")[0]!;
+    const sends = all(maximum, (node) => node.tagName === "INPUT")[0]!;
+    sends.value = "3";
+    sends.fire("input");
+    assert.match(text(), /3 a day/);
+    buttonNamed("Check limits").fire("click");
     await settle();
     const evaluation = JSON.parse(String(sent("/frequency-caps/evaluate")[0]!.init.body)) as { policy: unknown; channel: string; at: string; prior_sends: unknown[] };
-    assert.deepEqual(evaluation.policy, saved, "the dry run tests the draft in the editor");
+    assert.deepEqual(evaluation.policy, { ...saved, rules: [{ ...saved.rules[0], maxSends: 3 }] }, "the dry run tests the draft in the editor");
     assert.equal(evaluation.channel, "email");
     assert.equal(evaluation.at, "2026-01-15T12:00:00Z");
     assert.equal(evaluation.prior_sends.length, 2);
-    assert.match(text(), /blocked: channel_cap[\s\S]*rule email-daily/);
+    assert.match(text(), /Blocked[\s\S]*Channel cap[\s\S]*Rule email-daily/);
     buttonNamed("Delete policy").fire("click");
     assert.equal(sent("/frequency-caps").some((r) => r.init.method === "DELETE"), false, "nothing is deleted before the operator confirms");
-    buttonNamed("Delete", body).fire("click");
+    buttonNamed("Delete policy", all(body, node => node.tagName === "DIALOG").at(-1)!).fire("click");
     await settle();
     assert.equal(sent("/frequency-caps").filter((r) => r.init.method === "DELETE").length, 1);
     assert.equal(statusLine.textContent, "Frequency caps deleted.");
@@ -444,7 +490,7 @@ describe("the page script in a browser-like DOM", () => {
     lookup.fire("change");
     const identifier = labelled("Identifier");
     identifier.value = "ada@example.com";
-    buttonNamed("Decide").fire("click");
+    buttonNamed("Check profile").fire("click");
     await settle();
     const [decision] = sent("/cdp/profiles/decision");
     assert.equal(decision!.init.method, "POST");
@@ -461,9 +507,16 @@ describe("the page script in a browser-like DOM", () => {
     const [preview] = sent("/sources/connectors/stripe/preview");
     assert.equal((JSON.parse(String(preview!.init.body)) as { payload: { type: string } }).payload.type, "invoice.paid");
     assert.match(text(), /writes 0[\s\S]*1 event\(s\)/);
-    buttonNamed("Dry-run replay plan").fire("click");
+    const replaySource = all(root, (e) => e.tagName === "SELECT" && e.children.some(o => o.textContent === "Choose a source"))[0]!;
+    replaySource.value = "s1";
+    replaySource.fire("change");
+    assert.equal(buttonNamed("Use this checkpoint").disabled, true);
+    buttonNamed("Plan replay").fire("click");
     await settle();
     const plan = JSON.parse(String(sent("/replay-plan")[0]!.init.body)) as { mode: string; source_id: string; deliveries: unknown[] };
+    assert.equal(buttonNamed("Use this checkpoint").disabled, false);
+    buttonNamed("Use this checkpoint").fire("click");
+    assert.equal(labelled("Replay checkpoint JSON").value, '{"version":1}');
     assert.equal(plan.mode, "dry_run");
     assert.equal(plan.source_id, "s1");
     assert.equal(plan.deliveries.length, 1);
@@ -514,11 +567,11 @@ describe("the page script in a browser-like DOM", () => {
     tabs[0]!.fire("click");
     await settle();
 
-    const disconnect = all(root, (e) => e.tagName === "BUTTON" && e.textContent === "Disconnect")[0]!;
+    const disconnect = all(root, (e) => e.tagName === "BUTTON" && e.textContent === "Sign out")[0]!;
     disconnect.fire("click");
     const before = requests.length;
     await settle();
-    assert.match(text(), /Connect a workspace/);
+    assert.match(text(), /Sign in to Connections/);
     assert.equal(nav.hidden, true);
     assert.equal(requests.length, before, "no request after disconnect");
     assert.ok(windowListeners.has("pagehide"), "the page forgets the credential on pagehide");

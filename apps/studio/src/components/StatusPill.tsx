@@ -1,5 +1,6 @@
 "use client";
 
+import type { StudioDestinationSummary } from "../lib/types.ts";
 import { Badge, type BadgeTone } from "@archwayai/ui/ui";
 import { humanizeConsentScope } from "../lib/format.ts";
 
@@ -62,18 +63,43 @@ export function consentScopeTone(scope: string): BadgeTone {
 export function StatusPill({
   status,
   label,
+  quiet,
 }: {
+  readonly quiet?: boolean;
   readonly status: string;
   readonly label?: string | undefined;
 }) {
-  const display =
-    label ??
-    status
-      .replaceAll("_", " ")
-      .replace(/\b\w/g, (c) => c.toUpperCase());
-  return <Badge tone={deliveryStatusTone(status)}>{display}</Badge>;
+  const display = label ?? status.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  const tone = deliveryStatusTone(status);
+  return <Badge className={quiet ? "text-[13px]! font-normal! text-ds-muted!" : ""} tone={quiet && tone === "err" ? "bad" : tone}>{display}</Badge>;
 }
 
 export function ConsentPill({ scope }: { readonly scope: string }) {
   return <Badge tone={consentScopeTone(scope)}>{humanizeConsentScope(scope)}</Badge>;
+}
+
+export function DestinationStatus({
+  destination: d,
+}: {
+  destination: Pick<StudioDestinationSummary, "enabled" | "needs_reauth" | "paused_reason" | "test_mode"> & {
+    breaker_state?: string;
+  };
+}) {
+  return d.needs_reauth ? (
+    <SignedOut />
+  ) : d.paused_reason ? (
+    <Badge tone="warn">Paused</Badge>
+  ) : !d.enabled ? (
+    <Badge tone="idle">Off</Badge>
+  ) : d.breaker_state === "open" ? (
+    <Badge tone="err">Delivery stopped</Badge>
+  ) : d.test_mode ? (
+    <Badge tone="idle">Test mode</Badge>
+  ) : (
+    <Badge tone="ok">On</Badge>
+  );
+}
+
+export function SignedOut() {
+  return <Badge tone="bad" className="text-[13px] font-normal">Signed out</Badge>;
 }

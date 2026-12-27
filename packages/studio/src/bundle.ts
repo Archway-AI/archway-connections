@@ -2,8 +2,8 @@
 //   node packages/studio/src/bundle.ts --write
 // The test suite rebuilds the bundle and fails when the committed file is stale, so the shipped script always matches the typed source.
 //
-// The client is plain ES modules that import only relative siblings. Each one is type-stripped with Node's own stripper,
-// wrapped in a function scope, and wired by name. Anything else (bare imports, side-effect imports, re-exports) is refused.
+// The client is plain ES modules that import relative siblings and the spec money formatter. Each one is type-stripped with Node's own stripper,
+// wrapped in a function scope, and wired by name. Anything else (other bare imports, side-effect imports, re-exports) is refused.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -14,7 +14,7 @@ const SRC = dirname(fileURLToPath(import.meta.url));
 export const CLIENT_ENTRY = "app.ts";
 export const GENERATED_FILE = "client-bundle.generated.ts";
 
-const IMPORT_RE = /^import\s*\{([^}]*)\}\s*from\s*"(\.{1,2}\/[^"]+\.ts)";?/gm;
+const IMPORT_RE = /^import\s*\{([^}]*)\}\s*from\s*"(\.{1,2}\/[^"]+\.ts|@archwayai\/connections-spec)";?/gm;
 const EXPORT_RE = /^export\s+((?:async\s+)?function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)/gm;
 
 interface Module { readonly key: string; readonly code: string }
@@ -22,7 +22,7 @@ interface Module { readonly key: string; readonly code: string }
 function transform(key: string, source: string, deps: (dep: string) => void): string {
   let code = stripTypeScriptTypes(source, { mode: "strip" });
   code = code.replace(IMPORT_RE, (_all, names: string, spec: string) => {
-    const dep = posix.normalize(posix.join(posix.dirname(key), spec));
+    const dep = spec === "@archwayai/connections-spec" ? "../../spec/src/money.ts" : posix.normalize(posix.join(posix.dirname(key), spec));
     deps(dep);
     const bindings = names.split(",").map((n) => n.trim()).filter(Boolean).map((n) => n.replace(/\s+as\s+/, ": "));
     return `const { ${bindings.join(", ")} } = __m[${JSON.stringify(dep)}];`;

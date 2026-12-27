@@ -1,9 +1,33 @@
+import { currencyExponent, toMajor } from "../../../../packages/spec/src/money.ts";
 const INTEGER_FMT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const PERCENT_FMT = new Intl.NumberFormat("en-US", {
   style: "percent",
   minimumFractionDigits: 0,
   maximumFractionDigits: 1,
 });
+
+export function profileDisplayName(profile: {
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly profile_id: string;
+}, fallback = `${profile.profile_id.slice(0, 8)}…${profile.profile_id.slice(-4)}`): string {
+  const name = [profile.attributes["first_name"], profile.attributes["last_name"]]
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .join(" ");
+  return name || fallback;
+}
+
+export function formatCalendarDate(iso: string | null | undefined, includeYear = true): string {
+  const date = iso ? new Date(iso) : null;
+  if (!date || !Number.isFinite(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-GB", {
+    month: "short",
+    day: "numeric",
+    ...(includeYear ? { year: "numeric" as const } : {}),
+    ...(iso?.length === 10 ? { timeZone: "UTC" } : {}),
+  }).format(date).replaceAll(" ", "\u00a0");
+}
 
 export function formatCount(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "-";
@@ -24,63 +48,45 @@ export function formatSuccessRate(delivered: number, failed: number): string {
 
 export function formatCurrencyMinor(
   minor: number | null | undefined,
-  currency: string | null | undefined = "USD",
+  currency: string | null | undefined,
 ): string {
   if (typeof minor !== "number" || !Number.isFinite(minor)) return "-";
-  const code =
-    typeof currency === "string" && /^[A-Z]{3}$/i.test(currency.trim())
-      ? currency.trim().toUpperCase()
-      : "USD";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format(minor / 100);
-  } catch {
-    return `${(minor / 100).toFixed(2)} ${code}`;
-  }
+  const code = currency?.trim().toUpperCase();
+  if (!code || !/^[A-Z]{3}$/.test(code) || !Number.isSafeInteger(minor)) return "-";
+  const digits = currencyExponent(code);
+  return new Intl.NumberFormat("en-US", {
+    style: "currency", currency: code,
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }).format(toMajor(minor, code));
 }
 
-export function formatRelativeTime(
-  iso: string | null | undefined,
-  nowMs: number = Date.now(),
-): string {
+export function formatRelativeTime(iso: string | null | undefined, nowMs: number = Date.now()): string {
   if (!iso) return "-";
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "-";
   const diffSec = Math.round((nowMs - ts) / 1000);
-  if (diffSec < 0) {
-    const abs = Math.abs(diffSec);
-    if (abs < 60) return `in ${abs}s`;
-    if (abs < 3600) return `in ${Math.round(abs / 60)}m`;
-    if (abs < 86400) return `in ${Math.round(abs / 3600)}h`;
-    return `in ${Math.round(abs / 86400)}d`;
-  }
-  if (diffSec < 45) return "just now";
-  if (diffSec < 3600) return `${Math.round(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.round(diffSec / 3600)}h ago`;
-  if (diffSec < 86400 * 30) return `${Math.round(diffSec / 86400)}d ago`;
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(new Date(ts));
+  const seconds = Math.abs(diffSec);
+  if (diffSec >= 0 && seconds < 45) return "just now";
+  const relative = new Intl.RelativeTimeFormat("en", { style: "long" });
+  if (seconds < 60) return relative.format(diffSec > 0 ? -seconds : seconds, "second");
+  const direction = diffSec < 0 ? 1 : -1;
+  if (seconds < 3600) return relative.format(direction * Math.round(seconds / 60), "minute");
+  if (seconds < 86400) return relative.format(direction * Math.round(seconds / 3600), "hour");
+  if (seconds < 86400 * 30) return relative.format(direction * Math.round(seconds / 86400), "day");
+  return formatCalendarDate(iso);
 }
 
 export function formatTimestamp(iso: string | null | undefined): string {
-  if (!iso) return "-";
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return "-";
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(new Date(ts));
+  const date = new Date(iso ?? "");
+  if (!Number.isFinite(date.getTime())) return "Not known";
+  const now = new Date();
+  const time = `${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
+  if (date.toDateString() === now.toDateString()) return time;
+  const day = date.toLocaleDateString("en-GB", {
+    day: "numeric", month: "short",
+    ...(date.getFullYear() !== now.getFullYear() ? { year: "numeric" as const } : {}),
+  });
+  return `${day}, ${time}`;
 }
 
 export function humanizeSourceKind(kind: string): string {
@@ -178,6 +184,8 @@ export function humanizeDestinationType(type: string): string {
       return "Meta Conversions API";
     case "google_ads":
       return "Google Ads";
+    case "ga4":
+      return "Google Analytics 4";
     case "ga4_mp":
       return "GA4 Measurement Protocol";
     case "tiktok_events":
@@ -299,8 +307,7 @@ export function deriveDay0Lifecycle(
     {
       id: "events",
       title: "Verify live events",
-      description:
-        "Inspect masked payloads, consent scopes, and order traces in the Live Event Debugger.",
+      description: "Inspect masked payloads, consent scopes, and order traces in the Live Event Debugger.",
       completed: eventsTotal > 0,
       href: "/debugger",
       actionLabel: "Open Debugger",
@@ -329,4 +336,14 @@ export function deriveDay0Lifecycle(
     summary,
     steps,
   };
+}
+
+export { eventLabel } from "../../../../packages/studio/src/model/operator-labels.ts";
+
+export function formatElapsed(milliseconds: number | null | undefined): string {
+  if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) return "—";
+  if (milliseconds < 1000) return `${formatCount(milliseconds)} ms`;
+  if (milliseconds < 60_000) return `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format(milliseconds / 1000)} s`;
+  if (milliseconds < 3_600_000) return `${formatCount(Math.round(milliseconds / 60_000))} min`;
+  return `${formatCount(Math.round(milliseconds / 3_600_000))} h`;
 }

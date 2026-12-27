@@ -1,17 +1,19 @@
+import { toMajor } from "@archwayai/connections-spec";
 // View 1: live event inspector (masked envelopes, per-destination outcomes), order trace (browser vs verified, refunds, consent),
 // the Profile Decision API, and write-free source connector previews and replay plans.
 
 import type { Destination, InspectedEvent, Json, JsonRecord, OrderTrace, Source, SourceConnectorSummary } from "../api-client.ts";
 import { isCdpDisabled, StudioApiError } from "../api-client.ts";
-import { badge, button, el, empty, field, input, json, kv, metrics, replace, select, table, when } from "../dom.ts";
+import { badge, providerLabel, button, el, empty, field, input, json, kv, metrics, replace, select, table, tableLoading, when } from "../dom.ts";
 import { DECISION_LOOKUPS, decisionRequest, formatDecisionSummary, STUDIO_CONNECTOR_SAMPLES } from "../model/experiments-and-caps.ts";
 import type { DecisionLookup, DecisionSummary } from "../model/experiments-and-caps.ts";
-import { deliveryTally, filterEvents, mergeEvents } from "../model/operations.ts";
+import { filterEvents, mergeEvents } from "../model/operations.ts";
 import type { EventFilter } from "../model/operations.ts";
+import { eventLabel } from "../model/operator-labels.ts";
 import { summarizeTrace } from "../model/order-trace.ts";
 import type { TimelineEntry } from "../model/order-trace.ts";
 import type { ViewContext } from "./context.ts";
-import { cdpDisabledState, section } from "./context.ts";
+import { cdpDisabledState, errorText, section } from "./context.ts";
 
 export const POLL_MS = 5_000;
 
@@ -46,8 +48,11 @@ export function pollingFeed(load: () => Promise<readonly InspectedEvent[]>, inte
   };
 }
 
-const consentTone = (scope: string) => (scope === "marketing" ? "ok" : scope === "analytics" ? "accent" : scope === "denied" ? "danger" : "warn");
 const statusTone = (status: string) => (status === "delivered" ? "ok" : status === "blocked_consent" || status === "skipped" ? "warn" : status === "dead" || status === "dropped" ? "danger" : "neutral");
+
+function isJsonRecord(value: Json | undefined): value is JsonRecord {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
 
 export function inspectorView(ctx: ViewContext): HTMLElement {
   let events: InspectedEvent[] = [];
@@ -58,60 +63,135 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
   let sources: readonly Source[] = [];
   let destinations = new Map<string, Destination>();
 
-  const streamBox = el("div", { class: "stack" });
-  const detailBox = el("div", { class: "stack" }, empty("Select an event to inspect its envelope and deliveries."));
+  const streamColumns = ["Event", "About", "Time", "Result"];
+  const streamBox = el("div", { class: "inventory-frame" }, tableLoading(streamColumns));
+  const streamWarning = el("div", { class: "status warn row", role: "status", hidden: true });
+  let initialRead = true;
+  let lastReadAt: string | null = null;
+  let readFailed = false;
+  let outcome: "all" | "failed" | "consent" = "all";
+  let search = "";
+  let exactName = "";
+  let eventType = "";
+  const detailBox = el("div", { class: "stack activity-detail" }, empty("Select an event to inspect its envelope and deliveries."));
   const sourceBox = el("span");
+  const titleSource = el("span");
   const liveBadge = el("span");
   const traceBox = el("div", { class: "stack" });
   const attributionBox = el("div", { class: "stack" });
 
-  const destName = (id: string) => destinations.get(id)?.name ?? id;
-  const sourceName = (id: string) => sources.find((s) => s.id === id)?.name ?? id;
-
-  const renderStream = () => {
-    const shown = filterEvents(events, filter);
-    replace(liveBadge, live ? badge("live · every 5s", "ok") : badge("paused"));
-    replace(streamBox, shown.length === 0 ? empty(events.length ? "No events match these filters." : "No events yet. New events appear here as they arrive.") : table(
-      ["Received", "Event", "Source", "Consent", "Deliveries"],
-      shown.map((e) => ({
-        selected: e.id === selectedId,
-        onSelect: () => {
-          selectedId = e.id;
-          renderStream();
-          void renderDetail(e);
-        },
-        cells: [
-          when(e.received_at),
-          el("span", { class: "mono" }, e.event_name),
-          sourceName(e.source_id),
-          badge(e.consent_scope, consentTone(e.consent_scope)),
-          Object.entries(deliveryTally(e)).map(([status, n]) => badge(`${status} ${n}`, statusTone(status))),
-        ],
-      })),
-    ));
+  const destName = (id: string) => destinations.get(id)?.name ?? "Unknown destination";
+  const sourceName = (id: string) => sources.find((s) => s.id === id)?.name ?? "Unknown source";
+  const resultLabel = (status: string): string => {
+    if (status === "blocked_consent") return "No consent";
+    if (status === "maybe_delivered") return "Unconfirmed";
+    if (status === "dead" || status === "failed" || status === "dropped") return "Failed";
+    return eventLabel(status);
+  };
+  const props = (event: InspectedEvent): JsonRecord => {
+    const properties = event.payload["properties"];
+    return isJsonRecord(properties) ? properties : {};
+  };
+  const orderOf = (event: InspectedEvent): string | null => {
+    const order = props(event)["order_id"];
+    return typeof order === "number" || (typeof order === "string" && order.trim()) ? String(order) : null;
   };
 
-  const renderDetail = async (e: InspectedEvent) => {
+  const renderStream = () => {
+    const needle = search.trim().toLowerCase();
+    const matching = filterEvents(events, filter).filter((event) => {
+      if (exactName && ![event.event_name.toLowerCase(), eventLabel(event.event_name).toLowerCase()].includes(exactName)) return false;
+      if (eventType && event.payload["type"] !== eventType) return false;
+      return !needle || eventLabel(event.event_name).toLowerCase().includes(needle) || orderOf(event)?.toLowerCase().includes(needle);
+    });
+    const shown = matching.filter((event) => outcome === "all" || event.deliveries.some((delivery) =>
+      outcome === "failed" ? resultLabel(delivery.status) === "Failed" : delivery.status === "blocked_consent"));
+    drawOutcomes(matching);
+    replace(liveBadge, live ? badge("Live", "ok") : badge(readFailed ? "Updates stopped" : "Paused"));
+    streamWarning.hidden = !readFailed && live;
+    replace(streamWarning,
+      el("span", undefined, readFailed ? "Live events stopped updating." :
+        lastReadAt ? `Paused. Last updated ${when(lastReadAt)}` : "Paused"),
+      readFailed ? button("Refresh", () => { live = true; startFeed(); }, { class: "ghost" }) : null);
+    replace(streamBox, initialRead ? tableLoading(streamColumns) :
+      shown.length === 0 ? empty(events.length ? "No events match these filters." : "No events yet.") : table(
+        streamColumns,
+        shown.map((event) => {
+          const order = orderOf(event);
+          const title = props(event)["title"];
+          const status = event.deliveries.find(d => resultLabel(d.status) === "Failed")?.status ??
+            event.deliveries.find(d => d.status !== "delivered")?.status ?? event.deliveries[0]?.status;
+          return {
+            selected: event.id === selectedId,
+            onSelect: () => {
+              selectedId = event.id;
+              renderStream();
+              void renderDetail(event);
+            },
+            cells: [
+              el("strong", undefined, eventLabel(event.event_name)),
+              order ? `Order ${order}` : typeof title === "string" ? title : sourceName(event.source_id),
+              when(event.received_at),
+              status === "delivered" ? "Delivered" : status ? badge(resultLabel(status), statusTone(status)) : "No destinations",
+            ],
+          };
+        }),
+      ));
+  };
+
+  const renderDetail = async (event: InspectedEvent) => {
+    const order = orderOf(event);
+    const fields = props(event);
+    const currency = fields["currency"];
+    const amount = fields["order_total_minor"] ?? fields["total_cents"] ?? fields["value_minor"];
+    let total = "—";
+    if (typeof currency === "string" && /^[A-Z]{3}$/i.test(currency) && typeof amount === "number" && Number.isFinite(amount)) {
+      total = new Intl.NumberFormat("en-US", { style: "currency", currency }).format(toMajor(amount, currency));
+    }
+    const traits = event.payload["traits"];
+    const email = isJsonRecord(traits) ? traits["email"] : null;
+    const logBox = el("div", { class: "stack" }, tableLoading(["When", "Destination", "Outcome", "Error"], 2));
+    const copyError = el("p", { role: "alert", class: "status error" });
     replace(detailBox,
-      el("h3", undefined, e.event_name),
-      kv([["Event id", el("span", { class: "mono" }, e.event_id)], ["Occurred", when(e.occurred_at)], ["Received", when(e.received_at)], ["Source", sourceName(e.source_id)], ["Consent", badge(e.consent_scope, consentTone(e.consent_scope))]]),
-      el("h3", undefined, "Per-destination outcome"),
-      e.deliveries.length ? table(["Destination", "Status", "Attempts", "Last error"], e.deliveries.map((d) => ({
-        cells: [destName(d.destination_id), badge(d.status, statusTone(d.status)), d.attempts, d.last_error ?? "—"],
-      }))) : empty("No destination took this event."),
-      el("h3", undefined, "Redacted envelope"),
-      el("p", { class: "muted" }, "The server masks email, phone, names, address, IP and device ids, and reduces click ids to “present”."),
-      json(e.payload),
-      el("h3", undefined, "Delivery attempts"),
-      el("p", { class: "muted" }, "Loading the delivery log…"));
+      el("div", { class: "row" }, el("h3", undefined, eventLabel(event.event_name)),
+        button("×", () => { selectedId = null; detailBox.hidden = true; renderStream(); }, { class: "ghost inventory-actions text-action", "aria-label": "Close" })),
+      el("p", { class: "muted" }, order ? `Order ${order}, ${when(event.received_at)}` : when(event.received_at)),
+      kv([["Customer", typeof email === "string" ? email : "—"], ["Total", total], ["Came from", sourceName(event.source_id)],
+        ["Consent", eventLabel(event.consent_scope)]]),
+      el("h3", undefined, "Where it went"),
+      event.deliveries.length ? el("div", { class: "inventory-frame" }, event.deliveries.map(delivery => {
+        const destination = destinations.get(delivery.destination_id);
+        return el("div", { class: "inventory-footer" },
+          providerLabel(destination?.type ?? "", destName(delivery.destination_id)),
+          el("div", undefined, badge(resultLabel(delivery.status), statusTone(delivery.status)),
+            destination?.needs_reauth ? el("p", undefined, badge("Signed out", "danger")) : null,
+            delivery.last_error ? el("p", undefined, delivery.last_error) : null));
+      })) : empty("No destinations received this event."),
+      el("details", undefined, el("summary", undefined, "For developers"),
+        kv([["Event ID", event.event_id], ["Occurred", when(event.occurred_at)], ["Received", when(event.received_at)]]),
+        el("p", { class: "muted" }, "The server masks personal fields. Click identifiers show only whether they were present."),
+        json(event.payload)),
+      logBox,
+      el("div", { class: "row activity-footer" },
+        order ? button("Follow order", () => { orderInput.value = order; chooseTrace(true); void runTrace(); }, { class: "primary" }) : null,
+        button("Copy event", () => {
+          void Promise.resolve().then(() => navigator.clipboard.writeText(JSON.stringify(event.payload, null, 2)))
+            .then(() => ctx.status("Event copied.", "ok"), () => replace(copyError, "Could not copy. Select the event under For developers."));
+        }, { class: "ghost" })),
+      copyError);
+    detailBox.hidden = false;
     try {
-      const log = await ctx.api.deliveryLog({ event_id: e.event_id, limit: 50 });
-      if (selectedId !== e.id) return;
-      detailBox.lastChild?.remove();
-      detailBox.appendChild(log.entries.length ? table(["When", "Destination", "Attempt", "Outcome", "HTTP", "Error"], log.entries.map((l) => ({
-        cells: [when(l.createdAt), destName(l.destinationId), l.attempt, badge(l.outcome, statusTone(l.outcome)), l.responseStatus ?? "—", l.error ?? "—"],
-      }))) : empty("No delivery attempts logged."));
+      const log = await ctx.api.deliveryLog({ event_id: event.event_id, limit: 50 });
+      if (selectedId !== event.id) return;
+      replace(logBox, el("details", undefined, el("summary", undefined, "Delivery attempts"),
+        log.entries.length ? table(["When", "Destination", "Attempt", "Outcome", "HTTP", "Error"], log.entries.map((entry) => ({
+          cells: [when(entry.createdAt), destName(entry.destinationId), entry.attempt,
+            badge(resultLabel(entry.outcome), statusTone(entry.outcome)), entry.responseStatus ?? "—", entry.error ?? "—"],
+        }))) : empty("No delivery attempts logged.")));
     } catch (err) {
+      if (selectedId !== event.id) return;
+      replace(logBox, el("p", { role: "alert" }, "Could not load delivery attempts."),
+        button("Try again", () => void renderDetail(event), { class: "ghost" }));
       ctx.fail(err, "load the delivery log");
     }
   };
@@ -121,9 +201,32 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
     stop?.();
     stop = live ? feed.start((page) => {
       events = mergeEvents(events, page);
+      lastReadAt = new Date().toISOString();
+      readFailed = false;
+      if (initialRead && ctx.eventId) {
+        const requested = events.find((event) => event.event_id === ctx.eventId);
+        if (requested) {
+          selectedId = requested.id;
+          void renderDetail(requested);
+        } else {
+          detailBox.hidden = false;
+          replace(detailBox, el("p", { role: "status" }, "This event is outside the loaded sample."),
+            el("details", undefined, el("summary", undefined, "For developers"), ctx.eventId),
+            button("Close", () => { detailBox.hidden = true; }, { class: "ghost" }));
+        }
+      }
+      initialRead = false;
+      if (selectedId !== null && !events.some((event) => event.id === selectedId)) {
+        replace(detailBox, el("p", { role: "status", class: "status warn" }, "This event is outside the loaded sample."),
+          button("Close", () => { selectedId = null; detailBox.hidden = true; renderStream(); }, { class: "ghost" }),
+          button("Follow order", () => {}, { disabled: true, class: "ghost" }),
+          button("Send test event", () => {}, { disabled: true, class: "ghost" }));
+      }
       renderStream();
     }, (err) => {
       live = false;
+      initialRead = false;
+      readFailed = true;
       renderStream();
       ctx.fail(err, "refresh events");
     }) : null;
@@ -139,11 +242,18 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
   void Promise.all([ctx.api.listSources(), ctx.api.listDestinations()]).then(([s, d]) => {
     sources = s;
     destinations = new Map(d.map((x) => [x.id, x]));
-    replace(sourceBox, field("Source", select<string>([["", "Any source"], ...s.map((x) => [x.id, `${x.name} (${x.kind})`] as const)], "", (v) => {
-      filter.sourceId = v;
-      events = [];
-      startFeed();
-    })));
+    const options = [["", "All sources"] as const, ...s.map(x => [x.id, x.name] as const)];
+    const choose = (value: string) => {
+      filter.sourceId = value;
+      headerSelect.value = filterSelect.value = value;
+      if (live) startFeed();
+      else renderStream();
+    };
+    const headerSelect = select<string>(options, "", choose);
+    const filterSelect = select<string>(options, "", choose);
+    headerSelect.setAttribute("aria-label", "Activity source");
+    replace(titleSource, headerSelect);
+    replace(sourceBox, field("Source", filterSelect));
     renderStream();
   }).catch((err) => ctx.fail(err, "load sources"));
 
@@ -202,40 +312,102 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
     }
   };
 
+  const tracePanel = section("Order trace",
+    el("p", { class: "muted" }, "Compare site events with the verified server order, refunds and delivery."),
+    el("div", { class: "row" }, field("Order", orderInput), button("Follow order", () => void runTrace())),
+    traceBox,
+    button("Recent attributed orders", () => void loadAttribution(), { class: "ghost" }),
+    attributionBox);
+  const filterPopover = el("details", { class: "inventory-filter" }, el("summary", undefined, "Filter"),
+    el("form", { class: "card stack", "aria-label": "Filter activity", on: { submit: (event: Event) => event.preventDefault() } },
+      el("h3", undefined, "Filter activity"), sourceBox,
+      field("Exact event name", input({ placeholder: "Enter an event name" }, (value) => {
+        exactName = value.trim().toLowerCase();
+        renderStream();
+      })),
+      field("Event type", select<string>([["", "All types"], ["track", "Track"], ["page", "Page"], ["identify", "Identify"],
+        ["screen", "Screen"], ["group", "Group"]], "", (value) => {
+        eventType = value;
+        renderStream();
+      })),
+      button("Clear filters", () => {
+        filter.sourceId = filter.consentScope = exactName = eventType = "";
+        consentSelect.value = "";
+        const source = titleSource.querySelector("select");
+        if (source) source.value = "";
+        filterPopover.querySelectorAll("select, input").forEach((node) => {
+          if (node instanceof HTMLSelectElement || node instanceof HTMLInputElement) node.value = "";
+        });
+        if (live) startFeed();
+        else renderStream();
+      }, { class: "ghost" })));
+  const pause = button("Pause", () => {
+    live = !live;
+    replace(pause, live ? "Pause" : "Resume");
+    startFeed();
+  }, { class: "ghost" });
+  const outcomes = el("div", { class: "inventory-chips", role: "group", "aria-label": "Delivery result" });
+  function drawOutcomes(rows: readonly InspectedEvent[] = []) {
+    replace(outcomes, ([["all", "All"], ["failed", "Failed"], ["consent", "No consent"]] as const).map(([key, label]) =>
+      button(key === "all" || !lastReadAt ? label : label + " " + rows.filter((event) => event.deliveries.some((delivery) =>
+        key === "failed" ? resultLabel(delivery.status) === "Failed" : delivery.status === "blocked_consent")).length,
+      () => { outcome = key; renderStream(); }, { "aria-pressed": String(key === outcome) })));
+  }
+  drawOutcomes();
+
+  const developerStatus = el("div", { class: "status", role: "status" });
+  const toolsContext: ViewContext = {
+    ...ctx,
+    status: (message, tone) => { replace(developerStatus, message); developerStatus.className = `status ${tone ?? "info"}`; },
+    fail: (error, doing) => { replace(developerStatus, errorText(error, doing)); developerStatus.className = "status error"; ctx.fail(error, doing); },
+  };
+  const developerDialog = el("dialog", { class: "activity-tools", "aria-label": "For developers" },
+    el("h2", undefined, "For developers"), el("p", { class: "muted" }, "Activity tools"), developerStatus,
+    el("div", { class: "split" }, connectorSection(toolsContext), decisionSection(toolsContext)),
+    el("div", { class: "row tools-footer" }, button("Close", () => developerDialog.close(), { class: "ghost" })));
+  ctx.onDispose(() => { if (developerDialog.open) developerDialog.close(); });
+
+  const controls = el("div", { class: "row inventory-actions" },
+    liveBadge, el("details", { class: "inventory-filter" }, el("summary", undefined, "More"),
+      el("div", { class: "card stack activity-menu" }, field("Consent", consentSelect), button("For developers", () => developerDialog.showModal(), { class: "ghost" }))), pause);
+  const stream = el("div", { class: "stack" },
+    el("div", { class: "activity-split" },
+      el("section", { class: "stack" },
+        el("div", { class: "row" }, outcomes,
+          el("div", { class: "inventory-search" },
+            input({ type: "search", placeholder: "Order number or event", "aria-label": "Search events" }, (value) => {
+              search = value;
+              renderStream();
+            }), filterPopover)),
+        streamWarning, streamBox),
+      detailBox));
+  detailBox.hidden = true;
+  detailBox.className = "stack activity-detail";
+  const liveTab = button("Live", () => chooseTrace(false), { role: "tab", "aria-selected": "true" });
+  const traceTab = button("Follow an order", () => chooseTrace(true), { role: "tab", "aria-selected": "false" });
+  function chooseTrace(show: boolean) {
+    controls.hidden = show;
+    stream.hidden = show;
+    tracePanel.hidden = !show;
+    liveTab.setAttribute("aria-selected", String(!show));
+    traceTab.setAttribute("aria-selected", String(show));
+  }
+  chooseTrace(false);
   startFeed();
   return el("div", { class: "stack" },
-    el("div", { class: "split" },
-      section("Live events",
-        el("div", { class: "row" },
-          field("Event name", input({ placeholder: "purchase", autocomplete: "off" }, (v) => {
-            filter.name = v;
-            renderStream();
-          })),
-          sourceBox,
-          field("Consent", consentSelect),
-          button("Pause / resume", () => {
-            live = !live;
-            startFeed();
-          }, { class: "ghost" }),
-          liveBadge),
-        streamBox),
-      section("Event detail", detailBox)),
-    section("Order trace",
-      el("p", { class: "muted" }, "Shows browser observations (trust 1) next to the verified server order (trust 2), refunds, engine rejections and the consent verdict for each."),
-      el("div", { class: "row" }, field("Order", orderInput), button("Trace order", () => void runTrace())),
-      traceBox,
-      el("div", { class: "row" }, button("Recent attributed orders", () => void loadAttribution(), { class: "ghost" })),
-      attributionBox),
-    el("div", { class: "split" }, decisionSection(ctx), connectorSection(ctx)));
+    el("div", { class: "row" }, el("h2", undefined, "Activity"), titleSource, controls),
+    el("nav", { class: "tabs", role: "tablist", "aria-label": "Activity views" }, liveTab, traceTab),
+    stream, tracePanel, developerDialog);
+
 }
 
 // ---- Profile Decision API
 
 function decisionSection(ctx: ViewContext): HTMLElement {
-  let lookup: DecisionLookup = "profile_id";
-  const valueInput = input({ class: "mono", placeholder: "Identifier", autocomplete: "off", spellcheck: "false", "aria-label": "Identifier" });
+  let lookup: DecisionLookup = "user_id";
+  const valueInput = input({ placeholder: "Customer number", autocomplete: "off", spellcheck: "false", "aria-label": "Identifier" });
   const bypass = el("input", { type: "checkbox" });
-  const resultBox = el("div", { class: "stack" });
+  const resultBox = el("div", { class: "stack" }, kv([["Result", "No decision returned"]]));
 
   const render = (s: DecisionSummary) => replace(resultBox,
     el("div", { class: "row" }, badge(s.status, s.statusTone), badge(`cache ${s.cache}`, s.cacheTone), el("span", { class: "muted" }, s.statusText)),
@@ -273,13 +445,18 @@ function decisionSection(ctx: ViewContext): HTMLElement {
     if ((ev as KeyboardEvent).key === "Enter") void run();
   });
 
-  return section("Profile Decision API",
-    el("p", { class: "muted" }, "What server-side personalization sees for one person: audiences, holdout arms, consent, traits and scores. The identifier is cleared after each lookup."),
-    el("div", { class: "row" },
-      field("Look up by", select(DECISION_LOOKUPS, lookup, (v) => { lookup = v; })),
-      field("Identifier", valueInput),
-      el("label", { class: "row" }, bypass, "Bypass cache"),
-      button("Decide", () => void run())),
+  const lookupName = (key: DecisionLookup) => key === "user_id" ? "Customer number" : key === "profile_id" ? "Profile ID" : eventLabel(key);
+  const identifier = field(lookupName(lookup), valueInput);
+  return section("Profile decision",
+    field("Look up by", select<DecisionLookup>(DECISION_LOOKUPS.map(key => [key, lookupName(key)] as const), lookup, v => {
+      lookup = v;
+      valueInput.value = "";
+      valueInput.placeholder = lookupName(v);
+      replace(identifier, lookupName(v), valueInput);
+    })),
+    identifier,
+    button("Check profile", () => void run()),
+    el("label", { class: "row" }, bypass, "Use the latest data"),
     resultBox);
 }
 
@@ -293,12 +470,26 @@ function connectorSection(ctx: ViewContext): HTMLElement {
   let sourceId = "";
   const pickerBox = el("div", { class: "row" }, el("p", { class: "muted" }, "Loading connectors…"));
   const eventsBox = el("div", { class: "stack" });
-  const payloadText = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Webhook payload JSON" });
-  const topicInput = input({ class: "mono", placeholder: "Topic header, when the body has none", autocomplete: "off" });
-  const checkpointText = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Replay checkpoint JSON" });
+  const payloadText = el("textarea", { spellcheck: "false", "aria-label": "Webhook payload JSON" });
+  const topicInput = input({ placeholder: "Topic header, when the body has none", autocomplete: "off" });
+  const checkpointText = input({ placeholder: "Paste a checkpoint", spellcheck: "false", "aria-label": "Replay checkpoint JSON" });
   const resultBox = el("div", { class: "stack" });
 
+  let nextCheckpoint = "";
+  const useCheckpoint = button("Use this checkpoint", () => {
+    checkpointText.value = nextCheckpoint;
+    ctx.status("Checkpoint loaded. Plan the same payload again: it should emit nothing.", "ok");
+  }, { class: "ghost", disabled: true });
+  let revision = 0;
+  const invalidate = () => {
+    revision++;
+    replace(resultBox);
+    nextCheckpoint = "";
+    useCheckpoint.disabled = true;
+  };
+  for (const control of [payloadText, topicInput, checkpointText]) control.addEventListener("input", invalidate);
   const useSample = () => {
+    invalidate();
     const sample = SAMPLE_PAYLOADS[provider];
     payloadText.value = JSON.stringify(sample?.payload ?? {}, null, 2);
     topicInput.value = sample?.topic ?? "";
@@ -330,7 +521,7 @@ function connectorSection(ctx: ViewContext): HTMLElement {
       const r = await ctx.api.previewSourceConnector(provider, { payload: body, ...(topic() ? { topic: topic() } : {}) });
       const mapped = r.mapped as { ok: boolean; reason?: string; events?: readonly JsonRecord[]; ignored?: readonly JsonRecord[] } | undefined;
       replace(resultBox,
-        el("div", { class: "row" }, badge(`writes ${String(r.writes ?? 0)}`, "ok"), mapped?.ok ? badge(`${mapped.events?.length ?? 0} event(s)`, "accent") : badge(`not mapped: ${mapped?.reason ?? "unknown"}`, "danger")),
+        el("div", { class: "row" }, badge(`writes ${String(r.writes ?? "Not known")}`, "ok"), mapped?.ok ? badge(`${mapped.events?.length ?? 0} event(s)`, "accent") : badge(`not mapped: ${mapped?.reason ?? "unknown"}`, "danger")),
         mapped?.ok && mapped.events?.length ? table(["Event", "Type", "Occurred", "Trait keys", "Issues"], mapped.events.map((e) => ({
           cells: [el("span", { class: "mono" }, String(e.event_name)), String(e.type), when(typeof e.occurred_at === "string" ? e.occurred_at : null),
             Array.isArray(e.trait_keys) && e.trait_keys.length ? e.trait_keys.join(", ") : "—",
@@ -357,11 +548,16 @@ function connectorSection(ctx: ViewContext): HTMLElement {
         return ctx.status("The checkpoint must be valid JSON, or empty to start from the beginning.", "warn");
       }
     }
+    invalidate();
+    const request = revision;
     replace(resultBox, el("p", { class: "muted" }, "Planning…"));
     try {
       const r = await ctx.api.planSourceConnectorReplay(provider, {
         source_id: sourceId, deliveries: [{ payload: body, ...(topic() ? { topic: topic() } : {}) }], ...(checkpoint !== undefined ? { checkpoint } : {}),
       });
+      if (request !== revision) return;
+      nextCheckpoint = r.checkpoint == null ? "" : JSON.stringify(r.checkpoint);
+      useCheckpoint.disabled = !nextCheckpoint;
       const p = (r.plan ?? {}) as { emit?: readonly JsonRecord[]; suppressed?: readonly JsonRecord[]; deferred?: number; unmapped?: readonly JsonRecord[] };
       replace(resultBox,
         el("div", { class: "row" }, badge(`mode ${String(r.mode)}`, "ok"), badge("nothing ingested", "ok")),
@@ -372,11 +568,9 @@ function connectorSection(ctx: ViewContext): HTMLElement {
         p.suppressed?.length ? [el("h3", undefined, "Suppressed"), table(["Reason", "Idempotency key"], p.suppressed.map((s) => ({ cells: [badge(String(s.reason), "warn"), el("span", { class: "mono" }, s.idempotency_key ? String(s.idempotency_key).slice(0, 16) + "…" : "—")] })))] : null,
         p.unmapped?.length ? [el("h3", undefined, "Unmapped"), json(p.unmapped)] : null,
         kv([["Next checkpoint digest", el("span", { class: "mono" }, String(r.checkpoint_digest ?? "—"))]]),
-        el("div", { class: "row" }, button("Use this checkpoint", () => {
-          checkpointText.value = JSON.stringify(r.checkpoint ?? null, null, 2);
-          ctx.status("Checkpoint loaded. Plan the same payload again: it should emit nothing.", "ok");
-        }, { class: "ghost" })));
+        );
     } catch (err) {
+      if (request !== revision) return;
       replace(resultBox);
       ctx.fail(err, "plan this replay");
     }
@@ -385,10 +579,10 @@ function connectorSection(ctx: ViewContext): HTMLElement {
   void Promise.all([ctx.api.listSourceConnectors(), ctx.api.listSources()]).then(([{ connectors: list }, sources]) => {
     connectors = list;
     provider = list[0]?.provider ?? "";
-    sourceId = sources[0]?.id ?? "";
+    sourceId = "";
     replace(pickerBox, list.length ? [
       field("Connector", select<string>(list.map((c) => [c.provider, c.label] as const), provider, (v) => { provider = v; useSample(); renderEvents(); })),
-      field("Source", select<string>([["", "Choose a source"], ...sources.map((s) => [s.id, `${s.name} (${s.kind})`] as const)], sourceId, (v) => { sourceId = v; })),
+      field("Source", select<string>([["", "Choose a source"], ...sources.map((s) => [s.id, `${s.name} (${s.kind})`] as const)], sourceId, (v) => { sourceId = v; checkpointText.value = ""; invalidate(); })),
     ] : empty("This server ships no declarative connectors."));
     useSample();
     renderEvents();
@@ -398,13 +592,13 @@ function connectorSection(ctx: ViewContext): HTMLElement {
     ctx.fail(err, "load source connectors");
   });
 
-  return section("Source connectors (preview & replay)",
-    el("p", { class: "muted" }, "Paste a sample webhook body to see the canonical events it maps to, or plan a cursor replay. Both are read-only: nothing is ingested."),
+  return section("Source connectors",
     pickerBox,
-    eventsBox,
-    field("Payload", payloadText),
     field("Topic", topicInput),
-    field("Checkpoint (optional)", checkpointText, "Paste a checkpoint from an earlier plan to see what it suppresses."),
-    el("div", { class: "row" }, button("Preview mapping", () => void preview()), button("Dry-run replay plan", () => void plan(), { class: "ghost" }), button("Reset sample", useSample, { class: "ghost" })),
+    field("Event data", payloadText),
+    el("div", { class: "row" }, button("Preview mapping", () => void preview(), { class: "ghost" }), button("Reset sample", useSample, { class: "ghost" })),
+    field("Checkpoint", checkpointText),
+    el("div", { class: "row" }, button("Plan replay", () => void plan(), { class: "ghost" }), useCheckpoint),
+    el("details", undefined, el("summary", undefined, "Connector events"), eventsBox),
     resultBox);
 }

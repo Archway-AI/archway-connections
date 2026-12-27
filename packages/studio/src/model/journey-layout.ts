@@ -208,9 +208,12 @@ export function edgePath(from: Box, to: Box, back: boolean): string {
 }
 
 /** Moving a node to `live` lets it act on real people. Effect tiles (sends, coupons, webhooks, governed actions) say so explicitly. */
-export function statusChangeWarning(type: string, from: NodeStatus | undefined, to: NodeStatus): string | null {
+export function statusChangeWarning(type: string, from: NodeStatus | undefined, to: NodeStatus, channel?: unknown): string | null {
   if (to !== "live" || from === "live") return null;
   const tile = (TILE_TYPES as Record<string, { label: string; effect: boolean } | undefined>)[type];
+  if (type === "send_message" && channel === "email") {
+    return "Future runs can send email to customers. This step also acts on real profiles in running journeys. Sent emails cannot be recalled.";
+  }
   return tile?.effect
     ? `${tile.label} goes live and will act on real profiles in running journeys. Messages, coupons and calls cannot be recalled once sent.`
     : `${tile?.label ?? type} goes live for every running journey that reaches it.`;

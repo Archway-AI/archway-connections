@@ -64,7 +64,7 @@ export function healthCard(h: DestinationHealth): HealthCard {
   const tone: Tone = state === "healthy" ? "ok" : state === "degraded" || state === "needs_reauth" ? "warn" : state === "paused" ? "danger" : "neutral";
   return {
     state, tone, delivered, failed, blockedConsent: n("blocked_consent"), deadLetter: dead, queued: h.queue.pending + h.queue.in_flight,
-    circuitOpen: h.paused, pausedReason: h.paused_reason, successRate: h.success_rate === null ? "n/a" : `${(h.success_rate * 100).toFixed(1)}%`,
+    circuitOpen: h.paused, pausedReason: h.paused_reason, successRate: h.success_rate === null ? "—" : h.success_rate === 1 ? "100%" : `${(h.success_rate * 100).toFixed(1)}%`,
   };
 }
 
@@ -90,7 +90,7 @@ export interface Reconciliation {
   readonly attention: readonly { readonly destination: string; readonly reason: string }[];
 }
 
-const pct = (num: number, den: number) => (den ? `${((num / den) * 100).toFixed(1)}%` : "n/a");
+const pct = (num: number, den: number) => (den ? `${((num / den) * 100).toFixed(1)}%` : "—");
 
 /** Built from `/analytics/overview`. The server has no separate reconciliation route. */
 export function reconcile(overview: GrowthOverview): Reconciliation {

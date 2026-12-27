@@ -9,6 +9,7 @@ import type {
   DataGraphSnapshot,
   OrderAttributionRow,
   RetlSyncRecord,
+  SyncsResponse,
 } from "../../../../lib/types.ts";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +18,14 @@ export async function GET(request: Request): Promise<Response> {
   const auth = await authorizeStudioRequest(request);
   if (!auth.ok) {
     return studioErrorResponse(auth.error, auth.status);
+  }
+
+  const cursor = new URL(request.url).searchParams.get("cursor");
+  if (cursor !== null) {
+    const page = await fetchConnectionsBackendJson<SyncsResponse["order_attribution"]>(
+      auth, "/order-attribution", { query: { limit: "25", cursor } },
+    );
+    return page.ok ? studioJsonResponse(page.data, 200) : studioErrorResponse(page.error, page.status);
   }
 
   const [syncsRes, attributionRes, dataGraphRes] = await Promise.all([

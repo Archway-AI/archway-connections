@@ -1,21 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
-import { Ban, Download, Plus, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { InventoryControls } from "../../components/InventoryControls.tsx";
+import { LockKeyhole } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
 import {
-  Badge,
   Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
+  DataTable,
+  FilterChips,
   EmptyState,
   Input,
+  Card,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatRelativeTime } from "../../lib/format.ts";
+import { eventLabel, formatCalendarDate } from "../../lib/format.ts";
 import {
   SUPPRESSION_CHANNELS,
   type SuppressionChannel,
@@ -33,7 +31,6 @@ import {
   ConfirmDialog,
   ErrorAlert,
   Field,
-  NativeSelect,
   ReadOnlyBanner,
   WriteButton,
 } from "../audiences/write-ui.tsx";
@@ -61,13 +58,20 @@ function filterQuery(filters: Filters): URLSearchParams {
   return params;
 }
 
+function contactLabel(row: SuppressionRecord): string {
+  return row.email ?? row.phone ?? "Contact without an address";
+}
+
 function channelLabel(c: SuppressionChannel): string {
-  return c === "all" ? "All channels" : c;
+  return { all: "All channels", email: "Email", sms: "Text", push: "Push" }[c];
 }
 
 export default function SuppressionsPage() {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
+  const [query, setQuery] = useState("");
+  const [requestingMore, setRequestingMore] = useState(false);
+  const latestRead = useRef(0);
   const [draft, setDraft] = useState<Filters>(EMPTY_FILTERS);
   const [applied, setApplied] = useState<Filters>(EMPTY_FILTERS);
   const [rows, setRows] = useState<readonly SuppressionRecord[]>([]);
@@ -76,25 +80,33 @@ export default function SuppressionsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [removing, setRemoving] = useState<SuppressionRecord | null>(null);
 
   const load = useCallback(
     async (after: string | null) => {
-      setLoading(true);
+      const read = ++latestRead.current;
+      setLoading(!after);
+      setRequestingMore(Boolean(after));
+      if (!after) setCursor(null);
       setError(null);
       try {
         const params = filterQuery(applied);
         params.set("limit", String(PAGE_SIZE));
         if (after) params.set("cursor", after);
         const res = await fetchJson<SuppressionsResponse>(`/api/studio/suppressions?${params.toString()}`);
+        if (latestRead.current !== read) return;
         setCdpDisabled(res.cdpDisabled === true);
         setRows((prev) => (after ? [...prev, ...res.suppressions] : res.suppressions));
         setCursor(res.next_cursor);
       } catch (err) {
-        setError(errorText(err, "Failed to load suppressions."));
+        if (latestRead.current === read) setError(errorText(err, "Could not load contact blocks."));
       } finally {
-        setLoading(false);
+        if (latestRead.current === read) {
+          setLoading(false);
+          setRequestingMore(false);
+        }
       }
     },
     [fetchJson, applied],
@@ -106,12 +118,12 @@ export default function SuppressionsPage() {
 
   const exportCsv = async () => {
     setExporting(true);
-    setError(null);
+    setExportError(null);
     try {
       const params = filterQuery(applied).toString();
       await downloadStudioCsv(`/api/studio/suppressions/export${params ? `?${params}` : ""}`, activeWorkspaceId);
     } catch (err) {
-      setError(errorText(err, "Export failed."));
+      setExportError(errorText(err, "Export failed."));
     } finally {
       setExporting(false);
     }
@@ -120,163 +132,112 @@ export default function SuppressionsPage() {
   if (cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
-        icon={<Ban className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Suppressions require Composable CDP"
-        description="CDP is currently disabled on this Connections backend. Enable CDP to manage suppressed contacts."
+        icon={<LockKeyhole className="size-5 text-ds-muted" aria-hidden="true" />}
+        title="Contact blocks are turned off"
+        description="Ask your workspace administrator to turn on people features to manage contact blocks."
       />
     );
   }
 
-  const set = (patch: Partial<Filters>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const setDraftField = (patch: Partial<Filters>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const needle = query.trim().toLowerCase();
+  const visibleRows = needle
+    ? rows.filter((row) => [row.email, row.phone, row.profile_id].some((value) => value?.toLowerCase().includes(needle)))
+    : rows;
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
+    <div className="grid min-w-0 gap-5">
+      <PageActions>
+        <WriteButton canWrite={access.canWrite} variant="secondary" size="sm" disabled={exporting || loading}
+          onClick={() => void exportCsv()}>{exporting ? "Exporting…" : "Export CSV"}</WriteButton>
+        <WriteButton canWrite={access.canWrite} variant="primary" size="sm"
+          onClick={() => setBulkOpen(true)}>Add contacts</WriteButton>
+      </PageActions>
       <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-          <div>
-            <CardTitle>Suppressions</CardTitle>
-            <CardDescription>
-              Contacts that must not receive messages. Suppressing a profile blocks sends on the channel.
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load(null)} className="gap-1.5">
-              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-              <span>Refresh</span>
-            </Button>
-            <WriteButton
-              canWrite={access.canWrite}
-              variant="secondary"
-              size="sm"
-              className="gap-1.5"
-              disabled={exporting}
-              onClick={() => void exportCsv()}
-            >
-              <Download className="size-3.5" aria-hidden="true" />
-              <span>{exporting ? "Exporting…" : "Export CSV"}</span>
-            </WriteButton>
-            <WriteButton canWrite={access.canWrite} variant="primary" size="sm" className="gap-1.5" onClick={() => setBulkOpen(true)}>
-              <Plus className="size-3.5" aria-hidden="true" />
-              <span>Bulk suppress</span>
-            </WriteButton>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <form
-            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setApplied(draft);
-            }}
-          >
-            <Field label="Channel" htmlFor="sup-channel">
-              <NativeSelect id="sup-channel" value={draft.channel} onChange={(e) => set({ channel: e.target.value })}>
-                <option value="">Any</option>
-                {SUPPRESSION_CHANNELS.map((c) => (
-                  <option key={c} value={c}>
-                    {channelLabel(c)}
-                  </option>
-                ))}
-              </NativeSelect>
-            </Field>
+      <ErrorAlert message={access.error} />
+      <ErrorAlert message={exportError} />
+      {error && rows.length > 0 && <div className="flex flex-wrap items-center gap-2">
+        <ErrorAlert message={error} />
+        <Button variant="secondary" size="sm" onClick={() => void load(null)}>Try again</Button>
+      </div>}
+
+      <InventoryControls filterTitle="Filter contacts" label="Search loaded contacts" placeholder="Search contacts" query={query} onSearch={setQuery}
+        filters={
+          <form className="grid min-w-0 grid-cols-2 gap-3" onSubmit={(event) => {
+            event.preventDefault();
+            setApplied(draft);
+          }}>
             <Field label="Reason" htmlFor="sup-reason">
-              <Input id="sup-reason" value={draft.reason} onChange={(e) => set({ reason: e.target.value })} />
+              <Input id="sup-reason" placeholder="All reasons" value={draft.reason} onChange={(event) => setDraftField({ reason: event.target.value })} />
             </Field>
             <Field label="Source" htmlFor="sup-source">
-              <Input id="sup-source" value={draft.source} onChange={(e) => set({ source: e.target.value })} />
+              <Input id="sup-source" placeholder="All sources" value={draft.source} onChange={(event) => setDraftField({ source: event.target.value })} />
             </Field>
             <Field label="Since" htmlFor="sup-since">
-              <Input id="sup-since" type="date" value={draft.since} onChange={(e) => set({ since: e.target.value })} />
+              <div className="relative">
+                <Input id="sup-since" type="date" className="peer" value={draft.since} onChange={(event) => setDraftField({ since: event.target.value })} />
+                <span className="pointer-events-none absolute inset-px flex items-center rounded-ds-sm bg-ds-ground px-3 text-sm peer-focus:hidden">
+                  {draft.since ? new Date(draft.since + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}
+                </span>
+              </div>
             </Field>
             <Field label="Until" htmlFor="sup-until">
-              <Input id="sup-until" type="date" value={draft.until} onChange={(e) => set({ until: e.target.value })} />
+              <div className="relative">
+                <Input id="sup-until" type="date" className="peer" value={draft.until} onChange={(event) => setDraftField({ until: event.target.value })} />
+                <span className="pointer-events-none absolute inset-px flex items-center rounded-ds-sm bg-ds-ground px-3 text-sm peer-focus:hidden">
+                  {draft.until ? new Date(draft.until + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}
+                </span>
+              </div>
             </Field>
-            <div className="flex gap-2 sm:col-span-2 lg:col-span-5">
-              <Button type="submit" variant="primary" size="sm" disabled={loading}>
-                Apply filters
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setDraft(EMPTY_FILTERS);
-                  setApplied(EMPTY_FILTERS);
-                }}
-              >
-                Clear
-              </Button>
+            <div className="col-span-2 flex flex-wrap gap-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => {
+                setDraft(EMPTY_FILTERS);
+                setApplied(EMPTY_FILTERS);
+              }}>Clear</Button>
+              <Button type="submit" variant="primary" size="sm" disabled={loading}>Apply filters</Button>
             </div>
           </form>
+        }>
+        <FilterChips label="Channel" options={[
+          { value: "", label: "All" },
+          ...SUPPRESSION_CHANNELS.map((channel) => ({ value: channel, label: channelLabel(channel) })),
+        ]} value={applied.channel} onValueChange={(channel) => {
+          setDraftField({ channel: channel === "any" ? "" : channel });
+          setApplied((previous) => ({ ...previous, channel }));
+        }} />
+      </InventoryControls>
 
-          <ErrorAlert message={error ?? access.error} />
-
-          {!loading && rows.length === 0 ? (
-            <EmptyState
-              icon={<Ban className="size-5 text-ds-muted" aria-hidden="true" />}
-              title="No suppressions"
-              description="No suppressed contacts match these filters."
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[44rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line text-ds-muted">
-                    <th className="py-2 pr-3 font-medium">Contact</th>
-                    <th className="py-2 pr-3 font-medium">Channel</th>
-                    <th className="py-2 pr-3 font-medium">Reason</th>
-                    <th className="py-2 pr-3 font-medium">Source</th>
-                    <th className="py-2 pr-3 text-right font-medium">Since</th>
-                    <th className="py-2 text-right font-medium">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft">
-                  {rows.map((row) => (
-                    <tr key={`${row.profile_id}:${row.channel}`}>
-                      <td className="py-2.5 pr-3">
-                        <div className="text-ds-foreground">{row.email ?? row.phone ?? "-"}</div>
-                        <Link
-                          href={`/profiles/${encodeURIComponent(row.profile_id)}`}
-                          className="aui-mono text-[0.6875rem] text-ds-accent underline-offset-2 hover:underline"
-                        >
-                          {row.profile_id.slice(0, 8)}…
-                        </Link>
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <Badge tone="neutral">{channelLabel(row.channel)}</Badge>
-                      </td>
-                      <td className="py-2.5 pr-3 text-ds-muted">{row.reason ?? "-"}</td>
-                      <td className="py-2.5 pr-3 text-ds-muted">{row.source}</td>
-                      <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">{formatRelativeTime(row.since)}</td>
-                      <td className="py-2.5 text-right">
-                        <WriteButton
-                          canWrite={access.canWrite}
-                          variant="secondary"
-                          size="sm"
-                          aria-label={`Unsuppress ${row.email ?? row.phone ?? row.profile_id} on ${channelLabel(row.channel)}`}
-                          onClick={() => setRemoving(row)}
-                        >
-                          Unsuppress
-                        </WriteButton>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {cursor ? (
-            <div className="flex justify-center">
-              <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load(cursor)}>
-                {loading ? "Loading…" : "Load more"}
-              </Button>
-            </div>
-          ) : null}
-        </CardContent>
+      <Card>
+        <DataTable<SuppressionRecord>
+          label="Contacts"
+          rows={visibleRows}
+          rowId={(row) => `${row.profile_id}:${row.channel}`}
+          rowHref={(row) => `/profiles/${encodeURIComponent(row.profile_id)}`}
+          rowLabel={(row) => contactLabel(row)}
+          state={loading ? "loading" : error && !rows.length ? "failed" : !visibleRows.length && query ? "nothing" : "ready"}
+          loadingRows={4}
+          onShowMore={cursor ? () => void load(cursor) : undefined}
+          loadingMore={requestingMore}
+          message={error ?? (query ? "No loaded contacts match your search." : "No contact blocks match these filters.")}
+          onRetry={() => { if (error) void load(null); else setQuery(""); }}
+          columns={[
+            { id: "contact", label: "Contact", width: "24%", phone: "primary", cell: (row) => <span className="block break-words">{contactLabel(row)}</span> },
+            { id: "channel", label: "Channel", width: "14%", phone: "secondary", cell: (row) => channelLabel(row.channel) },
+            { id: "reason", label: "Why", width: "24%", phone: "extra", cell: (row) => row.reason ?? "—" },
+            { id: "source", label: "Added by", width: "17%", phone: "extra", cell: (row) => row.source === "csv" ? "CSV" : eventLabel(row.source) },
+            { id: "since", label: "Since", phone: "value", cell: (row) => formatCalendarDate(row.since, false) },
+          ]}
+          {...(access.canWrite ? { rowActions: (row) => (
+            <Button variant="secondary" size="sm"
+              aria-label={`Allow ${contactLabel(row)} again on ${channelLabel(row.channel)}`}
+              onClick={() => setRemoving(row)}>Allow again</Button>
+          ) } : {})}
+        />
+        {visibleRows.length > 0 && !loading && !cursor && <p role="status" className="aui-table__footer">
+          {visibleRows.length} {visibleRows.length === 1 ? "contact" : "contacts"}
+        </p>}
       </Card>
+      {query && <p className="text-sm text-ds-muted">Search covers the contacts already loaded.</p>}
 
       {bulkOpen ? (
         <BulkSuppressDialog
@@ -290,9 +251,9 @@ export default function SuppressionsPage() {
         <ConfirmDialog
           open
           onClose={() => setRemoving(null)}
-          title="Unsuppress this contact?"
-          description={`${removing.email ?? removing.phone ?? removing.profile_id} will be able to receive messages on ${channelLabel(removing.channel)} again, if consent allows.`}
-          confirmLabel="Unsuppress"
+          title={`Allow messages to ${contactLabel(removing)} again?`}
+          description={`${contactLabel(removing)} will be able to receive messages on ${channelLabel(removing.channel)} again, if consent allows.`}
+          confirmLabel="Allow again"
           requireReason
           onConfirm={async (reason) => {
             const body: UnsuppressBody = { profile_id: removing.profile_id, channel: removing.channel };
