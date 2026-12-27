@@ -11,10 +11,10 @@ import {
   MAX_WAREHOUSE_BYTES, MAX_WAREHOUSE_RESPONSES, prepareQuery, resultColumns, rowLimit,
   signJwt, vendorArray, vendorCount, vendorHandle, vendorObject, WarehouseRequest, WarehouseSafeError,
 } from "./common.ts";
-import type { WarehouseDriverRuntime, WarehouseRow } from "./common.ts";
+import type { WarehouseDriverRuntime, WarehouseReadControl, WarehouseRow } from "./common.ts";
 import { warehouseConfigs } from "./config.ts";
 
-type QueryOptions = { maxRows: number };
+type QueryOptions = { maxRows: number; control?: WarehouseReadControl };
 
 /** `tables` names the membership and consent tables in the driver's namespace. Without them, exclusions and consent stay refused. */
 export type ExternalWarehouseRuntime = WarehouseDriverRuntime & { readonly tables?: WarehouseAudienceTables };
@@ -46,6 +46,47 @@ const GOOGLE_TOKEN = "https://oauth2.googleapis.com";
 const BIGQUERY_API = "https://bigquery.googleapis.com";
 const BIGQUERY_BINDING = { string: "STRING", integer: "INT64", number: "FLOAT64", boolean: "BOOL" } as const;
 
+type BigQueryJob = { projectId: string; id: string; region?: string };
+
+function queryJob(raw: unknown, projectId: string, location?: string, monitored = false): BigQueryJob {
+  const reference = vendorObject(raw);
+  if (reference.projectId !== projectId) throw malformed();
+  const id = vendorHandle(reference.jobId);
+  const region = reference.location ?? location;
+  if (region !== undefined && (typeof region !== "string" || !/^[a-zA-Z0-9-]{1,64}$/.test(region))) throw malformed();
+  if (monitored && (reference.location === null || (location && region?.toLowerCase() !== location.toLowerCase()))) throw malformed();
+  return { projectId, id, region };
+}
+
+function matchesJob(raw: unknown, job: BigQueryJob) {
+  const ref = vendorObject(raw);
+  if (ref.projectId !== job.projectId || ref.jobId !== job.id) return false;
+  if (job.region === undefined) return ref.location === undefined;
+  return typeof ref.location === "string" && ref.location.toLowerCase() === job.region.toLowerCase();
+}
+
+async function stopBigQueryJob(runtime: WarehouseDriverRuntime, token: string, job: BigQueryJob, control: WarehouseReadControl) {
+  const request = new WarehouseRequest("bigquery", runtime, 2000);
+  const path = `/bigquery/v2/projects/${job.projectId}/jobs/${job.id}`;
+  const location = job.region ? "?location=" + job.region : "";
+  const { body } = await request.json(BIGQUERY_API, path + "/cancel" + location, { token, emptyPost: true });
+  if (body.job !== undefined && !matchesJob(vendorObject(body.job).jobReference, job)) return;
+  for (let i = 0; i < 10; i++) {
+    if (i) await request.pause();
+    const result = await request.json(BIGQUERY_API, path + location, { token });
+    if (result.status !== 200 || !matchesJob(result.body.jobReference, job)) return;
+    const status = vendorObject(result.body.status);
+    if (status.state === "PENDING" || status.state === "RUNNING") continue;
+    if (status.state !== "DONE") return;
+    if (status.errorResult !== undefined) {
+      if (vendorObject(status.errorResult).reason === "stopped") control.report("stopped");
+    } else if (status.errors === undefined || !vendorArray(status.errors).length) {
+      control.report("finished");
+    }
+    return;
+  }
+}
+
 export class BigQueryWarehouseDriver extends ExternalWarehouseDriver {
   readonly kind = "bigquery";
   readonly #config: z.output<typeof warehouseConfigs.bigquery>;
@@ -59,7 +100,10 @@ export class BigQueryWarehouseDriver extends ExternalWarehouseDriver {
     this.#config = parsed.data;
   }
 
-  async query(query: WarehouseQuery, { maxRows }: QueryOptions): Promise<WarehouseRow[]> {
+  async query(query: WarehouseQuery, options: QueryOptions): Promise<WarehouseRow[]> {
+    const { maxRows } = options;
+    const control = this.runtime.loopbackOrigin ? options.control : undefined;
+    if (control?.signal.aborted) throw new WarehouseSafeError("bigquery warehouse read cancelled", "upstream");
     const { boundedSql, parameters } = prepareQuery(query, maxRows);
     const { clientEmail, projectId, dataset, privateKeyId, maximumBytesBilled, timeoutMs, location } = this.#config;
     const request = new WarehouseRequest(this.kind, this.runtime, timeoutMs);
@@ -69,6 +113,7 @@ export class BigQueryWarehouseDriver extends ExternalWarehouseDriver {
       iat: issueTime, exp: issueTime + 300,
     }, privateKeyId);
     const { body: auth } = await request.json(GOOGLE_TOKEN, "/token", {
+      signal: control?.signal,
       form: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }),
     });
     const token = auth.access_token;
@@ -78,35 +123,51 @@ export class BigQueryWarehouseDriver extends ExternalWarehouseDriver {
     const queryParameters = parameters.map(({ name, type, value }) => ({
       name, parameterType: { type: BIGQUERY_BINDING[type] }, parameterValue: { value: String(value) },
     }));
+    if (control?.signal.aborted) throw new WarehouseSafeError("bigquery warehouse read cancelled", "upstream");
     const response = await request.json(BIGQUERY_API, path, { token, json: {
       query: boundedSql, useLegacySql: false, defaultDataset: { projectId, datasetId: dataset },
-      timeoutMs, jobTimeoutMs: String(timeoutMs), maximumBytesBilled: String(maximumBytesBilled), maxResults,
+      timeoutMs: control ? Math.min(timeoutMs, 250) : timeoutMs,
+      jobTimeoutMs: String(timeoutMs), maximumBytesBilled: String(maximumBytesBilled), maxResults,
       ...(location ? { location } : {}),
       ...(queryParameters.length ? { parameterMode: "NAMED", queryParameters } : {}),
     } });
 
+    if (control && response.status !== 200) throw malformed();
     let result = response.body;
-    const jobReference = result.jobReference;
+    const monitoredJob = control && result.jobReference !== undefined
+      ? queryJob(result.jobReference, projectId, location, true) : undefined;
     const follow = async (pageToken?: string) => {
-      const reference = vendorObject(jobReference);
-      if (reference.projectId !== projectId) throw malformed();
-      const id = vendorHandle(reference.jobId);
-      const region = reference.location ?? location;
-      if (region !== undefined && (typeof region !== "string" || !/^[a-zA-Z0-9-]{1,64}$/.test(region))) throw malformed();
+      const job = monitoredJob ?? queryJob(response.body.jobReference, projectId, location);
+      const { id, region } = job;
       const params = new URLSearchParams({ timeoutMs: String(timeoutMs), maxResults: String(maxResults) });
       if (region !== undefined) params.set("location", region);
       if (pageToken !== undefined) params.set("pageToken", pageToken);
-      return (await request.json(BIGQUERY_API, `${path}/${id}?${params}`, { token })).body;
+      let next;
+      try {
+        if (pageToken === undefined) await request.pause(control?.signal);
+        next = await request.json(BIGQUERY_API, `${path}/${id}?${params}`, { token, signal: control?.signal });
+      } catch (error) {
+        if (!control?.signal.aborted) throw error;
+        if (pageToken === undefined) await stopBigQueryJob(this.runtime, token, job, control);
+        else control.report("finished");
+        throw new WarehouseSafeError("bigquery warehouse read cancelled", "upstream");
+      }
+      if (control && next.status !== 200) throw malformed();
+      if (control && next.body.jobReference !== undefined && !matchesJob(next.body.jobReference, job)) throw malformed();
+      return next.body;
     };
     const assertStatus = () => {
       if (result.errors !== undefined && vendorArray(result.errors).length > 0) {
         throw new WarehouseSafeError("bigquery warehouse query failed", "upstream");
       }
       if (typeof result.jobComplete !== "boolean") throw malformed();
+      if (control?.signal.aborted && result.jobComplete) {
+        if (monitoredJob) control.report("finished");
+        throw new WarehouseSafeError("bigquery warehouse read cancelled", "upstream");
+      }
     };
     assertStatus();
     while (result.jobComplete === false) {
-      await request.pause();
       result = await follow();
       assertStatus();
     }
