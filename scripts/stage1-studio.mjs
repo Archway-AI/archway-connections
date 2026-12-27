@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { redactKlaviyoBody } from "@archwayai/connections-destinations";
 import { createStorefront } from "./stage1-pixel.mjs";
 import { runRetlSync } from "../packages/server/src/retl/runner.ts";
@@ -1029,6 +1032,72 @@ async function resumeWarehouse(t, page, fixture, driver) {
   if (output) await writeReceipts(vendor, "resume-" + driver + "-");
 }
 
+test("Cancel a warehouse read owned by a separate PostgreSQL worker", { timeout: 120_000 }, t =>
+  withWebsite(t, async (page, _browser, _source, fixture) => {
+    const { db, workspaceId, warehouse, vendor, drain } = fixture;
+    const sync = (name, action) => post(page, name, "/api/studio/syncs", action);
+    await page.locator('a[href="/syncs"]:visible').first().click();
+    await click(page, "New Klaviyo sync");
+    await page.getByLabel("Warehouse driver").selectOption("postgres");
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    await visible(page, "Silent baseline saved.");
+    const checkpoint = async () => (await db.pool.query(
+      "select row_key, row_hash, version from retl_sync_state where sync_id = $1 order by row_key", [id],
+    )).rows;
+    const before = await checkpoint();
+    assert.equal(before.length, 100);
+    await warehouse.db.runtimePool.query("update warehouse_profiles set first_name = 'Ada' where user_id = 'wh-1'");
+    const history = page.getByRole("region", { name: /^Run history for / });
+    await click(page, "Run history");
+    await visible(history, "No recorded runs yet.");
+
+    const blocker = await warehouse.db.runtimePool.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("LOCK TABLE warehouse_profiles IN ACCESS EXCLUSIVE MODE");
+      const { pid } = (await blocker.query("select pg_backend_pid() as pid")).rows[0];
+      const blocked = async () => (await warehouse.db.pool.query(
+        "select pid from pg_stat_activity where datname=current_database() and $1=ANY(pg_blocking_pids(pid))", [pid],
+      )).rowCount;
+      const reader = fork(new URL("./stage1-warehouse-worker.mjs", import.meta.url), [], {
+        stdio: ["ignore", "ignore", "ignore", "ipc"], env: {}, execArgv: [], timeout: 30_000,
+      });
+      const closed = once(reader, "close");
+      fixture.cleanup.defer(async () => {
+        if (reader.exitCode === null && reader.signalCode === null) reader.kill();
+        await closed;
+      });
+      reader.send({ runtime: db.runtimeUrl, warehouse: warehouse.db.runtimeUrl, workspaceId, syncId: id });
+      for (let i = 0; i < 200 && reader.exitCode === null && !await blocked(); i++) await delay(25);
+      assert.equal(await blocked(), 1, "Expected the separate worker to be waiting on the warehouse lock");
+      await click(history, "Refresh history");
+      await click(history, "Cancel run");
+      const receipt = await post(page, "Confirm cancellation", "/cancel");
+      assert.equal(receipt.warehouse_stop, "unconfirmed");
+      assert.deepEqual(await closed, [0, null], "The reader must exit with a cancelled attempt");
+      assert.equal(await blocked(), 0, "The query must stop while the lock is still held");
+      await click(history, "Refresh history");
+      await visible(history, "The warehouse confirmed the query stopped.");
+      await screenshot(page, "postgres-cancelled");
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+    }
+    assert.deepEqual(await checkpoint(), before);
+    await drain();
+    assert.equal(vendor.requests.length, 0);
+    await vendor.check("PostgreSQL query stopped", [], ["wh-1"]);
+    await page.reload();
+    const retry = await sync("Retry changes", "run");
+    assert.deepEqual([retry.updated, retry.queued_for_test], [1, 1]);
+    await drain();
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("Retry after PostgreSQL stop", [{ externalId: "wh-1", firstName: "Ada", events: [] }], []);
+    if (output) await writeReceipts(vendor, "postgres-stop-");
+    t.diagnostic("A separate worker stopped a real PostgreSQL read before the lock was released. All 100 checkpoints survived and one changed row reached the test receiver on retry.");
+  }));
+
 test("Cancel a warehouse read, retry once and page through run history", { timeout: 240_000 }, t =>
   withWebsite(t, async (page, _browser, _source, fixture) => {
     const { db, deps, warehouse, advance, vendor, drain } = fixture;
@@ -1052,7 +1121,7 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
 
     warehouse.config.timeoutMs = 30_000;
     warehouse.bigqueryRows[0][2] = "Reviewed";
-    const gate = warehouse.holdNextRead();
+    const gate = warehouse.holdNextRead({ job: true });
     const pending = page.waitForResponse(r => r.url().endsWith("/api/studio/syncs") && r.request().method() === "POST");
     let cancelled;
     try {
@@ -1064,9 +1133,20 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
       await click(history, "Keep running");
       await click(history, "Cancel run");
       await screenshot(page, "history-confirm");
+      assert.deepEqual(gate.steps, ["reading"]);
       cancelled = await post(page, "Confirm cancellation", "/cancel");
       assert.deepEqual([cancelled.status, cancelled.can_cancel, cancelled.summary], ["cancelled", false, null]);
+      assert.equal(cancelled.warehouse_stop, "unconfirmed");
       assert.equal(cancelled.sync_id, id);
+      await Promise.race([gate.verifying, pending.then(() => assert.fail("Run ended before the job stopped"))]);
+      assert.deepEqual(gate.steps, ["reading", "requested", "running"]);
+      await visible(history, "Warehouse stop unconfirmed. The query may still be running.");
+      assert.equal(await history.getByText("The warehouse confirmed the query stopped.").count(), 0);
+      gate.finishJob();
+      assert.equal((await pending).status(), 409, "The stale worker must lose its lease");
+      assert.deepEqual(gate.steps, ["reading", "requested", "running", "stopped"]);
+      await click(history, "Refresh history");
+      await visible(history, "The warehouse confirmed the query stopped.");
       await visible(history, "Cancelled");
       await button(page, "Retry changes").waitFor();
       assert.deepEqual(await checkpoint(), before);
@@ -1076,7 +1156,6 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
     } finally {
       gate.release();
     }
-    assert.equal((await pending).status(), 409, "The stale worker must lose its lease");
     assert.deepEqual(await checkpoint(), before);
     await page.reload();
     await visible(page, "Run cancelled. The saved checkpoint and schedule are unchanged.");
@@ -1110,6 +1189,7 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
     await page.setViewportSize(mobile);
     await click(history, "Older runs");
     await visible(history, "Cancelled");
+    await visible(history, "The warehouse confirmed the query stopped.");
     assert.equal(await rows.count(), 1);
     await click(history, "View details");
     await visible(history, cancelled.id);
@@ -1118,12 +1198,14 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
     await click(history, "Newer runs");
     await visible(history, "Scheduled");
     assert.equal(await rows.count(), 10);
-    await verifyRunHistory(fixture, id, cancelled, recovered);
+    await verifyRunHistory(fixture, id, { ...cancelled, warehouse_stop: "stopped" }, recovered);
+    assert.deepEqual(gate.steps, ["reading", "requested", "running", "stopped"]);
     await drain();
     assert.equal(vendor.requests.length, 1);
     await vendor.check("No repeats after paging", [{ externalId: "bq-1", firstName: "Reviewed", events: [] }], []);
     t.diagnostic("Cancel during read saved no change. Late worker returned 409. One retry, eight manual repeats and one scheduled run produced one profile.");
     t.diagnostic("Eleven attempts across two pages matched the API, CLI and MCP. The viewer could not cancel.");
+    t.diagnostic("The BigQuery fixture accepted one stop request. RUNNING then DONE with reason stopped confirmed cancellation.");
     if (output) await writeReceipts(vendor, "history-");
   }));
 

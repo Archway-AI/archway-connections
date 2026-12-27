@@ -163,18 +163,57 @@ async function warehouseFixture(cleanup) {
     "insert into warehouse_profiles select 'wh-'||i, 'profile'||i||'@example.test', 'Initial', 'marketing' from generate_series(1,100) i",
   );
   let pendingRead;
+  let runningJob;
+  const project = "/bigquery/v2/projects/example-project";
+  const jobReference = { projectId: "example-project", jobId: "active-job", location: "US" };
   const bigqueryRows = [["bq-1", "bq1@example.test", "Initial", "marketing", "false", "0"]];
   const origin = await listen(cleanup, async (req, res) => {
     const url = new URL(req.url, origin);
     if (url.pathname === "/token") return res.end(JSON.stringify({ access_token: "fixture" }));
-    if (url.pathname !== "/bigquery/v2/projects/example-project/queries" || req.method !== "POST") {
+    if (runningJob && url.pathname !== project + "/queries") {
+      const { started, release, steps } = runningJob;
+      const job = project + "/jobs/" + jobReference.jobId;
+      if (req.headers.authorization !== "Bearer fixture" || url.searchParams.get("location") !== jobReference.location) {
+        return res.writeHead(400).end();
+      }
+      if (url.pathname === project + "/queries/" + jobReference.jobId && req.method === "GET") {
+        steps.push("reading");
+        started.resolve();
+        await release.promise;
+        if (!res.destroyed) res.writeHead(409).end();
+        return;
+      }
+      if (url.pathname === job + "/cancel" && req.method === "POST") {
+        for await (const chunk of req) if (chunk.length) return res.writeHead(400).end();
+        steps.push("requested");
+        return res.end(JSON.stringify({ job: { jobReference, status: { state: "RUNNING" } } }));
+      }
+      if (url.pathname === job && req.method === "GET") {
+        if (steps.at(-1) === "requested") {
+          steps.push("running");
+          return res.end(JSON.stringify({ jobReference, status: { state: "RUNNING" } }));
+        }
+        runningJob.verifying.resolve();
+        await runningJob.finish.promise;
+        steps.push("stopped");
+        release.resolve();
+        return res.end(JSON.stringify({ jobReference, status: { state: "DONE", errorResult: { reason: "stopped" } } }));
+      }
+      return res.writeHead(404).end();
+    }
+    if (url.pathname !== project + "/queries" || req.method !== "POST") {
       return res.writeHead(404).end();
     }
     let body = "";
     for await (const chunk of req) body += chunk;
     if (!JSON.parse(body).query.includes("warehouse_profiles")) return res.writeHead(400).end();
     if (pendingRead) {
-      const { started, release } = pendingRead;
+      const { started, release, steps } = pendingRead;
+      if (steps) {
+        runningJob = pendingRead;
+        pendingRead = undefined;
+        return res.end(JSON.stringify({ jobComplete: false, jobReference }));
+      }
       pendingRead = undefined;
       started.resolve();
       await release.promise;
@@ -196,12 +235,18 @@ async function warehouseFixture(cleanup) {
     privateKey: rsa().privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     privateKeyId: "fixture", maximumBytesBilled: 2048, timeoutMs: 7000,
   };
-  function holdNextRead() {
+  function holdNextRead({ job = false } = {}) {
     assert.equal(pendingRead, undefined);
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
-    pendingRead = { started, release };
-    return { started: started.promise, release: release.resolve };
+    const steps = job ? [] : undefined;
+    const finish = Promise.withResolvers();
+    const verifying = Promise.withResolvers();
+    pendingRead = { started, release, steps, finish, verifying };
+    return {
+      started: started.promise, steps, verifying: verifying.promise, finishJob: finish.resolve,
+      release() { finish.resolve(); release.resolve(); },
+    };
   }
   return { db, config, origin, bigqueryRows, holdNextRead };
 }

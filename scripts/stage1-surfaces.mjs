@@ -141,7 +141,7 @@ export async function verifyRunHistory({ apiBaseUrl, viewerKey }, syncId, cancel
     assert.equal(api.status, 200);
     const result = await api.json();
     assert.ok(isDeepStrictEqual(result, parse(cli)) && isDeepStrictEqual(result, mcp), "Run history surfaces disagree");
-    assert.doesNotMatch(cli, /lease_token|running_token|warehouse_profiles|test_warehouse|query_sql|example\.test/);
+    assert.doesNotMatch(cli, /lease_token|running_token|warehouse_profiles|test_warehouse|query_sql|example\.test|active-job|jobReference/);
     return result;
   }
   const page = await compare("?limit=10", ["history", "studio", syncId, "--limit", "10"],
