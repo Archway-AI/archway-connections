@@ -13,6 +13,7 @@ import { sha256Hex } from "../secrets.ts";
 import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 import { testReceiver, type Action, type Channel, type Provider, type Receiver } from "./klaviyo-test-receiver.ts";
 import { COOKIE_CONSENT_SOURCE } from "./consent-channels.ts";
+import { channelSuppression } from "./recipients.ts";
 import { TcpaEvidenceSchema } from "./tcpa.ts";
 
 const channels = ["email", "sms"] as const;
@@ -59,9 +60,10 @@ async function endpoints(deps: Deps, { workspaceId, profileId }: Target) {
     SELECT suppressed_at IS NOT NULL AS suppressed FROM cdp_profiles
     WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`);
   if (!profile.rows[0]) return;
+  const asOf = nowOf(deps).toISOString();
   const rows = await deps.db.execute<Endpoint>(sql`
     SELECT e.channel, e.endpoint_id, e.address_or_token AS address, e.status = 'active' AS active,
-      (e.status = 'suppressed' OR ${profile.rows[0].suppressed}) AS suppressed,
+      (e.status = 'suppressed' OR ${profile.rows[0].suppressed} OR coalesce(sup.channel_suppressed, false)) AS suppressed,
       l.consent_id, coalesce(l.status, 'unknown') AS consent, l.source, l.evidence,
       coalesce(l.conflict, false) AS conflict,
       CASE WHEN j.action IS NOT NULL THEN json_build_object(
@@ -69,10 +71,13 @@ async function endpoints(deps: Deps, { workspaceId, profileId }: Target) {
     FROM cdp_channel_endpoints e
     LEFT JOIN cdp_klaviyo_test_jobs j USING (workspace_id, endpoint_id)
     LEFT JOIN LATERAL (
+      ${channelSuppression(sql`e.workspace_id`, sql`e.profile_id`, sql`e.endpoint_id`, sql`e.channel`, true, asOf)}
+    ) sup ON true
+    LEFT JOIN LATERAL (
       SELECT latest.*, count(*) OVER () > 1 AS conflict FROM (
         SELECT c.consent_id, c.status, c.source, c.evidence FROM cdp_consent_ledger c
         WHERE c.workspace_id = e.workspace_id AND c.profile_id = e.profile_id AND c.channel = e.channel
-          AND c.purpose = 'marketing' AND c.effective_at <= ${nowOf(deps).toISOString()}::timestamptz
+          AND c.purpose = 'marketing' AND c.effective_at <= ${asOf}::timestamptz
           AND (c.endpoint_id IS NULL OR c.endpoint_id = e.endpoint_id)
           AND NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = c.consent_id)
         ORDER BY c.effective_at DESC FETCH FIRST 1 ROW WITH TIES

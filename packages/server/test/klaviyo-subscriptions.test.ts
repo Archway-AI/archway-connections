@@ -232,6 +232,25 @@ test("pending withdrawals take precedence over a later local grant", async ctx =
   assert.deepEqual(provider.requests, [request("email", "delete")]);
 });
 
+test("suppression for another purpose blocks an existing review and a racing grant", async ctx => {
+  const { provider, consent, read, call } = await setup(ctx);
+  await consent("email", "subscribed");
+  const ready = confirm((await read())[0]);
+  const other = { purpose: "transactional" };
+  await consent("email", "suppressed", other);
+  assert.equal((await read())[0].reason, "suppressed");
+  assert.equal((await call(ready)).status, 409);
+  await consent("email", "unsubscribed", other);
+  const renewed = confirm((await read())[0]);
+  provider.beforeLookup = async () => {
+    provider.beforeLookup = async () => {};
+    await consent("email", "suppressed", other);
+  };
+  assert.equal((await call(renewed)).status, 409);
+  assert.equal((await read())[0].reason, "suppressed");
+  assert.equal(provider.requests.length, 0);
+});
+
 test("only unambiguous, current, explicit local marketing permission enables opt-in", async ctx => {
   const { t, path, provider, consent, read } = await setup(ctx);
   const blocked = async (channel: "email" | "sms", reason: string) => {

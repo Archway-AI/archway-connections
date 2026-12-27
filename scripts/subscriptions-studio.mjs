@@ -64,9 +64,9 @@ test("Studio reconciles independent email and SMS test jobs after delay, withdra
     return res.json;
   };
   const { profile_id: id } = await admin("", { email, phone, consent: [optedIn("email"), optedIn("sms")] });
-  const record = async (channel, status) => {
+  const record = async (channel, status, purpose = "marketing") => {
     advance();
-    await admin("/" + id + "/consent", { ...optedIn(channel), status });
+    await admin("/" + id + "/consent", { ...optedIn(channel), status, purpose });
   };
   const ledger = async () => (await db.pool.query(
     "SELECT consent_id,channel,status FROM cdp_consent_ledger WHERE workspace_id = $1 AND profile_id = $2 ORDER BY consent_id",
@@ -127,6 +127,17 @@ test("Studio reconciles independent email and SMS test jobs after delay, withdra
   await record("email", "subscribed");
   await check("New grant after stale review", ["ready", "ready"], neither);
 
+  await button(region(page), "Subscribe email").click();
+  await record("email", "suppressed", "transactional");
+  await step(page, "Confirm subscription", 409);
+  await region(page).getByRole("alert").waitFor();
+  const blocked = await check("Email suppression protects all purposes", ["blocked", "ready"], neither);
+  assert.equal(blocked.channels[0].reason, "suppressed");
+  await compareSubscriptions(fixture, id, blocked);
+  await capture(page, "suppressed");
+  await record("email", "unsubscribed", "transactional");
+  await check("Explicit marketing consent remains separate", ["ready", "ready"], neither);
+  assert.equal(receiver.receipts.length, 0);
   const granted = await ledger();
   await button(region(page), "Subscribe email").click();
   await step(page, "Confirm subscription");
@@ -176,7 +187,7 @@ test("Studio reconciles independent email and SMS test jobs after delay, withdra
   await capture(page, "matched-mobile");
   assert.equal(receiver.receipts.length, 4);
   const current = await ledger();
-  assert.equal(current.length, before.length + 6);
+  assert.equal(current.length, before.length + 8);
   t.diagnostic("Rejected stale confirmation, confirmed two grants and two withdrawals separately. No SMS retry after a lost reply.");
 
   const second = "second@example.test";
