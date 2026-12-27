@@ -585,6 +585,28 @@ export interface RetlRunPage {
   readonly next_cursor: string | null;
 }
 
+export interface RetlScheduleDraft {
+  readonly id: string;
+  readonly sync_id: string;
+  readonly status: "pending" | "approved" | "rejected";
+  readonly before_schedule_minutes: number | null;
+  readonly proposed_schedule_minutes: number | null;
+  readonly current_schedule_minutes: number | null;
+  readonly draft_version: string;
+  readonly resource_version: string;
+  readonly created_at: string;
+  readonly decided_at: string | null;
+  readonly is_author: boolean;
+  readonly can_approve: boolean;
+  readonly can_reject: boolean;
+  readonly stale: boolean;
+}
+
+export interface RetlScheduleDraftPage {
+  readonly drafts: readonly RetlScheduleDraft[];
+  readonly next_cursor: string | null;
+}
+
 export interface RetlSyncRecord {
   readonly klaviyo_test_revision?: string;
   readonly id: string;

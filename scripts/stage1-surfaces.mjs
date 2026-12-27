@@ -168,6 +168,78 @@ export async function verifyRunHistory({ apiBaseUrl, viewerKey }, syncId, cancel
   assert.match(parse(denied.content[0].text).error, /Admin API HTTP 403/);
 }
 
+// Use two different fixture identities. The credentials only authorize this loopback test workspace.
+export async function restoreSchedule({ apiBaseUrl, operatorKey, readbackKey }, syncId) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && readbackKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const author = { ...env, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const reviewer = { ...env, CONNECTIONS_ADMIN_KEY: readbackKey };
+  const res = await fetch(apiBaseUrl + "/admin/v1/workspaces/studio/retl/syncs", {
+    headers: { authorization: "Bearer " + operatorKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+  });
+  assert.equal(res.status, 200);
+  const sync = (await res.json()).find(s => s.id === syncId);
+  assert.equal(sync.schedule_minutes, 15);
+  const args = ["retl", "propose", "studio", syncId, "--schedule-minutes", "60", "--revision", sync.klaviyo_test_revision, "--json"];
+  const preview = parse(await run(author, "cli", args));
+  assert.equal(preview.status, "proposal_required");
+  const proposed = parse(await run(author, "cli", [...args, "--confirm"]));
+  assert.equal(proposed.status, "executed");
+  const target = { sync_id: syncId, draft_id: proposed.draft.id };
+  const draft = await readMcp(reviewer, "connections_get_retl_draft", target);
+  assert.deepEqual([draft.status, draft.before_schedule_minutes, draft.proposed_schedule_minutes, draft.can_approve],
+    ["pending", 15, 60, true]);
+  const input = { ...target, resource_version: draft.resource_version, draft_version: draft.draft_version };
+  const action = "connections_approve_retl_draft";
+  const card = await callMcp(reviewer, action, input);
+  assert.equal(card.structuredContent.status, "proposal_required");
+  const approved = await callMcp(reviewer, action, { ...input, confirm: true });
+  assert.equal(approved.structuredContent.status, "executed");
+  const saved = await readMcp(reviewer, "connections_get_retl_draft", target);
+  assert.deepEqual(approved.structuredContent.draft, saved);
+  assert.deepEqual([saved.status, saved.current_schedule_minutes], ["approved", 60]);
+  return saved;
+}
+
+export async function verifyScheduleDrafts({ apiBaseUrl, viewerKey }, syncId, outcomes) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const base = apiBaseUrl + "/admin/v1/workspaces/studio/retl";
+  const path = "/syncs/" + syncId + "/drafts";
+
+  async function compare(endpoint, args, tool, parameters) {
+    const [res, cli, mcp] = await Promise.all([
+      fetch(base + endpoint, {
+        headers: { authorization: "Bearer " + viewerKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+      }),
+      run(env, "cli", ["retl", ...args, "--json"]),
+      readMcp(env, tool, parameters),
+    ]);
+    assert.equal(res.status, 200);
+    const saved = await res.json();
+    assert.ok(isDeepStrictEqual(saved, parse(cli)) && isDeepStrictEqual(saved, mcp), "Schedule draft surfaces disagree");
+    assert.doesNotMatch(cli, /usr_stage1|console:|query_sql|lease_token|running_token|example\.test|test_warehouse/);
+    return saved;
+  }
+  const list = "connections_list_retl_drafts";
+  const approved = await compare("/drafts?status=approved", ["drafts", "studio", "--status", "approved"], list, { status: "approved" });
+  const expected = outcomes.filter(d => d.status === "approved");
+  assert.deepEqual(approved.drafts.map(d => d.id), expected.map(d => d.id));
+  const first = await compare(path + "?limit=2", ["drafts", "studio", syncId, "--limit", "2"], list, { sync_id: syncId, limit: 2 });
+  assert.ok(first.next_cursor);
+  const second = await compare(path + "?limit=2&cursor=" + first.next_cursor,
+    ["drafts", "studio", syncId, "--limit", "2", "--cursor", first.next_cursor], list,
+    { sync_id: syncId, limit: 2, cursor: first.next_cursor });
+  assert.equal(second.next_cursor, null);
+  const rows = [...first.drafts, ...second.drafts];
+  const decision = d => [d.id, d.sync_id, d.status, d.before_schedule_minutes, d.proposed_schedule_minutes];
+  assert.deepEqual(rows.map(decision), outcomes.map(decision));
+  assert.ok(rows.every(d => !d.can_approve && !d.can_reject && !d.is_author && d.decided_at));
+  const detail = await compare(path + "/" + rows[0].id, ["draft", "studio", syncId, rows[0].id],
+    "connections_get_retl_draft", { sync_id: syncId, draft_id: rows[0].id });
+  assert.deepEqual(detail, rows[0]);
+}
+
 function verifySettings({ sources, destinations, retlSyncs }, phase) {
   const pixel = sources[0];
   assert.ok(sources.length === 1 && pixel.kind === "pixel" && pixel.name === "Storefront pixel" &&

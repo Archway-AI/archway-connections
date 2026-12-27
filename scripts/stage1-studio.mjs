@@ -9,7 +9,7 @@ import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifySurfaces } from "./stage1-surfaces.mjs";
+import { restoreSchedule, verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1146,3 +1146,132 @@ async function writeReceipts({ requests, checkpoints }, prefix = "") {
   const readback = { transport: "loopback-http", liveProvider: false, run: Date.now() + "-" + randomUUID(), checkpoints };
   await writeFile(resolve(output, prefix + "readback.json"), JSON.stringify(readback, null, 2) + "\n");
 }
+
+test("Review a warehouse schedule with a second Studio operator", { timeout: 300_000 }, t =>
+  withWebsite(t, async (author, browser, _source, fixture) => {
+    const { appOrigin, apiBaseUrl, db, drain, readbackKey, vendor } = fixture;
+    const sync = (name, action) => post(author, name, "/api/studio/syncs", action);
+    await author.locator('a[href="/syncs"]:visible').first().click();
+    await click(author, "New Klaviyo sync");
+    await author.getByLabel("Warehouse driver").selectOption("postgres");
+    await author.getByRole("combobox", { name: "Schedule", exact: true }).selectOption("60");
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    await visible(author, "Silent baseline saved.");
+    const checkpoint = async () => (await db.pool.query(
+      "SELECT row_key, row_hash, version FROM retl_sync_state WHERE sync_id = $1 ORDER BY row_key", [id],
+    )).rows;
+    const initial = await checkpoint();
+    assert.equal(initial.length, 100);
+    const checks = [];
+    async function check(step, enabled, minutes) {
+      const { config } = await verifyConfigAccess(apiBaseUrl, readbackKey);
+      const { retlSyncs, destinations } = config.resources;
+      assert.equal(retlSyncs.length, 1);
+      const [saved] = retlSyncs;
+      assert.deepEqual([saved.enabled, saved.scheduleMinutes], [enabled, minutes]);
+      const routes = destinations.filter(d => d.eventFilter.sourceNames?.includes("retl:" + saved.name));
+      assert.equal(routes.length, 1);
+      assert.deepEqual([routes[0].type, routes[0].enabled, routes[0].testMode], ["klaviyo", enabled, true]);
+      assert.deepEqual(await checkpoint(), initial);
+      await drain();
+      assert.equal(vendor.requests.length, 0);
+      checks.push({ step, enabled, minutes, checkpoint_rows: initial.length, requests: vendor.requests.length });
+      return config.content_sha256;
+    }
+    const original = await check("Baseline", true, 60);
+    assert.match(original, /^[a-f0-9]{64}$/);
+    const reviewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    reviewer.setDefaultTimeout(45_000);
+    const errors = [];
+    reviewer.on("pageerror", e => errors.push(e.name));
+    fixture.nextReviewerLogin();
+    await reviewer.goto(appOrigin + "/syncs");
+    await button(reviewer, "Schedule drafts").waitFor();
+    const submit = async minutes => {
+      await author.reload();
+      await click(author, "Draft history");
+      await author.getByRole("combobox", { name: "Proposed schedule", exact: true }).selectOption(String(minutes));
+      const draft = await post(author, "Submit for review", "/drafts");
+      assert.deepEqual([draft.sync_id, draft.status, draft.proposed_schedule_minutes, draft.is_author], [id, "pending", minutes, true]);
+      await visible(author, "Draft submitted for review.");
+      return draft;
+    };
+    async function review(draft) {
+      await reviewer.reload();
+      await click(reviewer, "Schedule drafts");
+      const detail = reviewer.waitForResponse(r => r.request().method() === "GET" &&
+        new URL(r.url()).pathname.endsWith("/drafts/" + draft.id));
+      await click(reviewer, "Review draft");
+      const row = await (await detail).json();
+      assert.deepEqual([row.id, row.is_author, row.can_approve, row.can_reject, row.stale], [draft.id, false, true, true, false]);
+      await button(reviewer, "Approve change").waitFor();
+    }
+    async function decide(draft, approve) {
+      await click(reviewer, approve ? "Approve change" : "Reject change");
+      const action = approve ? "approve" : "reject";
+      const done = await post(reviewer, approve ? "Confirm approval" : "Confirm rejection", "/" + draft.id + "/" + action);
+      assert.equal(done.status, approve ? "approved" : "rejected");
+      await visible(reviewer, approve ? "Schedule change approved." : "Schedule change rejected.");
+      return done;
+    }
+
+    const first = await submit(15);
+    await author.reload();
+    await click(author, "Draft history");
+    await click(author, "Review draft");
+    await visible(author, "Another operator must review your draft.");
+    assert.equal(await button(author, "Approve change").count(), 0);
+    assert.equal(await button(author, "Reject change").count(), 0);
+    await screenshot(author, "draft-author");
+    assert.equal(await check("Pending after reload", true, 60), original);
+    await author.reload();
+    await click(author, "Schedule drafts");
+    await button(author, "Review draft").waitFor();
+    await review(first);
+    const rejected = await decide(first, false);
+    await click(author, "Review draft");
+    await author.getByText("Another operator already rejected this draft.").waitFor({ timeout: 12_000 });
+    await visible(author, "No matching drafts.");
+    assert.equal(await button(author, "View draft").count(), 0);
+    assert.equal(await check("Rejected", true, 60), original);
+
+    const second = await submit(15);
+    assert.notEqual(first.id, second.id);
+    await review(second);
+    await click(reviewer, "Approve change");
+    await screenshot(reviewer, "draft-review-mobile");
+    await click(reviewer, "Go back");
+    assert.equal(await check("Confirmation dismissed", true, 60), original);
+    const approved = await decide(second, true);
+    assert.notEqual(await check("Approved", true, 15), original);
+    await author.reload();
+    await click(author, "Draft history");
+    await author.getByText("Approved", { exact: true }).filter({ visible: true }).first().waitFor();
+    await screenshot(author, "draft-applied");
+
+    const restored = await restoreSchedule(fixture, id);
+    assert.equal(await check("Approved rollback", true, 60), original);
+
+    const last = await submit(1440);
+    await review(last);
+    await click(reviewer, "Approve change");
+    await click(author, "Pause sync");
+    await sync("Confirm pause", "pause");
+    await post(reviewer, "Confirm approval", "/" + last.id + "/approve", undefined, 409);
+    await visible(reviewer, "This draft or sync changed.");
+    await click(reviewer, "Refresh drafts");
+    await click(reviewer, "Review draft");
+    await visible(reviewer, "This draft is out of date.");
+    assert.equal(await button(reviewer, "Approve change").count(), 0);
+    await screenshot(reviewer, "draft-stale-mobile");
+    const closed = await decide(last, false);
+    await check("Stale approval refused and closed", false, 60);
+    await verifyScheduleDrafts(fixture, id, [closed, restored, approved, rejected]);
+    assert.deepEqual(errors, []);
+    assert.equal((await db.pool.query("SELECT id FROM retl_sync_runs WHERE sync_id = $1", [id])).rowCount, 0);
+    t.diagnostic("Two distinct Console operators rejected, approved and rolled back a schedule. A pause blocked stale approval.");
+    t.diagnostic("Four drafts across two pages matched the API, CLI and MCP. No run, checkpoint change or receiver request.");
+    if (output) await writeFile(resolve(output, "draft-checks.json"), JSON.stringify(checks, null, 2) + "\n");
+  }),
+);

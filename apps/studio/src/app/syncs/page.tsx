@@ -21,6 +21,7 @@ import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
+import { ScheduleDrafts } from "./ScheduleDrafts.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
 
@@ -94,6 +95,7 @@ function WorkspaceSyncs() {
   const [data, setData] = useState<SyncsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [draftScope, setDraftScope] = useState<string | null>(null);
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
 
   const loadSyncs = useCallback(async () => {
@@ -164,13 +166,22 @@ function WorkspaceSyncs() {
         {canWrite ? <KlaviyoSetup refresh={loadSyncs} /> : null}
         <Card>
           <CardHeader>
-            <CardTitle>Reverse ETL warehouse syncs</CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle>Reverse ETL warehouse syncs</CardTitle>
+              <Button size="sm" variant="secondary" aria-expanded={draftScope === "workspace"}
+                onClick={() => setDraftScope(draftScope === "workspace" ? null : "workspace")}>
+                Schedule drafts
+              </Button>
+            </div>
             <CardDescription>
               Scheduled SQL queries pulling modeled warehouse rows into Connections events and
               destinations.
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {draftScope === "workspace" && (
+              <ScheduleDrafts syncs={syncs} refresh={loadSyncs} />
+            )}
             {!loading && syncs.length === 0 ? (
               <EmptyState
                 icon={<Database className="size-5 text-ds-muted" aria-hidden="true" />}
@@ -228,6 +239,12 @@ function WorkspaceSyncs() {
                           <span className="aui-num text-ds-muted">
                             {formatRelativeTime(sync.last_run_at)}
                           </span>
+                          {sync.klaviyo_test_revision && (
+                            <Button size="sm" variant="secondary" aria-expanded={draftScope === sync.id}
+                              onClick={() => setDraftScope(draftScope === sync.id ? null : sync.id)}>
+                              Draft history
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="sm"
@@ -237,6 +254,10 @@ function WorkspaceSyncs() {
                           </Button>
                         </div>
                       </div>
+
+                      {draftScope === sync.id && sync.klaviyo_test_revision && (
+                        <ScheduleDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
+                      )}
 
                       {sync.klaviyo_test_revision ? (
                         <KlaviyoSyncControls

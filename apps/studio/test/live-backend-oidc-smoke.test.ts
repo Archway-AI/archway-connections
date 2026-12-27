@@ -15,6 +15,10 @@ import { GET as getConnectors } from "../src/app/api/studio/connectors/route.ts"
 import { GET as getEventsStream } from "../src/app/api/studio/events/stream/route.ts";
 import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
+import { GET as listWorkspaceDrafts } from "../src/app/api/studio/syncs/drafts/route.ts";
+import { GET as listDrafts, POST as submitDraft } from "../src/app/api/studio/syncs/[id]/drafts/route.ts";
+import { GET as inspectDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/route.ts";
+import { POST as decideDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/[decision]/route.ts";
 import { GET as getSyncRuns } from "../src/app/api/studio/syncs/[id]/runs/route.ts";
 import { GET as getSyncRun } from "../src/app/api/studio/syncs/[id]/runs/[runId]/route.ts";
 import { POST as cancelSyncRun } from "../src/app/api/studio/syncs/[id]/runs/[runId]/cancel/route.ts";
@@ -177,6 +181,38 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     if (jwksServer) {
       await new Promise<void>((resolve) => jwksServer!.close(() => resolve()));
     }
+  });
+
+  it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {
+    const origin = "http://localhost:4450";
+    const base = origin + "/api/studio/syncs/";
+    const drafts = base + SRC_A + "/drafts";
+    const token = (org_role: string) => signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role });
+    const headers = { Authorization: `Bearer ${token("owner")}` };
+    const write = (url: string, role = "owner", from = origin) => new Request(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token(role)}`, Origin: from, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const params = { id: SRC_A, draftId: WS_A, decision: "approve" };
+    const context = { params: Promise.resolve(params) };
+    const foreign = `?workspace=${WS_B}`;
+    assert.equal((await listWorkspaceDrafts(new Request(base + "drafts" + foreign, { headers }))).status, 403);
+    assert.equal((await listDrafts(new Request(drafts + foreign, { headers }), context)).status, 403);
+    assert.equal((await inspectDraft(new Request(drafts + "/" + WS_A), context)).status, 401);
+    assert.equal((await submitDraft(write(drafts, "member"), context)).status, 403);
+    const action = drafts + "/" + WS_A + "/approve";
+    assert.equal((await decideDraft(write(action, "owner", "https://example.com"), context)).status, 403);
+    assert.equal((await decideDraft(write(action, "member"), context)).status, 403);
+    for (const invalid of [{ id: ".." }, { draftId: "../other" }, { decision: "run" }]) {
+      const bad = { params: Promise.resolve({ ...params, ...invalid }) };
+      assert.equal((await decideDraft(write(action), bad)).status, 400);
+    }
+    const badSync = { params: Promise.resolve({ id: "../other" }) };
+    assert.equal((await submitDraft(write(drafts), badSync)).status, 400);
+    assert.equal((await listDrafts(new Request(drafts, { headers }), badSync)).status, 400);
+    const badDraft = { params: Promise.resolve({ ...params, draftId: ".." }) };
+    assert.equal((await inspectDraft(new Request(drafts, { headers }), badDraft)).status, 400);
   });
 
   it("scopes warehouse history to the current workspace and protects cancellation", async () => {

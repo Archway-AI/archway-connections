@@ -87,6 +87,20 @@ Once **Applying** begins, cancellation is unavailable. If the state changes duri
 
 For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel-a-warehouse-run). The workspace Admin API lists attempts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/runs`. Set `limit` from 1 to 100. Pass the returned `next_cursor` as `cursor` for the next page. Append `/{runId}` for a single attempt. To cancel an eligible test run, send `POST` with an empty JSON object to `/{runId}/cancel` under that same collection. A repeat for the same cancelled run returns its receipt. HTTP 409 means the run cannot be cancelled.
 
+### Change a test schedule with a second reviewer
+
+Use **Draft history** on an enabled test sync to propose a different interval. **Manual** stops automatic runs and keeps the sync enabled. A custom interval can be 1 to 10,080 minutes. Choose **Submit for review**. The existing schedule keeps running while the draft is pending. Each sync can have one pending draft.
+
+A different Console owner or admin opens **Schedule drafts** in **Warehouse syncs**, then **Review draft**. Compare the schedule at submission with the proposal and the current schedule. **Go back** dismisses confirmation. **Approve change** followed by **Confirm approval** applies the interval. A shorter interval may make the sync due at the next poll. **Reject change** followed by **Confirm rejection** closes the draft without changing the schedule.
+
+If the sync changed during review, choose **Refresh drafts** and reopen the draft. A stale proposal can be rejected. Submit a new draft against current settings to try again. To undo an approved schedule change, submit the previous interval and have a different operator review it. Pausing stays available without waiting for review.
+
+A draft cannot edit SQL, change mappings or enable a paused destination. Approval itself does not read the warehouse, send profiles or advance the checkpoint. The review is specific to this workflow. It does not impose a workspace-wide approval policy on other configuration paths.
+
+If Action Ledger requires a warrant, the owner API returns HTTP 428 until it receives the required warrant. Studio, the CLI and MCP do not forward warrants for this operation. The same operator and version checks apply through the owner API.
+
+[CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
+
 ## Repeat the browser proof
 
 Use Node 24 or 26, pnpm, a disposable PostgreSQL 18 cluster, a built Archway Pixel ESM directory and a local Playwright installation with Chromium. Run from the repository root. The test creates and removes only its generated databases and runs the Next.js development server on loopback. Next may generate its standard app guidance file on first launch.
@@ -108,6 +122,8 @@ The test uses real navigation, signed OIDC login, Studio’s backend proxy, Post
 The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
 The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. The BigQuery fixture returns boolean and integer cells as strings. The receiver checks that they arrive as a boolean and a number. Counts in each readback cover the identities queried at that step.
+
+A two-operator schedule review checks rejection, dismissal, approval, a rollback through the built CLI and MCP, and a pause during confirmation. It checks the effective configuration, all 100 checkpoint rows and the receiver after each step.
 
 A separate test holds a BigQuery fixture response while the operator cancels the run. The late worker must be refused. One retry, eight manual repeats and one scheduled run produce one profile. The browser verifies both pages and the cancelled attempt. The CLI and MCP read the same history as the owner API. The test saves the receiver checks under `history-`.
 

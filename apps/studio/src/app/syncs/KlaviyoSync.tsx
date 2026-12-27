@@ -5,6 +5,7 @@ import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input } from "
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount } from "../../lib/format.ts";
 import type { RetlRun, RetlSyncRecord } from "../../lib/types.ts";
+import { ScheduleOptions } from "./ScheduleOptions.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 
 type Preview = { revision: string; rows: number; marketing: number; held: number };
@@ -28,22 +29,6 @@ const optionalColumns = [
   ["Postal code", "postal_code"],
   ["Country", "country"],
 ] as const;
-
-const schedules = new Map([
-  [15, "Every 15 minutes"],
-  [60, "Hourly"],
-  [1440, "Daily"],
-]);
-
-function ScheduleOptions({ saved }: { saved?: number | null }) {
-  return (
-    <>
-      <option value="">Manual</option>
-      {[...schedules].map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}
-      {saved && !schedules.has(saved) ? <option value={saved}>Every {formatCount(saved)} min</option> : null}
-    </>
-  );
-}
 
 export function KlaviyoSetup({ refresh }: Refresh) {
   const { mutateJson, refreshOverview } = useStudio();

@@ -46,6 +46,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
   const otherStoreId = "22222222-2222-4222-8222-222222222222";
   const otherOrgId = "org_unrelated";
   const pending = new Map();
+  let nextSubject = "usr_stage1";
   const redirect = appOrigin + "/auth/callback";
   const lifetime = 45 * 60;
   function tokenFor(subject, role = "owner", org = orgId, store = storeId) {
@@ -73,7 +74,8 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
     if (pathname === "/authorize" && searchParams.get("redirect_uri") === redirect &&
         searchParams.get("client_id") === clientId && searchParams.get("code_challenge_method") === "S256") {
       const code = nonce();
-      pending.set(code, searchParams.get("code_challenge"));
+      pending.set(code, { challenge: searchParams.get("code_challenge"), subject: nextSubject });
+      nextSubject = "usr_stage1";
       const callback = new URL(redirect);
       callback.searchParams.set("state", searchParams.get("state"));
       callback.searchParams.set("code", code);
@@ -83,13 +85,13 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
       let body = "";
       for await (const part of req) body += part;
       const form = new URLSearchParams(body);
-      const challenge = pending.get(form.get("code"));
+      const login = pending.get(form.get("code"));
       pending.delete(form.get("code"));
-      if (form.get("redirect_uri") !== redirect || form.get("client_id") !== clientId ||
-          createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url") !== challenge) {
+      if (!login || form.get("redirect_uri") !== redirect || form.get("client_id") !== clientId ||
+          createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url") !== login.challenge) {
         return res.writeHead(400).end();
       }
-      return send({ access_token: tokenFor("usr_stage1"), expires_in: lifetime, token_type: "Bearer" });
+      return send({ access_token: tokenFor(login.subject), expires_in: lifetime, token_type: "Bearer" });
     }
     res.writeHead(404).end();
   });
@@ -111,7 +113,9 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
   const otherKey = otherWorkspaceId ? tokenFor("usr_unrelated", "owner", otherOrgId, otherStoreId) : undefined;
   return {
     verifier, env, otherKey,
-    operatorKey: directory && tokenFor("usr_stage1"),
+    // Bind the next test login to a second person at code issuance, before token exchange.
+    nextReviewerLogin() { nextSubject = "usr_stage1_readback"; },
+    operatorKey: tokenFor("usr_stage1"),
     orgKey: directory && tokenFor("usr_stage1", "owner", orgId, null),
     readbackKey: tokenFor("usr_stage1_readback"),
     viewerKey: tokenFor("usr_stage1_viewer", "viewer"),
@@ -309,6 +313,7 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   }, port);
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
+    nextReviewerLogin: oidc.nextReviewerLogin,
     operatorKey: oidc.operatorKey,
     orgKey: oidc.orgKey,
     readbackKey: oidc.readbackKey,
