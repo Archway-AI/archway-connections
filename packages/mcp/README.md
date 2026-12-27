@@ -144,7 +144,7 @@ Read the same run again with `connections_get_retl_run` or `archway-connections 
 
 Before accepting mapping proposals, apply migration `0041_retl_profile_mapping_drafts.sql` and upgrade all API instances. Older instances can mistake a mapping for a stale schedule and reject it. Keep the upgraded API during a client rollback.
 
-An operator can propose a schedule or profile mapping change for an enabled test Klaviyo warehouse sync. Only one draft can be pending per sync. Another Console operator can approve or reject it. Each person must use their own authenticated Console identity. A static admin key cannot submit or decide a draft. Keep credentials out of command arguments.
+An operator can propose a schedule or profile mapping change for an enabled test Klaviyo warehouse sync. Only one draft can be pending per sync. By default another Console owner or admin with operator access can approve or reject it. When the API sets `CONNECTIONS_RETL_DRAFT_REVIEWERS=owners`, drafts report `review_policy: "owners"` and only another Console owner with operator access can decide. Each person must use their own authenticated Console identity. A static admin key cannot submit, withdraw or decide a draft. Keep credentials out of command arguments.
 
 1. Find the sync in `retl list` and review its current schedule. Use its `klaviyo_test_revision` when proposing a change. The interval takes 1 through 10,080 minutes. Use `manual` to stop automatic runs while keeping the sync enabled.
 2. Submit the change for review. Submission leaves the current schedule in place. The reviewer can filter the workspace queue by status or inspect one sync. Use `--updated-since` with an ISO timestamp and `--cursor` with the previous page's `next_cursor` to narrow results.
@@ -170,15 +170,25 @@ The reviewer compares `mapping_change.before`, `after` and `current`, then repea
 
 Use `retl reject` with the same arguments to decline a change. Each write command above shows a Decision Card without making a request. After review, repeat that command with `--confirm` and mutations enabled. Adding `--dry-run` keeps it a preview.
 
+After applying migration `0042_retl_draft_withdrawal.sql` and upgrading the API and clients, the author can withdraw their own pending draft. Check for `can_withdraw: true` and use both versions from a fresh read, even for a stale draft. For a mapping, also repeat `--field` and either `--column` or `--remove` to match the proposal. Review the Decision Card before adding `--confirm`.
+
+```sh
+archway-connections retl draft my-shop "$sync" "$draft"
+archway-connections retl withdraw my-shop "$sync" "$draft" --draft-version "$draft_version" --resource-version "$resource_version"
+archway-connections retl drafts my-shop "$sync" --status withdrawn
+```
+
+Withdrawal leaves the sync, checkpoint and existing profiles untouched and frees the slot for another proposal. If a reviewer acted first or a response was lost, read the same draft again. Withdrawal cannot undo approval.
+
 | MCP tool | Inputs in addition to `workspace` |
 | --- | --- |
 | `connections_list_retl_drafts` | Optional `sync_id`, `status`, `updated_since`, `limit`, `cursor` |
 | `connections_get_retl_draft` | `sync_id`, `draft_id` |
 | `connections_propose_retl_draft` | `sync_id`, `schedule_minutes` (null for manual), `revision` |
 | `connections_propose_retl_mapping` | `sync_id`, `field`, `column` (null to remove), `revision` |
-| `connections_approve_retl_draft` or `connections_reject_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version`. Mapping decisions also require `mapping_change` with `field` and `column` matching the reviewed `after` value. |
+| `connections_approve_retl_draft`, `connections_reject_retl_draft` or `connections_withdraw_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version`. Mapping decisions also require `mapping_change` with `field` and `column` matching the reviewed `after` value. |
 
-MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until a different operator decides it.
+MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until an eligible reviewer decides it or the author withdraws it.
 
 ## Promote an approved change between test environments
 

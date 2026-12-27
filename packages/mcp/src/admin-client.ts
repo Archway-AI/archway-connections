@@ -117,7 +117,9 @@ function retirementPath(workspace: string, syncId: string) {
   return `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${z.uuid().parse(syncId)}/retirement`;
 }
 
-const DraftStatus = z.enum(["pending", "approved", "rejected"]);
+const DraftStatus = z.enum(["pending", "approved", "rejected", "withdrawn"]);
+const decisionStatus = { approve: "approved", reject: "rejected", withdraw: "withdrawn" } as const;
+export type DraftDecision = keyof typeof decisionStatus;
 const DraftVersion = z.string().regex(/^[a-f0-9]{64}$/);
 const ScheduleMinutes = z.int().min(1).max(10_080).nullable();
 const ProfileField = z.enum(["first_name", "last_name", "city", "region", "postal_code", "country"]);
@@ -182,6 +184,8 @@ const DraftRecord = z.object({
   is_author: z.boolean(),
   can_approve: z.boolean(),
   can_reject: z.boolean(),
+  can_withdraw: z.literal(true).optional(),
+  review_policy: z.literal("owners").optional(),
   stale: z.boolean(),
 });
 const ScheduleDraft = DraftRecord.extend({
@@ -199,8 +203,13 @@ const MappingDraft = DraftRecord.extend({
     current_hidden: z.literal(true).optional(),
   }).refine(change => change.before !== change.after && (!change.current_hidden || change.current === null)),
 });
-const RetlDraft = z.union([ScheduleDraft, MappingDraft])
-  .refine(draft => (draft.status === "pending") === (draft.decided_at === null));
+const RetlDraft = z.union([ScheduleDraft, MappingDraft]).refine(draft => {
+  if (draft.status !== "pending") {
+    return draft.decided_at !== null && !draft.stale && !draft.can_approve && !draft.can_reject && !draft.can_withdraw;
+  }
+  if (draft.decided_at !== null || (draft.stale && draft.can_approve)) return false;
+  return draft.is_author ? !draft.can_approve && !draft.can_reject : !draft.can_withdraw;
+});
 const PromotionReceipt = z.union([ScheduleDraft.strict(), MappingDraft.strict()]).refine(draft => {
   if (draft.stale || draft.decided_at !== null || draft.can_approve || draft.can_reject) return false;
   const change = draft.mapping_change;
@@ -267,8 +276,20 @@ export class AdminApiError extends Error {
   }
 }
 
-function draftRequestError(error: unknown): never {
+function draftRequestError(error: unknown, decision?: DraftDecision): never {
   if (error instanceof AdminApiError) {
+    if (error.status === 428) {
+      throw new AdminApiError(428, "Action Ledger requires a warrant. Use the owner API for this change.");
+    }
+    if (decision && error.status === 403) {
+      throw new AdminApiError(403, decision === "withdraw"
+        ? "Check author access and can_withdraw on the pending draft."
+        : "Check reviewer access. The author cannot review, and the policy may require a Console owner.");
+    }
+    if (decision && error.status === 409) {
+      throw new AdminApiError(409, "Read the draft again. Check its status and both versions before making another decision.");
+    }
+    if (decision) throw error;
     if (error.status === 400) {
       throw new AdminApiError(400, "Check the proposed schedule or mapping and the target warehouse columns.");
     }
@@ -588,17 +609,18 @@ export class ConnectionsAdminClient {
   }
 
   async decideRetlDraft(
-    workspace: string, syncId: string, draftId: string, decision: "approve" | "reject",
+    workspace: string, syncId: string, draftId: string, decision: DraftDecision,
     input: z.infer<typeof RetlDecision>,
   ) {
     const versions = RetlDecision.parse(input);
     const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/" + seg(decision);
-    const response = await this.callWithStatus("POST", path, versions, undefined, true);
+    const response = await this.callWithStatus("POST", path, versions, undefined, true)
+      .catch(error => draftRequestError(error, decision));
     const result = RetlDraft.safeParse(response.data);
     if (response.status !== 200 || !result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
-        result.data.draft_version !== versions.draft_version || result.data.is_author ||
+        result.data.draft_version !== versions.draft_version || result.data.is_author !== (decision === "withdraw") ||
         !matchesMapping(result.data, versions.mapping_change) ||
-        result.data.status !== (decision === "approve" ? "approved" : "rejected")) {
+        result.data.status !== decisionStatus[decision]) {
       throw new Error("Decision not confirmed. Read the sync draft again before retrying.");
     }
     return result.data;

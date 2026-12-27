@@ -16,7 +16,7 @@ Compare `base_revision` with a fresh diagnosis. Discard a stale suggestion. To s
 
 ## Tools
 
-24 tools here, 129 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+24 tools here, 130 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
@@ -49,7 +49,7 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 
 Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the server's route schema, so a bad input fails in the tool before any request.
 
-For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). The author cannot approve their own proposal. A reviewer checks both the draft and resource versions before confirming a change.
+For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). When `review_policy` is `owners`, a different Console owner must decide the draft. An author with `can_withdraw: true` can close it through `connections_withdraw_retl_draft`. Check both versions and repeat the proposed field and column for mappings. Verify `withdrawn` in history before submitting a replacement.
 
 To [promote a change between test environments](../packages/mcp/README.md#promote-an-approved-change-between-test-environments), export an effective approved change, bind it to the target and inspect the new diff. The target requires its own approval. A source credential, warehouse column or prior review version never belongs in the portable JSON.
 

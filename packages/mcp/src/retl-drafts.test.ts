@@ -24,6 +24,7 @@ const rejected = {
   ...pending, status: "rejected", decided_at: "2026-12-26T12:05:00.000Z", can_approve: false, can_reject: false,
 };
 const approved = { ...rejected, status: "approved", current_schedule_minutes: null, resource_version: "d".repeat(64) };
+const withdrawn = { ...rejected, status: "withdrawn", is_author: true, review_policy: "owners" };
 
 function fixture(respond?: () => Response) {
   const calls: { method?: string; url: string; body?: unknown }[] = [];
@@ -31,7 +32,8 @@ function fixture(respond?: () => Response) {
     calls.push({ method: init?.method, url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined });
     if (respond) return respond();
     if (init?.method === "POST") {
-      const draft = String(url) === collection ? submitted : String(url).endsWith("/approve") ? approved : rejected;
+      const draft = String(url) === collection ? submitted : String(url).endsWith("/approve") ? approved
+        : String(url).endsWith("/withdraw") ? withdrawn : rejected;
       return Response.json({ ...draft, actor: "private-value" });
     }
     const draft = { ...pending, query_sql: "private-value" };
@@ -81,12 +83,13 @@ it("pages a workspace or a single sync and inspects the exact schedule draft", a
   assert.ok(calls.every(call => call.method === "GET" && call.body === undefined));
 });
 
-it("submits, approves and rejects only confirmed proposals with mutation permission and exact review inputs", async () => {
+it("submits and closes drafts only with confirmation, mutation permission and exact review inputs", async () => {
   const { calls, mcp } = fixture();
   for (const [action, args, draft] of [
     ["propose_retl_draft", { ...sync, ...proposal }, submitted],
     ["approve_retl_draft", { ...target, ...versions }, approved],
     ["reject_retl_draft", { ...target, ...versions }, rejected],
+    ["withdraw_retl_draft", { ...target, ...versions }, withdrawn],
   ] as const) {
     const preview = await mcp(action, args, true);
     assert.equal(preview.structuredContent.status, "proposal_required");
@@ -103,6 +106,7 @@ it("submits, approves and rejects only confirmed proposals with mutation permiss
     { method: "POST", url: collection, body: proposal },
     { method: "POST", url: detail + "/approve", body: versions },
     { method: "POST", url: detail + "/reject", body: versions },
+    { method: "POST", url: detail + "/withdraw", body: versions },
   ]);
 });
 
@@ -117,6 +121,7 @@ it("keeps invalid schedules, unversioned decisions and CLI dry runs local", asyn
   for (const invalid of [{ draft_id: "latest" }, { resource_version: undefined }, { draft_version: "ABC" }, { force: true }]) {
     const request = { ...target, ...versions, ...invalid, confirm: true };
     assert.equal((await mcp("approve_retl_draft", request, true)).isError, true);
+    assert.equal((await mcp("withdraw_retl_draft", request, true)).isError, true);
   }
   const propose = ["propose", sync.workspace, sync.sync_id, "--revision", proposal.revision];
   assert.equal((await cli(...propose, "--confirm")).code, 2);
@@ -125,11 +130,76 @@ it("keeps invalid schedules, unversioned decisions and CLI dry runs local", asyn
   assert.equal((await cli("approve", ...decide, "--confirm")).code, 2);
   decide.push("--resource-version", versions.resource_version);
   assert.equal((await cli("reject", ...decide, "--confirm", "--dry-run")).result.status, "proposal_required");
+  assert.equal((await cli("withdraw", ...decide, "--confirm", "--dry-run")).result.status, "proposal_required");
+  assert.equal((await cli("withdraw", ...decide, "--draft-version", versions.draft_version, "--confirm")).code, 2);
+  assert.equal((await cli("withdraw", ...decide, "--schedule-minutes", "15", "--confirm")).code, 2);
   assert.equal(calls.length, 0);
   assert.deepEqual((await cli(...propose, "--schedule-minutes", "manual", "--confirm")).result.draft, submitted);
   assert.deepEqual((await cli("approve", ...decide, "--confirm")).result.draft, approved);
   assert.deepEqual((await cli("reject", ...decide, "--confirm")).result.draft, rejected);
-  assert.deepEqual(calls.map(c => c.body), [proposal, versions, versions]);
+  assert.deepEqual((await cli("withdraw", ...decide, "--confirm")).result.draft, withdrawn);
+  assert.deepEqual(calls.map(c => c.body), [proposal, versions, versions, versions]);
+});
+
+it("shows owner review and author eligibility without inventing withdrawal rights", async () => {
+  const author = { ...submitted, can_withdraw: true, review_policy: "owners" };
+  for (const draft of [author, { ...author, stale: true }, { ...pending, review_policy: "owners" },
+    { ...pending, review_policy: "owners", can_approve: false, can_reject: false }, { ...withdrawn, is_author: false }]) {
+    const { mcp, cli } = fixture(() => Response.json(draft));
+    assert.deepEqual((await mcp("get_retl_draft", target)).structuredContent, draft);
+    assert.deepEqual((await cli("draft", sync.workspace, sync.sync_id, target.draft_id)).result, draft);
+  }
+  const submittedTarget = fixture(() => Response.json(author));
+  const args = { ...sync, promotion: manual, preview_version, confirm: true };
+  assert.deepEqual((await submittedTarget.mcp("submit_retl_promotion", args, true)).structuredContent.draft, author);
+  const page = { drafts: [withdrawn], next_cursor: null };
+  const { mcp, cli, calls } = fixture(() => Response.json(page));
+  assert.deepEqual((await mcp("list_retl_drafts", { ...sync, status: "withdrawn" })).structuredContent, page);
+  assert.deepEqual(await cli("drafts", sync.workspace, sync.sync_id, "--status", "withdrawn"), { code: 0, result: page });
+  assert.deepEqual(calls.map(c => c.url), Array(2).fill(collection + "?status=withdrawn"));
+  for (const draft of [
+    { ...pending, can_withdraw: true }, { ...author, can_reject: true },
+    { ...submitted, can_withdraw: false }, { ...pending, review_policy: "unknown" },
+  ]) {
+    const malformed = fixture(() => Response.json(draft));
+    assert.equal((await malformed.mcp("get_retl_draft", target)).isError, true);
+  }
+});
+
+it("requires a closed author receipt for the exact withdrawal and never retries a decision", async () => {
+  const args = { ...target, ...versions, confirm: true };
+  for (const draft of [submitted, rejected, approved, { ...withdrawn, is_author: false },
+    { ...withdrawn, can_withdraw: true }, { ...withdrawn, stale: true }, { ...withdrawn, can_approve: true },
+    { ...withdrawn, can_reject: true }, { ...withdrawn, decided_at: null }, { ...withdrawn, id: sync.sync_id },
+    { ...withdrawn, draft_version: "d".repeat(64) }]) {
+    const { mcp } = fixture(() => Response.json(draft));
+    assert.equal((await mcp("withdraw_retl_draft", args, true)).isError, true);
+  }
+  for (const status of [202, 403, 409, 428]) {
+    const { calls, mcp } = fixture(() => Response.json({ ...withdrawn, detail: "private-value" }, { status }));
+    assert.equal((await mcp("withdraw_retl_draft", args, true)).isError, true);
+    assert.equal(calls.length, 1);
+  }
+  const replay = { ...withdrawn, resource_version: "d".repeat(64) };
+  const { mcp } = fixture(() => Response.json(replay));
+  assert.deepEqual((await mcp("withdraw_retl_draft", args, true)).structuredContent.draft, replay);
+});
+
+it("returns actionable decisions without echoing governance or identity details", async () => {
+  for (const [command, status, message] of [
+    ["withdraw", 403, /author/],
+    ["approve", 403, /owner/],
+    ["withdraw", 409, /Read the draft/],
+    ["withdraw", 428, /warrant/],
+  ] as const) {
+    const { cli, calls } = fixture(() => Response.json({ detail: "private-value" }, { status }));
+    const response = await cli(command, sync.workspace, sync.sync_id, target.draft_id,
+      "--draft-version", versions.draft_version, "--resource-version", versions.resource_version, "--confirm");
+    assert.equal(response.code, 1);
+    assert.equal(response.result.error.status, status);
+    assert.match(response.result.error.message, message);
+    assert.equal(calls.length, 1);
+  }
 });
 
 it("does not report another draft, stale approval or a pending governance response as success", async () => {
@@ -350,9 +420,10 @@ it("keeps each mapping proposal and decision behind both gates and sends the exa
         ["propose-mapping", sync.workspace, sync.sync_id, ...flags, "--revision", proposal.revision], collection, proposalBody, "pending"],
       ["approve_retl_draft", { ...target, ...decisionBody }, ["approve", ...reviewArgs], detail + "/approve", decisionBody, "approved"],
       ["reject_retl_draft", { ...target, ...decisionBody }, ["reject", ...reviewArgs], detail + "/reject", decisionBody, "rejected"],
+      ["withdraw_retl_draft", { ...target, ...decisionBody }, ["withdraw", ...reviewArgs], detail + "/withdraw", decisionBody, "withdrawn"],
     ] as const) {
       const draft = {
-        ...draftCore, status, is_author: status === "pending", can_approve: false, can_reject: false,
+        ...draftCore, status, is_author: status === "pending" || status === "withdrawn", can_approve: false, can_reject: false,
         decided_at: status === "pending" ? null : rejected.decided_at,
         mapping_change: { field: change.field, before, after: column, current: status === "approved" ? column : before },
       };

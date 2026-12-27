@@ -18,7 +18,7 @@ import {
   RetlDecision, RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlMappingChange, RetlPromotion,
   RetlPromotionSubmission, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
 } from "./admin-client.ts";
-import type { ConnectionsAdminClient } from "./admin-client.ts";
+import type { ConnectionsAdminClient, DraftDecision } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 import { createMigrationTools } from "./migration-tools.ts";
@@ -87,12 +87,15 @@ const RetlMappingSubmit = RetlSyncRef.extend({
 });
 const RetlDraftDecision = RetlDraftRef.extend({ ...RetlDecision.shape, confirm: z.boolean().default(false) });
 
-function draftDecision(decision: "approve" | "reject"): ToolDefinition<z.infer<typeof RetlDraftDecision>> {
+function draftDecision(decision: DraftDecision): ToolDefinition<z.infer<typeof RetlDraftDecision>> {
   const approve = decision === "approve";
-  const verb = approve ? "Approve" : "Reject";
+  const verb = { approve: "Approve", reject: "Reject", withdraw: "Withdraw" }[decision];
+  const permission = decision === "withdraw"
+    ? "Only the author can withdraw a pending draft. Check can_withdraw."
+    : "A different operator must review it. When review_policy is owners, the reviewer must be a Console owner.";
   return {
     name: `connections_${decision}_retl_draft`,
-    description: `${verb} a test sync draft. A different operator must supply both reviewed versions. For mappings, repeat mapping_change.field and set mapping_change.column to the reviewed after value, including null. Requires confirmation and mutation permission.`,
+    description: `${verb} a test sync draft. ${permission} Supply both reviewed versions. For mappings, repeat mapping_change.field and set mapping_change.column to the reviewed after value, including null. Requires confirmation and mutation permission.`,
     inputSchema: RetlDraftDecision,
     annotations: { ...WRITE_API, idempotentHint: true },
     async execute({ workspace, sync_id, draft_id, confirm, ...versions }, ctx) {
@@ -987,6 +990,7 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
     },
     draftDecision("approve"),
     draftDecision("reject"),
+    draftDecision("withdraw"),
     {
       name: "connections_cancel_retl_run",
       description: "Propose cancelling one test sync run during its warehouse read. Execution requires confirmation and mutation permission. Check warehouse_stop with connections_get_retl_run to verify the query stopped.",

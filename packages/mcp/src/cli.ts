@@ -44,7 +44,7 @@ Usage:
   archway-connections retl review-deletion <workspace> <syncId>   Inspect test sync blockers, counts and deletion revision
   archway-connections retl delete <workspace> <syncId>            --revision HEX [--approval-digest HEX --confirm]
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
-  archway-connections retl drafts <workspace> [syncId]            List schedule and mapping drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
+  archway-connections retl drafts <workspace> [syncId]            List drafts [--status pending|approved|rejected|withdrawn] [--updated-since ISO] [--limit N] [--cursor UUID]
   archway-connections retl draft <workspace> <syncId> <draftId>   Review the proposed change and both versions
   archway-connections retl export-draft <workspace> <syncId> <draftId>   Export a portable approved change
   archway-connections retl preview-promotion <workspace> <syncId> --promotion-json JSON [--column COLUMN]
@@ -53,6 +53,7 @@ Usage:
   archway-connections retl propose-mapping <workspace> <syncId>   --field FIELD (--column COLUMN | --remove) --revision HEX [--confirm]
   archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
   archway-connections retl reject <workspace> <syncId> <draftId>  --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
+  archway-connections retl withdraw <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
   archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt. Only warehouse_stop=stopped confirms the query stopped
   archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test read [--confirm]. Check retl status for the warehouse outcome
   archway-connections retl explain <workspace> <syncId>           Compare recorded sync totals without exposing source rows
@@ -297,6 +298,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   }
 
   const mappingFlags = values.field !== undefined || values.column !== undefined || values.remove;
+  const draftDecision = positionals[0] === "retl" && ["approve", "reject", "withdraw"].includes(positionals[1] ?? "");
+  const proposingMapping = positionals[0] === "retl" && positionals[1] === "propose-mapping";
   const promotionCommand = positionals[0] === "retl" && ["export-draft", "preview-promotion", "submit-promotion"].includes(positionals[1] ?? "");
   if (promotionCommand || values["promotion-json"] !== undefined || values["preview-version"] !== undefined) {
     const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run"]);
@@ -311,17 +314,16 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       } }) + "\n");
       return 2;
     }
-  } else if (mappingFlags || (positionals[0] === "retl" && positionals[1] === "propose-mapping")) {
-    const sub = positionals[1];
+  } else if (mappingFlags || draftDecision || proposingMapping) {
     const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run", "confirm", "field", "column", "remove"]);
-    if (sub === "propose-mapping") allowed.add("revision");
+    if (proposingMapping) allowed.add("revision");
     else allowed.add("draft-version").add("resource-version");
     const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
-    if (positionals[0] !== "retl" || !sub || !["propose-mapping", "approve", "reject"].includes(sub) ||
-        !values.field || Boolean(values.remove) === (values.column !== undefined) || flags.some(key => !allowed.delete(key))) {
+    const invalidMapping = (proposingMapping || mappingFlags) && (!values.field || Boolean(values.remove) === (values.column !== undefined));
+    if ((!proposingMapping && !draftDecision) || invalidMapping || flags.some(key => !allowed.delete(key))) {
       io.stderr.write(JSON.stringify({ error: {
         code: "INVALID_ARGUMENTS",
-        message: "For retl propose-mapping, approve or reject, supply --field and exactly one of --column or --remove. Use each option once.",
+        message: "Use each supported option once. For a mapping proposal, approval, rejection or withdrawal, supply --field and exactly one of --column or --remove.",
       } }) + "\n");
       return 2;
     }
@@ -584,7 +586,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             revision: values.revision, confirm: values.confirm && !effectiveDryRun,
           });
         }
-        if (sub === "draft" || sub === "approve" || sub === "reject") {
+        if (sub === "draft" || draftDecision) {
           if (positionals.length !== 5) {
             emitError("USAGE_ERROR", `Usage: archway-connections retl ${sub} <workspace> <syncId> <draftId>`);
             return 2;
@@ -627,7 +629,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|propose|propose-mapping|approve|reject|history|status|cancel|explain|preview|run> ...\n");
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|propose|propose-mapping|approve|reject|withdraw|history|status|cancel|explain|preview|run> ...\n");
         return 2;
       }
       case "replay":
