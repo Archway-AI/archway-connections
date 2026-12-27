@@ -461,6 +461,20 @@ export async function verifySurfaces({ apiBaseUrl: readbackUrl, readbackKey }, p
   return api.revision;
 }
 
+export async function compareListMembership({ apiBaseUrl, viewerKey }, syncId, expected) {
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const api = await fetch(apiBaseUrl + "/admin/v1/workspaces/studio/cdp/audience-syncs/" + syncId + "/klaviyo-membership", {
+    headers: { authorization: "Bearer " + viewerKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+  });
+  assert.equal(api.status, 200);
+  const cli = parse(await run(env, "cli", ["cdp", "klaviyo-membership", "studio", syncId, "--json"]));
+  const mcp = await readMcp(env, "cdp_klaviyo_membership", { sync_id: syncId });
+  for (const snapshot of [await api.json(), cli, mcp]) {
+    assert.ok(Number.isFinite(Date.parse(snapshot.checked_at)));
+    assert.deepEqual({ ...snapshot, checked_at: expected.checked_at }, expected);
+  }
+}
+
 export async function compareSubscriptions({ apiBaseUrl, viewerKey }, profileId, expected) {
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
   const response = await fetch(apiBaseUrl + "/admin/v1/workspaces/studio/cdp/profiles/" + profileId + "/klaviyo-subscriptions", {

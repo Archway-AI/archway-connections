@@ -199,6 +199,18 @@ The [CLI and MCP instructions](../packages/mcp/README.md#delete-a-paused-test-sy
 
 Apply migration `0039_retl_sync_retirements.sql` and update all API instances before enabling this workflow. Back up the receipt table with the retained sources and destinations. During a rollback, keep the migration and a compatible API in place. Older admin servers cannot recover these receipts or export a workspace with retired bindings. Restore from a snapshot only in isolation and reconcile subsequent consent and erasure before any activation. A worker rollback alone does not undo a deletion.
 
+## Compare a Klaviyo list with an audience
+
+In **Audiences & Journeys**, open **Cohort syncs** and choose **Compare list** on a Klaviyo List sync. A signed-in workspace reader can check an enabled or paused sync. The comparison uses the configured list and the same Klaviyo account as the sync. Studio requires Console OIDC. This is a real provider read outside the local fixture. The account needs [list and profile read access](https://developers.klaviyo.com/en/reference/get_profile_ids_for_list).
+
+- **Expected** counts unique Klaviyo profile IDs in the latest saved sync membership. Newly eligible people may still be waiting for materialization. **On list** comes from the Klaviyo pages read during this check.
+- **Missing** profiles are expected but absent. **Other members** may come from another source. Check their origin before changing the list. [Removing someone from a list](https://developers.klaviyo.com/en/reference/remove_profiles_from_list) does not unsubscribe that person.
+- **Pending** includes work in progress. **Failed** counts deliveries in the dead letter queue. After a lost response, the list can match even while a delivery is pending. Check the outbox before retrying. Comparing neither retries nor acknowledges a delivery.
+
+The comparison reads up to 10,000 local rows and 100 pages of 100 profile IDs. If the local snapshot changes while pages are loading, refresh the syncs and compare again. The provider can change between pages. **Compare again** starts a fresh read and discards the previous result. An incomplete read returns no counts.
+
+The [CLI and MCP commands](../packages/mcp/README.md) read the same summary through `GET /admin/v1/workspaces/:ws/cdp/audience-syncs/:syncId/klaviyo-membership`. The response excludes provider identifiers and cursors.
+
 ## Rehearse email and SMS subscriptions
 
 The [Segment Subscribe Profile and Unsubscribe Profile actions](https://www.twilio.com/docs/segment/connections/destinations/catalog/actions-klaviyo) change marketing permission. They are separate from importing a profile, forwarding an event or adding a list member.
@@ -229,6 +241,7 @@ export ARCHWAY_PIXEL_DIST=/path/to/pixel/esm
 export STUDIO_EVIDENCE_DIR="$(mktemp -d)"
 pnpm test:stage1:studio
 pnpm test:subscriptions:studio
+pnpm test:list:studio
 ```
 
 To include [Connect's four warehouse reads](../packages/mcp/README.md#read-warehouse-runs-from-connect),
@@ -248,6 +261,8 @@ Look for both “Connect admitted four read tools” and “Connect refused both
 The first checks eleven attempts and the full diagnosis against the API. The second checks that an
 existing call and fresh discovery both fail after the test directory withdraws membership.
 Without `ARCHWAY_CONNECT_MODULES`, the browser tests skip those Connect assertions.
+
+The list test reads two pages from an isolated receiver after it accepts two additions and loses the acknowledgment. It checks the pending outbox, retry, withdrawal during a read, pause and resume. The 99 unrelated members remain on the list. Use `STUDIO_BROWSER=firefox pnpm test:list:studio` for Firefox.
 
 The subscription test starts its own queue and synthetic profiles. It checks a delayed reply, a lost reply, stale confirmation, withdrawal and a separate approved change through each of CLI and MCP. Inspect `subscriptions.json` for the six requests and independent readbacks. Run `STUDIO_BROWSER=firefox pnpm test:subscriptions:studio` to repeat in Firefox.
 

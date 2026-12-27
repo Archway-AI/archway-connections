@@ -306,7 +306,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory, subscriptionOrigin, retlDraftReviewers } = {}) {
+export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory, subscriptionOrigin, cohortOrigin, retlDraftReviewers } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -351,6 +351,10 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   }) : null;
   if (other) assert.equal(other.status, 201);
   const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id, directory && (ids => directory(db.pool, ids)));
+  if (cohortOrigin !== undefined) {
+    assert.match(cohortOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    db.deps.cohortLoopbackOrigin = cohortOrigin;
+  }
   const { adminKey: _adminKey, ...common } = db.deps;
   const deps = {
     ...common,
