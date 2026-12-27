@@ -30,6 +30,8 @@ import {
   type ConsoleStoreScope,
 } from "./console-app-manifest.ts";
 
+import { isPlainRecord } from "./plain-record.ts";
+
 export { CONNECTIONS_STATIC_ADMIN_SECRET_ENV_KEYS };
 
 export const MAX_OIDC_TOKEN_BYTES = 8_192;
@@ -256,12 +258,6 @@ export type ConnectionsAdminSessionResolver = (
 ) => Promise<ConnectionsAdminSessionResult> | ConnectionsAdminSessionResult;
 
 class JwksUnavailableError extends Error {}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
 
 function canonicalStoreKeyPart(storeId: string): string {
   return normalizeUuidLower(storeId) ?? storeId;

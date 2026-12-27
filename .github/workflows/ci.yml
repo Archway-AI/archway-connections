@@ -73,6 +73,55 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm lint
+      - name: Check source-grep test ratchet
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "FAIL: pull_request event missing valid 40-hex BASE_SHA (got '${BASE_SHA}')" >&2
+              exit 1
+            fi
+            if ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            fi
+            base_baseline_tree="$(git ls-tree "${BASE_SHA}" -- scripts/source-grep-ratchet-baseline.json)"
+            if [ -n "$base_baseline_tree" ]; then
+              ratchet_tmp="$(mktemp -d "${RUNNER_TEMP}/source-grep-ratchet.XXXXXX")"
+              trap 'rm -rf "$ratchet_tmp"' EXIT
+              git show "${BASE_SHA}:scripts/source-grep-ratchet-baseline.json" > "${ratchet_tmp}/base-source-grep-baseline.json"
+              base_script_tree="$(git ls-tree "${BASE_SHA}" -- scripts/check-source-grep-tests.mjs)"
+              if [ -z "$base_script_tree" ]; then
+                echo "FAIL: baseline present on base commit ${BASE_SHA} without scripts/check-source-grep-tests.mjs" >&2
+                exit 1
+              fi
+              git show "${BASE_SHA}:scripts/check-source-grep-tests.mjs" > "${ratchet_tmp}/check-source-grep-tests.mjs"
+              node "${ratchet_tmp}/check-source-grep-tests.mjs" \
+                --root . \
+                --baseline scripts/source-grep-ratchet-baseline.json \
+                --base-baseline "${ratchet_tmp}/base-source-grep-baseline.json" \
+                --require-trusted-base
+              node scripts/check-source-grep-tests.mjs \
+                --root . \
+                --baseline scripts/source-grep-ratchet-baseline.json \
+                --base-baseline "${ratchet_tmp}/base-source-grep-baseline.json" \
+                --require-trusted-base
+            else
+              echo "Bootstrap PR: scripts/source-grep-ratchet-baseline.json absent on base commit ${BASE_SHA}; running direct ratchet + bootstrap ceiling check."
+              node scripts/check-source-grep-tests.mjs \
+                --root . \
+                --baseline scripts/source-grep-ratchet-baseline.json
+              node -e 'const fs=require("node:fs"); const b=JSON.parse(fs.readFileSync("scripts/source-grep-ratchet-baseline.json","utf8")); if (!Number.isInteger(b.maxTotalFiles) || b.maxTotalFiles > 13 || !Number.isInteger(b.maxTotalLeads) || b.maxTotalLeads > 100 || !Number.isInteger(b.maxEstateAuditInlineFiles) || b.maxEstateAuditInlineFiles !== 0) { console.error("FAIL: bootstrap baseline exceeds hard bounds", b); process.exit(1); }'
+            fi
+          else
+            node scripts/check-source-grep-tests.mjs \
+              --root . \
+              --baseline scripts/source-grep-ratchet-baseline.json
+          fi
+          node --test scripts/check-source-grep-tests.test.mjs
       - run: pnpm build
       - run: pnpm pack:check
 

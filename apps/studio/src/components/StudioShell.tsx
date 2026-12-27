@@ -338,7 +338,8 @@ function StudioWorkspaceFrame({
         LinkComponent={FrameLink}
         mode={colorMode}
       >
-        <div className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-6">
+        {/* Lists, tables and split views use the full page. Settings are forms, so their lines stay short. */}
+        <div className={`flex w-full min-w-0 flex-col gap-6 ${activeId === "settings" ? "max-w-6xl" : ""}`}>
           {authStatus === "authenticated" && shadowBadge ? (
             <div
               role="status"
