@@ -8,7 +8,7 @@ import {
 import {
   CdpListSchema, computeShadowParityReport, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
   ConnectionsConfigOverlayError, diffDualRunEvents, evaluateFilter, FilterInputSchema, formatFilterExpression,
-  getConnectionsConfigJsonSchema, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
+  getConnectionsConfigJsonSchema, isConnectionsConfigV1, isLegacyConnectionsConfig, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
   synthesizeCutoverPlan, validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
@@ -252,7 +252,86 @@ function listWrite<I extends {
   };
 }
 
+const ConfigApply = z.strictObject({
+  workspace: WorkspaceRef,
+  config: z.record(z.string(), z.unknown()).describe("Desired config document"),
+  overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
+  dry_run: z.boolean().optional().default(true),
+  prune: z.boolean().optional().default(false),
+  authorize_destructive: z.boolean().default(false).describe("Propose a v1 prune with deletions for review in the CLI."),
+  ...v11Confirmation,
+  plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN, "plan_hash must match sha256:<64-hex>").optional(),
+  expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN, "expected_revision must match sha256:<64-hex>").optional(),
+  idempotency_key: z.string().min(1).max(256).optional(),
+});
+
+const PrunePlan = z.object({
+  ok: z.literal(true),
+  prune: z.literal(true),
+  current_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  summary: z.object({
+    create: z.int().nonnegative(), update: z.int().nonnegative(), delete: z.int().nonnegative(), unchanged: z.int().nonnegative(),
+  }),
+  changes: z.array(z.object({
+    resource: z.string().min(1),
+    action: z.enum(["create", "update", "delete", "unchanged"]),
+  })),
+});
+
+async function reviewedConfigPrune(input: z.output<typeof ConfigApply>, ctx: ToolContext, surface: "cli" | "mcp") {
+  const client = requireClient(ctx);
+  const { workspace, config, overlay, idempotency_key, plan_hash, expected_revision } = input;
+  const action = "connections_config_apply";
+  const request = { workspace, config, overlay, prune: true, authorize_destructive: true, idempotency_key };
+  if (input.dry_run || !input.confirm) {
+    const result = PrunePlan.safeParse(await client.diffWorkspaceConfigV1(workspace, config, { overlay, prune: true }));
+    if (!result.success) return { status: "invalid", message: "Could not verify the prune plan." };
+    const plan = result.data;
+    const deletions = plan.changes.filter(change => change.action === "delete").map(change => change.resource);
+    if (deletions.length !== plan.summary.delete) return { status: "invalid", message: "Incomplete deletion list." };
+    if (!deletions.length) return { status: "invalid", message: "No resources to delete. Omit destructive authorization." };
+    if ((plan_hash && plan_hash !== plan.plan_hash) || (expected_revision && expected_revision !== plan.current_revision)) {
+      return { status: "approval_mismatch", message: "The workspace plan or revision changed. Review a fresh diff." };
+    }
+    const review = { plan_hash: plan.plan_hash, expected_revision: plan.current_revision };
+    const card = buildDecisionCard({
+      action, title: "Review config deletions", risk: "high", workspace,
+      summary: `Apply the reviewed config and delete ${deletions.length} resources in ${workspace}.`,
+      impact: { summary: plan.summary, deletions },
+      payload: {
+        ...review, prune: true, authorize_destructive: true,
+        ...(surface === "cli" ? { digest: client.approvalDigest(action, { ...request, ...review }) } : {}),
+      },
+    });
+    card.how_to_approve = surface === "cli"
+      ? "Review every deletion. Repeat with the same inputs, --plan-hash, --expected-revision and --approval-digest from the payload, --confirm and CONNECTIONS_MCP_ALLOW_MUTATIONS=1. Omit --dry-run."
+      : "Ask an operator to review the diff in the CLI using config apply with --prune --authorize-destructive. MCP cannot authorize deletions.";
+    return { status: "proposal_required", decision_card: card };
+  }
+
+  // Never accept a digest or a caller-supplied identity as operator authority in MCP.
+  if (surface !== "cli") return { status: "mutations_disabled", message: "Only the operator CLI can authorize config deletions." };
+  if (!ctx.allowMutations) return { status: "mutations_disabled", message: "Live mutations are disabled." };
+  if (!plan_hash || !expected_revision || input.approval_digest !== client.approvalDigest(action, { ...request, plan_hash, expected_revision })) {
+    return { status: "approval_mismatch", message: "Supply the reviewed plan hash, revision and approval digest for this prune." };
+  }
+  const receipt = await client.applyWorkspaceConfigV1(workspace, config, {
+    overlay, prune: true, authorizeDestructive: true, dryRun: false,
+    expectedRevision: expected_revision, expectedPlanHash: plan_hash, idempotencyKey: idempotency_key,
+  });
+  return { status: "executed", ...(receipt as Record<string, unknown>) };
+}
+
 export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
+  return createTools("mcp");
+}
+
+export function createCliTools(): Map<string, ToolDefinition<unknown>> {
+  return createTools("cli");
+}
+
+function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const list: ToolDefinition<any>[] = [
     // ---- Offline / Local Tools (zero network, zero secrets required) ----
@@ -1501,7 +1580,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       name: "connections_apply_config",
       description:
         "Preview (dry_run=true) or apply a declarative archway.connections.config/1 configuration idempotently. Non-dry-run execution requires the reviewed approval_digest, confirm=true, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         workspace: WorkspaceRef,
         config: z.record(z.string(), z.unknown()).describe("Desired archway.connections.config/1 JSON object"),
         dry_run: z.boolean().optional().default(false),
@@ -1642,20 +1721,16 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     {
       name: "connections_config_apply",
       description:
-        "Preview (dry_run=true default) or transactionally apply archway.connections.config.v1. Live apply requires dry_run=false, confirm=true, matching plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
-      inputSchema: z.strictObject({
-        workspace: WorkspaceRef,
-        config: z.record(z.string(), z.unknown()).describe("Desired config document"),
-        overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
-        dry_run: z.boolean().optional().default(true),
-        prune: z.boolean().optional().default(false),
-        confirm: z.boolean().optional().default(false),
-        plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN, "plan_hash must match sha256:<64-hex>").optional(),
-        expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN, "expected_revision must match sha256:<64-hex>").optional(),
-        idempotency_key: z.string().min(1).max(256).optional(),
-      }),
-      annotations: WRITE_API,
+        "Preview (dry_run=true default) or transactionally apply archway.connections.config.v1. Deletions are proposal-only in MCP. Live apply requires dry_run=false, confirm=true, matching plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: ConfigApply,
+      annotations: DELETE_API,
       async execute(input, ctx) {
+        if (input.authorize_destructive && (!input.prune || !isConnectionsConfigV1(input.config) || isLegacyConnectionsConfig(input.config))) {
+          return { status: "invalid", message: "Destructive authorization requires a v1 config with prune=true." };
+        }
+        if (!input.authorize_destructive && input.approval_digest !== undefined) {
+          return { status: "invalid", message: "A v1 approval digest only applies to a reviewed destructive prune." };
+        }
         let localCandidate: unknown = input.config;
         if (input.overlay !== undefined) {
           const base = validateConnectionsConfigV1(input.config, { skipAdapterUrlChecks: true });
@@ -1682,6 +1757,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         if (!validation.valid || !validation.canonical) {
           return { status: "invalid", validation };
         }
+        if (input.authorize_destructive) return reviewedConfigPrune(input, ctx, surface);
         const client = requireClient(ctx);
         if (input.dry_run) {
           return client.applyWorkspaceConfigV1(input.workspace, input.config, {

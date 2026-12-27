@@ -1,6 +1,6 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
 import { createHmac } from "node:crypto";
-import { makeScrubber, MoneyMappingSchema, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
+import { CONFIG_V1_REVISION_PATTERN, isConnectionsConfigV1, isLegacyConnectionsConfig, makeScrubber, MoneyMappingSchema, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
 import type { ConnectionsAsset, MoneyMapping } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
@@ -882,29 +882,37 @@ export class ConnectionsAdminClient {
         ...(opts.prune !== undefined ? { prune: opts.prune } : {}),
       },
       undefined,
-      false,
+      opts.prune === true,
       { "x-archway-workspace": workspaceHeader(workspace) },
     );
   }
 
-  applyWorkspaceConfigV1(
+  async applyWorkspaceConfigV1(
     workspace: string,
     config: Record<string, unknown>,
     opts: {
       overlay?: Record<string, unknown>;
       dryRun?: boolean;
       prune?: boolean;
+      authorizeDestructive?: boolean;
       expectedRevision?: string;
       expectedPlanHash?: string;
       idempotencyKey?: string;
     } = {},
   ): Promise<unknown> {
-    return this.call(
+    const destructive = opts.authorizeDestructive === true;
+    if (destructive && (opts.prune !== true || opts.dryRun !== false || !isConnectionsConfigV1(config) ||
+        isLegacyConnectionsConfig(config) || !CONFIG_V1_REVISION_PATTERN.test(opts.expectedPlanHash ?? "") ||
+        !CONFIG_V1_REVISION_PATTERN.test(opts.expectedRevision ?? ""))) {
+      throw new Error("Destructive authorization requires a live v1 prune, reviewed plan and revision.");
+    }
+    const result = await this.call(
       "POST",
       "/v1/config/apply",
       {
         config,
         dry_run: opts.dryRun !== false,
+        ...(destructive ? { authorize_destructive: true } : {}),
         ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}),
         ...(opts.prune !== undefined ? { prune: opts.prune } : {}),
         ...(opts.expectedRevision !== undefined ? { expected_revision: opts.expectedRevision } : {}),
@@ -912,12 +920,21 @@ export class ConnectionsAdminClient {
         ...(opts.idempotencyKey !== undefined ? { idempotency_key: opts.idempotencyKey } : {}),
       },
       undefined,
-      false,
+      destructive,
       {
         "x-archway-workspace": workspaceHeader(workspace),
         ...(opts.expectedRevision !== undefined ? { "if-match": `"${opts.expectedRevision}"` } : {}),
         ...(opts.idempotencyKey !== undefined ? { "idempotency-key": opts.idempotencyKey } : {}),
       },
     );
+    if (!destructive) return result;
+
+    const receipt = z.object({
+      ok: z.literal(true), applied: z.literal(true), dry_run: z.literal(false), idempotent_replay: z.boolean(),
+      previous_revision: z.literal(opts.expectedRevision!), plan_hash: z.literal(opts.expectedPlanHash!),
+      revision: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+    }).safeParse(result);
+    if (!receipt.success) throw new Error("Config deletion not confirmed. Verify the workspace before retrying.");
+    return receipt.data;
   }
 }

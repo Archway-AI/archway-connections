@@ -4,11 +4,11 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSyn
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
+import { isConnectionsConfigV1, isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
 import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
 import { initConnectionsAgentPack } from "./agent-pack.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
-import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
+import { createCliTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext } from "./tools.ts";
 
 export type CliIo = {
@@ -90,7 +90,9 @@ Usage:
   archway-connections config validate (--config-json JSON|--config-file PATH) [--overlay PATH] [--workspace WS]
   archway-connections config diff <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
   archway-connections config drift <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
-  archway-connections config apply <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--dry-run] [--confirm --plan-hash HASH] [--expected-revision REV] [--idempotency-key KEY] [--prune]
+  archway-connections config apply <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--dry-run] [--confirm --plan-hash HASH] [--expected-revision REV] [--idempotency-key KEY] [--prune [--authorize-destructive]]
+  To review deletions, add --prune --authorize-destructive. Inspect the proposed deletions.
+  Repeat with --plan-hash HASH --expected-revision REV --approval-digest HEX --confirm after approval.
   archway-connections permissions audit <dir>                     Audit agent-pack permissions.json & mcp.json
   archway-connections pack verify <dir>                           Verify agent-pack checksums, symlinks, config, skills, and evals
   archway-connections init <dir> [--brand NAME] [--force]         Scaffold a checksum-pinned Connections agent pack
@@ -101,7 +103,7 @@ Global flags:
   --json                  Emit JSON output (default)
   --pretty                Pretty-print JSON output
   --compact               Emit compact single-line JSON output
-  --approval-digest <hex> Digest from the reviewed legacy/composable write proposal
+  --approval-digest <hex> Digest from the reviewed write proposal
   --plan-hash <hash>      Reviewed sha256 plan_hash for config apply
   --expected-revision <r> Optimistic concurrency sha256 revision (If-Match)
   --idempotency-key <key> Client-supplied Idempotency-Key for config apply
@@ -198,6 +200,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "idempotency-key": { type: "string" },
         overlay: { type: "string" },
         prune: { type: "boolean", default: false },
+        "authorize-destructive": { type: "boolean", default: false },
         legacy: { type: "boolean", default: false },
         workspace: { type: "string" },
         brand: { type: "string" },
@@ -283,6 +286,23 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
+  if (values["authorize-destructive"]) {
+    const allowed = new Set([
+      "json", "compact", "pretty", "url", "admin-key-env", "config-file", "config-json", "overlay", "prune",
+      "authorize-destructive", "dry-run", "confirm", "plan-hash", "expected-revision", "approval-digest", "idempotency-key",
+    ]);
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    const positionalFile = values["config-file"] === undefined && values["config-json"] === undefined;
+    if (positionals[0] !== "config" || positionals[1] !== "apply" || !values.prune ||
+        positionals.length !== (positionalFile ? 4 : 3) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "Use --authorize-destructive only with config apply <workspace> --prune and each option once.",
+      } }) + "\n");
+      return 2;
+    }
+  }
+
   const ctx = buildContextFromEnv(io.env, {
     url: values.url,
     adminKeyEnv: values["admin-key-env"],
@@ -306,7 +326,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     values["dry-run"] === true ||
     (cmd === "config" && positionals[1] === "apply" && !values.confirm);
 
-  const tools = createConnectionsTools();
+  const tools = createCliTools();
   const emit = (data: unknown) => {
     io.stdout.write(`${JSON.stringify(data, null, indent)}\n`);
   };
@@ -757,6 +777,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "apply") {
           const doc = readDocument("config", positionals[3]);
           const overlay = readOverlay();
+          if (values["authorize-destructive"] && (!isConnectionsConfigV1(doc) || isLegacyConnectionsConfig(doc))) {
+            emitError("INVALID_ARGUMENTS", "Destructive authorization requires an archway.connections.config.v1 document.");
+            return 2;
+          }
           const hasV1Flags = Boolean(
             overlay ||
               values.prune ||
@@ -781,6 +805,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             ...(overlay ? { overlay } : {}),
             dry_run: dryRun,
             prune: values.prune,
+            authorize_destructive: values["authorize-destructive"],
+            approval_digest: values["approval-digest"],
             confirm: values.confirm && !values["dry-run"],
             ...(values["plan-hash"] ? { plan_hash: values["plan-hash"] } : {}),
             ...(values["expected-revision"] ? { expected_revision: values["expected-revision"] } : {}),

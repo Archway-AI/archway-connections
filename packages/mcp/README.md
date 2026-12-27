@@ -48,6 +48,27 @@ archway-connections retl run my-shop <sync-id>
 archway-connections retl cancel my-shop <sync-id> <run-id>
 ```
 
+## Review a v1 config prune
+
+Use `--prune` to include unmanaged resources in the plan. If the diff lists deletions, request a Decision Card from a trusted operator CLI with the intended workspace, file and optional overlay. Choose a fresh idempotency key for this change.
+
+```sh
+archway-connections config apply my-shop --config-file config.json \
+  --prune --authorize-destructive --idempotency-key "$request_id"
+```
+
+This only reads the diff. Check every resource in `decision_card.impact.deletions`. After approval, copy `plan_hash`, `expected_revision` and `digest` from `decision_card.payload` and repeat with the same inputs.
+
+```sh
+CONNECTIONS_MCP_ALLOW_MUTATIONS=1 archway-connections config apply my-shop \
+  --config-file config.json --prune --authorize-destructive --idempotency-key "$request_id" \
+  --plan-hash "$plan_hash" --expected-revision "$expected_revision" --approval-digest "$digest" --confirm
+```
+
+`--dry-run` always prevents execution. Retry a lost acknowledgement with the same inputs and key. Review a fresh diff if the workspace or request changes. Omit `--authorize-destructive` for plans without deletions.
+
+MCP's `connections_config_apply` can propose deletions with `prune: true` and `authorize_destructive: true`. It cannot authorize them, even with a CLI digest. Keep the operator CLI and credentials outside the agent's reach. A shared static key alone cannot establish human identity. Servers requiring independent review also require a person authenticated through Console and a separate approval.
+
 ## Delete a paused test sync
 
 Use a Console session with operator access and an organization owner or admin role. Review the exact sync UUID in its workspace. The review lists blockers and counts the checkpoint rows, runs, schedule drafts and trigger requests that deletion would permanently remove. Deletion disables the source and leaves the destination disabled. Events and Klaviyo profiles remain.
