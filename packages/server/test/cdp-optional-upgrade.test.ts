@@ -54,7 +54,7 @@ it("adopts an unjournaled CDP install without rerunning the identity backfill on
   ctx.after(() => t.drop());
   const pool = t.db.$client;
   await pool.query(CDP_OPTIONAL_SQL);
-  await pool.query(readFileSync(new URL("../migrations/0011_cdp_v1_1a_composable_core.sql", import.meta.url), "utf8"));
+  await pool.query(readFileSync(new URL("../migrations/cdp/0011_cdp_v1_1a_composable_core.sql", import.meta.url), "utf8"));
   // A statement trigger fires even when the backfill would find only conflicting keys or an empty table.
   await pool.query(`
     CREATE TABLE backfill_attempts (at_time timestamptz DEFAULT now());

@@ -436,20 +436,24 @@ export async function runCdpMigrations(db: Db): Promise<void> {
           REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_runtime;
         END IF;
       END $$`);
-      const migrations = [
-        { migration: "0011_cdp_v1_1a_composable_core.sql", ddl: CDP_BASE_SQL },
-        { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },
-        { migration: "0013_cdp_cohort_consent.sql" },
-        { migration: "0014_cdp_lists.sql", ddl: CDP_LISTS_SQL },
+      // Keep `migration` values byte-identical to historical rows in `cdp_schema_migrations`
+      // so existing deployed databases never re-run already-applied optional CDP migrations.
+      // Pure optional-CDP files live under `migrations/cdp/` to eliminate duplicate numeric
+      // prefixes in `migrations/`; dual-run migrations (`0027`–`0029`) stay in `migrations/`.
+      const migrations: { migration: string; file: string; ddl?: string }[] = [
+        { migration: "0011_cdp_v1_1a_composable_core.sql", file: "cdp/0011_cdp_v1_1a_composable_core.sql", ddl: CDP_BASE_SQL },
+        { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql", file: "cdp/0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },
+        { migration: "0013_cdp_cohort_consent.sql", file: "cdp/0013_cdp_cohort_consent.sql" },
+        { migration: "0014_cdp_lists.sql", file: "cdp/0014_cdp_lists.sql", ddl: CDP_LISTS_SQL },
         // Also in the core journal: there they only refresh the RLS functions/collation on a core-only database (CDP DDL is guarded).
-        { migration: "0027_cdp_campaigns_parity.sql" },
-        { migration: "0028_cdp_identities_lower_uuid_idx.sql" },
-        { migration: "0029_frequency_caps_and_stripe_idx.sql" },
-        { migration: "0031_cdp_object_feeds.sql" },
-        { migration: "0038_cdp_klaviyo_test_jobs.sql" },
+        { migration: "0027_cdp_campaigns_parity.sql", file: "0027_cdp_campaigns_parity.sql" },
+        { migration: "0028_cdp_identities_lower_uuid_idx.sql", file: "0028_cdp_identities_lower_uuid_idx.sql" },
+        { migration: "0029_frequency_caps_and_stripe_idx.sql", file: "0029_frequency_caps_and_stripe_idx.sql" },
+        { migration: "0031_cdp_object_feeds.sql", file: "cdp/0031_cdp_object_feeds.sql" },
+        { migration: "0038_cdp_klaviyo_test_jobs.sql", file: "cdp/0038_cdp_klaviyo_test_jobs.sql" },
       ];
       let applied = 0;
-      for (const { migration, ddl } of migrations) {
+      for (const { migration, file, ddl } of migrations) {
         const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
           ON CONFLICT DO NOTHING RETURNING name`);
         if (!claimed.rowCount) continue;
@@ -458,7 +462,7 @@ export async function runCdpMigrations(db: Db): Promise<void> {
           const statements = ddl.split(/;\s*(?:\n|$)/).map(s => s.trim()).filter(Boolean);
           for (const stmt of statements) await tx.execute(sql.raw(stmt));
         }
-        await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${migration}`, import.meta.url), "utf8")));
+        await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${file}`, import.meta.url), "utf8")));
       }
       if (applied > 0) {
         await tx.execute(sql`DO $$ BEGIN
@@ -472,6 +476,9 @@ export async function runCdpMigrations(db: Db): Promise<void> {
                WHERE n.nspname = 'public' AND c.relname = 'workspaces' AND c.relforcerowsecurity
              ) THEN
             PERFORM public.archway_force_workspace_rls();
+          END IF;
+          IF to_regprocedure('public.archway_apply_table_comments()') IS NOT NULL THEN
+            PERFORM public.archway_apply_table_comments();
           END IF;
         END $$`);
       }

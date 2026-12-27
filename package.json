@@ -21,6 +21,8 @@
     "pack:verify": "node packages/mcp/dist/cli-main.js pack verify agent-pack",
     "dogfood:smoke": "node scripts/dogfood-smoke.mjs",
     "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
+    "db:schema:dump": "node scripts/db-schema.mjs --write",
+    "db:schema:check": "node scripts/db-schema.mjs --check",
     "spec:schema": "node packages/spec/scripts/emit-json-schema.ts",
     "dev": "node --watch packages/server/src/main.ts",
     "start": "node packages/server/src/main.ts",
