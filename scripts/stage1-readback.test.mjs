@@ -40,6 +40,22 @@ function fixture() {
   return { rows, requests, links, args: { apiKey: "fixture-only", accountId: "Fixture1", profiles, absent, fetch } };
 }
 
+test("verifies mapped names and location, including leading zeros in postal codes", async () => {
+  const { args, rows, requests } = fixture();
+  args.profiles = structuredClone(profiles);
+  const location = { city: "Boston", region: "MA", zip: "02108", country: "US" };
+  Object.assign(args.profiles[1], { lastName: "Rivera", location });
+  const stored = rows.profiles[1].attributes;
+  Object.assign(stored, { last_name: "Rivera", location: { ...location, address1: null } });
+  await verifyReadback(args);
+  assert.equal(requests[2].url.searchParams.get("fields[profile]"), "external_id,first_name,last_name,location");
+  stored.location.zip = "2108";
+  await assert.rejects(verifyReadback(args), /failed at profiles/);
+  stored.location.zip = "02108";
+  delete stored.last_name;
+  await assert.rejects(verifyReadback(args), /failed at profiles/);
+});
+
 test("reads only the fixed account, flows and scoped receipts, matching out of order", async () => {
   const { args, requests } = fixture();
   assert.deepEqual(await verifyReadback(args), { profiles: 2, events: 2 });

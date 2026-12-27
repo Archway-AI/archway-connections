@@ -86,10 +86,21 @@ async function verifyEvents(target, profileId, expected, seen) {
 export async function verifyReadback({ profiles, absent, ...target }) {
   check(Array.isArray(profiles) && Array.isArray(absent), "expectations");
   const expected = new Map();
+  const fields = new Set(["external_id", "first_name"]);
   for (const profile of profiles) {
     check(record(profile) && (profile.firstName === undefined || typeof profile.firstName === "string") &&
       Array.isArray(profile.events) && profile.events.every(event => typeof event?.metric === "string" &&
         event.metric && Number.isSafeInteger(event.timestamp) && record(event.properties)), "expectations");
+    if (profile.lastName !== undefined) {
+      check(typeof profile.lastName === "string", "expectations");
+      fields.add("last_name");
+    }
+    if (profile.location !== undefined) {
+      check(record(profile.location) && Object.keys(profile.location).length > 0 &&
+        Object.entries(profile.location).every(([key, value]) =>
+          ["city", "region", "zip", "country"].includes(key) && typeof value === "string"), "expectations");
+      fields.add("location");
+    }
     expected.set(profile.externalId, profile);
   }
   const ids = [...expected.keys(), ...absent];
@@ -98,7 +109,7 @@ export async function verifyReadback({ profiles, absent, ...target }) {
 
   await verifyTarget(target);
   const { data } = await get(target, "profiles", {
-    filter: `any(external_id,${JSON.stringify(ids)})`, "fields[profile]": "external_id,first_name",
+    filter: `any(external_id,${JSON.stringify(ids)})`, "fields[profile]": [...fields].join(","),
   });
   check(data.length === profiles.length, "profiles");
   const profileIds = new Map();
@@ -106,6 +117,11 @@ export async function verifyReadback({ profiles, absent, ...target }) {
     check(resource(row, "profile") && !profileIds.has(row.id), "profiles");
     const profile = expected.get(row.attributes?.external_id);
     check(profile && (profile.firstName === undefined || row.attributes.first_name === profile.firstName), "profiles");
+    if (profile.lastName !== undefined) check(row.attributes.last_name === profile.lastName, "profiles");
+    if (profile.location !== undefined) {
+      check(record(row.attributes.location) &&
+        Object.entries(profile.location).every(([key, value]) => row.attributes.location[key] === value), "profiles");
+    }
     expected.delete(profile.externalId);
     profileIds.set(row.id, profile);
   }

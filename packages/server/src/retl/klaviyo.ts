@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Traits } from "@archwayai/connections-spec";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { changeDestinations } from "../admin/segment-bridge.ts";
@@ -6,7 +7,7 @@ import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../
 import { nowOf, type Deps } from "../deps.ts";
 import { sha256Hex } from "../secrets.ts";
 import {
-  canonicalJson, checkTestWarehouse, RetlColumnName, DEFAULT_RETL_MAX_ROWS, defaultRetlDriver,
+  canonicalJson, checkTestWarehouse, OptionalProfileColumns, RetlColumnName, DEFAULT_RETL_MAX_ROWS, defaultRetlDriver,
   projectRetlRows, RetlSafeError, type RetlSyncRow, runRetlSync,
 } from "./runner.ts";
 
@@ -18,12 +19,12 @@ const definition = z.strictObject({
   primary_key_column: RetlColumnName,
   column_mapping: z.strictObject({
     user_id: RetlColumnName.optional(), email: RetlColumnName,
-    first_name: RetlColumnName.optional(), consent_scope: RetlColumnName,
+    ...OptionalProfileColumns.shape, consent_scope: RetlColumnName,
   }),
   schedule_minutes: z.number().int().min(1).max(10_080).nullable(),
-}).refine(({ primary_key_column, column_mapping }) =>
-  column_mapping.consent_scope !== primary_key_column && column_mapping.consent_scope !== column_mapping.user_id,
-"Keep consent separate from the row key and customer ID.");
+}).refine(({ primary_key_column, column_mapping: { consent_scope, ...profile } }) =>
+  consent_scope !== primary_key_column && !Object.values(profile).includes(consent_scope),
+"Keep consent separate from the row key and profile columns.");
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 export const KlaviyoSyncAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("preview"), definition }),
@@ -94,6 +95,9 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     throw new RetlSafeError("Preview between 1 and 10,000 rows to establish the baseline.");
   }
   const projected = [...projectRetlRows(rows, sync, true).values()];
+  if (projected.some(row => !Traits.safeParse(row.traits).success)) {
+    throw new RetlSafeError("Check the lengths of the mapped profile fields before starting the sync.");
+  }
   const marketing = projected.filter(r => r.effectiveConsentScope === "marketing").length;
   const receipt = {
     rows: projected.length, marketing, held: projected.length - marketing,

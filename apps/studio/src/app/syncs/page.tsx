@@ -20,7 +20,7 @@ import {
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
-import { KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
+import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
 import type { SyncsResponse } from "../../lib/types.ts";
 
 export default function SyncsPage() {
@@ -148,6 +148,7 @@ export default function SyncsPage() {
                               ? `Every ${formatCount(sync.schedule_minutes)} min`
                               : "Manual run"}
                           </p>
+                          {sync.klaviyo_test_revision && <KlaviyoProfileColumns sync={sync} />}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 text-xs">

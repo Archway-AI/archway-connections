@@ -564,7 +564,9 @@ export interface RetlSyncRecord {
   readonly connection_ref: string;
   readonly query_sql: string;
   readonly primary_key_column: string;
-  readonly column_mapping?: { readonly user_id?: string };
+  readonly column_mapping?: Readonly<Partial<Record<
+    "user_id" | "email" | "first_name" | "last_name" | "city" | "region" | "postal_code" | "country" | "consent_scope", string
+  >>>;
   readonly event_name: string;
   readonly event_type: string;
   readonly sync_mode: string;

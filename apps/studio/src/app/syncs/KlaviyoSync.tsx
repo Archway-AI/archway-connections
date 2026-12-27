@@ -10,10 +10,13 @@ type Preview = { revision: string; rows: number; marketing: number; held: number
 type Refresh = { refresh: () => Promise<void> };
 
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
-const columns = [
-  ["Email column", "email"],
-  ["First name column", "first_name"],
-  ["Consent column", "consent_scope"],
+const optionalColumns = [
+  ["First name", "first_name"],
+  ["Last name", "last_name"],
+  ["City", "city"],
+  ["Region", "region"],
+  ["Postal code", "postal_code"],
+  ["Country", "country"],
 ] as const;
 
 export function KlaviyoSetup({ refresh }: Refresh) {
@@ -36,8 +39,8 @@ export function KlaviyoSetup({ refresh }: Refresh) {
       column_mapping: {
         user_id: form.get("user_id") || undefined,
         email: form.get("email"),
-        first_name: form.get("first_name") || undefined,
         consent_scope: form.get("consent_scope"),
+        ...Object.fromEntries(optionalColumns.map(([, name]) => [name, form.get(name) || undefined])),
       },
       schedule_minutes: Number(form.get("schedule")) || null,
     };
@@ -136,18 +139,31 @@ export function KlaviyoSetup({ refresh }: Refresh) {
                 The primary key tracks changes to each row. Klaviyo matches customers by external ID.
                 Use a unique, stable value for each. Leave the external ID column blank to use the primary key for both.
               </p>
-              <div className="grid gap-3 text-xs font-medium sm:grid-cols-3">
-                {columns.map(([label, name]) => (
-                  <label className="min-w-0 space-y-1" key={name}>
-                    <span>{label}</span>
-                    <Input name={name} defaultValue={name} required={name !== "first_name"} maxLength={128} />
-                  </label>
-                ))}
+              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
+                <label className="min-w-0 space-y-1">
+                  <span>Email column</span>
+                  <Input name="email" defaultValue="email" required maxLength={128} />
+                </label>
+                <label className="min-w-0 space-y-1">
+                  <span>Consent column</span>
+                  <Input name="consent_scope" defaultValue="consent_scope" required maxLength={128} />
+                </label>
               </div>
-              <p className="text-xs text-ds-muted">
-                Only marketing consent qualifies for Klaviyo.
-                Leave the first name column blank to omit it.
-              </p>
+              <p className="text-xs text-ds-muted">Only marketing consent qualifies for Klaviyo.</p>
+              <fieldset className="min-w-0 space-y-2">
+                <legend className="text-sm font-semibold">Optional profile fields</legend>
+                <p className="text-xs text-ds-muted">
+                  Enter column names from your query. Leave a field blank to omit it. Use text for postal codes to keep leading zeros.
+                </p>
+                <div className="grid gap-3 text-xs font-medium sm:grid-cols-3">
+                  {optionalColumns.map(([label, name]) => (
+                    <label className="min-w-0 space-y-1" key={name}>
+                      <span>{label} column</span>
+                      <Input name={name} defaultValue={name === "first_name" ? name : ""} maxLength={128} />
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
               {preview ? (
                 <div role="status" className="space-y-1 rounded-ds-sm bg-ds-subtle p-3 text-sm">
                   <p className="aui-num font-semibold">
@@ -167,6 +183,25 @@ export function KlaviyoSetup({ refresh }: Refresh) {
         </CardContent>
       ) : null}
     </Card>
+  );
+}
+
+export function KlaviyoProfileColumns({ sync }: { sync: RetlSyncRecord }) {
+  const mapping = sync.column_mapping;
+  if (!mapping?.email) return null;
+  return (
+    <details className="mt-2 text-xs">
+      <summary className="cursor-pointer font-medium">Profile mappings</summary>
+      <dl className="mt-2 grid gap-2 sm:grid-cols-2">
+        {([["Email", "email"], ...optionalColumns, ["Consent", "consent_scope"]] as const).map(([label, key]) =>
+          mapping[key] && (
+            <div key={key}>
+              <dt className="text-ds-muted">{label}</dt>
+              <dd className="aui-mono break-all">{mapping[key]}</dd>
+            </div>
+          ))}
+      </dl>
+    </details>
   );
 }
 

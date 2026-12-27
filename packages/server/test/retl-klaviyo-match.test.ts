@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
-import { ADAPTERS } from "@archwayai/connections-destinations";
+import { klaviyoAdapter } from "@archwayai/connections-destinations";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { deliveries, events, retlSyncState } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
@@ -15,7 +15,18 @@ const definition = {
 
 async function setup(ctx: TestContext) {
   const env: Record<string, string> = {};
-  const t = await createTestApp({ adapters: ADAPTERS, credentials: new EnvCredentialSource(env) });
+  const mapped: unknown[] = [];
+  const t = await createTestApp({
+    adapters: { klaviyo: {
+      ...klaviyoAdapter,
+      async send(items, context) {
+        assert.equal(context.testMode, true);
+        mapped.push(...items.map(item => item.item));
+        return klaviyoAdapter.send(items, context);
+      },
+    } },
+    credentials: new EnvCredentialSource(env),
+  });
   ctx.after(() => t.drop());
   const wh = await createTestDb();
   ctx.after(() => wh.drop());
@@ -27,8 +38,55 @@ async function setup(ctx: TestContext) {
   const action = (body: object) => t.call("POST", "/admin/v1/workspaces/shop/retl/klaviyo", { admin: true, body });
   const preview = (model = definition) => action({ action: "preview", definition: model });
   const start = (revision: string, model = definition) => action({ action: "start", definition: model, revision });
-  return { t, warehouse: wh.runtimePool, preview, start, run: (id: string) => action({ action: "run", id }) };
+  return { t, mapped, warehouse: wh.runtimePool, preview, start, run: (id: string) => action({ action: "run", id }) };
 }
+
+it("binds reviewed profile fields to the baseline and maps a postal-code-only change once", async ctx => {
+  const { t, mapped, warehouse, preview, start, run } = await setup(ctx);
+  await warehouse.query(`ALTER TABLE profiles ADD COLUMN family text, ADD COLUMN town text, ADD COLUMN province text,
+    ADD COLUMN zip text, ADD COLUMN nation text`);
+  await warehouse.query(`UPDATE profiles SET family = 'Lee', town = 'Boston', province = 'MA', zip = '02108', nation = 'US'
+    WHERE row_id = 1`);
+  const model = {
+    ...definition, query_sql: "SELECT * FROM profiles",
+    column_mapping: { ...definition.column_mapping, last_name: "family", city: "town", region: "province",
+      postal_code: "zip", country: "nation" },
+  };
+  const review = await preview(model);
+  assert.equal(review.status, 200, review.text);
+  assert.doesNotMatch(review.text, /Boston|02108|Lee/);
+  const overlap = { ...model.column_mapping, city: "scope" };
+  assert.equal((await preview({ ...model, column_mapping: overlap })).status, 400);
+  const nested = { ...model.column_mapping, city: "towns" };
+  assert.equal((await preview({ ...model, column_mapping: nested, query_sql: "SELECT *, ARRAY[town] AS towns FROM profiles" })).status, 409);
+  await warehouse.query("UPDATE profiles SET zip = repeat('1',33) WHERE row_id = 1");
+  assert.equal((await preview(model)).status, 409);
+  assert.equal((await start(review.json.revision, model)).status, 409);
+  await warehouse.query("UPDATE profiles SET zip = '02108' WHERE row_id = 1");
+  const remapped = { ...model.column_mapping, city: "province" };
+  assert.equal((await start(review.json.revision, { ...model, column_mapping: remapped })).status, 409);
+  await warehouse.query("UPDATE profiles SET zip = '02109' WHERE row_id = 1");
+  assert.equal((await start(review.json.revision, model)).status, 409);
+  const started = await start((await preview(model)).json.revision, model);
+  assert.equal(started.status, 200, started.text);
+  const config = await t.call("GET", "/admin/v1/workspaces/shop/config/export", { admin: true });
+  assert.deepEqual(config.json.config.resources.retlSyncs[0].columnMapping, model.column_mapping);
+  assert.deepEqual(await t.db.select().from(events), []);
+  await warehouse.query("UPDATE profiles SET zip = '02110' WHERE row_id = 1");
+  assert.equal((await run(started.json.id)).json.queued_for_test, 1);
+  assert.equal((await run(started.json.id)).json.unchanged, 2);
+  await runWorkerOnce(t.deps);
+  assert.deepEqual(mapped, [{ endpoint: "profile-import", body: { data: { type: "profile", attributes: {
+    external_id: "member-1", email: "one@example.test", last_name: "Lee",
+    location: { city: "Boston", region: "MA", zip: "02110", country: "US" },
+  } } } }]);
+  assert.equal(t.vendor.requests.length, 0);
+  await warehouse.query("UPDATE profiles SET scope = 'denied', family = repeat('x',101) WHERE row_id = 1");
+  const withdrawn = await run(started.json.id);
+  assert.equal(withdrawn.json.held_by_consent, 1);
+  assert.equal(withdrawn.json.events_rejected, 0);
+  assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
+});
 
 it("binds each warehouse key to one valid customer ID across preview and silent baseline", async ctx => {
   const { t, warehouse, preview, start, run } = await setup(ctx);
@@ -92,13 +150,14 @@ for (const [change, sql] of [
   ["the warehouse key moves", "UPDATE profiles SET row_id = 3 WHERE row_id = 1"],
   ["the email column disappears", "ALTER TABLE profiles RENAME COLUMN email TO old_email"],
   ["the name column disappears", "ALTER TABLE profiles RENAME COLUMN name TO old_name"],
+  ["the city column disappears", "ALTER TABLE profiles RENAME COLUMN town TO old_town"],
 ] as const) {
   it(`blocks queued marketing after withdrawal when ${change}`, async ctx => {
     const { t, warehouse, preview, start, run } = await setup(ctx);
-    await warehouse.query("ALTER TABLE profiles ADD COLUMN name text");
+    await warehouse.query("ALTER TABLE profiles ADD COLUMN name text, ADD COLUMN town text");
     const model = {
       ...definition, query_sql: "SELECT * FROM profiles",
-      column_mapping: { ...definition.column_mapping, first_name: "name" },
+      column_mapping: { ...definition.column_mapping, first_name: "name", city: "town" },
     };
     const started = await start((await preview(model)).json.revision, model);
     assert.equal(started.status, 200);

@@ -34,18 +34,24 @@ const colName = z.string().min(1).max(128).refine((k) => !FORBIDDEN_MAP_KEYS.has
 export { colName as RetlColumnName };
 const safeMapKey = z.string().min(1).max(64).refine((k) => !FORBIDDEN_MAP_KEYS.has(k), "forbidden key name");
 
-export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.object({
-  user_id: colName.optional(),
-  instance_id: colName.optional(),
-  group_id: colName.optional(),
-  email: colName.optional(),
-  phone: colName.optional(),
+export const OptionalProfileColumns = z.object({
   first_name: colName.optional(),
   last_name: colName.optional(),
   city: colName.optional(),
   region: colName.optional(),
   postal_code: colName.optional(),
   country: colName.optional(),
+});
+const optionalProfileFields = OptionalProfileColumns.keyof().options;
+const profileFields = ["email", "phone", ...optionalProfileFields] as const;
+
+export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.object({
+  user_id: colName.optional(),
+  instance_id: colName.optional(),
+  group_id: colName.optional(),
+  email: colName.optional(),
+  phone: colName.optional(),
+  ...OptionalProfileColumns.shape,
   consent_scope: colName.optional(),
   traits: z.record(safeMapKey, colName).optional(),
   properties: z.record(safeMapKey, colName).optional(),
@@ -224,7 +230,7 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
   if (instanceId) identity.instance_id = instanceId;
 
   const traits: Record<string, unknown> = {};
-  for (const field of ["email", "phone", "first_name", "last_name", "city", "region", "postal_code", "country"] as const) {
+  for (const field of profileFields) {
     const col = m[field];
     if (col) {
       const v = asString(ownCell(row, col));
@@ -276,6 +282,10 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
 
 type SyncState = Map<string, typeof retlSyncState.$inferSelect>;
 
+function mappedProfileColumns(mapping: RetlColumnMappingRecord) {
+  return ["email" as const, ...optionalProfileFields].flatMap(field => mapping[field] ?? []);
+}
+
 function boundRowHash(fingerprint: string, contentHash: string) {
   return `${fingerprint}:${contentHash}`;
 }
@@ -286,8 +296,9 @@ function boundFingerprint(rowHash: string) {
 
 function withdrawalsFromRejectedSnapshot(rawRows: Record<string, unknown>[], sync: RetlSyncRow, existing: SyncState) {
   const { primaryKeyColumn } = sync;
-  const { user_id = primaryKeyColumn, consent_scope, email, first_name } = sync.columnMapping;
+  const { user_id = primaryKeyColumn, consent_scope, email } = sync.columnMapping;
   if (!consent_scope || !email) return [];
+  const columns = mappedProfileColumns(sync.columnMapping);
   const keyByCustomer = new Map<string, string>();
   for (const prior of existing.values()) {
     if (prior.lastConsentScope === "marketing" && prior.lastIdentity.user_id) {
@@ -308,8 +319,7 @@ function withdrawalsFromRejectedSnapshot(rawRows: Record<string, unknown>[], syn
       const earlier = withdrawals.get(originalKey);
       if (earlier && (earlier[consent_scope] === "denied" || scope === "analytics")) continue;
       withdrawals.set(originalKey, {
-        [email]: ownCell(raw, email) ?? null,
-        ...(first_name && { [first_name]: ownCell(raw, first_name) ?? null }),
+        ...Object.fromEntries(columns.map(column => [column, ownCell(raw, column) ?? null])),
         [primaryKeyColumn]: originalKey,
         [user_id]: prior.lastIdentity.user_id,
         [consent_scope]: scope,
@@ -326,11 +336,12 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
   if (separateMatch && existing) {
     for (const entry of existing.values()) owners.set(boundFingerprint(entry.rowHash), entry.rowKey);
   }
+  const columns = testOnly ? mappedProfileColumns(sync.columnMapping) : [];
   if (testOnly) {
-    const { email, consent_scope, first_name } = sync.columnMapping;
-    const required = [sync.primaryKeyColumn, matchColumn, email, consent_scope, ...(first_name ? [first_name] : [])];
-    if (rawRows.some(row => required.some(key => !key || !Object.hasOwn(row, key)))) {
-      throw new RetlSafeError("Check the primary key, email, name and consent columns in the model.");
+    const { email, consent_scope } = sync.columnMapping;
+    const required = [sync.primaryKeyColumn, matchColumn, consent_scope, ...columns];
+    if (!email || rawRows.some(row => required.some(key => !key || !Object.hasOwn(row, key)))) {
+      throw new RetlSafeError("Check the primary key, profile and consent columns in the model.");
     }
   }
   const projected = new Map<string, ProjectedRow>();
@@ -363,6 +374,14 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
         if (row.effectiveConsentScope !== "marketing") {
           row.traits = {};
           row.storedIdentity = {};
+        } else {
+          const raw = rawRows[offset + i]!;
+          for (const column of columns) {
+            const value = raw[column];
+            if (value !== null && typeof value !== "string" && typeof value !== "bigint" && !Number.isSafeInteger(value)) {
+              throw new RetlSafeError("Use text or whole numbers for mapped profile fields.");
+            }
+          }
         }
       }
       projected.set(row.rowKey, { ...row, rowHash });
@@ -474,8 +493,7 @@ export function diagnoseRetlSync(sync: RetlSyncRow, revision: string) {
       ? null : current.held_by_consent - previous.held_by_consent,
   } : null;
   // Only standard, optional profile targets can be proposed for removal. Never echo column names.
-  const optional = ["first_name", "last_name", "city", "region", "postal_code", "country"] as const;
-  const diff = optional.filter(key => sync.columnMapping[key]).map(key => ({
+  const diff = optionalProfileFields.filter(key => sync.columnMapping[key]).map(key => ({
     op: "remove", path: `/column_mapping/${key}`,
   }));
   return {

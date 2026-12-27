@@ -115,7 +115,8 @@ export async function verifyDiagnosis({ apiBaseUrl, viewerKey, readbackKey }, id
   assert.ok(revision);
   assert.deepEqual(mcp.mapping_draft, {
     status: "review_required", base_revision: revision,
-    diff: [{ op: "remove", path: "/column_mapping/first_name" }],
+    diff: ["first_name", "last_name", "city", "region", "postal_code", "country"]
+      .map(field => ({ op: "remove", path: "/column_mapping/" + field })),
   });
   const denied = await callMcp({ ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
     "connections_run_retl_sync", { sync_id: id, confirm: true });
@@ -156,11 +157,14 @@ function verifySettings({ sources, destinations, retlSyncs }, phase) {
     assert.ok(sync?.driver === driver && sync.enabled === false && sync.scheduleMinutes === schedule,
       "Unexpected Warehouse schedule or activation");
     assert.ok(sync.eventType === "identify" && sync.syncMode === "upsert" && sync.defaultConsentScope === "unknown");
-    const columns = "user_id, email, first_name, consent_scope FROM warehouse_profiles";
     const distinct = driver === "postgres";
-    assert.ok(sync.querySql === (distinct ? "SELECT row_id, " : "SELECT ") + columns, "Unexpected Warehouse model");
+    const sql = distinct
+      ? "SELECT row_id, user_id, email, first_name, surname, town, state_code, postcode, nation, consent_scope FROM warehouse_profiles"
+      : "SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles";
+    assert.equal(sync.querySql, sql, "Unexpected Warehouse model");
     assert.ok(sync.primaryKeyColumn === (distinct ? "row_id" : "user_id") && isDeepStrictEqual(sync.columnMapping,
-      { ...(distinct && { user_id: "user_id" }), email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
+      { ...(distinct && { user_id: "user_id", last_name: "surname", city: "town", region: "state_code", postal_code: "postcode", country: "nation" }),
+        email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
     const route = destinations.find(d => isDeepStrictEqual(d.eventFilter.sourceNames, ["retl:" + name]));
     assert.ok(route?.type === "klaviyo" && route.enabled === false && isDeepStrictEqual(route.eventFilter.include, ["identify"]),
       "Expected a paused Klaviyo profile route for each warehouse");
