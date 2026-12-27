@@ -14,7 +14,7 @@ import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyConnectRuns } from "./stage1-connect.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { compareTrigger, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
+import { compareTrigger, exportSyncChange, promoteSchedule, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1357,6 +1357,139 @@ test("Review a profile mapping, deliver changes and roll back independently", { 
     t.diagnostic("Three eligible writes. Omitting first_name kept the existing receiver value. Denied profile and repeat produced no writes.");
     if (output) await writeReceipts(vendor, "mapping-");
   }));
+
+async function promotionSync(page, browser, fixture, alias) {
+  await fixture.warehouse.db.runtimePool.query(`UPDATE warehouse_profiles SET surname = 'Local',
+    consent_scope = CASE WHEN user_id = 'wh-1' THEN 'marketing' ELSE 'denied' END`);
+  await page.locator('a[href="/syncs"]:visible').first().click();
+  await click(page, "New Klaviyo sync");
+  await page.getByLabel("Warehouse driver").selectOption("postgres");
+  await page.getByRole("combobox", { name: "Schedule", exact: true }).selectOption("60");
+  await page.getByLabel("Model SQL").fill(
+    `SELECT user_id, email, first_name, surname AS ${alias}, consent_scope FROM warehouse_profiles WHERE user_id IN ('wh-1', 'wh-2')`);
+  await post(page, "Preview profiles", "/api/studio/syncs", "preview");
+  const { id } = await post(page, "Start with silent baseline", "/api/studio/syncs", "start");
+  await visible(page, "Silent baseline saved.");
+  assert.equal(fixture.vendor.requests.length, 0);
+  const reviewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+  const errors = [];
+  reviewer.on("pageerror", error => errors.push(error.name));
+  fixture.nextReviewerLogin();
+  await reviewer.goto(fixture.appOrigin + "/syncs");
+  await button(reviewer, "Draft history").waitFor();
+  async function approve(draft) {
+    assert.deepEqual([draft.sync_id, draft.status, draft.can_approve], [id, "pending", false]);
+    await reviewer.reload();
+    await button(reviewer, "Draft history").waitFor();
+    await click(reviewer, "Sync drafts");
+    const [detail] = await Promise.all([
+      reviewer.waitForResponse(r => new URL(r.url()).pathname.endsWith("/drafts/" + draft.id)),
+      click(reviewer, "Review draft"),
+    ]);
+    const review = await detail.json();
+    assert.ok(review.can_approve && !review.is_author && !review.stale);
+    assert.equal(review.draft_version, draft.draft_version);
+    assert.equal(review.resource_version, draft.resource_version);
+    await click(reviewer, "Approve change");
+    const saved = await post(reviewer, "Confirm approval", "/" + draft.id + "/approve");
+    assert.equal(saved.status, "approved");
+    assert.deepEqual(errors, []);
+    return saved;
+  }
+  return { id, approve };
+}
+
+test("Promote warehouse changes between independent Studio environments", { timeout: 420_000 }, async t => {
+  const schema = "archway.connections.sync-change/v1";
+  let source;
+  await t.test("Export only the approved change", child => withWebsite(child, async (page, browser, _pixel, fixture) => {
+    const { id, approve } = await promotionSync(page, browser, fixture, "source_name");
+    await click(page, "Draft history");
+    await page.getByRole("combobox", { name: "Draft type" }).selectOption("mapping");
+    await page.getByRole("combobox", { name: "Profile field" }).selectOption("first_name");
+    await page.getByRole("textbox", { name: "Warehouse column", exact: true }).fill("source_name");
+    const mapping = await approve(await post(page, "Submit for review", "/drafts"));
+    await page.reload();
+    await click(page, "Draft history");
+    await page.getByLabel("Draft status").selectOption("approved");
+    await click(page, "View draft");
+    await button(page, "Export change").waitFor({ timeout: 8000 });
+    const [download] = await Promise.all([page.waitForEvent("download"), click(page, "Export change")]);
+    assert.equal(await download.failure(), null);
+    const data = await readFile(await download.path());
+    const change = JSON.parse(data.toString());
+    assert.deepEqual(change, { schema, mapping_change: { field: "first_name", operation: "set" } });
+    assert.deepEqual(await exportSyncChange(fixture, mapping), change);
+    await page.reload();
+    await click(page, "Draft history");
+    await page.getByRole("combobox", { name: "Proposed schedule", exact: true }).selectOption("15");
+    const schedule = await exportSyncChange(fixture, await approve(await post(page, "Submit for review", "/drafts")));
+    assert.deepEqual(schedule, { schema, schedule_minutes: 15 });
+    assert.equal(fixture.vendor.requests.length, 0);
+    source = { data, schedule, id, workspace: fixture.workspaceId, warehouse: new URL(fixture.warehouse.db.runtimeUrl).pathname };
+    child.diagnostic("Studio, CLI and MCP exported only the change. No source SQL, IDs, versions, column or credentials.");
+  }));
+  if (!source) return;
+  await t.test("Rebind, review and roll back at the target", child => withWebsite(child, async (page, browser, _pixel, fixture) => {
+    const { db, workspaceId, apiBaseUrl, readbackKey, vendor } = fixture;
+    assert.notEqual(workspaceId, source.workspace);
+    assert.notEqual(new URL(fixture.warehouse.db.runtimeUrl).pathname, source.warehouse);
+    const { id, approve } = await promotionSync(page, browser, fixture, "local_name");
+    assert.notEqual(id, source.id);
+    const config = async () => (await verifyConfigAccess(apiBaseUrl, readbackKey)).config;
+    const checkpoint = async () => (await db.pool.query(
+      "SELECT row_key, row_hash, version FROM retl_sync_state WHERE sync_id = $1 ORDER BY row_key", [id])).rows;
+    const original = await config();
+    const initial = await checkpoint();
+    assert.equal(initial.length, 2);
+    await click(page, "Draft history");
+    await page.getByRole("combobox", { name: "Draft type" }).selectOption("promotion");
+    await page.getByLabel("Change file").setInputFiles({ name: "change.json", mimeType: "application/json", buffer: source.data });
+    const column = page.getByLabel("Target warehouse column");
+    await column.fill("local_name");
+    const preview = () => post(page, "Preview change", "/drafts/preview");
+    const diff = await preview();
+    assert.equal(diff.sync_id, id);
+    assert.deepEqual(diff.mapping_change, { field: "first_name", before: "first_name", after: "local_name" });
+    await visible(page, "Proposed here");
+    await screenshot(page, "promotion-target-diff");
+    await column.fill("source_name");
+    await button(page, "Submit for review").waitFor({ state: "hidden" });
+    await preview();
+    await post(page, "Submit for review", "/drafts", undefined, 400);
+    await column.fill("local_name");
+    assert.deepEqual(await preview(), diff);
+    const proposed = await post(page, "Submit for review", "/drafts");
+    await visible(page, "Imported change submitted for review.");
+    assert.equal((await config()).content_sha256, original.content_sha256);
+    await approve(proposed);
+    const changed = await config();
+    assert.equal(changed.resources.retlSyncs[0].columnMapping.first_name, "local_name");
+    const schedule = await promoteSchedule(fixture, id, source.schedule);
+    assert.equal((await config()).content_sha256, changed.content_sha256);
+    await approve(schedule);
+    const current = (await config()).resources.retlSyncs[0];
+    const [base] = original.resources.retlSyncs;
+    assert.deepEqual(current, { ...base, scheduleMinutes: 15, columnMapping: { ...base.columnMapping, first_name: "local_name" } });
+    assert.deepEqual(await checkpoint(), initial);
+    assert.equal(vendor.requests.length, 0);
+    async function run(step, value, count) {
+      await page.reload();
+      await post(page, "Run changes", "/api/studio/syncs", "run");
+      await fixture.drain();
+      assert.equal(vendor.requests.length, count);
+      await vendor.check(step, [{ externalId: "wh-1", firstName: value, events: [] }], ["wh-2"]);
+    }
+    await run("Local binding", "Local", 1);
+    await restoreSchedule(fixture, id);
+    await restoreFirstName(fixture, id, "local_name");
+    assert.equal((await config()).content_sha256, original.content_sha256);
+    await run("Original binding", "Initial", 2);
+    await run("Repeat", "Initial", 2);
+    if (output) await writeReceipts(vendor, "promotion-");
+    child.diagnostic("A missing target column failed. Two new approvals preserved the checkpoint. Two eligible writes, no denied or duplicate writes. Original target digest restored.");
+  }));
+});
 
 test("Review a warehouse schedule with a second Studio operator", { timeout: 300_000 }, t =>
   withWebsite(t, async (author, browser, _source, fixture) => {

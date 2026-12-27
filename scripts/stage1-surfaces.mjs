@@ -12,8 +12,12 @@ function run(env, entry, args, { input = "", denied = false } = {}) {
         if (error?.code === 1 && !stdout.trim()) return resolve(stderr);
         return reject(new Error(entry + " expected a denied request without config output"));
       }
-      if (error) reject(new Error(entry + " config export failed"));
-      else resolve(stdout);
+      if (error) {
+        const action = entry === "cli" ? args.slice(0, 2).join(" ") : "tools/call";
+        const status = stderr.match(/HTTP [45]\d\d|"(?:code|status)"\s*:\s*(?:"[A-Z_]+"|[45]\d\d)/)?.[0] ?? "exit " + error.code;
+        return reject(new Error(entry + " " + action + " failed (" + status + ")"));
+      }
+      resolve(stdout);
     });
     child.stdin.on("error", () => reject(new Error(entry + " input failed")));
     child.stdin.end(input);
@@ -202,7 +206,7 @@ export async function restoreSchedule({ apiBaseUrl, operatorKey, readbackKey }, 
   return saved;
 }
 
-export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey }, syncId) {
+export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey }, syncId, before = null) {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && readbackKey);
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
   const author = { ...env, CONNECTIONS_ADMIN_KEY: operatorKey };
@@ -212,7 +216,8 @@ export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey },
   });
   assert.equal(res.status, 200);
   const sync = (await res.json()).find(s => s.id === syncId);
-  assert.ok(!("first_name" in sync.column_mapping));
+  if (before === null) assert.ok(!("first_name" in sync.column_mapping));
+  else assert.equal(sync.column_mapping.first_name, before);
   const args = ["retl", "propose-mapping", "studio", syncId, "--revision", sync.klaviyo_test_revision,
     "--field", "first_name", "--column", "first_name", "--json"];
   assert.equal(parse(await run(author, "cli", args)).status, "proposal_required");
@@ -222,7 +227,7 @@ export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey },
   const read = () => readMcp(reviewer, "connections_get_retl_draft", target);
   const draft = await read();
   assert.ok(draft.can_approve && draft.status === "pending");
-  assert.deepEqual(draft.mapping_change, { field: "first_name", before: null, after: "first_name", current: null });
+  assert.deepEqual(draft.mapping_change, { field: "first_name", before, after: "first_name", current: before });
   const versions = { ...target, draft_version: draft.draft_version, resource_version: draft.resource_version };
   const action = "connections_approve_retl_draft";
   const denied = await callMcp(reviewer, action, { ...versions, confirm: true });
@@ -237,6 +242,38 @@ export async function restoreFirstName({ apiBaseUrl, operatorKey, readbackKey },
   assert.deepEqual(approved.structuredContent.draft, saved);
   assert.equal(saved.mapping_change.current, "first_name");
   return saved;
+}
+
+export async function exportSyncChange({ apiBaseUrl, operatorKey }, draft) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const cli = parse(await run(env, "cli", ["retl", "export-draft", "studio", draft.sync_id, draft.id, "--json"]));
+  const mcp = await readMcp(env, "connections_export_retl_draft", { sync_id: draft.sync_id, draft_id: draft.id });
+  assert.deepEqual(cli, mcp);
+  return cli;
+}
+
+export async function promoteSchedule({ apiBaseUrl, operatorKey }, syncId, promotion) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const args = ["studio", syncId, "--promotion-json", JSON.stringify(promotion), "--json"];
+  const preview = parse(await run(env, "cli", ["retl", "preview-promotion", ...args]));
+  const input = { sync_id: syncId, promotion };
+  assert.deepEqual(await readMcp(env, "connections_preview_retl_promotion", input), preview);
+  assert.deepEqual([preview.sync_id, preview.before_schedule_minutes, preview.proposed_schedule_minutes], [syncId, 60, 15]);
+  const version = preview.preview_version;
+  const submit = ["retl", "submit-promotion", ...args, "--preview-version", version];
+  assert.equal(parse(await run(env, "cli", submit)).status, "proposal_required");
+  const write = { ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const name = "connections_submit_retl_promotion";
+  const reviewed = { ...input, preview_version: version };
+  assert.equal((await callMcp(write, name, reviewed)).structuredContent.status, "proposal_required");
+  const result = (await callMcp(write, name, { ...reviewed, confirm: true })).structuredContent;
+  assert.equal(result.status, "executed");
+  assert.equal(result.draft.status, "pending");
+  const saved = parse(await run(env, "cli", ["retl", "draft", "studio", syncId, result.draft.id, "--json"]));
+  assert.deepEqual(saved, result.draft);
+  return result.draft;
 }
 
 export async function verifySyncDrafts({ apiBaseUrl, viewerKey }, syncId, outcomes) {
