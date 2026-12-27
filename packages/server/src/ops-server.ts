@@ -33,6 +33,7 @@ export type OpsOptions = NodeServerHardeningOptions & {
   port: number;
   host?: string;
   pollMs?: number;
+  maxIdlePollMs?: number;
   metricsCacheMs?: number;
   readinessTimeoutMs?: number;
 };
@@ -133,7 +134,8 @@ export function startOpsServer(deps: Deps, state: WorkerState, metrics: Metrics,
     }
   }
 
-  const alive = () => state.lastCycleAt !== null && Date.now() - state.lastCycleAt.getTime() < Math.max(30_000, poll * 20);
+  const staleAfterMs = Math.max(30_000, poll * 20, (o.maxIdlePollMs ?? 0) * 2);
+  const alive = () => state.lastCycleAt !== null && Date.now() - state.lastCycleAt.getTime() < staleAfterMs;
   const bindHost = o.host ?? "127.0.0.1";
   const isLoopback = bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost";
 
