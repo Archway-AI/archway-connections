@@ -382,6 +382,7 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
               {!sync.enabled && preview.held > 0 ? (
                 <p className="font-medium text-ds-foreground">
                   Confirming applies these consent holds immediately across the test workspace, including to queued deliveries and replays.
+                  {" "}Applied holds remain in place if the resume is interrupted.
                 </p>
               ) : null}
             </div>

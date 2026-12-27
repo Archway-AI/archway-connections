@@ -3,6 +3,7 @@ import { Traits, type ConsentScope } from "@archwayai/connections-spec";
 import { and, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { changeDestinations } from "../admin/segment-bridge.ts";
+import { SUPPRESSION_TX_ENTRIES } from "../consent-withdrawal.ts";
 import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../db/schema.ts";
 import { nowOf, type Deps } from "../deps.ts";
 import { applyReviewedWithdrawals } from "../ingest.ts";
@@ -93,6 +94,27 @@ function nextRevisionTime(deps: Deps, sync: RetlSyncRow) {
   return new Date(Math.max(nowOf(deps).getTime(), sync.updatedAt.getTime() + 1));
 }
 
+function reviewChanges(
+  rows: Record<string, unknown>[], sync: RetlSyncRow, checkpoint: (typeof retlSyncState.$inferSelect)[],
+) {
+  const existing = new Map(checkpoint.map(row => [row.rowKey, row]));
+  const projected = projectRetlRows(rows, sync, true, existing);
+  const counts = { rows: projected.size, added: 0, updated: 0, unchanged: 0, marketing: 0, held: 0 };
+  const snapshot = [];
+  const holds: { userId: string; scope: Exclude<ConsentScope, "marketing"> }[] = [];
+  for (const row of projected.values()) {
+    snapshot.push(canonicalJson([row.rowKey, row.rowHash]));
+    const kind = retlRowChange(existing.get(row.rowKey), row.rowHash, sync.syncMode);
+    counts[kind]++;
+    if (kind === "unchanged") continue;
+    if (!Traits.safeParse(row.traits).success) throw new RetlSafeError("Check the lengths of the mapped profile fields.");
+    if (row.effectiveConsentScope === "marketing") counts.marketing++;
+    else holds.push({ userId: row.identity.user_id!, scope: row.effectiveConsentScope });
+  }
+  counts.held = holds.length;
+  return { counts, holds, digest: sha256Hex(canonicalJson(snapshot.sort())) };
+}
+
 export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: z.infer<typeof KlaviyoSyncAction>) {
   if (input.action === "run") {
     const [current] = await testProfileSync(deps, workspaceId, input.id);
@@ -143,7 +165,11 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     // Keep warehouse I/O outside the workspace lock. Bind the read to the same sync before comparing its checkpoint.
     const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
     if (rows.length > DEFAULT_RETL_MAX_ROWS) throw new RetlSafeError("Preview at most 10,000 rows.");
-    return changeDestinations(deps, workspaceId, async (tx, routes) => {
+    let reviewed: ReturnType<typeof reviewChanges> | undefined;
+    let holdTime: Date | undefined;
+    // Each transaction rechecks the route, source, active model and full checkpoint.
+    // Only the last one can enable the route. Earlier holds survive interruption.
+    const processBatch = (offset: number) => changeDestinations(deps, workspaceId, async (tx, routes) => {
       const [locked] = await testProfileSync(tx, workspaceId, sync.id).for("update");
       if (!locked || locked.disabledAt || locked.sourceConsent !== "unknown" || syncRevision(locked.sync) !== syncRevision(sync)) {
         throw new RetlSafeError("The sync changed. Preview changes again.");
@@ -154,36 +180,31 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
       if (!sync.enabled) await requireSettled(tx, direct.id);
       const checkpoint = await tx.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, sync.id)).orderBy(retlSyncState.rowKey);
       if (!checkpoint.length) throw new RetlSafeError("A saved profile checkpoint is required.");
-      const existing = new Map(checkpoint.map(row => [row.rowKey, row]));
-      const projected = projectRetlRows(rows, sync, true, existing);
-      const counts = { rows: projected.size, added: 0, updated: 0, unchanged: 0, marketing: 0, held: 0 };
-      const snapshot = [];
-      const holds: { userId: string; scope: Exclude<ConsentScope, "marketing"> }[] = [];
-      for (const row of projected.values()) {
-        snapshot.push(canonicalJson([row.rowKey, row.rowHash]));
-        const kind = retlRowChange(existing.get(row.rowKey), row.rowHash, sync.syncMode);
-        counts[kind]++;
-        if (kind === "unchanged") continue;
-        if (!Traits.safeParse(row.traits).success) throw new RetlSafeError("Check the lengths of the mapped profile fields.");
-        if (row.effectiveConsentScope === "marketing") counts.marketing++;
-        else {
-          holds.push({ userId: row.identity.user_id!, scope: row.effectiveConsentScope });
-          counts.held++;
-        }
-      }
-      const revision = sha256Hex(canonicalJson(["warehouse-resume-with-holds-v1", sync, direct, scheduleMinutes, checkpoint, snapshot.sort()]));
+      reviewed ??= reviewChanges(rows, sync, checkpoint);
+      const { counts, holds, digest } = reviewed;
+      const revision = sha256Hex(canonicalJson(["warehouse-resume-with-holds-v1", sync, direct, scheduleMinutes, checkpoint, digest]));
       if (input.action === "preview_changes") return { ...counts, revision };
       if (revision !== input.revision) throw new RetlSafeError("The sync, route, schedule or rows changed. Preview changes again.");
       const updatedAt = nextRevisionTime(tx, sync);
-      // An operator can replay older deliveries as soon as the route reopens.
-      // Apply only reviewed restrictions, never a grant or checkpoint update.
-      await applyReviewedWithdrawals(tx, workspaceId, routes, updatedAt, holds);
+      holdTime ??= updatedAt;
+      const end = offset + SUPPRESSION_TX_ENTRIES;
+      await applyReviewedWithdrawals(tx, workspaceId, routes, holdTime, holds.slice(offset, end));
+      if (end < holds.length) return null;
       await tx.db.update(retlSyncs).set({
         enabled: true, scheduleMinutes, runningToken: null, runningUntil: null, updatedAt,
       }).where(eq(retlSyncs.id, sync.id));
       await tx.db.update(destinations).set({ enabled: true, updatedAt }).where(eq(destinations.id, direct.id));
       return { resumed: true };
     });
+    for (let offset = 0; ; offset += SUPPRESSION_TX_ENTRIES) {
+      try {
+        const result = await processBatch(offset);
+        if (result) return result;
+      } catch (error) {
+        if (!offset) throw error;
+        throw new RetlSafeError("Some consent holds were applied. Refresh the sync and review its status before continuing.");
+      }
+    }
   }
 
   await checkTestWarehouse(deps, workspaceId);

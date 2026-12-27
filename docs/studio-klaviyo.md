@@ -53,6 +53,8 @@ For a paused sync, choose a **Resume schedule** and select **Review resume**. Ch
 
 Confirmation applies the reviewed consent holds for new and updated customers across the test workspace immediately. This protects earlier queued deliveries and replays even if a withdrawn row leaves the model before the next run. Confirmation grants no permissions, sends no profiles and preserves the checkpoint. It reopens the same test destination and sync.
 
+Studio applies large sets of holds in batches of 1,000. It rechecks the sync, destination and checkpoint before each batch. Only the final batch can reopen the route. If confirmation stops partway through, earlier holds remain in force. Refresh and review the saved status and model before trying again.
+
 The next run reads the model again, so later changes can also enter that run. Rows missing from this upsert model do not delete profiles. To stop future runs, wait for pending deliveries to settle and pause the sync again. Replay leaves paused warehouse routes alone.
 
 ### Review profile mappings

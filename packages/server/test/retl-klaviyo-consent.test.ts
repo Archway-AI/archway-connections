@@ -33,11 +33,11 @@ async function setup(ctx: TestContext, now?: () => Date) {
   return { t, warehouse: wh.runtimePool, action };
 }
 
-async function profiles(ctx: TestContext) {
+async function profiles(ctx: TestContext, seed = `INSERT INTO profiles VALUES
+  ('one', 'one@example.test', 'One', 'marketing'), ('two', 'two@example.test', 'Two', 'marketing')`) {
   const now = new Date("2026-01-01T00:00:00Z");
   const { t, warehouse, action } = await setup(ctx, () => now);
-  await warehouse.query(`INSERT INTO profiles VALUES
-    ('one', 'one@example.test', 'One', 'marketing'), ('two', 'two@example.test', 'Two', 'marketing')`);
+  await warehouse.query(seed);
   const scheduled = { ...definition, schedule_minutes: 15 };
   const preview = await action({ action: "preview", definition: scheduled });
   const started = await action({ action: "start", definition: scheduled, revision: preview.json.revision });
@@ -250,6 +250,53 @@ it("preserves UUID aliases without rebuilding erased customer data on resume", a
   const rows = await t.db.select().from(consentWithdrawals);
   assert.deepEqual(rows.map(row => row.personKey).sort(), ["uid:" + userId, "uid:" + userId.toLowerCase()]);
   assert.ok(rows.every(row => row.scope === "analytics"));
+});
+
+it("resumes a full model of 10,000 withdrawn UUIDs without exhausting PostgreSQL's shared lock table", async ctx => {
+  const { t, warehouse, pause, changes, resume, list, now } = await profiles(ctx, `INSERT INTO profiles (id, email, scope)
+    SELECT 'aaaaaaaa-aaaa-4aaa-8aaa-' || lpad(i::text, 12, '0'), i || '@example.test', 'marketing'
+    FROM generate_series(1, 10000) i`);
+  assert.equal((await pause()).status, 200);
+  now.setMinutes(1);
+  await warehouse.query("UPDATE profiles SET scope = 'denied'");
+  const review = await changes(null);
+  assert.equal(review.json.held, 10_000);
+  assert.equal(review.json.updated, 10_000);
+  const enabled = await resume(review.json.revision, null);
+  assert.equal(enabled.status, 200, enabled.text);
+  assert.equal((await list()).enabled, true);
+  assert.equal((await t.pool.query("select count(*)::int as held from consent_withdrawals")).rows[0].held, 10_000);
+  assert.equal((await t.pool.query("select count(*)::int as original from retl_sync_state where version = 1")).rows[0].original, 10_000);
+  assert.equal((await t.db.select().from(events)).length, 0);
+});
+
+it("keeps committed holds and rechecks the checkpoint between batches before reopening the route", async ctx => {
+  const { t, warehouse, pause, changes, resume, list, now } = await profiles(ctx);
+  assert.equal((await pause()).status, 200);
+  now.setMinutes(1);
+  await warehouse.query(`INSERT INTO profiles (id, scope)
+    SELECT 'hold-' || i, 'denied' FROM generate_series(1, 1001) i`);
+  // A deterministic checkpoint change just before the first hold transaction commits.
+  await t.pool.query(`
+    CREATE FUNCTION change_once() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE retl_sync_state SET version = 2 WHERE row_key = 'one' AND version = 1;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER checkpoint_changed AFTER INSERT ON consent_withdrawals FOR EACH STATEMENT EXECUTE FUNCTION change_once();
+  `);
+  const review = await changes(null);
+  const interrupted = await resume(review.json.revision, null);
+  assert.equal(interrupted.status, 409);
+  assert.match(interrupted.json.detail, /Some consent holds were applied/);
+  assert.equal((await list()).enabled, false);
+  assert.equal((await t.db.select().from(destinations))[0]?.enabled, false);
+  assert.equal((await t.db.select().from(consentWithdrawals)).length, 1000);
+  assert.equal((await resume(review.json.revision, null)).status, 409);
+  const fresh = await changes(null);
+  assert.equal((await resume(fresh.json.revision, null)).status, 200);
+  assert.equal((await t.db.select().from(consentWithdrawals)).length, 1001);
+  assert.equal((await t.db.select().from(events)).length, 0);
 });
 
 it("refuses disabled sources, leases, unsafe routes and replacement syncs", async ctx => {

@@ -23,6 +23,7 @@
 //     PostgreSQL's shared lock table cannot hold them for 10,000 people at once. A request up to that size is atomic.
 //     A bigger one is retried safely: suppressing again counts as skipped.
 import { erasurePersonKeyForIdentity, extractNormalizedIdentities } from "@archwayai/connections-cdp";
+import { SUPPRESSION_TX_ENTRIES } from "../consent-withdrawal.ts";
 import type { NormalizedIdentityKey } from "@archwayai/connections-cdp";
 import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
@@ -40,7 +41,7 @@ import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { upsertProfile } from "./profile-upsert.ts";
 
 export const MAX_BULK_SUPPRESSIONS = 10_000;
-export const SUPPRESSION_TX_ENTRIES = 1_000;
+export { SUPPRESSION_TX_ENTRIES };
 const MAX_CSV_BYTES = 8 * 1024 * 1024;
 const PAGE_MAX = 500;
 
