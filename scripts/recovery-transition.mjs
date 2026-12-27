@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 
 const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
@@ -28,10 +29,13 @@ const mappings = journal.entries.find(entry => entry.tag === "0041_retl_profile_
 assert.ok(mappings, "The target must support reviewed profile mappings.");
 const withdrawal = journal.entries.find(entry => entry.tag === "0042_retl_draft_withdrawal");
 assert.ok(withdrawal, "The target must distinguish withdrawn drafts from reviewer decisions.");
+const queries = journal.entries.find(entry => entry.tag === "0043_retl_query_drafts");
+assert.ok(queries, "The target must support reviewed model SQL.");
 const sourceJournal = JSON.parse(await readFile(resolve(roots[0], "packages/server/migrations/meta/_journal.json"), "utf8"));
 const hasReceipts = sourceJournal.entries.some(entry => entry.tag === stop.tag);
 const hasMappings = sourceJournal.entries.some(entry => entry.tag === mappings.tag);
 const hasWithdrawal = sourceJournal.entries.some(entry => entry.tag === withdrawal.tag);
+const hasQueries = sourceJournal.entries.some(entry => entry.tag === queries.tag);
 const expected = await Promise.all(journal.entries.map(async entry => ({
   created_at: String(entry.when),
   hash: createHash("sha256").update(await readFile(resolve(folder, entry.tag + ".sql"))).digest("hex"),
@@ -50,7 +54,8 @@ async function state(pool) {
     let row = "to_jsonb(t)";
     if (name === "retl_sync_runs") row = `'{"warehouse_stop":null}'::jsonb || to_jsonb(t)`;
     if (name === "retl_sync_drafts") {
-      row = `'{"mapping_field":null,"before_column":null,"proposed_column":null}'::jsonb || to_jsonb(t)`;
+      row = `'{"mapping_field":null,"before_column":null,"proposed_column":null,
+        "before_query_sql":null,"proposed_query_sql":null,"query_digest":null,"query_rows":null,"query_changed":null,"query_held":null}'::jsonb || to_jsonb(t)`;
     }
     const records = await pool.query(`SELECT (${row})::text AS record FROM public.${name} t ORDER BY (${row})::text COLLATE "C"`);
     const hash = createHash("sha256");
@@ -144,7 +149,19 @@ for (const cdp of [false, true]) {
     }
     const drafts = "/syncs/" + replacement + "/drafts";
     const [current] = (await call("author", "/syncs")).json;
-    const proposal = hasMappings ? { mapping_change: { field: "first_name", column: null } } : { schedule_minutes: 60 };
+    const revisedSql = "SELECT id, email, scope, nickname AS given_name FROM private_profiles";
+    const proposal = hasQueries ? { query_sql: revisedSql }
+      : hasMappings ? { mapping_change: { field: "first_name", column: null } } : { schedule_minutes: 60 };
+    let instance;
+    if (hasQueries) {
+      const { createTestDb } = await previous("test/helpers.ts");
+      const warehouse = await createTestDb();
+      ctx.after(() => warehouse.drop());
+      await warehouse.runtimePool.query(`CREATE TABLE private_profiles (id text, email text, scope text, given_name text, nickname text);
+        INSERT INTO private_profiles VALUES ('private_customer', 'a@example.test', 'marketing', 'Ada', 'A')`);
+      const key = "CONNECTIONS_WS_" + workspaceId.toUpperCase().replaceAll("-", "_") + "_TEST_WAREHOUSE_RETL_POSTGRES_URL";
+      instance = server(false, { ...source.deps, credentials: new EnvCredentialSource({ [key]: warehouse.runtimeUrl }) });
+    }
     let withdrawnDraft;
     if (hasWithdrawal) {
       const prior = await call("author", drafts, { revision: current.klaviyo_test_revision, schedule_minutes: 30 });
@@ -159,7 +176,7 @@ for (const cdp of [false, true]) {
       assert.equal(read.status, 200);
       withdrawnDraft = { path, record: read.json };
     }
-    const submitted = await call("author", drafts, { revision: current.klaviyo_test_revision, ...proposal });
+    const submitted = await call("author", drafts, { revision: current.klaviyo_test_revision, ...proposal }, instance);
     assert.equal(submitted.status, 200);
     const detail = drafts + "/" + submitted.json.id;
     const originalDraft = await call("viewer", detail);
@@ -205,7 +222,7 @@ for (const cdp of [false, true]) {
     assert.deepEqual(canonical, expected);
     assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when) &&
       (hasReceipts || row.created_at !== String(stop.when)) && (hasMappings || row.created_at !== String(mappings.when)) &&
-      (hasWithdrawal || row.created_at !== String(withdrawal.when))));
+      (hasWithdrawal || row.created_at !== String(withdrawal.when)) && (hasQueries || row.created_at !== String(queries.when))));
     const before = await state(source.pool);
     await copyBusinessData(source, target);
     assert.deepEqual(await state(target.pool), before);
@@ -258,6 +275,17 @@ for (const cdp of [false, true]) {
     const restoredDraft = await target.call("GET", base + detail, { admin: true });
     assert.equal(restoredDraft.status, 200);
     assert.deepEqual(restoredDraft.json, originalDraft.json);
+    if (hasQueries) {
+      const change = restoredDraft.json.query_change;
+      assert.deepEqual([change.rows, change.changed, change.held], [1, 1, 0]);
+      assert.equal(change.after_sha256, createHash("sha256").update(revisedSql).digest("hex"));
+      assert.equal(change.before_sha256, createHash("sha256").update(current.query_sql).digest("hex"));
+      assert.ok(!JSON.stringify(restoredDraft.json).includes("private_profiles"));
+      const saved = await target.pool.query(
+        "SELECT before_query_sql, proposed_query_sql FROM retl_sync_drafts WHERE id=$1", [restoredDraft.json.id]);
+      assert.deepEqual(saved.rows, [{ before_query_sql: current.query_sql, proposed_query_sql: revisedSql }]);
+      assert.equal(listing.json[0].query_sql, current.query_sql);
+    }
     if (withdrawnDraft) {
       const restored = await target.call("GET", base + withdrawnDraft.path, { admin: true });
       assert.equal(restored.status, 200);
@@ -269,7 +297,7 @@ for (const cdp of [false, true]) {
       assert.equal(row.rows[0].decided_at.toISOString(), withdrawnDraft.record.decided_at);
       ctx.diagnostic("Author withdrawal retained its decision time and version without a reviewer.");
     }
-    ctx.diagnostic("Pending " + (hasMappings ? "mapping" : "schedule") + " draft and both review versions survived two restarts.");
+    ctx.diagnostic("Pending " + (hasQueries ? "model SQL" : hasMappings ? "mapping" : "schedule") + " draft and both review versions survived two restarts.");
     const run = await target.call("GET", base + "/syncs/" + replacement + "/runs/" + runId, { admin: true });
     assert.equal(run.status, 200);
     assert.equal(run.json.status, "cancelled");

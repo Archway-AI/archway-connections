@@ -14,7 +14,7 @@ import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyConnectRuns } from "./stage1-connect.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { compareTrigger, exportSyncChange, promoteSchedule, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces, verifyWithdrawals } from "./stage1-surfaces.mjs";
+import { compareTrigger, exportSyncChange, promoteSchedule, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyQueryApproval, verifyQueryDraft, verifyRunHistory, verifySyncDrafts, verifySurfaces, verifyWithdrawals } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1235,6 +1235,134 @@ async function writeReceipts({ requests, checkpoints }, prefix = "") {
   const readback = { transport: "loopback-http", liveProvider: false, run: Date.now() + "-" + randomUUID(), checkpoints };
   await writeFile(resolve(output, prefix + "readback.json"), JSON.stringify(readback, null, 2) + "\n");
 }
+
+test("Review model SQL in Studio, reject projection drift and restore the prior query", { timeout: 300_000 }, t =>
+  withWebsite(t, async (author, browser, _source, fixture) => {
+    const { apiBaseUrl, appOrigin, db, drain, readbackKey, vendor, warehouse } = fixture;
+    const sync = (name, action) => post(author, name, "/api/studio/syncs", action);
+    const original = "SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles WHERE user_id IN ('wh-1', 'wh-2')";
+    const proposed = original.replace("first_name", "surname AS first_name");
+    const revise = value => warehouse.db.runtimePool.query(
+      "UPDATE warehouse_profiles SET surname = $1, consent_scope = CASE WHEN user_id = 'wh-1' THEN 'marketing' ELSE 'denied' END", [value]);
+    await revise("Revised");
+    await author.locator('a[href="/syncs"]:visible').first().click();
+    await click(author, "New Klaviyo sync");
+    await author.getByLabel("Warehouse driver").selectOption("postgres");
+    await author.getByLabel("Model SQL").fill(original);
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    await visible(author, "Silent baseline saved.");
+    const config = async () => (await verifyConfigAccess(apiBaseUrl, readbackKey)).config;
+    const baseline = await config();
+    const checkpoint = async () => {
+      await drain();
+      const rows = await db.pool.query("SELECT row_key, row_hash, version FROM retl_sync_state WHERE sync_id = $1 ORDER BY row_key", [id]);
+      const runs = await db.pool.query("SELECT id FROM retl_sync_runs WHERE sync_id = $1 ORDER BY id", [id]);
+      return { rows: rows.rows, runs: runs.rows, sent: vendor.requests.length };
+    };
+    const initial = await checkpoint();
+    assert.equal(initial.rows.length, 2);
+    assert.equal(initial.sent, 0);
+
+    const reviewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    reviewer.setDefaultTimeout(45_000);
+    const errors = [];
+    reviewer.on("pageerror", error => errors.push(error.name));
+    fixture.nextReviewerLogin();
+    await reviewer.goto(appOrigin + "/syncs");
+    await button(reviewer, "Sync drafts").waitFor();
+
+    async function submit(rollback, invalid = false) {
+      await author.reload();
+      await click(author, "Draft history");
+      const input = author.getByRole("textbox", { name: "Proposed SQL", exact: true });
+      if (rollback) {
+        await author.getByRole("combobox", { name: "Draft status" }).selectOption("approved");
+        await click(author, "View draft");
+        await click(author, "Review SQL");
+        await click(author, "Propose previous SQL");
+        assert.equal(await input.inputValue(), original);
+      } else {
+        const type = author.getByRole("combobox", { name: "Draft type" });
+        await type.waitFor();
+        assert.ok((await type.locator("option").allTextContents()).includes("Model SQL"), "Model SQL draft type is unavailable");
+        await type.selectOption("query");
+        if (invalid) {
+          await input.fill(proposed.replace("consent_scope", "'marketing' AS consent_scope"));
+          await post(author, "Submit draft", "/drafts", undefined, 400);
+          await visible(author, "Check the SQL, row keys, customer matches and consent");
+          await screenshot(author, "query-consent");
+        }
+        await input.fill(proposed);
+      }
+      const request = author.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname.endsWith("/drafts"));
+      const draft = await post(author, "Submit draft", "/drafts");
+      await visible(author, "SQL submitted for review.");
+      assert.deepEqual([draft.sync_id, draft.status, draft.can_approve], [id, "pending", false]);
+      const { rows, changed, held } = draft.query_change;
+      assert.deepEqual({ rows, changed, held }, { rows: 2, changed: 2, held: 1 });
+      assert.ok(!JSON.stringify(draft).includes("warehouse_profiles"));
+      if (invalid) await verifyQueryDraft(fixture, draft, (await request).postDataJSON().revision, original, proposed);
+      return draft;
+    }
+    async function approve(draft, before, after, drift = false) {
+      await reviewer.reload();
+      await click(reviewer, "Sync drafts");
+      await click(reviewer, "Review draft");
+      await button(reviewer, "Review SQL").waitFor();
+      assert.equal(await reviewer.getByRole("button", { name: "Approve change", disabled: false }).count(), 0);
+      await click(reviewer, "Review SQL");
+      await reviewer.getByText(before, { exact: true }).first().waitFor();
+      await reviewer.getByText(after, { exact: true }).first().waitFor();
+      await click(reviewer, "Approve change");
+      if (drift) {
+        await screenshot(reviewer, "query-review-mobile");
+        await revise("After review");
+      }
+      const result = await post(reviewer, "Confirm approval", "/" + draft.id + "/approve", undefined, drift ? 409 : 200);
+      assert.ok(!JSON.stringify(result).includes("warehouse_profiles"));
+      if (drift) {
+        await revise("Revised");
+        await author.reload();
+        await click(author, "Draft history");
+        await click(author, "Review draft");
+        await click(author, "Withdraw draft");
+        const cancelled = await post(author, "Confirm withdrawal", "/" + draft.id + "/withdraw");
+        assert.equal(cancelled.status, "withdrawn");
+      } else {
+        await visible(reviewer, "SQL change approved.");
+        assert.equal(result.status, "approved");
+        assert.deepEqual(result.query_change, draft.query_change);
+        await verifyQueryApproval(fixture, draft, result);
+      }
+    }
+    async function run(label, count, firstName) {
+      await author.reload();
+      await sync("Run changes", "run");
+      await drain();
+      assert.equal(vendor.requests.length, count);
+      await vendor.check(label, [{ externalId: "wh-1", firstName, events: [] }], ["wh-2"]);
+    }
+
+    await approve(await submit(false, true), original, proposed, true);
+    assert.equal((await config()).content_sha256, baseline.content_sha256);
+    assert.deepEqual(await checkpoint(), initial);
+    t.diagnostic("Consent rewrite refused. CLI and MCP recovered the proposal. Changed rows stopped approval. Author withdrew without sending.");
+    await approve(await submit(false), original, proposed);
+    assert.deepEqual((await config()).resources.retlSyncs[0], { ...baseline.resources.retlSyncs[0], querySql: proposed });
+    assert.deepEqual(await checkpoint(), initial);
+    await run("Approved SQL", 1, "Revised");
+    const updated = await checkpoint();
+    await approve(await submit(true), proposed, original);
+    assert.equal((await config()).content_sha256, baseline.content_sha256);
+    assert.deepEqual(await checkpoint(), updated);
+    await run("Prior SQL restored", 2, "Initial");
+    await run("Repeat after rollback", 2, "Initial");
+    assert.ok(vendor.requests.every(r => r.path === "profile" && r.body.data.attributes.external_id === "wh-1"));
+    assert.deepEqual(errors, []);
+    t.diagnostic("Two independent SQL approvals retained checkpoints. Original configuration restored. No denied or repeated sends.");
+    if (output) await writeReceipts(vendor, "query-");
+  }, { retlDraftReviewers: "owners" }));
 
 test("Review a profile mapping, deliver changes and roll back independently", { timeout: 300_000 }, t =>
   withWebsite(t, async (author, browser, _source, fixture) => {

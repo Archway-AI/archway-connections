@@ -278,6 +278,52 @@ export async function promoteSchedule({ apiBaseUrl, operatorKey }, syncId, promo
   return result.draft;
 }
 
+// Submitting the same proposal through either packaged client must recover the browser's pending draft.
+export async function verifyQueryDraft({ apiBaseUrl, operatorKey, readbackKey, viewerKey }, draft, revision, before, after) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && readbackKey && viewerKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const author = { ...env, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const reviewer = { ...env, CONNECTIONS_ADMIN_KEY: readbackKey };
+  const viewer = { ...env, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const target = { sync_id: draft.sync_id, draft_id: draft.id };
+  const args = ["retl", "propose-query", "studio", target.sync_id, "--revision", revision, "--query-file", "-", "--json"];
+  const tool = "connections_propose_retl_query";
+  const body = { sync_id: target.sync_id, query_sql: after, revision };
+  const proposal = confirm => Promise.all([
+    run(author, "cli", confirm ? [...args, "--confirm"] : args, { input: after }).then(parse),
+    callMcp(author, tool, { ...body, confirm }).then(response => response.structuredContent),
+  ]);
+  for (const result of await proposal(false)) {
+    assert.ok(result?.status === "proposal_required" && !JSON.stringify(result).includes(after));
+  }
+  for (const result of await proposal(true)) {
+    assert.equal(result?.status, "executed");
+    assert.deepEqual(result.draft, draft);
+  }
+  const cli = ["retl", "draft-query", "studio", target.sync_id, target.draft_id, "--json"];
+  const get = "connections_get_retl_draft_query";
+  const expected = { id: draft.id, sync_id: draft.sync_id, draft_version: draft.draft_version, before_sql: before, after_sql: after };
+  assert.ok(isDeepStrictEqual(parse(await run(reviewer, "cli", cli)), expected), "CLI reviewed different SQL");
+  assert.ok(isDeepStrictEqual(await readMcp(reviewer, get, target), expected), "MCP reviewed different SQL");
+  const denied = await callMcp(viewer, get, target);
+  assert.ok(denied.isError && !JSON.stringify(denied).includes(after), "Viewer should not receive draft SQL");
+}
+
+export async function verifyQueryApproval({ apiBaseUrl, readbackKey }, pending, approved) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && readbackKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: readbackKey, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const { sync_id, id: draft_id, draft_version, resource_version, query_change } = pending;
+  const query_sha256 = query_change.after_sha256;
+  const cli = ["retl", "approve", "studio", sync_id, draft_id, "--draft-version", draft_version,
+    "--resource-version", resource_version, "--query-sha256", query_sha256, "--json", "--confirm"];
+  const result = await callMcp(env, "connections_approve_retl_draft", {
+    sync_id, draft_id, draft_version, resource_version, query_sha256, confirm: true,
+  });
+  assert.equal(result.structuredContent?.status, "executed");
+  assert.deepEqual(result.structuredContent.draft, approved);
+  assert.deepEqual(parse(await run(env, "cli", cli)).draft, approved);
+}
+
 export async function verifyWithdrawals({ apiBaseUrl, operatorKey, draftAdminKey }, schedule, mapping) {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && draftAdminKey);
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
