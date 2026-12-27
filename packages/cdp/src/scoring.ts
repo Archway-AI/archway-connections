@@ -96,7 +96,6 @@ function assertBounded(rows: readonly ScoringFeatures[]) {
   if (rows.length > MAX_SCORING_ROWS) throw new RangeError("Scoring cohort exceeds the maximum batch size");
 }
 
-const ascending = (a: number, b: number) => a < b ? -1 : a > b ? 1 : 0;
 
 // Adding zero folds -0 into +0, so sorting and equality agree on every key.
 function recencyKey({ recencyDays, frequencyCount }: ScoringFeatures["rfm"]): number {
@@ -109,57 +108,6 @@ function frequencyKey({ frequencyCount }: ScoringFeatures["rfm"]): number {
 
 function monetaryKey({ monetaryNet }: ScoringFeatures["rfm"]): number {
   return Number.isFinite(monetaryNet) ? monetaryNet + 0 : 0;
-}
-
-/** Exact distribution of one RFM key: sorted distinct values with counts. Chunks merge without loss. */
-class RankSketch {
-  private values: number[] = [];
-  private counts: number[] = [];
-  private below: number[] = [];
-  private total = 0;
-
-  push(keys: number[]) {
-    keys.sort(ascending);
-    const values: number[] = [];
-    const counts: number[] = [];
-    let i = 0;
-    let j = 0;
-    while (i < this.values.length || j < keys.length) {
-      const takeOld = j === keys.length || (i < this.values.length && this.values[i]! <= keys[j]!);
-      const value = takeOld ? this.values[i]! : keys[j]!;
-      const count = takeOld ? this.counts[i++]! : (j++, 1);
-      if (values.length > 0 && values[values.length - 1] === value) counts[counts.length - 1]! += count;
-      else {
-        values.push(value);
-        counts.push(count);
-      }
-    }
-    this.total += keys.length;
-    this.values = values;
-    this.counts = counts;
-    this.below = [];
-  }
-
-  seal() {
-    let sum = 0;
-    this.below = this.counts.map((count) => (sum += count) - count);
-  }
-
-  /** Midrank quintile from 1 to 5. Call after the last push. */
-  quintile(value: number): number {
-    let low = 0;
-    let high = this.values.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      if (this.values[mid]! < value) low = mid + 1;
-      else high = mid;
-    }
-    const present = this.values[low] === value;
-    const start = low < this.values.length ? this.below[low]! : this.total;
-    const count = present ? this.counts[low]! : 0;
-    // Only a value absent from the cohort can reach 5 before the clamp.
-    return 1 + Math.min(4, Math.floor(5 * (2 * start + count) / (2 * Math.max(this.total, 1))));
-  }
 }
 
 function segment(count: number, r: number, f: number, m: number): ProfileScore["rfmSegment"] {
@@ -314,9 +262,9 @@ function calibrationSample(rows: readonly Clv[]): Clv[] {
 }
 
 interface SealedCohort {
-  recency: RankSketch;
-  frequency: RankSketch;
-  monetary: RankSketch;
+  recency: Float64Array;
+  frequency: Float64Array;
+  monetary: Float64Array;
   prior: number[];
   priorTotal: number;
   model: ScoringModel;
@@ -325,10 +273,10 @@ interface SealedCohort {
 function scoreRows(rows: readonly ScoringFeatures[], cohort: SealedCohort): ProfileScore[] {
   const { model: m, prior, priorTotal } = cohort;
   return rows.map(({ rfm, clv: rawClv, engagement, localHours }): ProfileScore => {
-    const r = cohort.recency.quintile(recencyKey(rfm));
+    const r = quintileAmong(cohort.recency, recencyKey(rfm));
     const count = frequencyKey(rfm);
-    const f = cohort.frequency.quintile(count);
-    const net = cohort.monetary.quintile(monetaryKey(rfm));
+    const f = quintileAmong(cohort.frequency, count);
+    const net = quintileAmong(cohort.monetary, monetaryKey(rfm));
     const { frequency: x, recency, age, monetaryAvg } = normalizeClv(rawClv);
     const shape = m.r + x;
     const rate = m.alpha + age;
@@ -370,7 +318,9 @@ function sendTime(bins: readonly number[], prior: readonly number[], priorTotal:
 }
 
 function referenceCohortScorer(): CohortScorer {
-  const sketches = { recency: new RankSketch(), frequency: new RankSketch(), monetary: new RankSketch() };
+  const recency: number[] = [];
+  const frequency: number[] = [];
+  const monetary: number[] = [];
   const sums = Array<number>(24).fill(0);
   const fitting: Clv[] = [];
   let rows = 0;
@@ -380,10 +330,10 @@ function referenceCohortScorer(): CohortScorer {
     push(chunk) {
       if (sealed) throw new Error("Scoring cohort is already calibrated");
       if (rows + chunk.length > MAX_COHORT_ROWS) throw new RangeError("Scoring cohort exceeds the maximum cohort size");
-      sketches.recency.push(chunk.map(({ rfm }) => recencyKey(rfm)));
-      sketches.frequency.push(chunk.map(({ rfm }) => frequencyKey(rfm)));
-      sketches.monetary.push(chunk.map(({ rfm }) => monetaryKey(rfm)));
       for (const row of chunk) {
+        recency.push(recencyKey(row.rfm));
+        frequency.push(frequencyKey(row.rfm));
+        monetary.push(monetaryKey(row.rfm));
         for (let h = 0; h < 24; h++) sums[h]! += boundedPositive(row.localHours[h] ?? 0, 1e6);
         if (row.rfm.frequencyCount >= 1) fitting.push(row.clv);
       }
@@ -391,10 +341,15 @@ function referenceCohortScorer(): CohortScorer {
     },
     calibrate(options = {}) {
       if (sealed) throw new Error("Scoring cohort is already calibrated");
-      for (const sketch of Object.values(sketches)) sketch.seal();
       const model = options.model ? normalizeModel(options.model) : calibrate(calibrationSample(fitting));
       const prior = sums.map((sum) => boundedPositive(sum, 1e12) + 1);
-      sealed = { ...sketches, prior, priorTotal: prior.reduce((sum, count) => sum + count, 0), model };
+      sealed = {
+        recency: Float64Array.from(recency).sort(),
+        frequency: Float64Array.from(frequency).sort(),
+        monetary: Float64Array.from(monetary).sort(),
+        prior, priorTotal: prior.reduce((sum, count) => sum + count, 0), model,
+      };
+      recency.length = frequency.length = monetary.length = 0;
       return { model, rows, fittingRows: fitting.length, calibrationRows: Math.min(fitting.length, MAX_CALIBRATION_ROWS) };
     },
     score(chunk) {
@@ -434,6 +389,7 @@ export function buildScoringReference(rows: readonly ScoringFeatures[]): Scoring
 
 /** The midrank quintile of `value` among the sorted `keys`, clamped to 1-5 for a value outside the sample. */
 function quintileAmong(keys: Float64Array, value: number): number {
+  if (!keys.length) return 1;
   const search = (inclusive: boolean) => {
     let low = 0;
     let high = keys.length;

@@ -8,6 +8,24 @@ fn close(actual: f64, expected: f64, tolerance: f64) {
 }
 
 #[test]
+fn rank_queries_match_exact_midranks_after_each_page() {
+    let mut ranks = RankSketch::default();
+    let mut keys = Vec::new();
+    for i in 0..40 {
+        let mut page = [(i % 7) as f64, 0., 3., -0., -2., (i % 11) as f64];
+        keys.extend_from_slice(&page);
+        ranks.push(&mut page);
+        for j in -5..24 {
+            let probe = j as f64 / 2.;
+            let below = keys.iter().filter(|&&x| x < probe).count();
+            let equal = keys.iter().filter(|&&x| x == probe).count();
+            let expected = (5 * (2 * below + equal) / (2 * keys.len())).min(4);
+            assert_eq!(ranks.quintile(probe), 1 + expected as u8);
+        }
+    }
+}
+
+#[test]
 fn rfm_uses_quintiles_and_keeps_ties_together() {
     let rows: Vec<_> = (1..=5)
         .map(|n| RfmFeatures {

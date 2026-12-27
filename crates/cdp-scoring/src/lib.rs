@@ -74,64 +74,72 @@ pub struct RfmScore {
     pub segment: RfmSegment,
 }
 
-/// Exact distribution of one RFM key across a cohort: sorted distinct values with counts.
-/// Chunks merge without loss, so a quintile drawn from it equals the single-batch midrank quintile.
+/// Unweighted observations for one RFM key. Pages append without merging prior observations.
 #[derive(Clone, Default)]
 pub struct RankSketch {
     values: Vec<f64>,
-    counts: Vec<u64>,
-    below: Vec<u64>,
-    total: u64,
 }
 
 impl RankSketch {
     pub fn push(&mut self, keys: &mut [f64]) {
         keys.sort_unstable_by(f64::total_cmp);
-        let (mut values, mut counts) = (
-            Vec::with_capacity(self.values.len() + keys.len()),
-            Vec::with_capacity(self.values.len() + keys.len()),
-        );
-        let (mut i, mut j) = (0, 0);
-        while i < self.values.len() || j < keys.len() {
-            let take_old = j == keys.len() || (i < self.values.len() && self.values[i] <= keys[j]);
-            let (value, count) = if take_old {
-                i += 1;
-                (self.values[i - 1], self.counts[i - 1])
+        self.values.extend_from_slice(keys);
+    }
+
+    /// Exact midrank on the observations so far, even between pushes.
+    pub fn quintile(&self, value: f64) -> u8 {
+        let mut rank = 0u64;
+        for &key in &self.values {
+            rank += u64::from(key < value) + u64::from(key <= value);
+        }
+        1 + (5 * rank / (2 * self.values.len().max(1) as u64)).min(4) as u8
+    }
+
+    fn seal(mut self) -> Quintiles {
+        self.values.sort_unstable_by(f64::total_cmp);
+        let n = self.values.len();
+        // Each fifth starts either at its boundary value or just above it.
+        // The midrank puts the entire tie on the same side, even across several fifths.
+        Quintiles(std::array::from_fn(|i| {
+            if n == 0 {
+                return f64::INFINITY;
+            }
+            let value = self.values[((i + 1) * n).div_ceil(5) - 1];
+            if self.quintile(value) > (i + 1) as u8 {
+                value
             } else {
-                j += 1;
-                (keys[j - 1], 1)
-            };
-            if values.last() == Some(&value) {
-                *counts.last_mut().unwrap() += count;
-            } else {
-                values.push(value);
-                counts.push(count);
+                value.next_up()
+            }
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct Quintiles([f64; 4]);
+
+impl Quintiles {
+    fn quintile(&self, value: f64) -> u8 {
+        1 + self.0.iter().filter(|&&cut| value >= cut).count() as u8
+    }
+}
+
+#[test]
+fn sealed_ranks_preserve_midpoints_and_gaps() {
+    let mut ranks = RankSketch::default();
+    for n in 0..100 {
+        let cuts = ranks.clone().seal();
+        for value in [f64::NEG_INFINITY, -3., -0., 1., 2., 5., f64::MAX] {
+            for probe in [value.next_down(), value, value.next_up()] {
+                if probe != f64::INFINITY {
+                    assert_eq!(cuts.quintile(probe), ranks.quintile(probe));
+                }
             }
         }
-        self.total += keys.len() as u64;
-        self.values = values;
-        self.counts = counts;
-        self.below.clear();
-    }
-
-    fn seal(&mut self) {
-        self.below.clear();
-        let mut sum = 0;
-        for &count in &self.counts {
-            self.below.push(sum);
-            sum += count;
-        }
-    }
-
-    /// Midrank quintile from 1 to 5. Call after the last push.
-    pub fn quintile(&self, value: f64) -> u8 {
-        let index = self.values.partition_point(|&x| x < value);
-        let (start, count) = match self.values.get(index) {
-            Some(&x) if x == value => (self.below[index], self.counts[index]),
-            _ => (self.below.get(index).copied().unwrap_or(self.total), 0),
-        };
-        // Only a value absent from the cohort can reach 5 before the clamp.
-        1 + (5 * (2 * start + count) / (2 * self.total.max(1))).min(4) as u8
+        ranks.push(&mut [if n % 3 == 0 {
+            f64::NEG_INFINITY
+        } else {
+            (n % 8) as f64 - 3.
+        }]);
     }
 }
 
@@ -156,20 +164,34 @@ pub struct RfmRanks {
 
 impl RfmRanks {
     pub fn push(&mut self, rows: &[RfmFeatures]) {
-        let mut keys: Vec<_> = rows.iter().map(|r| r.recency_key()).collect();
-        self.recency.push(&mut keys);
-        keys = rows.iter().map(|r| r.frequency_key()).collect();
-        self.frequency.push(&mut keys);
-        keys = rows.iter().map(|r| r.monetary_key()).collect();
-        self.monetary.push(&mut keys);
+        for &row in rows {
+            self.push_row(row);
+        }
     }
 
-    fn seal(&mut self) {
-        self.recency.seal();
-        self.frequency.seal();
-        self.monetary.seal();
+    fn push_row(&mut self, row: RfmFeatures) {
+        self.recency.values.push(row.recency_key());
+        self.frequency.values.push(row.frequency_key());
+        self.monetary.values.push(row.monetary_key());
     }
 
+    fn seal(self) -> RfmQuintiles {
+        RfmQuintiles {
+            recency: self.recency.seal(),
+            frequency: self.frequency.seal(),
+            monetary: self.monetary.seal(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RfmQuintiles {
+    recency: Quintiles,
+    frequency: Quintiles,
+    monetary: Quintiles,
+}
+
+impl RfmQuintiles {
     fn score(&self, row: RfmFeatures) -> RfmScore {
         let (r, f, m) = (
             self.recency.quintile(row.recency_key()),
@@ -189,7 +211,7 @@ impl RfmRanks {
 pub fn score_rfm_batch(rows: &[RfmFeatures]) -> Vec<RfmScore> {
     let mut ranks = RfmRanks::default();
     ranks.push(rows);
-    ranks.seal();
+    let ranks = ranks.seal();
     rows.iter().map(|&row| ranks.score(row)).collect()
 }
 
@@ -313,7 +335,7 @@ pub struct CohortBuilder {
 /// Pass two: a frozen model and cohort statistics that score any chunk of the cohort.
 #[derive(Clone)]
 pub struct Cohort {
-    ranks: RfmRanks,
+    ranks: RfmQuintiles,
     prior: SendTimePrior,
     pub model: Model,
     pub rows: usize,
@@ -327,9 +349,8 @@ impl CohortBuilder {
     }
 
     pub fn push(&mut self, rows: &[ProfileFeatures]) {
-        self.ranks
-            .push(&rows.iter().map(|row| row.rfm).collect::<Vec<_>>());
         for row in rows {
+            self.ranks.push_row(row.rfm);
             for (sum, &events) in self.prior.iter_mut().zip(&row.local_hours) {
                 *sum += bounded_positive(events, 1e6);
             }
@@ -342,15 +363,14 @@ impl CohortBuilder {
 
     /// Fits the model once on the whole fitting cohort, or on its stratified sample above
     /// `MAX_CALIBRATION_ROWS`. A supplied model is normalized instead.
-    pub fn finish(mut self, model: Option<Model>) -> Cohort {
-        self.ranks.seal();
+    pub fn finish(self, model: Option<Model>) -> Cohort {
         let calibration_rows = self.fitting.len().min(MAX_CALIBRATION_ROWS);
         let model = match model {
             Some(model) => model.normalized(),
             None => calibrate_from_sample(&self.fitting),
         };
         Cohort {
-            ranks: self.ranks,
+            ranks: self.ranks.seal(),
             prior: SendTimePrior::new(self.prior),
             model,
             rows: self.rows,
