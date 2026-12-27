@@ -48,6 +48,19 @@ archway-connections retl run my-shop <sync-id>
 archway-connections retl cancel my-shop <sync-id> <run-id>
 ```
 
+## Queue one warehouse run
+
+With a Console session for the workspace, use `connections_get_retl_trigger` to read the current revision and latest request. Supply `workspace` and exactly one of `sync_id` (UUID) or `sync_slug`. A missing or ambiguous slug requires the ID. Only operators can submit. Only enabled, isolated Klaviyo test profile syncs qualify.
+
+```sh
+archway-connections retl trigger-status my-shop --sync-slug loyalty-profiles
+archway-connections retl trigger my-shop --sync-slug loyalty-profiles --mode incremental --revision "$revision" --request-id "$request"
+```
+
+Use a new UUID for each intent. The second command proposes the request. Review the effect and pass the same arguments with `--approval-digest "$digest" --confirm` and mutations enabled. The equivalent MCP tool is `connections_trigger_retl_sync`. It takes the same selector plus `revision`, `mode` and `request_id`, then `approval_digest` and `confirm` after review. Preserve the ID and all arguments if the response is lost.
+
+`accepted: true` means a new request entered the queue. A matching retry returns the original request with `accepted: false`. Follow its `run_id` in run history. Check deliveries separately. Read the [mode effects and worker prerequisites](../../docs/studio-klaviyo.md#queue-one-warehouse-run) before using `full_resync` or `reset_cdc`.
+
 ## Review and cancel a warehouse run
 
 1. Use `connections_list_retl_runs` with `workspace` and `sync_id`. History lists the newest attempts first. The default page holds 10 attempts. Pass the returned `next_cursor` as `cursor` (CLI `--cursor`) for older runs. Stop at `null`.

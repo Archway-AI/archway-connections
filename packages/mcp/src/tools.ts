@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import {
   AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
-  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, SubscriptionChange,
+  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
 } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
@@ -154,6 +154,13 @@ export function isToolResultFailure(res: unknown): boolean {
 }
 
 const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
+const TriggerRef = RetlTriggerSelector.safeExtend({ workspace: WorkspaceRef });
+const TriggerOrder = RetlTriggerOrder.safeExtend({ workspace: WorkspaceRef, ...v11Confirmation });
+const triggerEffects = {
+  incremental: "Queue changes since the last checkpoint.",
+  full_resync: "Queue all eligible profiles, including previously synced rows.",
+  reset_cdc: "Advance the checkpoint without sending profiles. Later incremental runs will skip these changes.",
+};
 const SubscriptionRef = z.strictObject({ workspace: WorkspaceRef, profile_id: z.uuid() });
 const SubscriptionInput = SubscriptionRef.extend({ ...SubscriptionChange.shape, ...v11Confirmation });
 const v11Record = z.record(z.string(), z.unknown());
@@ -522,6 +529,37 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       annotations: READ_API,
       async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
         return requireClient(ctx).getRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_get_retl_trigger",
+      description: "Read the latest custom run request and configuration revision for one enabled Klaviyo test sync. Choose its ID or unique slug.",
+      inputSchema: TriggerRef,
+      annotations: READ_API,
+      async execute({ workspace, ...selector }: z.infer<typeof TriggerRef>, ctx) {
+        return (await requireClient(ctx).retlTrigger(workspace, selector)).view;
+      },
+    },
+    {
+      name: "connections_trigger_retl_sync",
+      description: "Queue a reviewed Klaviyo test sync by ID or slug. Use a new request UUID per intent and reuse it on retry. A queued request has not completed.",
+      inputSchema: TriggerOrder,
+      annotations: { ...WRITE_API, idempotentHint: true },
+      async execute(input: z.infer<typeof TriggerOrder>, ctx) {
+        const client = requireClient(ctx);
+        const { workspace, confirm, approval_digest, ...order } = input;
+        const action = "connections_trigger_retl_sync";
+        const digest = client.approvalDigest(action, { workspace, ...order });
+        const card = buildDecisionCard({
+          action, title: "Review a custom warehouse run", workspace,
+          summary: triggerEffects[order.mode], risk: "medium",
+          impact: { test_only: true, ...order }, payload: { digest },
+        });
+        const blocked = gateComposableMutation({ confirm, approval_digest }, ctx, card);
+        if (blocked) return blocked;
+        const { view: result, accepted } = await client.retlTrigger(workspace, order);
+        if (!result.request) throw new Error("Missing custom run receipt.");
+        return { status: result.request.status, accepted, decision_id: card.id, result };
       },
     },
     {

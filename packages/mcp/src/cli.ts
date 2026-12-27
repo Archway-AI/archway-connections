@@ -38,6 +38,8 @@ Usage:
   archway-connections filter test <expr>                          Offline post-consent filter test [--event-json JSON]
   archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
   archway-connections retl list <workspace>                       List Reverse ETL syncs
+  archway-connections retl trigger-status <workspace> (--sync-id UUID | --sync-slug SLUG)
+  archway-connections retl trigger <workspace> (--sync-id UUID | --sync-slug SLUG) --mode incremental|full_resync|reset_cdc --revision HEX --request-id UUID [--approval-digest HEX --confirm]
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
   archway-connections retl drafts <workspace> [syncId]            List schedule drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
   archway-connections retl draft <workspace> <syncId> <draftId>   Review the schedule change and both versions
@@ -179,6 +181,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     parsed = parseArgs({
       args: argv,
       allowPositionals: true,
+      tokens: true,
       strict: true,
       options: {
         help: { type: "boolean", short: "h", default: false },
@@ -200,6 +203,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         purchase: { type: "string" },
         refund: { type: "string" },
         revision: { type: "string" },
+        "sync-id": { type: "string" },
+        "sync-slug": { type: "string" },
+        "request-id": { type: "string" },
         "schedule-minutes": { type: "string" },
         "draft-version": { type: "string" },
         "resource-version": { type: "string" },
@@ -328,7 +334,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     if (!tool.annotations.readOnlyHint && !failed && !effectiveDryRun) {
       const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
       if (rec?.status === "executed" || rec?.applied === true ||
-          (toolName === "cdp_test_klaviyo_subscription" && rec?.result)) {
+          (toolName === "cdp_test_klaviyo_subscription" && rec?.result) ||
+          (toolName === "connections_trigger_retl_sync" && rec?.accepted === true)) {
         mutated = true;
       }
     }
@@ -446,6 +453,23 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         const sub = positionals[1];
         if (sub === "validate-sql") return await invoke("connections_validate_retl_sql", { query_sql: positionals[2] });
         if (sub === "list") return await invoke("connections_list_retl_syncs", { workspace: positionals[2] });
+        if (sub === "trigger-status" || sub === "trigger") {
+          const allowed = new Set(["sync-id", "sync-slug", "json", "pretty", "compact", "url", "admin-key-env", "dry-run"]);
+          if (sub === "trigger") {
+            for (const key of ["revision", "request-id", "mode", "confirm", "approval-digest"]) allowed.add(key);
+          }
+          const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+          if (positionals.length !== 3 || flags.some(key => !allowed.delete(key))) {
+            emitError("USAGE_ERROR", "Specify one workspace and sync selector. Use each supported option once.");
+            return 2;
+          }
+          const selector = { workspace: positionals[2], sync_id: values["sync-id"], sync_slug: values["sync-slug"] };
+          if (sub === "trigger-status") return await invoke("connections_get_retl_trigger", selector);
+          return await invoke("connections_trigger_retl_sync", {
+            ...selector, request_id: values["request-id"], revision: values.revision, mode: values.mode,
+            confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"],
+          });
+        }
         if (sub === "drafts") {
           if (positionals.length !== 3 && positionals.length !== 4) {
             emitError("USAGE_ERROR", "Usage: archway-connections retl drafts <workspace> [syncId]");

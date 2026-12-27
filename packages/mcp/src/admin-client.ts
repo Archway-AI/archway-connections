@@ -38,6 +38,34 @@ const SubscriptionComparison = z.object({
   })).length(2).refine(rows => new Set(rows.map(r => r.channel)).size === 2),
 });
 
+const triggerSlug = z.string().max(96).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+const triggerMode = z.enum(["incremental", "full_resync", "reset_cdc"]);
+
+export const RetlTriggerSelector = z.strictObject({
+  sync_id: z.uuid().optional(),
+  sync_slug: triggerSlug.optional(),
+}).refine(s => (s.sync_id === undefined) !== (s.sync_slug === undefined), "Choose one sync ID or slug.");
+
+export const RetlTriggerOrder = RetlTriggerSelector.safeExtend({
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+  mode: triggerMode,
+  request_id: z.uuid(),
+});
+
+const RetlTriggerView = z.object({
+  sync_id: z.uuid(),
+  sync_slug: triggerSlug.nullable(),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+  running: z.boolean(),
+  can_trigger: z.boolean(),
+  request: z.object({
+    id: z.uuid(),
+    mode: triggerMode,
+    status: z.enum(["queued", "running", "completed", "failed", "cancelled", "stale"]),
+    run_id: z.uuid().nullable(),
+  }).nullable(),
+});
+
 export const RetlCursor = z.string().regex(/^[A-Za-z0-9_-]{1,512}$/);
 const RunCount = z.int().nonnegative();
 const RetlRun = z.object({
@@ -209,14 +237,18 @@ export class ConnectionsAdminClient {
     return scrubDeep(val, this.scrub);
   }
 
-  private async call<T>(
+  private async call<T>(...args: Parameters<ConnectionsAdminClient["callWithStatus"]>): Promise<T> {
+    return (await this.callWithStatus(...args)).data as T;
+  }
+
+  private async callWithStatus(
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     body?: unknown,
     query?: Record<string, string | number | undefined>,
     sensitive = false,
     extraHeaders?: Record<string, string | undefined>,
-  ): Promise<T> {
+  ) {
     const qs = new URLSearchParams();
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -271,7 +303,7 @@ export class ConnectionsAdminClient {
             : "";
       throw new AdminApiError(res.status, this.scrub(`Admin API HTTP ${res.status}${detail}`).slice(0, 300), this.scrubBody(parsed));
     }
-    return parsed as T;
+    return { data: parsed, status: res.status };
   }
 
   getTrackingPlan(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/tracking-plans`, undefined, undefined, true); }
@@ -406,6 +438,23 @@ export class ConnectionsAdminClient {
       throw new Error("Decision not confirmed. Read the schedule draft again before retrying.");
     }
     return result.data;
+  }
+
+  async retlTrigger(workspace: string, input: z.infer<typeof RetlTriggerSelector> | z.infer<typeof RetlTriggerOrder>) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/retl/triggers`;
+    const writing = "request_id" in input;
+    const response = writing
+      ? await this.callWithStatus("POST", path, { ...RetlTriggerOrder.parse(input), confirm: true }, undefined, true)
+      : await this.callWithStatus("GET", path, undefined, RetlTriggerSelector.parse(input), true);
+    const view = RetlTriggerView.safeParse(response.data);
+    if (!view.success || (input.sync_id && view.data.sync_id !== input.sync_id.toLowerCase()) ||
+        (input.sync_slug && view.data.sync_slug !== input.sync_slug)) {
+      throw new Error("Unexpected custom run status. Check the selected sync.");
+    }
+    if (writing && (view.data.request?.id !== input.request_id.toLowerCase() || view.data.request.mode !== input.mode)) {
+      throw new Error("Could not verify the run request. Read its status before trying again.");
+    }
+    return { view: view.data, accepted: writing && response.status === 202 };
   }
 
   async listRetlRuns(workspace: string, syncId: string, page: { limit?: number; cursor?: string } = {}) {
