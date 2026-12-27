@@ -1,5 +1,5 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { CONFIG_V1_REVISION_PATTERN, isConnectionsConfigV1, isLegacyConnectionsConfig, makeScrubber, MoneyMappingSchema, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
 import type { ConnectionsAsset, MoneyMapping } from "@archwayai/connections-sdk";
 import { z } from "zod";
@@ -166,14 +166,25 @@ const PromotionDiff = z.union([
       .refine(change => change.before !== change.after),
   }),
 ]);
-const DraftProposal = z.union([RetlDraftProposal, z.strictObject({
+const ModelSql = z.string().min(1).max(16_384).refine(sql => !sql.includes("\0") && sql.isWellFormed(), "Invalid model SQL.");
+export const RetlQueryProposal = z.strictObject({
+  revision: DraftVersion,
+  query_sql: z.string().trim().pipe(ModelSql),
+});
+export function queryDigest(sql: string) {
+  return createHash("sha256").update(sql).digest("hex");
+}
+const DraftProposal = z.union([RetlDraftProposal, RetlQueryProposal, z.strictObject({
   revision: DraftVersion, mapping_change: RetlMappingChange,
 }), RetlPromotionSubmission]);
 export const RetlDraftVersions = z.strictObject({
   draft_version: DraftVersion,
   resource_version: DraftVersion,
 });
-export const RetlDecision = RetlDraftVersions.extend({ mapping_change: RetlMappingChange.optional() });
+export const RetlDecision = RetlDraftVersions.extend({
+  mapping_change: RetlMappingChange.optional(),
+  query_sha256: DraftVersion.optional().describe("For model SQL, repeat the reviewed query_change.after_sha256"),
+}).refine(input => !input.mapping_change || !input.query_sha256, "Review only one kind of change at a time.");
 const DraftRecord = z.object({
   id: z.uuid(),
   sync_id: z.uuid(),
@@ -189,12 +200,14 @@ const DraftRecord = z.object({
   stale: z.boolean(),
 });
 const ScheduleDraft = DraftRecord.extend({
+  query_change: z.never().optional(),
   before_schedule_minutes: ScheduleMinutes,
   proposed_schedule_minutes: ScheduleMinutes,
   current_schedule_minutes: ScheduleMinutes,
   mapping_change: z.never().optional(),
 });
 const MappingDraft = DraftRecord.extend({
+  query_change: z.never().optional(),
   before_schedule_minutes: z.never().optional(),
   proposed_schedule_minutes: z.never().optional(),
   current_schedule_minutes: z.never().optional(),
@@ -203,7 +216,22 @@ const MappingDraft = DraftRecord.extend({
     current_hidden: z.literal(true).optional(),
   }).refine(change => change.before !== change.after && (!change.current_hidden || change.current === null)),
 });
-const RetlDraft = z.union([ScheduleDraft, MappingDraft]).refine(draft => {
+const QueryDraft = DraftRecord.extend({
+  before_schedule_minutes: z.never().optional(),
+  proposed_schedule_minutes: z.never().optional(),
+  current_schedule_minutes: z.never().optional(),
+  mapping_change: z.never().optional(),
+  query_change: z.strictObject({
+    before_sha256: DraftVersion, after_sha256: DraftVersion,
+    rows: z.int().min(1).max(10_000), changed: z.int().nonnegative(), held: z.int().nonnegative(),
+  }).refine(change => change.before_sha256 !== change.after_sha256 &&
+    change.changed <= change.rows && change.held <= change.rows),
+});
+const QueryDetail = z.strictObject({
+  id: z.uuid(), sync_id: z.uuid(), draft_version: DraftVersion,
+  before_sql: ModelSql, after_sql: ModelSql,
+});
+const RetlDraft = z.union([ScheduleDraft, MappingDraft, QueryDraft]).refine(draft => {
   if (draft.status !== "pending") {
     return draft.decided_at !== null && !draft.stale && !draft.can_approve && !draft.can_reject && !draft.can_withdraw;
   }
@@ -219,9 +247,10 @@ const PromotionReceipt = z.union([ScheduleDraft.strict(), MappingDraft.strict()]
 });
 const RetlDraftPage = z.object({ drafts: z.array(RetlDraft).max(100), next_cursor: z.uuid().nullable() });
 
-function matchesMapping(draft: z.infer<typeof RetlDraft>, expected?: z.infer<typeof RetlMappingChange>) {
-  if (!expected) return !draft.mapping_change;
-  return draft.mapping_change?.field === expected.field && draft.mapping_change.after === expected.column;
+function matchesDecision(draft: z.infer<typeof RetlDraft>, expected: z.infer<typeof RetlDecision>) {
+  if (draft.query_change?.after_sha256 !== expected.query_sha256) return false;
+  return draft.mapping_change?.field === expected.mapping_change?.field &&
+    draft.mapping_change?.after === expected.mapping_change?.column;
 }
 
 function matchesPromotion(
@@ -287,11 +316,11 @@ function draftRequestError(error: unknown, decision?: DraftDecision): never {
         : "Check reviewer access. The author cannot review, and the policy may require a Console owner.");
     }
     if (decision && error.status === 409) {
-      throw new AdminApiError(409, "Read the draft again. Check its status and both versions before making another decision.");
+      throw new AdminApiError(409, "Read the draft again. Check its status and both versions. For SQL, check whether the projected data changed.");
     }
     if (decision) throw error;
     if (error.status === 400) {
-      throw new AdminApiError(400, "Check the proposed schedule or mapping and the target warehouse columns.");
+      throw new AdminApiError(400, "Check the proposed schedule, mapping or SQL and the target warehouse columns. A new query must preserve keys, identities and consent.");
     }
     if (error.status === 409) {
       throw new AdminApiError(409, "Check the target sync and its pending drafts. Review a fresh preview or revision before submitting.");
@@ -570,6 +599,21 @@ export class ConnectionsAdminClient {
     return result.data;
   }
 
+  async getRetlDraftQuery(workspace: string, syncId: string, draftId: string) {
+    const draft = await this.getRetlDraft(workspace, syncId, draftId);
+    if (!draft.query_change) throw new Error("Choose a model SQL draft.");
+    const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/query";
+    const response = await this.callWithStatus("GET", path, undefined, undefined, true);
+    const result = QueryDetail.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.id !== draft.id || result.data.sync_id !== draft.sync_id ||
+        result.data.draft_version !== draft.draft_version ||
+        queryDigest(result.data.before_sql) !== draft.query_change.before_sha256 ||
+        queryDigest(result.data.after_sql) !== draft.query_change.after_sha256) {
+      throw new Error("SQL does not match the draft. Read the draft again before deciding.");
+    }
+    return result.data;
+  }
+
   async exportRetlDraft(workspace: string, syncId: string, draftId: string) {
     const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/export";
     const response = await this.callWithStatus("GET", path, undefined, undefined, true);
@@ -603,8 +647,12 @@ export class ConnectionsAdminClient {
         draft.sync_id !== syncId.toLowerCase()) throw new Error(unconfirmed);
     if ("promotion" in proposal) {
       if (!matchesPromotion(draft, proposal)) throw new Error(unconfirmed);
-    } else if ("mapping_change" in proposal ? !matchesMapping(draft, proposal.mapping_change)
-      : draft.proposed_schedule_minutes !== proposal.schedule_minutes) throw new Error(unconfirmed);
+    } else if ("query_sql" in proposal) {
+      if (draft.stale || draft.query_change?.after_sha256 !== queryDigest(proposal.query_sql)) throw new Error(unconfirmed);
+    } else if ("mapping_change" in proposal) {
+      if (draft.mapping_change?.field !== proposal.mapping_change.field ||
+          draft.mapping_change.after !== proposal.mapping_change.column) throw new Error(unconfirmed);
+    } else if (draft.proposed_schedule_minutes !== proposal.schedule_minutes) throw new Error(unconfirmed);
     return draft;
   }
 
@@ -619,7 +667,7 @@ export class ConnectionsAdminClient {
     const result = RetlDraft.safeParse(response.data);
     if (response.status !== 200 || !result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
         result.data.draft_version !== versions.draft_version || result.data.is_author !== (decision === "withdraw") ||
-        !matchesMapping(result.data, versions.mapping_change) ||
+        !matchesDecision(result.data, versions) ||
         result.data.status !== decisionStatus[decision]) {
       throw new Error("Decision not confirmed. Read the sync draft again before retrying.");
     }

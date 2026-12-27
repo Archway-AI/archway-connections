@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { buildContextFromEnv, ConnectionsMcpServer, runCli } from "./index.ts";
@@ -26,11 +27,11 @@ const rejected = {
 const approved = { ...rejected, status: "approved", current_schedule_minutes: null, resource_version: "d".repeat(64) };
 const withdrawn = { ...rejected, status: "withdrawn", is_author: true, review_policy: "owners" };
 
-function fixture(respond?: () => Response) {
+function fixture(respond?: (url: string) => Response, stdin?: string | Buffer) {
   const calls: { method?: string; url: string; body?: unknown }[] = [];
   const fetch: typeof globalThis.fetch = async (url, init) => {
     calls.push({ method: init?.method, url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined });
-    if (respond) return respond();
+    if (respond) return respond(String(url));
     if (init?.method === "POST") {
       const draft = String(url) === collection ? submitted : String(url).endsWith("/approve") ? approved
         : String(url).endsWith("/withdraw") ? withdrawn : rejected;
@@ -55,7 +56,7 @@ function fixture(respond?: () => Response) {
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const code = await runCli(["retl", ...args], {
-      stdin: new PassThrough(), stdout, stderr, fetch, env: { ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+      stdin: new PassThrough().end(stdin ?? ""), stdout, stderr, fetch, env: { ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
     });
     const result = JSON.parse((stdout.read() ?? stderr.read()).toString());
     assert.doesNotMatch(JSON.stringify(result), /private-value/);
@@ -391,7 +392,7 @@ it("does not confirm promotion when pending draft state conflicts with the previ
   }
 });
 
-it("reads both draft kinds and strips unrelated row, SQL and mapping data", async () => {
+it("reads schedule and mapping drafts and strips unrelated row, SQL and mapping data", async () => {
   const raw = { ...mappingDraft, query_sql: "private-value", column_mapping: { email: "private-value" } };
   const page = fixture(() => Response.json({ drafts: [pending, raw], next_cursor: null }));
   assert.deepEqual((await page.mcp("list_retl_drafts", sync)).structuredContent, { drafts: [pending, mappingDraft], next_cursor: null });
@@ -492,4 +493,119 @@ it("does not treat an asynchronous response as the reviewed mapping or decision"
   assert.equal((await proposed.mcp("propose_retl_mapping", { ...sync, ...mapping, revision: proposal.revision, confirm: true }, true)).isError, true);
   const decided = accepted({ ...mappingDraft, status: "rejected", decided_at: rejected.decided_at, can_approve: false, can_reject: false });
   assert.equal((await decided.mcp("reject_retl_draft", { ...target, ...versions, mapping_change: mapping, confirm: true }, true)).isError, true);
+});
+
+const query = {
+  id: target.draft_id, sync_id: sync.sync_id, draft_version: versions.draft_version,
+  before_sql: "SELECT customer FROM old_model", after_sql: "SELECT customer FROM new_model WHERE city = 'München'",
+};
+const sha = (sql: string) => createHash("sha256").update(sql).digest("hex");
+const query_change = {
+  before_sha256: sha(query.before_sql), after_sha256: sha(query.after_sql), rows: 15, changed: 2, held: 3,
+};
+const queryDraft = { ...draftCore, query_change };
+const querySubmission = { ...queryDraft, is_author: true, can_approve: false, can_reject: false, can_withdraw: true };
+const proposedQuery = { revision: proposal.revision, query_sql: query.after_sql };
+const submitQuery = ["propose-query", sync.workspace, sync.sync_id, "--revision", proposal.revision, "--query-file", "-"];
+const queryVersions = { ...versions, query_sha256: query_change.after_sha256 };
+
+it("keeps SQL local during previews and matches a confirmed proposal to the trimmed input", async () => {
+  const { mcp, cli, calls } = fixture(() => Response.json(querySubmission), "  " + query.after_sql + "\n");
+  const args = { ...sync, ...proposedQuery };
+  const card = (await mcp("propose_retl_query", args, true)).structuredContent;
+  assert.equal(card.status, "proposal_required");
+  assert.deepEqual(card.decision_card?.payload, { sync_id: sync.sync_id, revision: proposal.revision, query_sha256: query_change.after_sha256 });
+  const disabled = await mcp("propose_retl_query", { ...args, confirm: true });
+  assert.equal(disabled.structuredContent.status, "mutations_disabled");
+  const dry = await cli(...submitQuery, "--confirm", "--dry-run");
+  assert.equal(dry.result.status, "proposal_required");
+  assert.doesNotMatch(JSON.stringify([card, disabled, dry]), /new_model/);
+  assert.equal(calls.length, 0);
+  assert.deepEqual((await mcp("propose_retl_query", { ...args, confirm: true }, true)).structuredContent.draft, querySubmission);
+  assert.deepEqual((await cli(...submitQuery, "--confirm")).result.draft, querySubmission);
+  assert.deepEqual(calls, Array(2).fill({ method: "POST", url: collection, body: proposedQuery }));
+});
+
+it("only reveals SQL after an explicit detail read matching both digests and the reviewed draft", async () => {
+  const { mcp, cli, calls } = fixture(url => Response.json(url.endsWith("/query") ? query : { ...queryDraft, query_sql: "private-value" }));
+  assert.deepEqual((await mcp("get_retl_draft", target)).structuredContent, queryDraft);
+  assert.deepEqual((await mcp("get_retl_draft_query", target)).structuredContent, query);
+  assert.deepEqual(await cli("draft-query", sync.workspace, sync.sync_id, target.draft_id), { code: 0, result: query });
+  assert.deepEqual(calls.map(c => c.url), [detail, detail, detail + "/query", detail, detail + "/query"]);
+  for (const override of [
+    { id: sync.sync_id }, { sync_id: target.draft_id }, { draft_version: versions.resource_version },
+    { before_sql: "private-value" }, { after_sql: "private-value" }, { extra: "private-value" },
+  ]) {
+    const bad = fixture(url => Response.json(url.endsWith("/query") ? { ...query, ...override } : queryDraft));
+    const response = await bad.mcp("get_retl_draft_query", target);
+    assert.equal(response.isError, true);
+    assert.doesNotMatch(JSON.stringify(response), /old_model|new_model/);
+  }
+  const other = fixture(() => Response.json(pending));
+  assert.equal((await other.mcp("get_retl_draft_query", target)).isError, true);
+  assert.equal(other.calls.length, 1);
+});
+
+it("keeps malformed UTF-8, oversized streams and unreadable paths out of requests and diagnostics", async () => {
+  for (const source of [Buffer.from([0x53, 0xff]), " ".repeat(70_000) + query.after_sql]) {
+    const { cli, calls } = fixture(undefined, source);
+    assert.equal((await cli(...submitQuery, "--confirm")).code, 2);
+    assert.equal(calls.length, 0);
+  }
+  const { cli, calls } = fixture();
+  assert.equal((await cli(...submitQuery.slice(0, -1), "/dev/null/private-value", "--confirm")).code, 2);
+  assert.equal(calls.length, 0);
+});
+
+it("requires a matching SQL digest on all decisions and keeps approval separate from schedule changes", async () => {
+  for (const [action, status] of [["approve", "approved"], ["reject", "rejected"], ["withdraw", "withdrawn"]] as const) {
+    const receipt = { ...queryDraft, status, is_author: action === "withdraw", decided_at: approved.decided_at,
+      can_approve: false, can_reject: false };
+    const { calls, mcp, cli } = fixture(() => Response.json(receipt));
+    const args = { ...target, ...queryVersions };
+    const flags = [action, sync.workspace, sync.sync_id, target.draft_id, "--draft-version", versions.draft_version,
+      "--resource-version", versions.resource_version, "--query-sha256", query_change.after_sha256];
+    const dry = (await cli(...flags, "--confirm", "--dry-run")).result.decision_card;
+    assert.equal(dry.impact.changes_schedule, false);
+    assert.equal(dry.impact.changes_query, action === "approve");
+    assert.deepEqual(dry.payload, { sync_id: sync.sync_id, draft_id: target.draft_id, ...queryVersions });
+    assert.equal((await cli(...flags, "--confirm", "--field", "city", "--remove")).code, 2);
+    const tool = action + "_retl_draft";
+    assert.equal((await mcp(tool, { ...args, mapping_change: mapping, confirm: true }, true)).isError, true);
+    assert.equal(calls.length, 0);
+    assert.deepEqual((await mcp(tool, { ...args, confirm: true }, true)).structuredContent.draft, receipt);
+    assert.deepEqual((await cli(...flags, "--confirm")).result.draft, receipt);
+    assert.deepEqual(calls, Array(2).fill({ method: "POST", url: detail + "/" + action, body: queryVersions }));
+    for (const query_sha256 of [undefined, "a".repeat(64)]) {
+      assert.equal((await mcp(tool, { ...args, query_sha256, confirm: true }, true)).isError, true);
+    }
+  }
+});
+
+it("refuses missing, mixed or malformed query inputs, incorrect receipts and unconfirmed HTTP responses", async () => {
+  const { mcp, cli, calls } = fixture();
+  for (const query_sql of [" ", "\0", "x".repeat(16_385), null]) {
+    assert.equal((await mcp("propose_retl_query", { ...sync, ...proposedQuery, query_sql, confirm: true }, true)).isError, true);
+  }
+  for (const flags of [submitQuery.slice(0, -2), [...submitQuery, "--query-file", "-"], [...submitQuery, "--remove"],
+    [...submitQuery, "--schedule-minutes", "5"], [...submitQuery, "unexpected"], ["draft", sync.workspace, sync.sync_id,
+      target.draft_id, "--query-sha256", query_change.after_sha256]]) {
+    assert.equal((await cli(...flags, "--confirm")).code, 2);
+  }
+  assert.equal(calls.length, 0);
+  for (const response of [
+    Response.json(querySubmission, { status: 202 }), Response.json(submitted),
+    Response.json({ ...querySubmission, before_schedule_minutes: 30 }),
+    Response.json({ ...querySubmission, mapping_change: mappingDraft.mapping_change }),
+    Response.json({ ...querySubmission, query_change: { ...query_change, before_sha256: query_change.after_sha256 } }),
+    Response.json({ ...querySubmission, query_change: { ...query_change, after_sha256: "f".repeat(64) } }),
+    Response.json({ ...querySubmission, query_change: { ...query_change, held: 16 } }),
+    Response.json({ ...querySubmission, query_change: { ...query_change, changed: -1 } }),
+    Response.json({ error: "private-value" }, { status: 400 }),
+  ]) {
+    const bad = fixture(() => response);
+    const reply = await bad.mcp("propose_retl_query", { ...sync, ...proposedQuery, confirm: true }, true);
+    assert.equal(reply.isError, true);
+    assert.doesNotMatch(JSON.stringify(reply), /old_model|new_model/);
+  }
 });

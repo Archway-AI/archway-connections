@@ -51,7 +51,9 @@ Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the serve
 
 For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). When `review_policy` is `owners`, a different Console owner must decide the draft. An author with `can_withdraw: true` can close it through `connections_withdraw_retl_draft`. Check both versions and repeat the proposed field and column for mappings. Verify `withdrawn` in history before submitting a replacement.
 
-To [promote a change between test environments](../packages/mcp/README.md#promote-an-approved-change-between-test-environments), export an effective approved change, bind it to the target and inspect the new diff. The target requires its own approval. A source credential, warehouse column or prior review version never belongs in the portable JSON.
+For [model SQL review](../packages/mcp/README.md#review-a-warehouse-model-query), submit a read-only change with `connections_propose_retl_query`. Review projected counts and both digests in the draft. Use `connections_get_retl_draft_query` only in a private session where warehouse SQL can be displayed. Repeat `query_change.after_sha256` as `query_sha256` with both versions for approval, rejection or withdrawal. To restore the original query, submit it for a fresh review.
+
+To [promote a change between test environments](../packages/mcp/README.md#promote-an-approved-change-between-test-environments), export an effective approved schedule or mapping, bind it to the target and inspect the new diff. The target requires its own approval. SQL drafts cannot be promoted. A source credential, warehouse column or prior review version never belongs in the portable JSON.
 
 ### Gated writes
 

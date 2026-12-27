@@ -180,13 +180,42 @@ archway-connections retl drafts my-shop "$sync" --status withdrawn
 
 Withdrawal leaves the sync, checkpoint and existing profiles untouched and frees the slot for another proposal. If a reviewer acted first or a response was lost, read the same draft again. Withdrawal cannot undo approval.
 
+### Review a warehouse model query
+
+Apply migration 0043 and upgrade all API instances and draft readers before using SQL drafts. Use an enabled Klaviyo test sync. Keep credentials and customer data out of your SQL and use a private terminal or MCP session approved to display warehouse queries.
+
+1. The author prepares a UTF-8 file with one read-only query of up to 16,384 characters. Keep the same keys, customer identities and consent. Use the current `klaviyo_test_revision` from `retl list`. To supply stdin, replace the filename with `-`. The preview shows a digest of the trimmed SQL. Add `--confirm` with mutations enabled to submit the proposal for review.
+
+   ```sh
+   archway-connections retl propose-query my-shop "$sync" --revision "$revision" --query-file model.sql
+   ```
+
+2. Another eligible operator checks the summary and requests the exact statements. `query_change` shows total rows, projected rows that changed and rows held for consent at submission. These counts do not predict sends. Only `draft-query` returns `before_sql` and `after_sql`. It checks the draft version and both digests against a fresh summary.
+
+   ```sh
+   archway-connections retl draft my-shop "$sync" "$draft"
+   archway-connections retl draft-query my-shop "$sync" "$draft"
+   ```
+
+3. Match the draft versions, review both statements and set `after_sha256` to the summary’s `query_change.after_sha256`. Preview the decision below. Add `--confirm` only after checking the result. Rejection and author withdrawal use the same versions and digest. On conflict, check the current draft and warehouse data before proposing a replacement.
+
+   ```sh
+   archway-connections retl approve my-shop "$sync" "$draft" --draft-version "$draft_version" --resource-version "$resource_version" --query-sha256 "$after_sha256"
+   ```
+
+Approval leaves the checkpoint in place. Future runs may send updated profiles. To roll back, propose the original SQL with the current sync revision and get a new review. SQL drafts cannot be exported for promotion.
+
+### Warehouse draft tools
+
 | MCP tool | Inputs in addition to `workspace` |
 | --- | --- |
 | `connections_list_retl_drafts` | Optional `sync_id`, `status`, `updated_since`, `limit`, `cursor` |
 | `connections_get_retl_draft` | `sync_id`, `draft_id` |
+| `connections_get_retl_draft_query` | `sync_id`, `draft_id`. Returns SQL to a Console operator. |
+| `connections_propose_retl_query` | `sync_id`, `query_sql`, `revision` |
 | `connections_propose_retl_draft` | `sync_id`, `schedule_minutes` (null for manual), `revision` |
 | `connections_propose_retl_mapping` | `sync_id`, `field`, `column` (null to remove), `revision` |
-| `connections_approve_retl_draft`, `connections_reject_retl_draft` or `connections_withdraw_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version`. Mapping decisions also require `mapping_change` with `field` and `column` matching the reviewed `after` value. |
+| `connections_approve_retl_draft`, `connections_reject_retl_draft` or `connections_withdraw_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version`. For a mapping, include `mapping_change` with the reviewed `field` and `column`. For SQL, include `query_sha256` matching the reviewed `after_sha256`. |
 
 MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until an eligible reviewer decides it or the author withdraws it.
 
