@@ -380,6 +380,27 @@ export const retlSyncRuns = pgTable("retl_sync_runs", {
   uniqueIndex("retl_sync_runs_open_ix").on(t.workspaceId, t.syncId).where(sql`${t.finishedAt} IS NULL`),
 ]);
 
+export const retlSyncDrafts = pgTable("retl_sync_drafts", {
+  id: id(),
+  position: bigint("position", { mode: "bigint" }).notNull().generatedAlwaysAsIdentity(),
+  workspaceId: uuid("workspace_id").notNull(),
+  syncId: uuid("sync_id").notNull(),
+  authorHash: text("author_hash").notNull(),
+  baseVersion: text("base_version").notNull(),
+  beforeScheduleMinutes: integer("before_schedule_minutes"),
+  proposedScheduleMinutes: integer("proposed_schedule_minutes"),
+  status: text("status", { enum: ["pending", "approved", "rejected"] }).notNull().default("pending"),
+  reviewerHash: text("reviewer_hash"),
+  reviewedVersion: text("reviewed_version"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  decidedAt: ts("decided_at"),
+}, (t) => [
+  foreignKey({ name: "retl_sync_drafts_sync_fk", columns: [t.workspaceId, t.syncId], foreignColumns: [retlSyncs.workspaceId, retlSyncs.id] }).onDelete("cascade"),
+  uniqueIndex("retl_sync_drafts_pending_ix").on(t.workspaceId, t.syncId).where(sql`${t.status} = 'pending'`),
+  uniqueIndex("retl_sync_drafts_inbox_ix").on(t.workspaceId, t.position),
+  uniqueIndex("retl_sync_drafts_history_ix").on(t.workspaceId, t.syncId, t.position),
+]);
+
 export type RetlRowIdentityRecord = {
   user_id?: string;
   instance_id?: string;

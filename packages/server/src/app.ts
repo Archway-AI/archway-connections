@@ -28,6 +28,7 @@ import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, Re
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
+import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
@@ -2624,6 +2625,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       ...(environment === "test" && { klaviyo_test_revision: syncRevision(sync) }),
     })));
   });
+
+  registerRetlDraftRoutes(admin, deps, workspaceOf, principalByRequest);
 
   const runPage = z.strictObject({
     limit: z.string().regex(/^[1-9]\d{0,2}$/).transform(Number).pipe(z.number().max(100)).default(10),

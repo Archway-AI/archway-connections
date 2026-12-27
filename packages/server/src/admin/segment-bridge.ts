@@ -113,11 +113,15 @@ export function validateRouteOwnership(rows: readonly Route[], eligible: Readonl
 
 // Serialize admin changes per workspace. NO KEY UPDATE permits ordinary outbox FK checks.
 // Replay takes SHARE so no old-config replay can slip between the drain check and the switch.
+export async function lockDestinations(tx: Deps, workspaceId: string) {
+  await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
+  return tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))
+    .orderBy(destinations.id).for("no key update");
+}
+
 export function changeDestinations<T>(deps: Deps, workspaceId: string, change: (tx: Deps, current: DestinationRow[]) => Promise<T>) {
   return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async tx => {
-    await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
-    const current = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))
-      .orderBy(destinations.id).for("no key update");
+    const current = await lockDestinations(tx, workspaceId);
     const result = await change(tx, current);
     await validateRoutes(tx, workspaceId, current);
     return result;

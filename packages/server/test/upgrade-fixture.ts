@@ -1,9 +1,9 @@
 import type { createTestDb } from "./helpers.ts";
 
 // Both historical CDP fixtures rewind their journal past migrations 0031
-// through 0035. Restore the corresponding core tables in the empty test DB too.
+// through 0036. Restore the corresponding core tables in the empty test DB too.
 export async function rewindConnectionsTables(t: Awaited<ReturnType<typeof createTestDb>>) {
-  await t.pool.query(`DROP TABLE retl_sync_runs`);
+  await t.pool.query(`DROP TABLE retl_sync_drafts, retl_sync_runs`);
   await t.pool.query(`ALTER TABLE events DROP COLUMN pruned_delivery_destinations`);
   await t.pool.query(`ALTER TABLE tracking_plan_violations
     DROP COLUMN alert_claim_until, DROP COLUMN alert_claim, DROP COLUMN resolved_at, DROP COLUMN plan_version`);

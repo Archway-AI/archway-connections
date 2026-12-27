@@ -413,17 +413,23 @@ export async function checkTestWarehouse(deps: Deps, workspaceId: string, sync?:
   if (!deps.adapters.klaviyo || !await isIsolatedTestWorkspace(deps, workspaceId, all)) {
     throw new RetlSafeError("Use an isolated test workspace with Klaviyo available.");
   }
+  if (!sync && !all.some(d => d.enabled && !d.eventFilter.source_ids)) return;
+  const direct = sync && testWarehouseRoute(all, sync);
+  if (!direct) throw new RetlSafeError("Isolate this source to one test Klaviyo profile destination.");
+  return direct;
+}
+
+export function testWarehouseRoute(all: (typeof destinations.$inferSelect)[], sync: RetlSyncRow) {
   const routes = all.filter(d => {
     const ids = d.eventFilter.source_ids;
     if (!ids) return d.enabled;
-    return sync && ids.includes(sync.sourceId) && (d.enabled || d.eventFilter.rehearsal === "warehouse");
+    return ids.includes(sync.sourceId) && (d.enabled || d.eventFilter.rehearsal === "warehouse");
   });
-  if (!sync && !routes.length) return;
   const [direct] = routes;
-  if (!sync || routes.length !== 1 || !direct || direct.enabled !== sync.enabled || direct.type !== "klaviyo" || !direct.testMode ||
+  if (routes.length !== 1 || !direct || direct.enabled !== sync.enabled || direct.type !== "klaviyo" || !direct.testMode ||
       direct.consentCategory !== "marketing" || direct.credentialRef !== "test_klaviyo" || Object.keys(direct.config).length ||
       canonicalJson(direct.eventFilter) !== canonicalJson({ source_ids: [sync.sourceId], include: ["identify"], rehearsal: "warehouse" })) {
-    throw new RetlSafeError("Isolate this source to one test Klaviyo profile destination.");
+    return;
   }
   return direct;
 }

@@ -61,6 +61,15 @@ export const KlaviyoSyncAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("resume"), id: z.uuid(), revision, schedule_minutes: schedule }),
 ]);
 
+export function isKlaviyoProfileSync(sync: RetlSyncRow) {
+  return sync.eventType === "identify" && sync.eventName === "identify" && sync.syncMode === "upsert" &&
+    !sync.dependsOnSyncId && sync.removedEventName === null && sync.defaultConsentScope === "unknown" &&
+    definition.safeParse({
+      name: sync.name, driver: sync.driver, connection_ref: sync.connectionRef, query_sql: sync.querySql,
+      primary_key_column: sync.primaryKeyColumn, column_mapping: sync.columnMapping, schedule_minutes: sync.scheduleMinutes,
+    }).success;
+}
+
 export function syncRevision(sync: RetlSyncRow) {
   // Existing test syncs cannot have a prerequisite. Keep their review tokens valid across the additive migration.
   const { dependsOnSyncId, ...previous } = sync;
@@ -90,7 +99,7 @@ async function requireSettled(deps: Deps, destinationId: string) {
   if (open) throw new RetlSafeError("Settle outstanding deliveries before changing this sync.");
 }
 
-function nextRevisionTime(deps: Deps, sync: RetlSyncRow) {
+export function nextRevisionTime(deps: Deps, sync: RetlSyncRow) {
   return new Date(Math.max(nowOf(deps).getTime(), sync.updatedAt.getTime() + 1));
 }
 
@@ -152,14 +161,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
       throw new RetlSafeError("Check the test source, sync status and any run in progress.");
     }
     const { sync } = current;
-    if (sync.eventType !== "identify" || sync.eventName !== "identify" || sync.syncMode !== "upsert" ||
-        sync.dependsOnSyncId || sync.removedEventName !== null || sync.defaultConsentScope !== "unknown" ||
-        !definition.safeParse({
-          name: sync.name, driver: sync.driver, connection_ref: sync.connectionRef, query_sql: sync.querySql,
-          primary_key_column: sync.primaryKeyColumn, column_mapping: sync.columnMapping, schedule_minutes: sync.scheduleMinutes,
-        }).success) {
-      throw new RetlSafeError("Choose a test Klaviyo profile sync.");
-    }
+    if (!isKlaviyoProfileSync(sync)) throw new RetlSafeError("Choose a test Klaviyo profile sync.");
     await checkTestWarehouse(deps, workspaceId, sync);
     const scheduleMinutes = input.schedule_minutes === undefined ? sync.scheduleMinutes : input.schedule_minutes;
     // Keep warehouse I/O outside the workspace lock. Bind the read to the same sync before comparing its checkpoint.
