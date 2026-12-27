@@ -67,7 +67,7 @@ The evidence directory contains screenshots, simulated requests in `receipts.jso
 
 The warehouse checks cover the silent baseline, a postal-code-only change, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
-A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, stops a queued checkout after withdrawal and compares the restored settings across the API, CLI and MCP. These extra events stay outside the three-trigger qualification receipt.
+A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, checks that a pending checkout becomes `blocked_consent` after withdrawal and compares the restored settings across the API, CLI and MCP. The extra events go to `commerce-receipts.json` and `commerce-readback.json` so the three-trigger qualification receipt stays separate.
 
 This proof covers a synthetic Segment destination subscriptions export, the version 1 mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
 

@@ -188,14 +188,21 @@ test("Explicit checkout and order mappings in Studio", { timeout: 240_000 }, t =
   }
   assert.deepEqual(events.map(e => e.metric).sort(), ["Checkout Started", "Order Completed"]);
   await vendor.check("Two commerce metrics", [{ externalId: "web-1", events }], ["web-2"]);
-  await shop.track("checkout_started");
-  await shop.consent("denied");
+  const queued = await shop.track("checkout_started");
+  const queuedStatus = async () => (await db.pool.query(
+    "select status from deliveries where event_id = $1", [queued.eventId],
+  )).rows.map(row => row.status);
+  assert.deepEqual(await queuedStatus(), ["pending"]);
+  const withdrawal = await shop.consent("denied");
+  assert.deepEqual(withdrawal.results.map(row => row.status), ["accepted"]);
   await drain();
+  assert.deepEqual(await queuedStatus(), ["blocked_consent"]);
   assert.equal(requests.length, before + 2);
   await migrate("Preview rollback", "preview");
   await migrate("Return to Segment", "apply");
   await visible(page, "Segment owns test delivery");
   assert.equal((await verifyConfigAccess(apiBaseUrl, readbackKey)).revision, original.revision);
+  if (output) await writeReceipts(vendor, "commerce-");
   t.diagnostic("Two out-of-order pages loaded five opt-in mappings. Two commerce metrics confirmed by GET. One order duplicate and one withdrawn checkout stopped. Original config restored.");
 }));
 
@@ -826,7 +833,7 @@ async function warehouse(t, page, fixture, web) {
 
 
 // No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
-async function writeReceipts({ requests, checkpoints }) {
+async function writeReceipts({ requests, checkpoints }, prefix = "") {
   const effects = new Map();
   const receipts = requests.flatMap(({ path, body, status, revision }) => {
     const items = path === "segment" ? body.batch : [body.data.attributes];
@@ -840,8 +847,8 @@ async function writeReceipts({ requests, checkpoints }) {
       };
     });
   });
-  await writeFile(resolve(output, "receipts.json"), JSON.stringify(receipts, null, 2) + "\n");
+  await writeFile(resolve(output, prefix + "receipts.json"), JSON.stringify(receipts, null, 2) + "\n");
   // This synthetic namespace keeps a separate account check tied to one completed rehearsal.
   const readback = { transport: "loopback-http", liveProvider: false, run: Date.now() + "-" + randomUUID(), checkpoints };
-  await writeFile(resolve(output, "readback.json"), JSON.stringify(readback, null, 2) + "\n");
+  await writeFile(resolve(output, prefix + "readback.json"), JSON.stringify(readback, null, 2) + "\n");
 }
