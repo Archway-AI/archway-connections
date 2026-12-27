@@ -14,7 +14,7 @@ import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyConnectRuns } from "./stage1-connect.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { compareTrigger, exportSyncChange, promoteSchedule, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
+import { compareTrigger, exportSyncChange, promoteSchedule, queueTrigger, restoreFirstName, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifySyncDrafts, verifySurfaces, verifyWithdrawals } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -73,10 +73,10 @@ async function createWebsite(page, appOrigin) {
   return source;
 }
 
-async function withWebsite(t, run) {
+async function withWebsite(t, run, options = {}) {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
-  const fixture = await startFixture(cleanup, { secondWorkspace: true });
+  const fixture = await startFixture(cleanup, { secondWorkspace: true, ...options });
   const browser = await (engine === "firefox" ? firefox : chromium).launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
@@ -1490,6 +1490,92 @@ test("Promote warehouse changes between independent Studio environments", { time
     child.diagnostic("A missing target column failed. Two new approvals preserved the checkpoint. Two eligible writes, no denied or duplicate writes. Original target digest restored.");
   }));
 });
+
+test("Withdraw a warehouse draft and require an independent owner in Studio", { timeout: 300_000 }, t =>
+  withWebsite(t, async (owner, browser, _source, fixture) => {
+    const { db, vendor, readbackKey, apiBaseUrl } = fixture;
+    const { id, approve } = await promotionSync(owner, browser, fixture, "local_name");
+    const checkpoint = async () => (await db.pool.query(
+      "SELECT row_key, row_hash, version FROM retl_sync_state WHERE sync_id = $1 ORDER BY row_key", [id],
+    )).rows;
+    const initial = await checkpoint();
+    assert.equal(initial.length, 2);
+    const config = async () => (await verifyConfigAccess(apiBaseUrl, readbackKey)).config.content_sha256;
+    const original = await config();
+    await click(owner, "Draft history");
+    await owner.getByRole("combobox", { name: "Proposed schedule" }).selectOption("15");
+    const first = await post(owner, "Submit for review", "/drafts");
+    assert.deepEqual([first.review_policy, first.can_withdraw, first.can_approve], ["owners", true, false]);
+    const admin = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    const errors = [];
+    admin.on("pageerror", err => errors.push(err.name));
+    fixture.nextAdminLogin();
+    await admin.goto(fixture.appOrigin + "/syncs");
+    await click(admin, "Draft history");
+    await click(admin, "Review draft");
+    await visible(admin, "Only a Console owner other than the author");
+    for (const name of ["Approve change", "Reject change", "Withdraw draft"]) {
+      assert.equal(await button(admin, name).count(), 0);
+    }
+    await screenshot(admin, "owner-policy-mobile");
+
+    await owner.reload();
+    await click(owner, "Draft history");
+    await click(owner, "Review draft");
+    await click(owner, "Withdraw draft");
+    await click(owner, "Go back");
+    await click(owner, "Withdraw draft");
+    await screenshot(owner, "withdraw-confirmation");
+    const schedule = await post(owner, "Confirm withdrawal", "/" + first.id + "/withdraw");
+    assert.deepEqual([schedule.status, schedule.is_author, schedule.can_withdraw], ["withdrawn", true, undefined]);
+    await visible(owner, "Schedule change withdrawn.");
+    await owner.reload();
+    await click(owner, "Draft history");
+    await owner.getByLabel("Draft status").selectOption("withdrawn");
+    await click(owner, "View draft");
+    await owner.getByText("Withdrawn", { exact: true }).filter({ visible: true }).first().waitFor();
+    assert.equal(await button(owner, "Withdraw draft").count(), 0);
+
+    await admin.reload();
+    await click(admin, "Draft history");
+    await admin.getByRole("combobox", { name: "Draft type" }).selectOption("mapping");
+    await admin.getByRole("combobox", { name: "Profile field" }).selectOption("first_name");
+    await admin.getByRole("textbox", { name: "Warehouse column", exact: true }).fill("local_name");
+    const draft = await post(admin, "Submit for review", "/drafts");
+    assert.deepEqual([draft.is_author, draft.can_withdraw, draft.review_policy], [true, true, "owners"]);
+    await owner.reload();
+    await click(owner, "Draft history");
+    await click(owner, "Review draft");
+    await click(owner, "Approve change");
+    const mapping = await verifyWithdrawals(fixture, schedule, draft);
+    const conflict = await post(owner, "Confirm approval", "/" + draft.id + "/approve", undefined, 409);
+    assert.doesNotMatch(JSON.stringify(conflict), /draft_closed|local_name|usr_stage1/);
+    await visible(owner, "This draft or sync changed.");
+    assert.equal(await config(), original);
+    assert.deepEqual(await checkpoint(), initial);
+    await admin.reload();
+    await click(admin, "Draft history");
+    await admin.getByLabel("Draft status").selectOption("withdrawn");
+    await click(admin, "View draft");
+    await visible(admin, "local_name");
+    await screenshot(admin, "withdrawn-mapping-mobile");
+
+    await admin.reload();
+    await click(admin, "Draft history");
+    await admin.getByRole("combobox", { name: "Proposed schedule" }).selectOption("15");
+    const approved = await approve(await post(admin, "Submit for review", "/drafts"));
+    assert.notEqual(await config(), original);
+    const restored = await restoreSchedule(fixture, id);
+    assert.equal(await config(), original);
+    await verifySyncDrafts(fixture, id, [restored, approved, mapping, schedule]);
+    assert.deepEqual(await checkpoint(), initial);
+    assert.equal((await db.pool.query("SELECT id FROM retl_sync_runs WHERE sync_id = $1", [id])).rowCount, 0);
+    await fixture.drain();
+    assert.equal(vendor.requests.length, 0);
+    assert.deepEqual(errors, []);
+    t.diagnostic("Admin could propose but not decide. Owner schedule withdrawal matched CLI replay. MCP mapping withdrawal blocked pending approval.");
+    t.diagnostic("Withdrawn history agreed across Studio, API, CLI and MCP. Independent owner approval and rollback preserved both rows. No run or send.");
+  }, { retlDraftReviewers: "owners" }));
 
 test("Review a warehouse schedule with a second Studio operator", { timeout: 300_000 }, t =>
   withWebsite(t, async (author, browser, _source, fixture) => {

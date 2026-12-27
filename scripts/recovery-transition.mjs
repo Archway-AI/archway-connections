@@ -26,9 +26,12 @@ const stop = journal.entries.find(entry => entry.tag === "0040_retl_warehouse_st
 assert.ok(stop, "The target must store warehouse cancellation receipts.");
 const mappings = journal.entries.find(entry => entry.tag === "0041_retl_profile_mapping_drafts");
 assert.ok(mappings, "The target must support reviewed profile mappings.");
+const withdrawal = journal.entries.find(entry => entry.tag === "0042_retl_draft_withdrawal");
+assert.ok(withdrawal, "The target must distinguish withdrawn drafts from reviewer decisions.");
 const sourceJournal = JSON.parse(await readFile(resolve(roots[0], "packages/server/migrations/meta/_journal.json"), "utf8"));
 const hasReceipts = sourceJournal.entries.some(entry => entry.tag === stop.tag);
 const hasMappings = sourceJournal.entries.some(entry => entry.tag === mappings.tag);
+const hasWithdrawal = sourceJournal.entries.some(entry => entry.tag === withdrawal.tag);
 const expected = await Promise.all(journal.entries.map(async entry => ({
   created_at: String(entry.when),
   hash: createHash("sha256").update(await readFile(resolve(folder, entry.tag + ".sql"))).digest("hex"),
@@ -142,6 +145,20 @@ for (const cdp of [false, true]) {
     const drafts = "/syncs/" + replacement + "/drafts";
     const [current] = (await call("author", "/syncs")).json;
     const proposal = hasMappings ? { mapping_change: { field: "first_name", column: null } } : { schedule_minutes: 60 };
+    let withdrawnDraft;
+    if (hasWithdrawal) {
+      const prior = await call("author", drafts, { revision: current.klaviyo_test_revision, schedule_minutes: 30 });
+      assert.equal(prior.status, 200);
+      assert.equal(prior.json.can_withdraw, true);
+      const path = drafts + "/" + prior.json.id;
+      const { draft_version, resource_version } = prior.json;
+      const closed = await call("author", path + "/withdraw", { draft_version, resource_version });
+      assert.equal(closed.status, 200);
+      assert.equal(closed.json.status, "withdrawn");
+      const read = await call("viewer", path);
+      assert.equal(read.status, 200);
+      withdrawnDraft = { path, record: read.json };
+    }
     const submitted = await call("author", drafts, { revision: current.klaviyo_test_revision, ...proposal });
     assert.equal(submitted.status, 200);
     const detail = drafts + "/" + submitted.json.id;
@@ -187,7 +204,8 @@ for (const cdp of [false, true]) {
     const canonical = await history(target.pool);
     assert.deepEqual(canonical, expected);
     assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when) &&
-      (hasReceipts || row.created_at !== String(stop.when)) && (hasMappings || row.created_at !== String(mappings.when))));
+      (hasReceipts || row.created_at !== String(stop.when)) && (hasMappings || row.created_at !== String(mappings.when)) &&
+      (hasWithdrawal || row.created_at !== String(withdrawal.when))));
     const before = await state(source.pool);
     await copyBusinessData(source, target);
     assert.deepEqual(await state(target.pool), before);
@@ -240,6 +258,17 @@ for (const cdp of [false, true]) {
     const restoredDraft = await target.call("GET", base + detail, { admin: true });
     assert.equal(restoredDraft.status, 200);
     assert.deepEqual(restoredDraft.json, originalDraft.json);
+    if (withdrawnDraft) {
+      const restored = await target.call("GET", base + withdrawnDraft.path, { admin: true });
+      assert.equal(restored.status, 200);
+      assert.deepEqual(restored.json, withdrawnDraft.record);
+      assert.equal(restored.json.status, "withdrawn");
+      const row = await target.pool.query("SELECT reviewer_hash, reviewed_version, decided_at FROM retl_sync_drafts WHERE id=$1", [restored.json.id]);
+      assert.equal(row.rows[0].reviewer_hash, null);
+      assert.equal(row.rows[0].reviewed_version, withdrawnDraft.record.resource_version);
+      assert.equal(row.rows[0].decided_at.toISOString(), withdrawnDraft.record.decided_at);
+      ctx.diagnostic("Author withdrawal retained its decision time and version without a reviewer.");
+    }
     ctx.diagnostic("Pending " + (hasMappings ? "mapping" : "schedule") + " draft and both review versions survived two restarts.");
     const run = await target.call("GET", base + "/syncs/" + replacement + "/runs/" + runId, { admin: true });
     assert.equal(run.status, 200);

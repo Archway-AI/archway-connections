@@ -276,6 +276,39 @@ export async function promoteSchedule({ apiBaseUrl, operatorKey }, syncId, promo
   return result.draft;
 }
 
+export async function verifyWithdrawals({ apiBaseUrl, operatorKey, draftAdminKey }, schedule, mapping) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && draftAdminKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const owner = { ...env, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const admin = { ...env, CONNECTIONS_ADMIN_KEY: draftAdminKey };
+  const args = ["retl", "withdraw", "studio", schedule.sync_id, schedule.id,
+    "--draft-version", schedule.draft_version, "--resource-version", schedule.resource_version, "--json"];
+  // The browser applied this decision. Repeating the author's exact request returns its original receipt.
+  assert.equal(parse(await run(owner, "cli", args)).status, "proposal_required");
+  const replay = parse(await run(owner, "cli", [...args, "--confirm"]));
+  assert.equal(replay.status, "executed");
+  assert.deepEqual(replay.draft, schedule);
+
+  const target = { sync_id: mapping.sync_id, draft_id: mapping.id };
+  const read = () => readMcp(admin, "connections_get_retl_draft", target);
+  assert.deepEqual(await read(), mapping);
+  const { field, after: column } = mapping.mapping_change;
+  const request = {
+    ...target, draft_version: mapping.draft_version, resource_version: mapping.resource_version,
+    mapping_change: { field, column },
+  };
+  const tool = "connections_withdraw_retl_draft";
+  assert.equal((await callMcp(admin, tool, request)).structuredContent.status, "proposal_required");
+  assert.equal((await read()).status, "pending");
+  const result = await callMcp(admin, tool, { ...request, confirm: true });
+  assert.equal(result.structuredContent.status, "executed");
+  const withdrawn = await read();
+  assert.deepEqual(result.structuredContent.draft, withdrawn);
+  assert.equal(withdrawn.status, "withdrawn");
+  assert.equal(withdrawn.can_withdraw, undefined);
+  return withdrawn;
+}
+
 export async function verifySyncDrafts({ apiBaseUrl, viewerKey }, syncId, outcomes) {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
@@ -300,6 +333,12 @@ export async function verifySyncDrafts({ apiBaseUrl, viewerKey }, syncId, outcom
   const approved = await compare("/drafts?status=approved", ["drafts", "studio", "--status", "approved"], list, { status: "approved" });
   const expected = outcomes.filter(d => d.status === "approved");
   assert.deepEqual(approved.drafts.map(d => d.id), expected.map(d => d.id));
+  const withdrawn = outcomes.filter(d => d.status === "withdrawn");
+  if (withdrawn.length) {
+    const closed = await compare("/drafts?status=withdrawn", ["drafts", "studio", "--status", "withdrawn"], list, { status: "withdrawn" });
+    assert.deepEqual(closed.drafts.map(d => d.id), withdrawn.map(d => d.id));
+    assert.ok(closed.drafts.every(d => d.status === "withdrawn" && d.decided_at && !d.can_withdraw));
+  }
   const first = await compare(path + "?limit=2", ["drafts", "studio", syncId, "--limit", "2"], list, { sync_id: syncId, limit: 2 });
   assert.ok(first.next_cursor);
   const second = await compare(path + "?limit=2&cursor=" + first.next_cursor,
