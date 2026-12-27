@@ -174,6 +174,24 @@ pnpm test:stage1:studio
 pnpm test:subscriptions:studio
 ```
 
+To include [Connect's four warehouse reads](../packages/mcp/README.md#read-warehouse-runs-from-connect),
+use a trusted local Archway Connect checkout with its built modules and dependencies.
+From the same shell, set `CONNECT_ROOT` to its absolute path and run the following with Bun installed.
+This loads code from that checkout into the tests. It uses the local Console issuer and loopback server.
+
+```sh
+export ARCHWAY_CONNECT_MODULES="$(mktemp -d)"
+(cd "${CONNECT_ROOT:?Set CONNECT_ROOT}/dist/lib/connect" && bun build --target=node --format=esm \
+  --outdir "$ARCHWAY_CONNECT_MODULES" federation/upstream-client.js federation/namespace.js front-door/meta-tools.js) &&
+  node --test --test-concurrency=1 --test-name-pattern='Cancel a warehouse read,|Removing a member' \
+    scripts/membership-studio.mjs scripts/stage1-studio.mjs
+```
+
+Look for both “Connect admitted four read tools” and “Connect refused both” in the output.
+The first checks eleven attempts and the full diagnosis against the API. The second checks that an
+existing call and fresh discovery both fail after the test directory withdraws membership.
+Without `ARCHWAY_CONNECT_MODULES`, the browser tests skip those Connect assertions.
+
 The subscription test starts its own queue and synthetic profiles. It checks a delayed reply, a lost reply, stale confirmation, withdrawal and a separate approved change through each of CLI and MCP. Inspect `subscriptions.json` for the six requests and independent readbacks. Run `STUDIO_BROWSER=firefox pnpm test:subscriptions:studio` to repeat in Firefox.
 
 The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed. To repeat with Playwright Firefox installed, choose a fresh evidence directory and run `STUDIO_BROWSER=firefox pnpm test:stage1:studio`.

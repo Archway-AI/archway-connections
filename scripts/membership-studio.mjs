@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyConfigAccess } from "./stage1-surfaces.mjs";
+import { connectInspector, denied } from "./stage1-connect.mjs";
 
 // The identity provider is a local directory. Connections uses its real binding
 // resolvers, including when the browser still has a previously issued grant.
@@ -103,9 +104,18 @@ test("Removing a member while editing a plan stops Studio, API, CLI and MCP acce
 
   await edit("cart_quote");
   await capture("pending");
+  const connect = process.env.ARCHWAY_CONNECT_MODULES && await connectInspector(fixture, operatorKey);
+  if (connect) assert.deepEqual((await connect.read("connections_find_retl_syncs")).syncs, []);
   const removed = await db.pool.query(`UPDATE console_members SET active=false
     WHERE subject='usr_stage1' AND workspace_id=$1 AND active`, [workspaceId]);
   assert.equal(removed.rowCount, 1);
+  if (connect) {
+    await assert.rejects(connect.read("connections_find_retl_syncs"), denied);
+    await assert.rejects(connect.client.listTools(), denied);
+    const observer = await connectInspector(fixture, readbackKey);
+    assert.deepEqual((await observer.read("connections_find_retl_syncs")).syncs, []);
+    t.diagnostic("Connect refused both the existing read plan and fresh discovery after removal. The second member retained access.");
+  }
   assert.equal(await save(), 403);
   await plans(orgKey, workspaceId, 403);
   await page.getByRole("dialog").getByRole("alert").waitFor();

@@ -12,6 +12,7 @@ import { createStorefront } from "./stage1-pixel.mjs";
 import { runRetlSync } from "../packages/server/src/retl/runner.ts";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
+import { verifyConnectRuns } from "./stage1-connect.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
 import { compareTrigger, queueTrigger, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
@@ -1198,7 +1199,12 @@ test("Cancel a warehouse read, retry once and page through run history", { timeo
     await click(history, "Newer runs");
     await visible(history, "Scheduled");
     assert.equal(await rows.count(), 10);
-    await verifyRunHistory(fixture, id, { ...cancelled, warehouse_stop: "stopped" }, recovered);
+    const stopped = { ...cancelled, warehouse_stop: "stopped" };
+    const attempts = await verifyRunHistory(fixture, id, stopped, recovered);
+    if (process.env.ARCHWAY_CONNECT_MODULES) {
+      await verifyConnectRuns(fixture, id, attempts);
+      t.diagnostic("Connect admitted four read tools. Eleven runs, cancellation and diagnosis matched. Another workspace was refused.");
+    }
     assert.deepEqual(gate.steps, ["reading", "requested", "running", "stopped"]);
     await drain();
     assert.equal(vendor.requests.length, 1);

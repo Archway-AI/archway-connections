@@ -24,6 +24,34 @@ Agent-first **Model Context Protocol (MCP) server** and **CLI** for [Archway Con
 }
 ```
 
+## Read warehouse runs from Connect
+
+The Connections server can serve a separate, read-only MCP endpoint for one workspace.
+It is off by default. With Console OIDC configured, set `CONNECTIONS_WORKSPACE_MCP_ENABLED=1`
+on the server. Use HTTPS and a Console bearer token valid for the configured audience and workspace.
+A viewer can use all four tools. Static admin keys and reporting credentials cannot use this route.
+
+`POST /admin/v1/workspaces/{workspace_uuid}/mcp` accepts Streamable HTTP with JSON replies.
+Use a server client that sends no Origin header and accepts both `application/json` and
+`text/event-stream`. The server keeps no session and provides no GET stream.
+It checks access on each request. Immediate revocation requires a current membership resolver.
+Static bindings can continue to authorize a valid token until the bindings change or the token expires.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `connections_find_retl_syncs` | Optional `limit`, `cursor` | Sync IDs, names, drivers, enabled state and last run time and status |
+| `connections_list_retl_runs` | `sync_id`, optional `limit`, `cursor` | Newest attempts first, including cancellation and warehouse stop status |
+| `connections_get_retl_run` | `sync_id`, `run_id` | One attempt and its recorded counts |
+| `connections_explain_retl_sync` | `sync_id` | Diagnosis, comparable counts and any mapping proposal for review |
+
+Use UUIDs for IDs. Pages default to 10 items and accept 1 through 25. Pass the returned
+`next_cursor` as `cursor` until it is null. Only `warehouse_stop=stopped` confirms a warehouse stop.
+Event counts alone cannot confirm delivery to Klaviyo.
+
+Grant only the read tools needed in Connect. The endpoint has no write tools even when the stdio
+mutation flag is set. [Repeat the local interoperability test](../../docs/studio-klaviyo.md#repeat-the-browser-proof)
+before considering an approved hosted credential exchange.
+
 ## CLI Quick Start
 
 ```bash

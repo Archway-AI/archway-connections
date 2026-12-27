@@ -166,6 +166,7 @@ export async function verifyRunHistory({ apiBaseUrl, viewerKey }, syncId, cancel
     "connections_cancel_retl_run", { sync_id: syncId, run_id: cancelled.id, confirm: true });
   assert.equal(denied?.isError, true);
   assert.match(parse(denied.content[0].text).error, /Admin API HTTP 403/);
+  return attempts;
 }
 
 // Use two different fixture identities. The credentials only authorize this loopback test workspace.

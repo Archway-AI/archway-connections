@@ -349,7 +349,12 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   if (other) assert.equal(other.status, 201);
   const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id, directory && (ids => directory(db.pool, ids)));
   const { adminKey: _adminKey, ...common } = db.deps;
-  const deps = { ...common, consoleOidcVerifier: oidc.verifier, warehouseLoopbackOrigin: warehouse.origin };
+  const deps = {
+    ...common,
+    consoleOidcVerifier: oidc.verifier,
+    warehouseLoopbackOrigin: warehouse.origin,
+    workspaceMcpEnabled: Boolean(process.env.ARCHWAY_CONNECT_MODULES),
+  };
   if (subscriptionOrigin) {
     assert.match(subscriptionOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
     deps.klaviyoSubscriptionTest = { workspaceId: ws.json.id, origin: subscriptionOrigin };
