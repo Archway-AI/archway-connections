@@ -89,7 +89,7 @@ export default function SyncsPage() {
 }
 
 function WorkspaceSyncs() {
-  const { fetchJson, canWrite } = useStudio();
+  const { fetchJson, canWrite, refreshOverview } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
   const defaultTabAppliedRef = useRef(false);
   const latestLoad = useRef(0);
@@ -99,6 +99,7 @@ function WorkspaceSyncs() {
   const [draftScope, setDraftScope] = useState<string | null>(null);
   const [customRunId, setCustomRunId] = useState<string | null>(null);
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
+  const [deletedName, setDeletedName] = useState<string | null>(null);
 
   const loadSyncs = useCallback(async () => {
     const request = ++latestLoad.current;
@@ -165,6 +166,11 @@ function WorkspaceSyncs() {
       ) : null}
 
       <TabsContent value="retl" className="m-0 min-w-0 space-y-4">
+        {deletedName && (
+          <p role="status" className="break-words text-sm text-ds-foreground">
+            Deleted <bdi className="break-all">{deletedName}</bdi>. Klaviyo profiles are unchanged.
+          </p>
+        )}
         {canWrite ? <KlaviyoSetup refresh={loadSyncs} /> : null}
         <Card>
           <CardHeader>
@@ -278,6 +284,12 @@ function WorkspaceSyncs() {
                           key={`${canWrite}:${sync.enabled}:${sync.schedule_minutes}`}
                           sync={sync}
                           refresh={loadSyncs}
+                          onDeleted={() => {
+                            setDeletedName(sync.name);
+                            setData(current => current && { ...current, syncs: current.syncs.filter(row => row.id !== sync.id) });
+                            void loadSyncs();
+                            void refreshOverview();
+                          }}
                         />
                       ) : <RunHistory sync={sync} />}
 

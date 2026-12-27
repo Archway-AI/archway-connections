@@ -21,6 +21,7 @@ import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metr
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
 import { GET as listWorkspaceDrafts } from "../src/app/api/studio/syncs/drafts/route.ts";
 import { GET as getCustomRun, POST as queueCustomRun } from "../src/app/api/studio/syncs/triggers/route.ts";
+import { GET as reviewDeletion, DELETE as deleteSync } from "../src/app/api/studio/syncs/[id]/retirement/route.ts";
 import { GET as listDrafts, POST as submitDraft } from "../src/app/api/studio/syncs/[id]/drafts/route.ts";
 import { GET as inspectDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/route.ts";
 import { POST as decideDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/[decision]/route.ts";
@@ -259,6 +260,88 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
       [`${upstream}?${slug}`, "GET", true, WS_A, undefined],
       [upstream, "POST", true, WS_A, JSON.stringify(body)],
     ]);
+  });
+
+  it("binds deletion to an OIDC operator, one workspace and the exact reviewed sync", async (t) => {
+    const origin = "http://localhost:4450";
+    const path = `/syncs/${SRC_A}/retirement`;
+    const url = origin + "/api/studio" + path;
+    const upstream = `${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl${path}`;
+    const context = { params: Promise.resolve({ id: SRC_A }) };
+    const invalid = { params: Promise.resolve({ id: "../other" }) };
+    const token = (org_role: string) => `Bearer ${signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role })}`;
+    const operator = token("admin");
+    const viewer = token("member");
+    const intent = { revision: "a".repeat(64), confirm: true };
+    const review = (authorization = operator, query = "") => new Request(url + query, {
+      headers: { Authorization: authorization },
+    });
+    const write = (body: unknown = intent, authorization = operator, from = origin, query = "") => new Request(url + query, {
+      method: "DELETE",
+      headers: { Authorization: authorization, Origin: from, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const impact = { runs: 2, drafts: 0, triggers: 1, checkpoint_rows: 12 };
+    const target = { sync_id: SRC_A, revision: intent.revision, impact };
+    const preview = { ...target, sync_revision: "b".repeat(64), can_delete: true, blockers: [] };
+    const receipt = { ...target, deleted: true };
+    const calls: unknown[] = [];
+    const original = globalThis.fetch;
+    let result = Response.json({ ...preview, query_sql: "private context" });
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith(apiBaseUrl)) return original(input, init);
+      const headers = new Headers(init?.headers);
+      calls.push([String(input), init?.method, headers.get("Authorization") === operator, headers.get("X-Workspace-Id"), init?.body]);
+      return result.clone();
+    });
+
+    assert.equal((await reviewDeletion(new Request(url), context)).status, 401);
+    assert.equal((await reviewDeletion(review(viewer), context)).status, 403);
+    assert.equal((await deleteSync(write(intent, viewer), context)).status, 403);
+    assert.equal((await deleteSync(write(intent, operator, "https://example.com"), context)).status, 403);
+    assert.equal((await reviewDeletion(review(operator, "?workspace=" + WS_B), context)).status, 403);
+    assert.equal((await deleteSync(write(intent, operator, origin, "?workspace=" + WS_B), context)).status, 403);
+    assert.equal((await reviewDeletion(review(), invalid)).status, 400);
+    assert.equal((await deleteSync(write(), invalid)).status, 400);
+    for (const query of ["?force=true", `?workspace=${WS_A}&workspace=${WS_A}`]) {
+      assert.equal((await reviewDeletion(review(operator, query), context)).status, 400);
+      assert.equal((await deleteSync(write(intent, operator, origin, query), context)).status, 400);
+    }
+    for (const body of [{}, { ...intent, confirm: false }, { ...intent, revision: "wrong" }, { ...intent, sync_id: WS_B }]) {
+      assert.equal((await deleteSync(write(body), context)).status, 400);
+    }
+    try {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "static";
+      assert.equal((await reviewDeletion(review(), context)).status, 403);
+      assert.equal((await deleteSync(write(), context)).status, 403);
+    } finally {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "oidc";
+    }
+    assert.deepEqual(calls, []);
+    const response = await reviewDeletion(review(), context);
+    assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+    assert.deepEqual(await response.json(), preview);
+    result = Response.json(receipt);
+    assert.deepEqual(await (await deleteSync(write(), context)).json(), receipt);
+    assert.deepEqual(calls, [
+      [upstream, "GET", true, WS_A, undefined],
+      [upstream, "DELETE", true, WS_A, JSON.stringify(intent)],
+    ]);
+    result = Response.json({ error: "stale", detail: "private context" }, { status: 409 });
+    const stale = await deleteSync(write(), context);
+    assert.equal(stale.status, 409);
+    assert.doesNotMatch(await stale.text(), /private context/);
+    result = Response.json({ ...receipt, revision: "c".repeat(64) });
+    assert.equal((await deleteSync(write(), context)).status, 502);
+    result = Response.json(receipt, { status: 202 });
+    assert.equal((await deleteSync(write(), context)).status, 502);
+    result = Response.json({ ...preview, blockers: ["pending_drafts"] });
+    assert.equal((await reviewDeletion(review(), context)).status, 502);
+    const blocked = { ...preview, can_delete: false, blockers: ["pending_drafts"] };
+    result = Response.json(blocked);
+    assert.deepEqual(await (await reviewDeletion(review(), context)).json(), blocked);
+    result = Response.json({ ...preview, impact: { ...impact, runs: -1 } });
+    assert.equal((await reviewDeletion(review(), context)).status, 502);
   });
 
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {

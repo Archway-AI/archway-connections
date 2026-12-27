@@ -10,7 +10,7 @@ import { runRetlSync } from "../packages/server/src/retl/runner.ts";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { compareTrigger, queueTrigger, restoreSchedule, verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
+import { compareTrigger, queueTrigger, restoreSchedule, verifyConfigAccess, verifyDeletion, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1430,4 +1430,159 @@ test("Queue a custom run behind an active warehouse read and reset the baseline 
       await writeFile(resolve(output, "trigger-checks.json"), JSON.stringify(checks, null, 2) + "\n");
     }
     t.diagnostic("One active read and four custom runs. Studio, API, CLI and MCP agree. Two eligible test writes, none for the withdrawal or baseline reset.");
+  }));
+
+test("Review a paused sync, reject stale deletion and recover the receipt without touching the replacement", { timeout: 240_000 }, t =>
+  withWebsite(t, async (page, browser, _source, fixture) => {
+    const { appOrigin, apiBaseUrl, readbackKey, db, warehouse, deps, drain, vendor, advance } = fixture;
+    const sync = (name, action) => post(page, name, "/api/studio/syncs", action);
+    const name = "Warehouse profiles";
+    await page.locator('a[href="/syncs"]:visible').first().click();
+    async function start() {
+      await click(page, "New Klaviyo sync");
+      await page.getByLabel("Warehouse driver").selectOption("bigquery");
+      await sync("Preview profiles", "preview");
+      const result = await sync("Start with silent baseline", "start");
+      await visible(page, "Silent baseline saved.");
+      return result.id;
+    }
+    async function pause() {
+      await click(page, "Pause sync");
+      await sync("Confirm pause", "pause");
+      await page.reload();
+      await visible(page, "Paused. Production routing is unchanged.");
+    }
+    warehouse.bigqueryRows.push(["bq-2", "bq2@example.test", "Second", "marketing", "false", "0"]);
+    const id = await start();
+    const endpoint = syncId => "/api/studio/syncs/" + syncId + "/retirement";
+    const panel = page.getByRole("region", { name: "Delete sync" });
+    const field = panel.getByRole("textbox", { name: "Sync name" });
+    const remove = button(panel, "Delete sync");
+    const waitFor = (method, syncId = id) => page.waitForResponse(r =>
+      r.request().method() === method && new URL(r.url()).pathname === endpoint(syncId));
+    async function review(syncId = id) {
+      const [response] = await Promise.all([waitFor("GET", syncId), click(page, "Review deletion")]);
+      assert.equal(response.status(), 200);
+      const result = await response.json();
+      assert.equal(result.sync_id, syncId);
+      await field.waitFor();
+      assert.ok(await remove.isDisabled());
+      return result;
+    }
+
+    warehouse.bigqueryRows[0][2] = "Updated";
+    warehouse.bigqueryRows[1][3] = "denied";
+    const run = await sync("Run changes", "run");
+    assert.deepEqual([run.queued_for_test, run.held_by_consent], [1, 1]);
+    await drain();
+    await page.reload();
+    await pause();
+    const profiles = [{ externalId: "bq-1", firstName: "Updated", events: [] }];
+    await vendor.check("Before deletion", profiles, ["bq-2"]);
+    fixture.nextViewerLogin();
+    const viewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    await viewer.goto(appOrigin + "/syncs");
+    await visible(viewer, name);
+    assert.equal(await button(viewer, "Review deletion").count(), 0);
+    await viewer.close();
+
+    await page.setViewportSize(mobile);
+    const cancelled = await review();
+    assert.deepEqual(cancelled.impact, { checkpoint_rows: 2, runs: 1, drafts: 0, triggers: 0 });
+    await field.fill(name + " ");
+    assert.ok(await remove.isDisabled());
+    await screenshot(page, "deletion-review-mobile");
+    await click(panel, "Cancel");
+    await panel.waitFor({ state: "hidden" });
+    const stale = await review();
+    assert.deepEqual(stale, cancelled);
+    await field.fill(name);
+    const other = await browser.newPage();
+    await other.goto(appOrigin + "/syncs");
+    await post(other, "Review resume", "/api/studio/syncs", "preview_changes");
+    await post(other, "Confirm resume", "/api/studio/syncs", "resume");
+    await other.close();
+    const [refused] = await Promise.all([waitFor("DELETE"), remove.click()]);
+    assert.equal(refused.status(), 409);
+    await visible(panel, "The sync changed. Review deletion again.");
+    assert.equal(await remove.count(), 0);
+    await page.setViewportSize(desktop);
+    await page.reload();
+    await pause();
+
+    const current = await review();
+    assert.notEqual(current.revision, stale.revision);
+    const { receipt, confirm } = await verifyDeletion(fixture, current);
+    const evidence = async () => (await db.pool.query(`
+      select (select count(*)::int from events) as events,
+             (select count(*)::int from deliveries) as deliveries,
+             (select count(*)::int from consent_withdrawals) as withdrawals
+    `)).rows[0];
+    const before = await evidence();
+    assert.ok(before.events && before.deliveries && before.withdrawals);
+    await field.fill(name);
+    await screenshot(page, "deletion-confirm");
+    // Drop only the acknowledgement, after the database has committed.
+    const lost = Promise.withResolvers();
+    await page.route("**" + endpoint(id), async route => {
+      try {
+        const sent = await route.fetch();
+        lost.resolve({ status: sent.status(), result: await sent.json(), body: route.request().postDataJSON() });
+      } catch (error) {
+        lost.reject(error);
+      } finally {
+        await route.abort();
+      }
+    }, { times: 1 });
+    await remove.click();
+    const first = await lost.promise;
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.result, receipt);
+    await button(panel, "Retry deletion").waitFor();
+    const [retried] = await Promise.all([waitFor("DELETE"), click(panel, "Retry deletion")]);
+    assert.deepEqual(retried.request().postDataJSON(), first.body);
+    assert.equal(retried.status(), 200);
+    assert.deepEqual(await retried.json(), receipt);
+    await visible(page, "Klaviyo profiles are unchanged.");
+    await page.reload();
+    await button(page, "New Klaviyo sync").waitFor();
+    const { config } = await verifyConfigAccess(apiBaseUrl, readbackKey);
+    assert.deepEqual(config.resources.retlSyncs, []);
+    assert.deepEqual(config.resources.destinations, []);
+    await vendor.check("After deletion", profiles, ["bq-2"]);
+
+    const replacement = await start();
+    assert.notEqual(replacement, id);
+    await Promise.all([confirm(true), confirm(false)]);
+    await page.reload();
+    await page.getByText(name, { exact: true }).first().waitFor();
+    const active = await db.pool.query("select id, enabled from retl_syncs");
+    assert.deepEqual(active.rows, [{ id: replacement, enabled: true }]);
+    const saved = await db.pool.query(`
+      select d.enabled, s.disabled_at is not null as disabled
+      from retl_sync_retirements r join destinations d on d.id = r.destination_id
+      join sources s on s.id = r.source_id where r.sync_id = $1
+    `, [id]);
+    assert.deepEqual(saved.rows, [{ enabled: false, disabled: true }]);
+    advance(1);
+    assert.equal((await runDueRetlSyncs(deps)).executed, 0);
+    await drain();
+    assert.deepEqual(await evidence(), before);
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("After same-name replacement and two old retries", profiles, ["bq-2"]);
+    await pause();
+    const replacementReview = await review(replacement);
+    assert.deepEqual(replacementReview.impact, { checkpoint_rows: 2, runs: 0, drafts: 0, triggers: 0 });
+    const fresh = await verifyDeletion(fixture, replacementReview);
+    await fresh.confirm(engine === "chromium");
+    assert.equal((await db.pool.query("select id from retl_syncs")).rowCount, 0);
+    await fresh.confirm(engine !== "chromium");
+    assert.equal((await db.pool.query("select sync_id from retl_sync_retirements")).rowCount, 2);
+    await drain();
+    assert.deepEqual(await evidence(), before);
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("After separately reviewed replacement deletion", profiles, ["bq-2"]);
+    if (output) await writeReceipts(vendor, "deletion-");
+    t.diagnostic((engine === "chromium" ? "CLI" : "MCP") + " deleted the replacement after a fresh review. Two receipts, one original test profile write.");
+    t.diagnostic("Cancelled, stale, acknowledged after retry. CLI and MCP replays matched the lost receipt. Same-name replacement, existing events, consent and test profiles survived.");
   }));

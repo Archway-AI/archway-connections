@@ -119,6 +119,19 @@ If Action Ledger requires a warrant, the owner API returns HTTP 428 until it rec
 
 [CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
 
+### Delete a paused warehouse sync
+
+Use **Pause sync** if you expect to resume from the same checkpoint. Deleting a sync permanently removes its model configuration, checkpoint rows, runs, schedule drafts and custom run requests. It disables the source and leaves the dedicated test destination disabled. They remain tied to past events and deliveries. Existing consent decisions and Klaviyo profiles stay unchanged.
+
+1. Sign in through Console as an organization owner or admin with local operator access. Choose a test Warehouse → Klaviyo sync. Settle unresolved deliveries and close pending drafts. Pause the sync and confirm the pause.
+2. Select **Review deletion**. Verify the sync name and the four record counts. Resolve any blockers. If you need the history, cancel and leave the sync paused.
+3. Type the exact name and choose **Delete sync**. If the review is stale, reload and review the changes. A new sync with the same name gets a new ID and needs its own baseline.
+4. If the response was interrupted, choose **Retry deletion**. The same operator can recover the receipt using the original sync ID and deletion revision. A later sync with the same name is independent.
+
+The [CLI and MCP instructions](../packages/mcp/README.md#delete-a-paused-test-sync) use the same API. Read `GET /admin/v1/workspaces/:ws/retl/syncs/:id/retirement`. When `can_delete` is true, confirm with `DELETE` on that same path and a JSON body containing `confirm: true` and the returned `revision`. The separate `sync_revision` identifies the listed configuration. Never fall back to the older generic delete path on an earlier server.
+
+Apply migration `0039_retl_sync_retirements.sql` and update all API instances before enabling this workflow. Back up the receipt table with the retained sources and destinations. During a rollback, keep the migration and a compatible API in place. Older admin servers cannot recover these receipts or export a workspace with retired bindings. Restore from a snapshot only in isolation and reconcile subsequent consent and erasure before any activation. A worker rollback alone does not undo a deletion.
+
 ## Rehearse email and SMS subscriptions
 
 The [Segment Subscribe Profile and Unsubscribe Profile actions](https://www.twilio.com/docs/segment/connections/destinations/catalog/actions-klaviyo) change marketing permission. They are separate from importing a profile, forwarding an event or adding a list member.
@@ -162,6 +175,8 @@ The evidence directory contains screenshots, simulated requests in `receipts.jso
 The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. The BigQuery fixture returns boolean and integer cells as strings. The receiver checks that they arrive as a boolean and a number. Counts in each readback cover the identities queried at that step.
 
 A two-operator schedule review checks rejection, dismissal, approval, a rollback through the built CLI and MCP, and a pause during confirmation. It checks the effective configuration, all 100 checkpoint rows and the receiver after each step.
+
+The deletion test cancels a review, changes the sync from another session and rejects the stale confirmation. It drops a successful acknowledgement and checks the original receipt after a retry. It also creates a replacement with the same name and verifies that retrying through the CLI and MCP leaves the replacement untouched. A fresh review authorizes the replacement separately. The test receiver checks that only the eligible profile remains.
 
 A separate test holds a BigQuery fixture response while the operator cancels the run. The late worker must be refused. One retry, eight manual repeats and one scheduled run produce one profile. The browser verifies both pages and the cancelled attempt. The CLI and MCP read the same history as the owner API. The test saves the receiver checks under `history-`.
 

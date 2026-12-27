@@ -16,7 +16,7 @@ An operator should compare `base_revision` with a fresh diagnosis before reviewi
 
 ## Tools
 
-22 tools here, 123 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+24 tools here, 125 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
@@ -40,6 +40,8 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 | `connections_governance_propose` | `POST /governance/propose` | read (records a ledger proposal) |
 | `connections_plan_in_warehouse_retl` | `POST /retl/in-warehouse-plan` | read |
 | `connections_explain_retl_sync` | `GET /retl/syncs/:id/diagnosis` | read |
+| `connections_review_retl_deletion` | `GET /retl/syncs/:id/retirement` | operator review |
+| `connections_delete_retl_sync` | `DELETE /retl/syncs/:id/retirement` | [reviewed test sync deletion](studio-klaviyo.md#delete-a-paused-warehouse-sync) |
 | `connections_preview_retl_object_actions` | `POST /retl/object-actions/preview` | read |
 | `connections_dry_run_transform` | none | offline |
 | `connections_list_growth_packs` | none | offline |

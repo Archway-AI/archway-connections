@@ -385,3 +385,39 @@ export async function queueTrigger({ apiBaseUrl, operatorKey, viewerKey }, view,
   assert.deepEqual(replay.result, saved.result);
   return saved.result;
 }
+
+export async function verifyDeletion({ apiBaseUrl, operatorKey, viewerKey }, review) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey && viewerKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const { sync_id, revision, impact } = review;
+  const tool = "connections_delete_retl_sync";
+  const reviewTool = "connections_review_retl_deletion";
+  const args = ["retl", "delete", "studio", sync_id, "--revision", revision, "--json"];
+  const [raw, cliReview, mcpReview, viewer] = await Promise.all([
+    fetch(apiBaseUrl + "/admin/v1/workspaces/studio/retl/syncs/" + sync_id + "/retirement", {
+      headers: { authorization: "Bearer " + operatorKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+    }),
+    run(env, "cli", ["retl", "review-deletion", "studio", sync_id, "--json"]),
+    readMcp(env, reviewTool, { sync_id }),
+    callMcp({ ...env, CONNECTIONS_ADMIN_KEY: viewerKey }, reviewTool, { sync_id }),
+  ]);
+  assert.equal(raw.status, 200);
+  assert.equal(viewer.isError, true);
+  for (const actual of [await raw.json(), parse(cliReview), mcpReview]) assert.deepEqual(actual, review);
+  assert.ok(review.can_delete);
+  const preview = parse(await run(env, "cli", args));
+  const proposal = await readMcp(env, tool, { sync_id, revision });
+  assert.equal(preview.status, "proposal_required");
+  assert.equal(proposal.status, "proposal_required");
+  const digest = preview.decision_card.payload.digest;
+  assert.equal(proposal.decision_card.payload.digest, digest);
+  const receipt = { deleted: true, sync_id, revision, impact };
+  async function confirm(fromCli) {
+    const result = fromCli
+      ? parse(await run(env, "cli", [...args, "--confirm", "--approval-digest", digest]))
+      : await readMcp(env, tool, { sync_id, revision, confirm: true, approval_digest: digest });
+    assert.equal(result.status, "executed");
+    assert.deepEqual(result.result, receipt);
+  }
+  return { receipt, confirm };
+}

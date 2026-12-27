@@ -7,11 +7,12 @@ import { formatCount } from "../../lib/format.ts";
 import type { RetlRun, RetlSyncRecord } from "../../lib/types.ts";
 import { ScheduleOptions } from "./ScheduleOptions.tsx";
 import { RunHistory } from "./RunHistory.tsx";
+import { DeleteSync } from "./DeleteSync.tsx";
 
 type Preview = { revision: string; rows: number; marketing: number; held: number };
 type ChangePreview = Preview & { added: number; updated: number; unchanged: number };
 type Review =
-  | { kind: "pause"; baseRevision: string }
+  | { kind: "pause" | "delete"; baseRevision: string }
   | { kind: "changes"; baseRevision: string; preview: ChangePreview };
 type SyncAction =
   | { action: "run" }
@@ -268,7 +269,7 @@ export function KlaviyoProfileColumns({ sync }: { sync: RetlSyncRecord }) {
   );
 }
 
-export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyncRecord }) {
+export function KlaviyoSyncControls({ sync, refresh, onDeleted }: Refresh & { sync: RetlSyncRecord; onDeleted: () => void }) {
   const { mutateJson, refreshOverview, canWrite } = useStudio();
   const [schedule, setSchedule] = useState(sync.schedule_minutes);
   const [review, setReview] = useState<Review | null>(null);
@@ -366,7 +367,9 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
       ) : (
         <p role="status" className="text-ds-foreground">Paused. Production routing is unchanged.</p>
       )}
-      {canWrite && revision ? (
+      {canWrite && revision && !sync.enabled && !stale && review?.kind === "delete" ? (
+        <DeleteSync sync={sync} onCancel={() => resetReview(sync.schedule_minutes)} onDeleted={onDeleted} />
+      ) : canWrite && revision ? (
         <>
           {!sync.enabled ? (
             <>
@@ -384,6 +387,10 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
                 <Button size="sm" variant="secondary" disabled={busy} onClick={() => void previewChanges()}>
                   {pending === "preview" ? "Previewing…" : "Review resume"}
                 </Button>
+                {!review && schedule === sync.schedule_minutes && !error && (
+                  <Button size="sm" variant="ghost" disabled={busy}
+                    onClick={() => setReview({ kind: "delete", baseRevision: revision })}>Review deletion</Button>
+                )}
               </div>
             </>
           ) : null}
