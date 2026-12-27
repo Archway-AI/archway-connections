@@ -31,6 +31,102 @@ async function directory(pool, { orgId, storeId, workspaceId, otherOrgId, otherS
   };
 }
 
+async function openStudio(cleanup) {
+  const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
+  const engine = process.env.STUDIO_BROWSER ?? "chromium";
+  assert.ok(["chromium", "firefox"].includes(engine));
+  const browser = await tools("playwright-core")[engine].launch({ headless: true });
+  cleanup.defer(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(45_000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.name));
+  const button = name => page.getByRole("button", { name, exact: true });
+  const capture = async name => {
+    if (!process.env.STUDIO_EVIDENCE_DIR) return;
+    await mkdir(process.env.STUDIO_EVIDENCE_DIR, { recursive: true });
+    await page.screenshot({ path: resolve(process.env.STUDIO_EVIDENCE_DIR, name + ".png") });
+  };
+  return { page, errors, button, capture, engine };
+}
+
+test("Keep the selected workspace on reload and stop if its membership changes", { timeout: 150_000 }, async t => {
+  const cleanup = new globalThis.AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  const allowed = new Set();
+  const fixture = await startFixture(cleanup, {
+    siblingWorkspace: true, secondWorkspace: true,
+    directory: async (_pool, { workspaceId, siblingId }) => {
+      allowed.add(workspaceId);
+      allowed.add(siblingId);
+      return { authorizeOrgScope: ({ subject, orgId }) => ({
+        allowed: subject === "usr_stage1" && orgId === "org_stage1", allowedTenantIds: [...allowed],
+      }) };
+    },
+  });
+  const { appOrigin, workspaceId, siblingId } = fixture;
+  const { page, errors, button, capture } = await openStudio(cleanup);
+  const selector = page.getByRole("combobox", { name: "Select workspace" });
+  const path = appOrigin + "/api/studio/overview";
+  async function overview(action, expected = 200) {
+    const [response] = await Promise.all([page.waitForResponse(r => r.url() === path), action()]);
+    assert.equal(response.status(), expected);
+    return response.json();
+  }
+  const settings = await overview(() => page.goto(appOrigin + "/settings", { timeout: 120_000 }));
+  const context = settings.session_context;
+  assert.deepEqual(new Set(context.allowed_workspace_ids), new Set([workspaceId, siblingId]));
+  assert.equal(context.workspace_id, workspaceId);
+  await selector.waitFor();
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(path, async route => {
+    const response = await route.fetch().catch(pending.reject);
+    if (!response) return;
+    pending.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await page.getByRole("button", { name: /^Account,/ }).click();
+    await page.getByRole("menuitem", { name: "Refresh workspace" }).click();
+    await pending.promise;
+    await selector.click();
+    const changed = await overview(() => page.getByRole("option", { name: siblingId }).click());
+    assert.equal(changed.workspace.id, siblingId);
+    await page.getByText("partner.example.test", { exact: true }).first().waitFor();
+  } finally {
+    release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  const syncs = page.waitForRequest(r => r.url() === appOrigin + "/api/studio/syncs");
+  await page.locator('a[href="/syncs"]:visible').first().click();
+  assert.equal(await (await syncs).headerValue("x-workspace-id"), siblingId);
+  await button("Sync drafts").waitFor();
+  const restored = await overview(() => page.reload());
+  assert.equal(restored.workspace.id, siblingId, "Reload silently switched the active workspace");
+  await button("New Klaviyo sync").waitFor();
+  await capture("workspace-reload");
+  await page.goto(appOrigin + "/settings");
+  await selector.waitFor();
+  allowed.delete(siblingId);
+  await overview(() => page.reload(), 403);
+  await button("Retry").waitFor();
+  assert.equal(await selector.count(), 0);
+  assert.equal(await page.getByText("partner.example.test", { exact: true }).count(), 0);
+  await overview(() => button("Retry").click(), 403);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button("Use default workspace").waitFor();
+  await capture("workspace-unavailable");
+  const recovered = await overview(() => button("Use default workspace").click());
+  assert.equal(recovered.workspace.id, workspaceId);
+  await page.getByText("studio.example.test", { exact: true }).first().waitFor();
+  assert.equal((await overview(() => page.reload())).workspace.id, workspaceId);
+  assert.deepEqual(fixture.vendor.requests, []);
+  assert.deepEqual(errors, []);
+  t.diagnostic("An overlapping refresh did not change the selected sync workspace. Reload restored it. Only an explicit choice after two denials opened the default.");
+});
+
 test("Removing a member while editing a plan stops Studio, API, CLI and MCP access", async t => {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
@@ -65,22 +161,7 @@ test("Removing a member while editing a plan stops Studio, API, CLI and MCP acce
   assert.equal(binding.status, 400);
   assert.deepEqual(await binding.json(), { error: "invalid_source_ids" });
 
-
-  const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
-  const engine = process.env.STUDIO_BROWSER ?? "chromium";
-  assert.ok(["chromium", "firefox"].includes(engine));
-  const browser = await tools("playwright-core")[engine].launch({ headless: true });
-  cleanup.defer(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  page.setDefaultTimeout(45_000);
-  const errors = [];
-  page.on("pageerror", e => errors.push(e.name));
-  const button = name => page.getByRole("button", { name, exact: true });
-  const capture = async name => {
-    if (!process.env.STUDIO_EVIDENCE_DIR) return;
-    await mkdir(process.env.STUDIO_EVIDENCE_DIR, { recursive: true });
-    await page.screenshot({ path: resolve(process.env.STUDIO_EVIDENCE_DIR, name + ".png") });
-  };
+  const { page, errors, button, capture, engine } = await openStudio(cleanup);
   await page.goto(appOrigin + "/schemas?tab=plans", { timeout: 120_000 });
   async function edit(eventName) {
     await button("Edit plan").click();

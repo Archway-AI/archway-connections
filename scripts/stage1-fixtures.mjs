@@ -36,7 +36,7 @@ async function listen(cleanup, handler) {
 
 // A one-use authorization code. Studio must perform its own PKCE exchange and both
 // the Studio proxy and the API independently verify the resulting signed token.
-async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId, directory) {
+async function consoleFixture(cleanup, appOrigin, { workspaceId, otherWorkspaceId, siblingId, directory }) {
   const { privateKey, publicKey } = rsa();
   const kid = "studio-fixture";
   const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" }] };
@@ -92,7 +92,8 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
         return res.writeHead(400).end();
       }
       const roles = { usr_stage1_viewer: "viewer", usr_stage1_admin: "admin" };
-      return send({ access_token: tokenFor(login.subject, roles[login.subject] ?? "owner"), expires_in: lifetime, token_type: "Bearer" });
+      const store = siblingId && login.subject === "usr_stage1" ? null : storeId;
+      return send({ access_token: tokenFor(login.subject, roles[login.subject] ?? "owner", orgId, store), expires_in: lifetime, token_type: "Bearer" });
     }
     res.writeHead(404).end();
   });
@@ -103,12 +104,15 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
       { storeId, orgId, tenantId: workspaceId },
       ...(otherWorkspaceId ? [{ storeId: otherStoreId, orgId: otherOrgId, tenantId: otherWorkspaceId }] : []),
     ]),
-    CONSOLE_ORG_GRANTS_JSON: JSON.stringify({ [orgId]: [workspaceId], ...(otherWorkspaceId ? { [otherOrgId]: [otherWorkspaceId] } : {}) }),
+    CONSOLE_ORG_GRANTS_JSON: JSON.stringify({
+      [orgId]: siblingId ? [workspaceId, siblingId] : [workspaceId],
+      ...(otherWorkspaceId ? { [otherOrgId]: [otherWorkspaceId] } : {}),
+    }),
   };
   const parsed = validateConsoleOidcConfig(env, { allowLoopbackHttp: true, storeScope: "optional" });
   assert.ok(parsed.ok);
   const access = directory
-    ? await directory({ orgId, storeId, workspaceId, otherOrgId, otherStoreId, otherWorkspaceId })
+    ? await directory({ orgId, storeId, workspaceId, siblingId, otherOrgId, otherStoreId, otherWorkspaceId })
     : { authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants) };
   const verifier = createConsoleOidcVerifier(parsed.config, { jwks, ...access });
   const otherKey = otherWorkspaceId ? tokenFor("usr_unrelated", "owner", otherOrgId, otherStoreId) : undefined;
@@ -306,7 +310,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory, subscriptionOrigin, cohortOrigin, retlDraftReviewers } = {}) {
+export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, siblingWorkspace = false, directory, subscriptionOrigin, cohortOrigin, retlDraftReviewers } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -350,7 +354,14 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
     admin: true, body: { slug: "unrelated", name: "Second shop", shop_domain: "unrelated.example.test" },
   }) : null;
   if (other) assert.equal(other.status, 201);
-  const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id, directory && (ids => directory(db.pool, ids)));
+  const sibling = siblingWorkspace ? await db.call("POST", "/admin/v1/workspaces", {
+    admin: true, body: { slug: "sibling", name: "Partner shop", shop_domain: "partner.example.test" },
+  }) : null;
+  if (sibling) assert.equal(sibling.status, 201);
+  const oidc = await consoleFixture(cleanup, appOrigin, {
+    workspaceId: ws.json.id, otherWorkspaceId: other?.json.id, siblingId: sibling?.json.id,
+    directory: directory && (ids => directory(db.pool, ids)),
+  });
   if (cohortOrigin !== undefined) {
     assert.match(cohortOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
     db.deps.cohortLoopbackOrigin = cohortOrigin;
@@ -376,6 +387,7 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   }, port);
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
+    siblingId: sibling?.json.id,
     nextReviewerLogin: oidc.nextReviewerLogin,
     nextAdminLogin: oidc.nextAdminLogin,
     draftAdminKey: oidc.draftAdminKey,
