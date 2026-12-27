@@ -115,8 +115,10 @@ export function StudioProvider({
   const [authError, setAuthError] = useState<string | null>(null);
   const [launchStoreId, setLaunchStoreId] = useState<string | null>(null);
   const [consoleSession, setConsoleSession] = useState<ConsoleSessionView | null>(null);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [overview, setOverview] = useState<StudioOverviewResponse | null>(null);
+  const activeWorkspaceId = overview?.session_context?.workspace_id ?? null;
+  const requestedWorkspace = useRef<string | null>(null);
+  const pendingOverview = useRef<AbortController | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const autoLaunchRef = useRef<string | null>(null);
@@ -145,7 +147,8 @@ export function StudioProvider({
     markOidcSignedOut();
     setConsoleSession(null);
     setOverview(null);
-    setActiveWorkspaceId(null);
+    pendingOverview.current?.abort();
+    requestedWorkspace.current = null;
     setAuthReason("signed_out");
     setAuthError(null);
     setAuthStatus("sign_in_required");
@@ -234,6 +237,8 @@ export function StudioProvider({
 
   const handleUnauthorizedError = useCallback((err: unknown) => {
     if (err instanceof StudioApiError && err.status === 401) {
+      pendingOverview.current?.abort();
+      requestedWorkspace.current = null;
       clearOidcSession();
       setConsoleSession(null);
       setOverview(null);
@@ -286,29 +291,47 @@ export function StudioProvider({
 
   const refreshOverview = useCallback(async () => {
     if (authStatus !== "authenticated") return;
+    const workspaceId = requestedWorkspace.current;
+    pendingOverview.current?.abort();
+    const controller = new AbortController();
+    pendingOverview.current = controller;
     setOverviewLoading(true);
     setOverviewError(null);
     try {
-      const data = await fetchJson<StudioOverviewResponse>("/api/studio/overview");
-      setOverview(data);
-      if (data.session_context?.workspace_id && !activeWorkspaceId) {
-        setActiveWorkspaceId(data.session_context.workspace_id);
+      const data = await studioFetch<StudioOverviewResponse>("/api/studio/overview", {
+        workspaceId, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const bound = data?.session_context?.workspace_id;
+      if (!bound || data.workspace?.id !== bound || (workspaceId && workspaceId !== bound)) {
+        setOverview(null);
+        throw new Error("Could not verify the selected workspace.");
       }
+      requestedWorkspace.current = bound;
+      setOverview(data);
     } catch (err) {
+      if (controller.signal.aborted) return;
+      handleUnauthorizedError(err);
+      if (err instanceof StudioApiError && err.status === 403) setOverview(null);
       setOverviewError(err instanceof Error ? err.message : "Failed to load workspace overview.");
     } finally {
-      setOverviewLoading(false);
+      if (!controller.signal.aborted) setOverviewLoading(false);
     }
-  }, [authStatus, fetchJson, activeWorkspaceId]);
+  }, [authStatus, handleUnauthorizedError]);
 
   useEffect(() => {
     if (authStatus !== "authenticated") return;
     void refreshOverview();
-  }, [authStatus, activeWorkspaceId, refreshOverview]);
+    return () => pendingOverview.current?.abort();
+  }, [authStatus, refreshOverview]);
 
   const selectWorkspaceId = useCallback((workspaceId: string) => {
-    setActiveWorkspaceId(workspaceId);
-  }, []);
+    const target = workspaceId.toLowerCase();
+    if (target === requestedWorkspace.current) return;
+    requestedWorkspace.current = target;
+    setOverview(null);
+    void refreshOverview();
+  }, [refreshOverview]);
 
   const value = useMemo<StudioContextValue>(
     () => ({

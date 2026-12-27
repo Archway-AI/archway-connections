@@ -181,17 +181,6 @@ function StudioWorkspaceFrame({
     document.documentElement.setAttribute("data-ds-mode", colorMode);
   }, [colorMode]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setSearchOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
   const {
     authStatus,
     authReason,
@@ -205,6 +194,22 @@ function StudioWorkspaceFrame({
     signInWithConsole,
     signOutConsole,
   } = useStudio();
+
+  const workspaceReady = authStatus === "authenticated" && activeWorkspaceId !== null;
+  useEffect(() => {
+    if (!workspaceReady) {
+      setSearchOpen(false);
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [workspaceReady]);
 
   const consoleFrame = useConsoleFrame(consoleSession?.expiresAt ?? null);
   const activeId = resolveActiveNavId(pathname);
@@ -284,7 +289,7 @@ function StudioWorkspaceFrame({
   }
 
   const storeControl: FrameStoreControl | undefined =
-    authStatus === "authenticated"
+    workspaceReady
       ? {
           kind: "fixed",
           name: activeStoreDisplay.name,
@@ -292,7 +297,8 @@ function StudioWorkspaceFrame({
         }
       : undefined;
 
-  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting";
+  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting" ||
+    (authStatus === "authenticated" && !workspaceReady && !overviewError);
 
   return (
     <>
@@ -313,11 +319,11 @@ function StudioWorkspaceFrame({
           },
         }}
         {...(storeControl ? { store: storeControl } : {})}
-        search={{
+        {...(workspaceReady ? { search: {
           label: "Search",
           shortcut: "⌘K",
           onOpen: () => setSearchOpen(true),
-        }}
+        } } : {})}
         account={{
           name: accountDisplayName,
           items: [
@@ -463,13 +469,13 @@ function StudioWorkspaceFrame({
                 </Button>
               </div>
             </div>
-          ) : (
-            <Fragment key={activeWorkspaceId ?? "ws"}>{children}</Fragment>
-          )}
+          ) : workspaceReady ? (
+            <Fragment key={activeWorkspaceId}>{children}</Fragment>
+          ) : null}
         </div>
       </AppFrame>
 
-      {authStatus === "authenticated" && searchOpen ? (
+      {workspaceReady && searchOpen ? (
         <StudioCommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
       ) : null}
     </>
