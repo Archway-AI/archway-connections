@@ -605,7 +605,7 @@ async function verifyUncertainSummary(t, page, { appOrigin, db, vendor }, storef
   await visible(page, "24h Accepted / Failed");
   await visible(page, /1 uncertain/);
   await screenshot(page, "14-uncertain-destinations");
-  await page.goto(appOrigin + "/debugger?event=product_view");
+  await page.goto(appOrigin + "/debugger?event=product_view", { waitUntil: "domcontentloaded" });
   const filters = page.getByRole("group", { name: "Filter by delivery status" });
   const inspect = id => page.getByRole("button", { name: "Inspect " + id, exact: true });
   await inspect(rehearsal.eventId).waitFor();
@@ -1199,11 +1199,17 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     };
     async function review(draft) {
       await reviewer.reload();
+      // The workspace toggle is visible before the client has loaded this sync.
+      await button(reviewer, "Draft history").waitFor();
       await click(reviewer, "Schedule drafts");
-      const detail = reviewer.waitForResponse(r => r.request().method() === "GET" &&
-        new URL(r.url()).pathname.endsWith("/drafts/" + draft.id));
-      await click(reviewer, "Review draft");
-      const row = await (await detail).json();
+      await button(reviewer, "Review draft").waitFor();
+      const [detail] = await Promise.all([
+        reviewer.waitForResponse(r => r.request().method() === "GET" &&
+          new URL(r.url()).pathname.endsWith("/drafts/" + draft.id)),
+        click(reviewer, "Review draft"),
+      ]);
+      assert.equal(detail.status(), 200);
+      const row = await detail.json();
       assert.deepEqual([row.id, row.is_author, row.can_approve, row.can_reject, row.stale], [draft.id, false, true, true, false]);
       await button(reviewer, "Approve change").waitFor();
     }
@@ -1226,6 +1232,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     await screenshot(author, "draft-author");
     assert.equal(await check("Pending after reload", true, 60), original);
     await author.reload();
+    await button(author, "Draft history").waitFor();
     await click(author, "Schedule drafts");
     await button(author, "Review draft").waitFor();
     await review(first);
