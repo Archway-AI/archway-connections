@@ -91,7 +91,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
           createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url") !== login.challenge) {
         return res.writeHead(400).end();
       }
-      return send({ access_token: tokenFor(login.subject), expires_in: lifetime, token_type: "Bearer" });
+      return send({ access_token: tokenFor(login.subject, login.subject === "usr_stage1_viewer" ? "viewer" : "owner"), expires_in: lifetime, token_type: "Bearer" });
     }
     res.writeHead(404).end();
   });
@@ -115,6 +115,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId,
     verifier, env, otherKey,
     // Bind the next test login to a second person at code issuance, before token exchange.
     nextReviewerLogin() { nextSubject = "usr_stage1_readback"; },
+    nextViewerLogin() { nextSubject = "usr_stage1_viewer"; },
     operatorKey: tokenFor("usr_stage1"),
     orgKey: directory && tokenFor("usr_stage1", "owner", orgId, null),
     readbackKey: tokenFor("usr_stage1_readback"),
@@ -257,7 +258,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory } = {}) {
+export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory, subscriptionOrigin } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -304,6 +305,10 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id, directory && (ids => directory(db.pool, ids)));
   const { adminKey: _adminKey, ...common } = db.deps;
   const deps = { ...common, consoleOidcVerifier: oidc.verifier, warehouseLoopbackOrigin: warehouse.origin };
+  if (subscriptionOrigin) {
+    assert.match(subscriptionOrigin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    deps.klaviyoSubscriptionTest = { workspaceId: ws.json.id, origin: subscriptionOrigin };
+  }
   const server = await startConnectionsServer({ host, port: 0, deps });
   cleanup.defer(() => server.close());
   const apiBaseUrl = "http://" + host + ":" + server.port;
@@ -314,6 +319,7 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
     nextReviewerLogin: oidc.nextReviewerLogin,
+    nextViewerLogin: oidc.nextViewerLogin,
     operatorKey: oidc.operatorKey,
     orgKey: oidc.orgKey,
     readbackKey: oidc.readbackKey,

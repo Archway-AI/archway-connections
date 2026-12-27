@@ -26,6 +26,7 @@ import type {
 } from "../../../lib/cdp-types.ts";
 import { errorText, useStudioWriteAccess } from "../../../lib/cdp-write-client.ts";
 import { describeJson, ErrorAlert, ReadOnlyBanner } from "../../audiences/write-ui.tsx";
+import { KlaviyoSubscriptions } from "../KlaviyoSubscriptions.tsx";
 import { ProfileControls } from "../ProfileControls.tsx";
 
 interface LinkedRecords {
@@ -255,6 +256,14 @@ export default function ProfileDetailPage() {
           </CardContent>
         </Card>
       </div>
+
+      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
+        <KlaviyoSubscriptions
+          key={`${activeWorkspaceId}:${detail.profile_id}`}
+          profileId={detail.profile_id}
+          canWrite={!access.loading && access.canWrite}
+        />
+      )}
 
       <Card>
         <CardHeader>

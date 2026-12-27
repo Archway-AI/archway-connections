@@ -101,6 +101,23 @@ If Action Ledger requires a warrant, the owner API returns HTTP 428 until it rec
 
 [CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
 
+## Rehearse email and SMS subscriptions
+
+The [Segment Subscribe Profile and Unsubscribe Profile actions](https://www.twilio.com/docs/segment/connections/destinations/catalog/actions-klaviyo) change marketing permission. They are separate from importing a profile, forwarding an event or adding a list member.
+
+Only the local browser fixture injects a subscription receiver for one isolated test workspace. Normal Studio and production deployments do not enable this module. The receiver accepts synthetic addresses only. The fixture never uses a Klaviyo credential.
+
+1. Open a seeded profile in Studio. **Klaviyo subscriptions** compares saved consent with the test receiver separately for email and SMS. Check the endpoint and saved consent status in the profile before reviewing a change. A viewer can compare states.
+2. A signed-in Console administrator or owner with operator access can select a ready action. Confirm only the named channel. The server checks the current review again. If the comparison changed, use **Check status** and review the new state.
+3. **Pending** means the receiver returned HTTP 202. **Uncertain** means the reply did not establish acceptance. Use **Check status** to read the receiver again. A refresh cannot resubmit a job. A lost reply with no observed effect stays unresolved for investigation.
+4. If a grant arrives after a withdrawal, review and confirm the unsubscribe separately. A later grant must never override a receiver opt-out or suppression. Neither action edits the Connections consent ledger.
+
+The fixture exercises one profile and channel per request against the [subscribe](https://developers.klaviyo.com/en/reference/bulk_subscribe_profiles), [unsubscribe](https://developers.klaviyo.com/en/reference/bulk_unsubscribe_profiles) and [profile lookup](https://developers.klaviyo.com/en/reference/get_profiles) shapes for revision `2026-10-15`. It excludes list selection, historical imports, batching, resubscription, actual opt-in messages and delivery. A real subscribe request can clear suppressions or trigger opt-in messages. Keep these tests separate from live account qualification.
+
+### Test API
+
+With the fixture running, read `GET /admin/v1/workspaces/{workspace}/cdp/profiles/{profileId}/klaviyo-subscriptions`. Each channel has saved consent, receiver status, an opaque revision, state, optional action and reason. Submit to the same path with `POST` using just `channel`, `action`, the reviewed `revision` and `confirm: true`. A stale review returns 409. The API never accepts an address or destination URL from that request. See the [CLI and MCP instructions](../packages/mcp/README.md#rehearse-one-klaviyo-subscription).
+
 ## Repeat the browser proof
 
 Use Node 24 or 26, pnpm, a disposable PostgreSQL 18 cluster, a built Archway Pixel ESM directory and a local Playwright installation with Chromium. Run from the repository root. The test creates and removes only its generated databases and runs the Next.js development server on loopback. Next may generate its standard app guidance file on first launch.
@@ -113,7 +130,10 @@ export PLAYWRIGHT_DIR=/path/to/project-with-playwright-core
 export ARCHWAY_PIXEL_DIST=/path/to/pixel/esm
 export STUDIO_EVIDENCE_DIR="$(mktemp -d)"
 pnpm test:stage1:studio
+pnpm test:subscriptions:studio
 ```
+
+The subscription test starts its own queue and synthetic profiles. It checks a delayed reply, a lost reply, stale confirmation, withdrawal and a separate approved change through each of CLI and MCP. Inspect `subscriptions.json` for the six requests and independent readbacks. Run `STUDIO_BROWSER=firefox pnpm test:subscriptions:studio` to repeat in Firefox.
 
 The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed. To repeat with Playwright Firefox installed, choose a fresh evidence directory and run `STUDIO_BROWSER=firefox pnpm test:stage1:studio`.
 

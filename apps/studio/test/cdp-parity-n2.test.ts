@@ -24,6 +24,10 @@ import { POST as postImportCsv } from "../src/app/api/studio/profiles/import-csv
 import { GET as getProfilesExport } from "../src/app/api/studio/profiles/export/route.ts";
 import { POST as postMerge } from "../src/app/api/studio/profiles/merge/route.ts";
 import { PATCH as patchAttributes } from "../src/app/api/studio/profiles/[profileId]/attributes/route.ts";
+import {
+  GET as getKlaviyoSubscriptions,
+  POST as postKlaviyoSubscription,
+} from "../src/app/api/studio/profiles/[profileId]/klaviyo-subscriptions/route.ts";
 import { POST as postSplit } from "../src/app/api/studio/profiles/[profileId]/split/route.ts";
 import {
   DELETE as deleteSuppressions,
@@ -162,6 +166,11 @@ const SAMPLES: Record<CdpWriteAction, Sample> = {
   profilePatch: { params: { profileId: PROFILE_ID }, contentType: "application/json", body: JSON.stringify({ ops: [{ op: "clearAll" }] }) },
   profileMerge: { params: {}, contentType: "application/json", body: JSON.stringify({ from_profile_id: PROFILE_ID, to_profile_id: SYNC_ID, reason: "anon_to_known" }) },
   profileSplit: { params: { profileId: PROFILE_ID }, contentType: "application/json", body: JSON.stringify({ id_type: "customer_id", id_value_norm: "c1" }) },
+  klaviyoSubscriptionTest: {
+    params: { profileId: PROFILE_ID },
+    contentType: "application/json",
+    body: JSON.stringify({ channel: "sms", action: "unsubscribe", revision: "a".repeat(64), confirm: true }),
+  },
   profileImport: { params: {}, contentType: "text/csv; charset=utf-8", body: "email\na@example.com\n", query: "source=csv&default_email_consent=subscribed&ignored=1" },
   suppressionsBulk: { params: {}, contentType: "application/json", body: JSON.stringify({ entries: [{ email: "a@example.com" }], channel: "email" }) },
   suppressionsRemove: { params: {}, contentType: "application/json", body: JSON.stringify({ channel: "email", email: "a@example.com" }) },
@@ -212,9 +221,10 @@ function buildWrite(action: CdpWriteAction, opts: BuildOptions = {}) {
 async function run(action: CdpWriteAction, opts: BuildOptions = {}, handler: Parameters<typeof stubBackend>[0] = undefined) {
   const stub = stubBackend(handler);
   const audit = auditCollector();
-  const built = buildWrite(action, opts);
+  const env = opts.env ?? (action === "klaviyoSubscriptionTest" ? { ...ENV, CONNECTIONS_BACKEND_AUTH_MODE: "oidc" } : ENV);
+  const built = buildWrite(action, { ...opts, env });
   const response = await handleCdpWrite(action, built.request, built.context, {
-    env: opts.env ?? ENV,
+    env,
     verifier,
     fetchImpl: stub.fetchImpl,
     auditSink: audit.auditSink,
@@ -407,8 +417,25 @@ describe("write guard: audit reason", () => {
 });
 
 describe("write forwarding", () => {
+  it("refuses to submit a test subscription with a static backend key", async () => {
+    const { response, calls } = await run("klaviyoSubscriptionTest", { env: ENV });
+    assert.equal(response.status, 403);
+    assert.equal(await errorOf(response), "operator_token_required");
+    assert.equal(calls.length, 0);
+  });
+
+  it("sends a confirmed test subscription to one profile without forwarding recipient overrides", async () => {
+    const sample = { ...SAMPLES.klaviyoSubscriptionTest, query: "email=override&channel=email" };
+    const { calls } = await run("klaviyoSubscriptionTest", { sample });
+    assert.equal(calls.length, 1);
+    const url = new URL(calls[0]!.url);
+    assert.equal(url.pathname, `/admin/v1/workspaces/${WS_A}/cdp/profiles/${PROFILE_ID}/klaviyo-subscriptions`);
+    assert.equal(url.search, "");
+    assert.equal(calls[0]!.body, sample.body);
+  });
+
   for (const action of ACTIONS) {
-    it(`${action}: forwards method, workspace URL, admin key and body`, async () => {
+    it(`${action}: forwards method, workspace URL, authorization and body`, async () => {
       const { response, calls, built } = await run(action, {}, () => jsonRes({ id: "new" }, 201));
       assert.equal(response.status, 201);
       assert.deepEqual(await response.json(), { id: "new" });
@@ -421,7 +448,7 @@ describe("write forwarding", () => {
         `/admin/v1/workspaces/${WS_A}${built.route.backendPath(built.sample.params)}`,
       );
       assert.equal(call.method, built.route.method);
-      assert.equal(call.headers["Authorization"], `Bearer ${ADMIN_KEY}`);
+      assert.equal(call.headers["Authorization"], `Bearer ${action === "klaviyoSubscriptionTest" ? built.token : ADMIN_KEY}`);
       assert.equal(call.headers["X-Workspace-Id"], WS_A);
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       if (built.route.body === "none") {
@@ -502,6 +529,7 @@ describe("write validation", () => {
     for (const [action, params] of [
       ["syncUpdate", { syncId: "not-a-uuid" }],
       ["profileSplit", { profileId: "nope" }],
+      ["klaviyoSubscriptionTest", { profileId: "../other" }],
       ["objectRecordsUpsert", { slug: "Bad-Slug" }],
     ] as const) {
       const { response, calls } = await run(action, { sample: { ...SAMPLES[action], params } });
@@ -742,6 +770,7 @@ describe("route files are wired to the guard", () => {
     ["PATCH profiles/[profileId]/attributes", "PATCH", patchAttributes],
     ["POST profiles/merge", "POST", postMerge],
     ["POST profiles/[profileId]/split", "POST", postSplit],
+    ["POST profiles/[profileId]/klaviyo-subscriptions", "POST", postKlaviyoSubscription],
     ["POST profiles/import-csv", "POST", postImportCsv],
     ["POST suppressions", "POST", postSuppressions],
     ["DELETE suppressions", "DELETE", deleteSuppressions],
@@ -749,6 +778,7 @@ describe("route files are wired to the guard", () => {
   ];
   const readRoutes: readonly (readonly [string, Handler])[] = [
     ["GET csrf", getCsrf],
+    ["GET profiles/[profileId]/klaviyo-subscriptions", getKlaviyoSubscriptions],
     ["GET audience-syncs", getSyncs],
     ["GET objects", getObjects],
     ["GET objects/[slug]/records", getObjectRecords],

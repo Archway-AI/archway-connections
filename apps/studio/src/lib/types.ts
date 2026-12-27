@@ -373,6 +373,7 @@ export interface ProfileJourneyRun {
 }
 
 export interface ProfileDetailResponse {
+  readonly klaviyo_subscription_test?: true;
   readonly profile_id: string;
   readonly collection: string;
   readonly as_of: string;

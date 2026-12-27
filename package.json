@@ -11,6 +11,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "node --test --test-concurrency=1 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\" \"scripts/stage1-*.test.mjs\"",
+    "test:subscriptions:studio": "node --test scripts/subscriptions-studio.mjs",
     "test:platform:studio": "node --test scripts/platform-studio.mjs",
     "test:stage1:studio": "node --test --test-concurrency=1 \"scripts/stage1-*.test.mjs\" scripts/stage1-studio.mjs",
     "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\" \"packages/cdp/src/**/*.test.ts\" \"packages/links/src/**/*.test.ts\" \"packages/studio/src/**/*.test.ts\" \"packages/web/src/**/*.test.ts\"",

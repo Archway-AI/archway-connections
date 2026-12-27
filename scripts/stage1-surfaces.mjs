@@ -296,3 +296,41 @@ export async function verifySurfaces({ apiBaseUrl: readbackUrl, readbackKey }, p
   verifySettings(api.config.resources, phase);
   return api.revision;
 }
+
+export async function compareSubscriptions({ apiBaseUrl, viewerKey }, profileId, expected) {
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const response = await fetch(apiBaseUrl + "/admin/v1/workspaces/studio/cdp/profiles/" + profileId + "/klaviyo-subscriptions", {
+    headers: { authorization: "Bearer " + viewerKey }, redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(response.status, 200);
+  const api = await response.json();
+  const cli = parse(await run(env, "cli", ["cdp", "klaviyo-subscriptions", "studio", profileId, "--json"]));
+  const mcp = await readMcp(env, "cdp_klaviyo_subscriptions", { profile_id: profileId });
+  for (const snapshot of [api, cli, mcp]) {
+    assert.ok(isDeepStrictEqual(snapshot, expected), "Subscription comparison disagrees with Studio");
+  }
+}
+
+export async function rehearseSubscription({ apiBaseUrl, operatorKey, viewerKey }, profileId, channel, fromCli) {
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const tool = "cdp_test_klaviyo_subscription";
+  const args = ["cdp", "test-klaviyo-subscription", "studio", profileId, channel.channel, channel.action,
+    "--revision", channel.revision, "--json"];
+  const input = { profile_id: profileId, channel: channel.channel, action: channel.action, revision: channel.revision };
+  const preview = parse(await run(env, "cli", args));
+  const proposal = await callMcp(env, tool, input);
+  assert.equal(proposal.structuredContent.status, "proposal_required");
+  assert.equal(preview.status, "proposal_required");
+  const digest = preview.decision_card.payload.digest;
+  assert.equal(proposal.structuredContent.decision_card.payload.digest, digest);
+  const viewer = { ...env, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const denied = await callMcp(viewer, tool, input);
+  const rejected = await callMcp(viewer, tool, {
+    ...input, approval_digest: denied.structuredContent.decision_card.payload.digest, confirm: true,
+  });
+  assert.equal(rejected.isError, true);
+  const saved = fromCli
+    ? parse(await run(env, "cli", [...args, "--confirm", "--approval-digest", digest]))
+    : (await callMcp(env, tool, { ...input, confirm: true, approval_digest: digest })).structuredContent;
+  assert.equal(saved.status, "pending");
+}

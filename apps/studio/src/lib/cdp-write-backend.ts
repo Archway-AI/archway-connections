@@ -51,6 +51,7 @@ export interface CdpWriteSpec {
   readonly backendPath: (params: Readonly<Record<string, string>>) => string;
   readonly body: BodyKind;
   readonly maxBodyBytes: number;
+  readonly requireOidc: boolean;
   readonly requireReason: boolean;
   readonly forwardReason: boolean;
   readonly query: readonly string[];
@@ -67,6 +68,7 @@ function spec(
     params: [],
     body: "json",
     maxBodyBytes: 256 * KIB,
+    requireOidc: false,
     requireReason: false,
     forwardReason: false,
     query: [],
@@ -100,6 +102,11 @@ export const CDP_WRITE_ROUTES = {
     params: ["profileId"],
     requireReason: true,
     forwardReason: true,
+  }),
+  klaviyoSubscriptionTest: spec("POST", (p) => `/cdp/profiles/${p["profileId"]}/klaviyo-subscriptions`, {
+    params: ["profileId"],
+    maxBodyBytes: KIB,
+    requireOidc: true,
   }),
   profileImport: spec("POST", () => "/cdp/profiles/import-csv", {
     body: "csv",
@@ -190,7 +197,7 @@ const WRITE_TIMEOUT_MS = 30_000;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
 
 type BackendTarget =
-  | { readonly ok: true; readonly baseUrl: string; readonly authorization: string }
+  | { readonly ok: true; readonly mode: "oidc" | "static"; readonly baseUrl: string; readonly authorization: string }
   | { readonly ok: false; readonly error: string };
 
 function resolveBackendTarget(env: EnvRecord, token: string): BackendTarget {
@@ -214,10 +221,10 @@ function resolveBackendTarget(env: EnvRecord, token: string): BackendTarget {
   }
   const baseUrl = rawBase.replace(/\/+$/, "");
   if (env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() === "oidc") {
-    return { ok: true, baseUrl, authorization: `Bearer ${token}` };
+    return { ok: true, mode: "oidc", baseUrl, authorization: `Bearer ${token}` };
   }
   const adminKey = env["CONNECTIONS_ADMIN_KEY"]?.trim();
-  if (adminKey) return { ok: true, baseUrl, authorization: `Bearer ${adminKey}` };
+  if (adminKey) return { ok: true, mode: "static", baseUrl, authorization: `Bearer ${adminKey}` };
   return { ok: false, error: "connections_backend_auth_unconfigured" };
 }
 
@@ -434,6 +441,7 @@ export async function handleCdpWrite(
 
   const target = resolveBackendTarget(env, auth.token);
   if (!target.ok) return finish(studioErrorResponse(target.error, 503));
+  if (route.requireOidc && target.mode !== "oidc") return finish(studioErrorResponse("operator_token_required", 403));
 
   const headers: Record<string, string> = {
     Accept: "application/json",

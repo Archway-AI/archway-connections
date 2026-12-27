@@ -13,6 +13,10 @@ import {
 import { GET as getCatalog } from "../src/app/api/studio/catalog/route.ts";
 import { GET as getConnectors } from "../src/app/api/studio/connectors/route.ts";
 import { GET as getEventsStream } from "../src/app/api/studio/events/stream/route.ts";
+import {
+  GET as getSubscriptionTest,
+  POST as applySubscriptionTest,
+} from "../src/app/api/studio/profiles/[profileId]/klaviyo-subscriptions/route.ts";
 import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
 import { GET as listWorkspaceDrafts } from "../src/app/api/studio/syncs/drafts/route.ts";
@@ -181,6 +185,28 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     if (jwksServer) {
       await new Promise<void>((resolve) => jwksServer!.close(() => resolve()));
     }
+  });
+
+  it("scopes test subscription comparisons to one workspace and requires a same-origin operator with CSRF", async () => {
+    const origin = "http://localhost:4450";
+    const url = `${origin}/api/studio/profiles/${SRC_A}/klaviyo-subscriptions`;
+    const context = { params: Promise.resolve({ profileId: SRC_A }) };
+    const headers = (org_role: string) => ({
+      Authorization: `Bearer ${signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role })}`,
+    });
+    const write = (role: string, from = origin) => new Request(url, {
+      method: "POST",
+      headers: { ...headers(role), Origin: from, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal((await getSubscriptionTest(new Request(url + "?workspace=" + WS_B, { headers: headers("owner") }), context)).status, 403);
+    const invalid = { params: Promise.resolve({ profileId: "../other" }) };
+    assert.equal((await getSubscriptionTest(new Request(url, { headers: headers("owner") }), invalid)).status, 400);
+    assert.equal((await applySubscriptionTest(write("member"), context)).status, 403);
+    assert.equal((await applySubscriptionTest(write("owner", "https://example.com"), context)).status, 403);
+    const noCsrf = await applySubscriptionTest(write("owner"), context);
+    assert.equal(noCsrf.status, 403);
+    assert.equal((await noCsrf.json()).error, "csrf_invalid");
   });
 
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {
