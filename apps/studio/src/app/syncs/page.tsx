@@ -22,7 +22,7 @@ import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
 import { CustomRun } from "./CustomRun.tsx";
-import { ScheduleDrafts } from "./ScheduleDrafts.tsx";
+import { SyncDrafts } from "./SyncDrafts.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
 
@@ -179,7 +179,7 @@ function WorkspaceSyncs() {
               <CardTitle>Reverse ETL warehouse syncs</CardTitle>
               <Button size="sm" variant="secondary" aria-expanded={draftScope === "workspace"}
                 onClick={() => setDraftScope(draftScope === "workspace" ? null : "workspace")}>
-                Schedule drafts
+                Sync drafts
               </Button>
             </div>
             <CardDescription>
@@ -189,7 +189,7 @@ function WorkspaceSyncs() {
           </CardHeader>
           <CardContent>
             {draftScope === "workspace" && (
-              <ScheduleDrafts syncs={syncs} refresh={loadSyncs} />
+              <SyncDrafts syncs={syncs} refresh={loadSyncs} />
             )}
             {!loading && syncs.length === 0 ? (
               <EmptyState
@@ -277,7 +277,7 @@ function WorkspaceSyncs() {
                       )}
 
                       {draftScope === sync.id && sync.klaviyo_test_revision && (
-                        <ScheduleDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
+                        <SyncDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
                       )}
 
                       {sync.klaviyo_test_revision ? (

@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Badge, Button, Input } from "@archwayai/ui/ui";
+import { Badge, Button, Checkbox, Input } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatTimestamp } from "../../lib/format.ts";
+import {
+  mappingIssue, matchesDraftChange, optionalColumns, type DraftProposal, type ProfileField,
+} from "../../lib/profile-mapping.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
-import type { RetlScheduleDraft as Draft, RetlScheduleDraftPage, RetlSyncRecord } from "../../lib/types.ts";
+import type { RetlSyncDraft as Draft, RetlSyncDraftPage, RetlSyncRecord } from "../../lib/types.ts";
 import { ScheduleOptions, scheduleLabel } from "./ScheduleOptions.tsx";
 
 type Decision = "approve" | "reject";
@@ -18,11 +21,82 @@ function draftPath(syncId: string) {
   return `/api/studio/syncs/${encodeURIComponent(syncId)}/drafts`;
 }
 
-function Proposal({ sync, disabled, submit }: {
+type ProposalProps = {
   sync: RetlSyncRecord;
   disabled: boolean;
-  submit: (minutes: number | null) => void;
-}) {
+  submit: (change: DraftProposal) => void;
+};
+
+function Proposal(props: ProposalProps) {
+  const [kind, setKind] = useState("schedule");
+  return (
+    <div className="space-y-3 border-b border-ds-line pb-3">
+      <label className="block max-w-48 space-y-1 font-medium text-ds-foreground">
+        <span>Draft type</span>
+        <select className={selectStyle} value={kind} disabled={props.disabled}
+          onChange={event => setKind(event.target.value)}>
+          <option value="schedule">Schedule</option>
+          <option value="mapping">Profile mapping</option>
+        </select>
+      </label>
+      {kind === "mapping" ? <MappingProposal {...props} /> : <ScheduleProposal {...props} />}
+    </div>
+  );
+}
+
+function MappingProposal({ sync, disabled, submit }: ProposalProps) {
+  const [field, setField] = useState<ProfileField>("first_name");
+  const [source, setSource] = useState("");
+  const [remove, setRemove] = useState(false);
+  const current = sync.column_mapping?.[field] ?? null;
+  const column = remove ? null : source.trim();
+  const issue = mappingIssue(sync, field, column);
+
+  function propose(event: FormEvent) {
+    event.preventDefault();
+    if (!disabled && !issue) submit({ mapping_change: { field, column } });
+  }
+
+  return (
+    <form onSubmit={propose} className="min-w-0 space-y-3">
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+        <label className="min-w-0 space-y-1 font-medium text-ds-foreground">
+          <span>Profile field</span>
+          <select className={selectStyle} value={field} disabled={disabled}
+            onChange={event => {
+              setField(event.target.value as ProfileField);
+              setSource("");
+              setRemove(false);
+            }}>
+            {optionalColumns.map(([label, value]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+        <label className="min-w-0 space-y-1 font-medium text-ds-foreground">
+          <span>Warehouse column</span>
+          <Input value={remove ? "" : source} maxLength={128} disabled={disabled || remove}
+            required={!remove} autoComplete="off" spellCheck={false} onChange={event => setSource(event.target.value)} />
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="min-w-0 break-all">Current column · <strong>{current ?? "Not mapped"}</strong></p>
+        {current !== null && (
+          <div className="flex items-center gap-2 font-medium text-ds-foreground">
+            <Checkbox id={`remove-mapping-${sync.id}`} checked={remove} disabled={disabled}
+              onCheckedChange={value => setRemove(value === true)} />
+            <label htmlFor={`remove-mapping-${sync.id}`}>Remove mapping</label>
+          </div>
+        )}
+      </div>
+      {issue && column !== "" && <p role="alert" className="text-ds-danger">{issue}</p>}
+      <p>{remove ? "Removing a mapping leaves existing values in Klaviyo untouched."
+        : "Enter a column from the saved query. Submitting checks the column without sending profiles."}{" "}
+        Another operator must approve the change before a run can use it.</p>
+      <Button size="sm" variant="ink" type="submit" disabled={disabled || !!issue}>Submit for review</Button>
+    </form>
+  );
+}
+
+function ScheduleProposal({ sync, disabled, submit }: ProposalProps) {
   const [selection, setSelection] = useState(String(sync.schedule_minutes ?? ""));
   const [custom, setCustom] = useState("");
   const minutes = selection === "" ? null : Number(selection === "custom" ? custom : selection);
@@ -31,11 +105,11 @@ function Proposal({ sync, disabled, submit }: {
 
   function propose(event: FormEvent) {
     event.preventDefault();
-    if (changed && !disabled) submit(minutes);
+    if (changed && !disabled) submit({ schedule_minutes: minutes });
   }
 
   return (
-    <form onSubmit={propose} className="space-y-2 border-b border-ds-line pb-3">
+    <form onSubmit={propose} className="space-y-2">
       <div className="flex flex-wrap items-end gap-2">
         <label className="min-w-0 space-y-1 font-medium text-ds-foreground">
           <span>Proposed schedule</span>
@@ -59,6 +133,37 @@ function Proposal({ sync, disabled, submit }: {
   );
 }
 
+function draftValues(draft: Draft) {
+  if ("mapping_change" in draft) {
+    const { field, before, after, current } = draft.mapping_change;
+    const label = optionalColumns.find(([, key]) => field === key)?.[0] ?? field;
+    return {
+      label, before: before ?? "Not mapped", after: after ?? "Not mapped",
+      current: draft.mapping_change.current_hidden ? "Column name hidden" : current ?? "Not mapped",
+    };
+  }
+  return {
+    label: "Schedule",
+    before: scheduleLabel(draft.before_schedule_minutes),
+    after: scheduleLabel(draft.proposed_schedule_minutes),
+    current: scheduleLabel(draft.current_schedule_minutes),
+  };
+}
+
+function confirmation(draft: Draft, decision: Decision) {
+  if ("mapping_change" in draft) {
+    if (decision === "reject") return "Reject this draft and keep the current mapping?";
+    const { label, after } = draftValues(draft);
+    return draft.mapping_change.after === null
+      ? `Remove the mapping for ${label} from future runs? Values already sent to Klaviyo will remain.`
+      : `Use “${after}” for ${label} from the next run? Changed profiles may be sent to the test destination.`;
+  }
+  if (decision === "reject") return "Reject this draft and leave the current schedule unchanged?";
+  return draft.proposed_schedule_minutes === null
+    ? "Stop scheduled runs? This test sync will only run manually."
+    : `Change the test schedule to “${scheduleLabel(draft.proposed_schedule_minutes)}”? An overdue run may start immediately.`;
+}
+
 function DraftReview({ review, disabled, choose, decide }: {
   review: Review;
   disabled: boolean;
@@ -71,21 +176,26 @@ function DraftReview({ review, disabled, choose, decide }: {
   const reviewer = canWrite && pending && !draft.is_author;
   const approve = reviewer && !draft.stale && draft.can_approve;
   const reject = reviewer && draft.can_reject;
+  const values = draftValues(draft);
 
   return (
     <div className="space-y-2 rounded-ds-sm border border-ds-line bg-ds-card p-3">
+      {"mapping_change" in draft && <p className="font-semibold text-ds-foreground">{values.label} · Warehouse column</p>}
       <dl className="grid gap-2 sm:grid-cols-3">
         {[
-          ["At submission", scheduleLabel(draft.before_schedule_minutes)],
-          ["Proposed", scheduleLabel(draft.proposed_schedule_minutes)],
-          ["Current", scheduleLabel(draft.current_schedule_minutes)],
+          ["At submission", values.before],
+          ["Proposed", values.after],
+          ["Current", values.current],
         ].map(([label, value]) => (
-          <div key={label}>
+          <div key={label} className="min-w-0">
             <dt>{label}</dt>
-            <dd className="aui-num font-semibold text-ds-foreground">{value}</dd>
+            <dd className="aui-num break-words font-semibold text-ds-foreground">{value}</dd>
           </div>
         ))}
       </dl>
+      {"mapping_change" in draft && draft.status === "approved" && (
+        <p>To undo this change, {draft.mapping_change.before === null ? "choose Remove mapping" : "use the original column"} in a new draft and ask another operator to approve it.</p>
+      )}
       <p>Draft ID <span className="aui-mono break-all">{draft.id}</span></p>
       {draft.decided_at && <p className="aui-num">{labels[draft.status]} {formatTimestamp(draft.decided_at)}</p>}
       {pending && draft.stale && <p className="font-medium text-ds-foreground">This draft is out of date.</p>}
@@ -101,12 +211,7 @@ function DraftReview({ review, disabled, choose, decide }: {
       )}
       {decision && (decision === "approve" ? approve : reject) && (
         <>
-          <p className="text-ds-foreground">
-            {decision === "reject" ? "Reject this draft and leave the current schedule unchanged?"
-              : draft.proposed_schedule_minutes === null
-                ? "Stop scheduled runs? This test sync will only run manually."
-                : `Change the test schedule to “${scheduleLabel(draft.proposed_schedule_minutes)}”? An overdue run may start immediately.`}
-          </p>
+          <p className="break-words text-ds-foreground">{confirmation(draft, decision)}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant={decision === "approve" ? "ink" : "danger"} disabled={disabled}
               onClick={() => decide(decision)}>
@@ -120,18 +225,18 @@ function DraftReview({ review, disabled, choose, decide }: {
   );
 }
 
-export function ScheduleDrafts({ sync, syncs, refresh }: {
+export function SyncDrafts({ sync, syncs, refresh }: {
   sync?: RetlSyncRecord;
   syncs: readonly RetlSyncRecord[];
   refresh: () => Promise<void>;
 }) {
   const { fetchJson, mutateJson, canWrite } = useStudio();
   const [status, setStatus] = useState<Filter>(sync ? "" : "pending");
-  const [page, setPage] = useState<RetlScheduleDraftPage | null>(null);
+  const [page, setPage] = useState<RetlSyncDraftPage | null>(null);
   const [trail, setTrail] = useState<string[]>([]);
   const [review, setReview] = useState<Review | null>(null);
   const [busy, setBusy] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | { column: string } | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
   const latest = useRef(0);
   const syncId = sync?.id;
@@ -149,7 +254,7 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
     const cursor = cursors.at(-1);
     if (cursor) params.set("cursor", cursor);
     try {
-      const result = await fetchJson<RetlScheduleDraftPage>(`${path}?${params}`);
+      const result = await fetchJson<RetlSyncDraftPage>(`${path}?${params}`);
       if (request !== latest.current) return;
       if (!Array.isArray(result.drafts) || result.drafts.some(draft => syncId && draft.sync_id !== syncId)) {
         throw new Error("Invalid draft list");
@@ -157,7 +262,7 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
       setPage(result);
       setTrail(cursors);
     } catch {
-      if (request === latest.current) setError("Could not load schedule drafts. Refresh drafts to try again.");
+      if (request === latest.current) setError("Could not load sync drafts. Refresh drafts to try again.");
     } finally {
       if (request === latest.current) setBusy(false);
     }
@@ -195,7 +300,7 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
     }
   }
 
-  async function write(action: { schedule_minutes: number | null } | { draft: Draft; decision: Decision }) {
+  async function write(action: DraftProposal | { draft: Draft; decision: Decision }) {
     if (busy || !canWrite) return;
     setBusy(true);
     setError(null);
@@ -203,23 +308,30 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
     try {
       if ("draft" in action) {
         const { draft, decision } = action;
+        const proposal = "mapping_change" in draft
+          ? { mapping_change: { field: draft.mapping_change.field, column: draft.mapping_change.after } }
+          : { schedule_minutes: draft.proposed_schedule_minutes };
         const saved = await mutateJson<Draft>(`${draftPath(draft.sync_id)}/${encodeURIComponent(draft.id)}/${decision}`, {
-          method: "POST", body: { draft_version: draft.draft_version, resource_version: draft.resource_version },
+          method: "POST", body: {
+            draft_version: draft.draft_version, resource_version: draft.resource_version,
+            ...("mapping_change" in draft && proposal),
+          },
         });
         const expected = decision === "approve" ? "approved" : "rejected";
         if (saved.id !== draft.id || saved.sync_id !== draft.sync_id ||
-            saved.draft_version !== draft.draft_version || saved.is_author || saved.status !== expected) {
+            saved.draft_version !== draft.draft_version || saved.is_author || saved.status !== expected ||
+            !matchesDraftChange(saved, proposal)) {
           throw new Error("Unconfirmed decision");
         }
-        setReceipt(`Schedule change ${expected}.`);
+        setReceipt(`${"mapping_change" in draft ? "Mapping" : "Schedule"} change ${expected}.`);
       } else {
         if (!sync?.enabled || !sync.klaviyo_test_revision) return;
         const saved = await mutateJson<Draft>(draftPath(sync.id), {
           method: "POST", body: { ...action, revision: sync.klaviyo_test_revision },
         });
         if (saved.sync_id !== sync.id || !saved.is_author || saved.status !== "pending" ||
-            saved.proposed_schedule_minutes !== action.schedule_minutes) throw new Error("Unconfirmed submission");
-        setReceipt("Draft submitted for review.");
+            !matchesDraftChange(saved, action)) throw new Error("Unconfirmed submission");
+        setReceipt("mapping_change" in action ? "Mapping submitted for review." : "Draft submitted for review.");
       }
       await refresh();
       await load("draft" in action ? status : "", []);
@@ -231,6 +343,8 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
         setError("Action Ledger requires a warrant. Complete this change through the owner API.");
       } else if (err instanceof StudioApiError && err.status === 403) {
         setError("You do not have permission to make this change.");
+      } else if ("mapping_change" in action && err instanceof StudioApiError && [400, 422].includes(err.status)) {
+        setError({ column: "Check that the saved query returns the column and its values fit the profile field." });
       } else {
         setError("Could not confirm this change. Refresh drafts to check the result.");
       }
@@ -244,11 +358,11 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
   const canPropose = page && trail.length === 0 && (status === "" || status === "pending") &&
     !page.drafts.some(draft => draft.status === "pending");
   return (
-    <section aria-label={sync ? `Schedule drafts for ${sync.name}` : "Schedule drafts"}
+    <section aria-label={sync ? `Sync drafts for ${sync.name}` : "Sync drafts"}
       className="my-3 min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-subtle/40 p-3 text-xs text-ds-muted">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-ds-foreground">
-          {sync ? "Schedule changes" : "Schedule drafts for this workspace"}
+          {sync ? "Schedule and profile changes" : "Sync drafts for this workspace"}
         </h3>
         <Button size="sm" variant="ghost" disabled={busy}
           onClick={() => {
@@ -258,8 +372,10 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
           }}>Refresh drafts</Button>
       </div>
       {sync?.enabled && canWrite && canPropose && (
-        <Proposal sync={sync} key={sync.klaviyo_test_revision} disabled={busy || !!error}
-          submit={schedule_minutes => void write({ schedule_minutes })} />
+        <div onChange={() => { if (error && typeof error !== "string") setError(null); }}>
+          <Proposal sync={sync} key={sync.klaviyo_test_revision} disabled={busy || typeof error === "string"}
+            submit={change => void write(change)} />
+        </div>
       )}
       <label className="flex flex-wrap items-center gap-2">
         <span>Draft status</span>
@@ -272,13 +388,14 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
         </select>
       </label>
       {receipt && <p role="status" className="font-medium text-ds-foreground">{receipt}</p>}
-      {error && <p role="alert" className="text-ds-danger">{error}</p>}
+      {error && <p role="alert" className="text-ds-danger">{typeof error === "string" ? error : error.column}</p>}
       {busy && <p role="status">Updating drafts…</p>}
       {page?.drafts.length === 0 && <p>No matching drafts.</p>}
       <ol className="divide-y divide-ds-line">
         {page?.drafts.map(draft => {
           const open = review?.draft.id === draft.id;
           const pending = draft.status === "pending";
+          const values = draftValues(draft);
           return (
             <li key={draft.id} className="min-w-0 space-y-2 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -287,7 +404,7 @@ export function ScheduleDrafts({ sync, syncs, refresh }: {
                     {syncs.find(item => item.id === draft.sync_id)?.name ?? draft.sync_id}
                   </strong>}
                   <Badge tone={pending ? "warn" : draft.status === "approved" ? "ok" : "neutral"}>{labels[draft.status]}</Badge>
-                  <span className="aui-num">{scheduleLabel(draft.before_schedule_minutes)} → {scheduleLabel(draft.proposed_schedule_minutes)}</span>
+                  <span className="aui-num min-w-0 break-words">{values.label} · {values.before} → {values.after}</span>
                   <time className="aui-num" dateTime={draft.created_at}>{formatTimestamp(draft.created_at)}</time>
                 </div>
                 <Button variant="secondary" size="sm" aria-expanded={open} disabled={busy}

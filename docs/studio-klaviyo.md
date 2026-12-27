@@ -119,19 +119,31 @@ For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel
 
 Use **Draft history** on an enabled test sync to propose a different interval. **Manual** stops automatic runs and keeps the sync enabled. A custom interval can be 1 to 10,080 minutes. Choose **Submit for review**. The existing schedule keeps running while the draft is pending. Each sync can have one pending draft.
 
-A different Console owner or admin opens **Schedule drafts** in **Warehouse syncs**, then **Review draft**. Compare the schedule at submission with the proposal and the current schedule. **Go back** dismisses confirmation. **Approve change** followed by **Confirm approval** applies the interval. A shorter interval may make the sync due at the next poll. **Reject change** followed by **Confirm rejection** closes the draft without changing the schedule.
+A different Console owner or admin opens **Sync drafts** in **Warehouse syncs**, then **Review draft**. Compare the schedule at submission with the proposal and the current schedule. **Go back** dismisses confirmation. **Approve change** followed by **Confirm approval** applies the interval. A shorter interval may make the sync due at the next poll. **Reject change** followed by **Confirm rejection** closes the draft without changing the schedule.
 
 If the sync changed during review, choose **Refresh drafts** and reopen the draft. A stale proposal can be rejected. Submit a new draft against current settings to try again. To undo an approved schedule change, submit the previous interval and have a different operator review it. Pausing stays available without waiting for review.
 
-A draft cannot edit SQL, change mappings or enable a paused destination. Approval itself does not read the warehouse, send profiles or advance the checkpoint. The review is specific to this workflow. It does not impose a workspace-wide approval policy on other configuration paths.
+A schedule draft changes only the interval. Approval never reads the warehouse, sends profiles or advances the checkpoint. Other configuration paths have separate permissions.
+
+### Review a profile mapping
+
+Use **Draft history** on an enabled Klaviyo test sync. Choose **Profile mapping** under **Draft type** and select a first name, last name, city, region, postal code or country field. Enter a column returned by the saved model or choose **Remove mapping**. Neither option can change the SQL, the customer key, email, consent or custom properties.
+
+**Submit for review** checks a new column against the saved query in the test warehouse. If the preview fails, correct the column and resubmit. Removing a field needs no warehouse read. The previous mapping stays active during review. A pending mapping and a pending schedule cannot coexist on the same sync.
+
+Another Console owner or admin opens **Sync drafts** and compares the original, proposed and current column in **Review draft**. Confirm approval or rejection. If the sync or destination changed, refresh and reject the stale draft before submitting a replacement. Approval keeps the existing checkpoint and schedule. The next run can send changed profiles.
+
+Removing a mapping omits the field from future writes. A previously sent value can remain in Klaviyo. To roll back, submit the original column as a new draft using the latest sync revision. If the field had no previous column, choose **Remove mapping**. After independent approval, verify the mapping and check the next run. If a field shares its column with another mapping, you cannot replace or remove it here because a draft could not restore it.
+
+Apply migration `0041_retl_profile_mapping_drafts.sql` and upgrade every API instance before allowing mapping submissions in Studio, the CLI or MCP. Older servers can reject a mapping as a stale schedule. Keep a compatible API running during a client rollback. Each mapping decision includes the field and proposed column as well as both review versions. A schedule-only client cannot approve a mapping.
 
 If Action Ledger requires a warrant, the owner API returns HTTP 428 until it receives the required warrant. Studio, the CLI and MCP do not forward warrants for this operation. The same operator and version checks apply through the owner API.
 
-[CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
+[CLI and MCP instructions](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator) cover both list scopes, draft inspection and confirmed decisions. The owner API exposes workspace drafts at `GET /admin/v1/workspaces/{workspace}/retl/drafts` and per-sync drafts at `GET /admin/v1/workspaces/{workspace}/retl/syncs/{syncId}/drafts`. Listings are newest first. To inspect one draft, append its ID. Review the latest detail before posting a decision with both returned versions.
 
 ### Delete a paused warehouse sync
 
-Use **Pause sync** if you expect to resume from the same checkpoint. Deleting a sync permanently removes its model configuration, checkpoint rows, runs, schedule drafts and custom run requests. It disables the source and leaves the dedicated test destination disabled. They remain tied to past events and deliveries. Existing consent decisions and Klaviyo profiles stay unchanged.
+Use **Pause sync** if you expect to resume from the same checkpoint. Deleting a sync permanently removes its model configuration, checkpoint rows, runs, sync drafts and custom run requests. It disables the source and leaves the dedicated test destination disabled. They remain tied to past events and deliveries. Existing consent decisions and Klaviyo profiles stay unchanged.
 
 1. Sign in through Console as an organization owner or admin with local operator access. Choose a test Warehouse → Klaviyo sync. Settle unresolved deliveries and close pending drafts. Pause the sync and confirm the pause.
 2. Select **Review deletion**. Verify the sync name and the four record counts. Resolve any blockers. If you need the history, cancel and leave the sync paused.

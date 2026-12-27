@@ -1,7 +1,7 @@
 export const impactLabels = {
   checkpoint_rows: "Checkpoint rows",
   runs: "Runs",
-  drafts: "Schedule drafts",
+  drafts: "Sync drafts",
   triggers: "Custom run requests",
 };
 
@@ -12,7 +12,7 @@ export const blockerMessages = {
   active_run: "Wait for the current run to finish.",
   unsettled_deliveries: "Settle outstanding deliveries in Destinations.",
   dependent_syncs: "Remove dependencies on this sync.",
-  pending_drafts: "Resolve pending schedule drafts.",
+  pending_drafts: "Resolve pending sync drafts.",
   queued_runs: "Resolve queued custom runs.",
   route_changed: "Check the source and its test destination.",
 };

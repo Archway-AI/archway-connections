@@ -4,6 +4,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount } from "../../lib/format.ts";
+import { optionalColumns } from "../../lib/profile-mapping.ts";
 import type { RetlRun, RetlSyncRecord } from "../../lib/types.ts";
 import { ScheduleOptions } from "./ScheduleOptions.tsx";
 import { confirmedCancellation } from "./run-outcome.ts";
@@ -23,14 +24,6 @@ type Refresh = { refresh: () => Promise<void> };
 
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
 const maxProperties = 32;
-const optionalColumns = [
-  ["First name", "first_name"],
-  ["Last name", "last_name"],
-  ["City", "city"],
-  ["Region", "region"],
-  ["Postal code", "postal_code"],
-  ["Country", "country"],
-] as const;
 
 export function KlaviyoSetup({ refresh }: Refresh) {
   const { mutateJson, refreshOverview } = useStudio();

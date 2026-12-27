@@ -1,3 +1,5 @@
+import type { MappingReview, ProfileField } from "./profile-mapping.ts";
+
 export interface StudioSessionContext {
   readonly actor: string;
   readonly org_id: string;
@@ -587,13 +589,10 @@ export interface RetlRunPage {
   readonly next_cursor: string | null;
 }
 
-export interface RetlScheduleDraft {
+export type RetlSyncDraft = {
   readonly id: string;
   readonly sync_id: string;
   readonly status: "pending" | "approved" | "rejected";
-  readonly before_schedule_minutes: number | null;
-  readonly proposed_schedule_minutes: number | null;
-  readonly current_schedule_minutes: number | null;
   readonly draft_version: string;
   readonly resource_version: string;
   readonly created_at: string;
@@ -602,10 +601,14 @@ export interface RetlScheduleDraft {
   readonly can_approve: boolean;
   readonly can_reject: boolean;
   readonly stale: boolean;
-}
+} & ({
+  readonly before_schedule_minutes: number | null;
+  readonly proposed_schedule_minutes: number | null;
+  readonly current_schedule_minutes: number | null;
+} | { readonly mapping_change: MappingReview });
 
-export interface RetlScheduleDraftPage {
-  readonly drafts: readonly RetlScheduleDraft[];
+export interface RetlSyncDraftPage {
+  readonly drafts: readonly RetlSyncDraft[];
   readonly next_cursor: string | null;
 }
 
@@ -620,7 +623,7 @@ export interface RetlSyncRecord {
   readonly query_sql: string;
   readonly primary_key_column: string;
   readonly column_mapping?: Readonly<Partial<Record<
-    "user_id" | "email" | "first_name" | "last_name" | "city" | "region" | "postal_code" | "country" | "consent_scope", string
+    "user_id" | "email" | ProfileField | "consent_scope", string
   >> & { traits?: Readonly<Record<string, string>> }>;
   readonly event_name: string;
   readonly event_type: string;
