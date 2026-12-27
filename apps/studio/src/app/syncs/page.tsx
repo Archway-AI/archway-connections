@@ -109,6 +109,7 @@ function WorkspaceSyncs() {
       const res = await fetchJson<SyncsResponse>("/api/studio/syncs");
       if (request !== latestLoad.current) return;
       setData(res);
+      setDeletedName(name => name && res.syncs.some(sync => sync.name === name) ? null : name);
       if (
         !defaultTabAppliedRef.current &&
         res.syncs.length === 0 &&

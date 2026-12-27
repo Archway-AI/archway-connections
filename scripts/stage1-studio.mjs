@@ -1544,7 +1544,6 @@ test("Review a paused sync, reject stale deletion and recover the receipt withou
     assert.equal(retried.status(), 200);
     assert.deepEqual(await retried.json(), receipt);
     await visible(page, "Klaviyo profiles are unchanged.");
-    await page.reload();
     await button(page, "New Klaviyo sync").waitFor();
     const { config } = await verifyConfigAccess(apiBaseUrl, readbackKey);
     assert.deepEqual(config.resources.retlSyncs, []);
@@ -1553,6 +1552,8 @@ test("Review a paused sync, reject stale deletion and recover the receipt withou
 
     const replacement = await start();
     assert.notEqual(replacement, id);
+    await button(page, "Pause sync").waitFor();
+    assert.equal(await page.getByText("Klaviyo profiles are unchanged.").count(), 0);
     await Promise.all([confirm(true), confirm(false)]);
     await page.reload();
     await page.getByText(name, { exact: true }).first().waitFor();
