@@ -55,9 +55,10 @@ export async function startReceiver(cleanup) {
     const existing = profiles.get(external_id);
     const row = existing ?? { type: "profile", id: "P" + (profiles.size + 1), attributes: { external_id, first_name: null } };
     if (first_name !== undefined) row.attributes.first_name = first_name;
-    const { last_name, location } = profile.attributes;
+    const { last_name, location, properties } = profile.attributes;
     if (last_name !== undefined) row.attributes.last_name = last_name;
     if (location !== undefined) row.attributes.location = location;
+    if (properties !== undefined) row.attributes.properties = { ...row.attributes.properties, ...properties };
     profiles.set(external_id, row);
     if (!event) return [existing ? 200 : 201, { data: row }];
 

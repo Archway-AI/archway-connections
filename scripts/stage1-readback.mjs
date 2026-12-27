@@ -101,6 +101,12 @@ export async function verifyReadback({ profiles, absent, ...target }) {
           ["city", "region", "zip", "country"].includes(key) && typeof value === "string"), "expectations");
       fields.add("location");
     }
+    if (profile.properties !== undefined) {
+      check(record(profile.properties) && Object.keys(profile.properties).length > 0 &&
+        Object.entries(profile.properties).every(([name, value]) =>
+          name.trim() && (typeof value === "string" || typeof value === "boolean" || Number.isFinite(value))), "expectations");
+      fields.add("properties");
+    }
     expected.set(profile.externalId, profile);
   }
   const ids = [...expected.keys(), ...absent];
@@ -121,6 +127,11 @@ export async function verifyReadback({ profiles, absent, ...target }) {
     if (profile.location !== undefined) {
       check(record(row.attributes.location) &&
         Object.entries(profile.location).every(([key, value]) => row.attributes.location[key] === value), "profiles");
+    }
+    if (profile.properties !== undefined) {
+      const stored = row.attributes.properties;
+      check(record(stored) && Object.entries(profile.properties).every(([name, value]) =>
+        Object.hasOwn(stored, name) && stored[name] === value), "profiles");
     }
     expected.delete(profile.externalId);
     profileIds.set(row.id, profile);

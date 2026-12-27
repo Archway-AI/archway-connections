@@ -56,6 +56,23 @@ test("verifies mapped names and location, including leading zeros in postal code
   await assert.rejects(verifyReadback(args), /failed at profiles/);
 });
 
+test("reads typed custom profile properties and fails on missing or coerced values", async () => {
+  const { args, rows, requests } = fixture();
+  args.profiles = structuredClone(profiles);
+  args.profiles[1].properties = { "Loyalty tier": "Gold", VIP: false, Points: 0 };
+  const stored = rows.profiles[1].attributes;
+  stored.properties = { ...args.profiles[1].properties, Unrelated: "OK" };
+  await verifyReadback(args);
+  assert.equal(requests[2].url.searchParams.get("fields[profile]"), "external_id,first_name,properties");
+  stored.properties.VIP = "false";
+  await assert.rejects(verifyReadback(args), /failed at profiles/);
+  stored.properties.VIP = false;
+  delete stored.properties.Points;
+  await assert.rejects(verifyReadback(args), /failed at profiles/);
+  args.profiles[1].properties = {};
+  await assert.rejects(verifyReadback(args), /failed at expectations/);
+});
+
 test("reads only the fixed account, flows and scoped receipts, matching out of order", async () => {
   const { args, requests } = fixture();
   assert.deepEqual(await verifyReadback(args), { profiles: 2, events: 2 });

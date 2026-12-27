@@ -10,6 +10,7 @@ type Preview = { revision: string; rows: number; marketing: number; held: number
 type Refresh = { refresh: () => Promise<void> };
 
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
+const maxProperties = 32;
 const optionalColumns = [
   ["First name", "first_name"],
   ["Last name", "last_name"],
@@ -26,10 +27,29 @@ export function KlaviyoSetup({ refresh }: Refresh) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
+  const [propertyRows, setPropertyRows] = useState<number[]>([]);
+
+  function invalidatePreview() {
+    setPreview(null);
+    setError(null);
+  }
+
+  function changeRows(rows: number[]) {
+    setPropertyRows(rows);
+    invalidatePreview();
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const properties = propertyRows.map(id => [
+      String(form.get(`property_${id}`)).trim(),
+      form.get(`column_${id}`),
+    ] as const);
+    if (new Set(properties.map(([name]) => name.toLowerCase())).size !== properties.length) {
+      setError("Use a different name for each Klaviyo property.");
+      return;
+    }
     const definition = {
       name: form.get("name"),
       driver: form.get("driver"),
@@ -41,6 +61,7 @@ export function KlaviyoSetup({ refresh }: Refresh) {
         email: form.get("email"),
         consent_scope: form.get("consent_scope"),
         ...Object.fromEntries(optionalColumns.map(([, name]) => [name, form.get(name) || undefined])),
+        ...(properties.length > 0 && { traits: Object.fromEntries(properties) }),
       },
       schedule_minutes: Number(form.get("schedule")) || null,
     };
@@ -79,8 +100,7 @@ export function KlaviyoSetup({ refresh }: Refresh) {
             onClick={() => {
               setOpen(!open);
               setReceipt(null);
-              setError(null);
-              setPreview(null);
+              changeRows([]);
             }}>
             {open ? "Cancel" : "New Klaviyo sync"}
           </Button>
@@ -92,7 +112,7 @@ export function KlaviyoSetup({ refresh }: Refresh) {
       </CardHeader>
       {open ? (
         <CardContent>
-          <form onSubmit={submit} onChange={() => { setPreview(null); setError(null); }}>
+          <form onSubmit={submit} onChange={invalidatePreview}>
             <fieldset disabled={busy} className="min-w-0 space-y-4">
               <div className="grid gap-3 text-xs font-medium sm:grid-cols-2 lg:grid-cols-4">
                 <label className="min-w-0 space-y-1">
@@ -164,6 +184,36 @@ export function KlaviyoSetup({ refresh }: Refresh) {
                   ))}
                 </div>
               </fieldset>
+              <fieldset className="min-w-0 space-y-3">
+                <legend className="text-sm font-semibold">Custom profile properties</legend>
+                <p className="text-xs text-ds-muted">
+                  Map up to {maxProperties} extra columns from your query. Keep IDs, consent and standard profile fields separate.
+                  Null values leave existing properties unchanged.
+                </p>
+                {propertyRows.map((id, index) => (
+                  <div key={id} className="grid items-end gap-2 text-xs font-medium sm:grid-cols-[1fr_1fr_auto]">
+                    <label className="min-w-0 space-y-1">
+                      <span>Warehouse column {index + 1}</span>
+                      <Input name={`column_${id}`} required autoFocus maxLength={128} placeholder="tier" pattern=".*\S.*" />
+                    </label>
+                    <label className="min-w-0 space-y-1">
+                      <span>Klaviyo property {index + 1}</span>
+                      <Input name={`property_${id}`} required maxLength={64} placeholder="Loyalty tier"
+                        pattern="[A-Za-z][A-Za-z0-9 _\-]*"
+                        title="Start with a letter. Use letters, numbers, spaces, underscores or hyphens." />
+                    </label>
+                    <Button type="button" size="sm" variant="ghost" className="justify-self-end"
+                      aria-label={`Remove property ${index + 1}`}
+                      onClick={() => changeRows(propertyRows.filter(row => row !== id))}>
+                      Remove
+                    </Button>
+                  </div>
+                ))}
+                <Button type="button" size="sm" variant="secondary" disabled={propertyRows.length >= maxProperties}
+                  onClick={() => changeRows([...propertyRows, (propertyRows.at(-1) ?? 0) + 1])}>
+                  Add property
+                </Button>
+              </fieldset>
               {preview ? (
                 <div role="status" className="space-y-1 rounded-ds-sm bg-ds-subtle p-3 text-sm">
                   <p className="aui-num font-semibold">
@@ -200,6 +250,12 @@ export function KlaviyoProfileColumns({ sync }: { sync: RetlSyncRecord }) {
               <dd className="aui-mono break-all">{mapping[key]}</dd>
             </div>
           ))}
+        {Object.entries(mapping.traits ?? {}).map(([name, column]) => (
+          <div key={name}>
+            <dt className="break-all text-ds-muted">{name}</dt>
+            <dd className="aui-mono break-all">{column}</dd>
+          </div>
+        ))}
       </dl>
     </details>
   );

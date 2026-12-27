@@ -642,7 +642,7 @@ async function warehouse(t, page, fixture, web) {
   await click(page, "New Klaviyo sync");
   await page.getByRole("combobox", { name: "Schedule" }).selectOption("15");
   await page.getByLabel("Model SQL").fill(
-    "SELECT row_id, user_id, email, first_name, surname, town, state_code, postcode, nation, consent_scope FROM warehouse_profiles");
+    "SELECT row_id, user_id, email, first_name, surname, town, state_code, postcode, nation, tier, is_vip, balance, consent_scope FROM warehouse_profiles");
   await page.getByLabel("Primary key", { exact: true }).fill("row_id");
   await page.getByLabel("Klaviyo external ID column").fill("user_id");
   await page.getByLabel("Last name column").fill("surname");
@@ -653,12 +653,27 @@ async function warehouse(t, page, fixture, web) {
   await visible(page, "Start with silent baseline");
   await page.getByLabel("Postal code column").fill("postcode");
   assert.equal(await button(page, "Start with silent baseline").count(), 0);
+  for (const [n, column, property] of [[1, "tier", "Loyalty tier"], [2, "is_vip", "VIP"], [3, "balance", "vip"]]) {
+    await click(page, "Add property");
+    await page.getByLabel("Warehouse column " + n, { exact: true }).fill(column);
+    await page.getByLabel("Klaviyo property " + n, { exact: true }).fill(property);
+  }
+  await click(page, "Preview profiles");
+  await visible(page, "Use a different name for each Klaviyo property.");
+  await page.getByLabel("Klaviyo property 3").fill("Points");
+  await sync("Preview profiles", "preview");
+  await visible(page, "Start with silent baseline");
+  await click(page, "Add property");
+  assert.equal(await button(page, "Start with silent baseline").count(), 0);
+  await click(page, "Remove property 4");
   await sync("Preview profiles", "preview");
   await visible(page, "100 rows · 100 marketing · 0 held by consent");
   await screenshot(page, "06-warehouse-preview");
   await page.setViewportSize(mobile);
   await page.getByLabel("Postal code column").scrollIntoViewIfNeeded();
   await screenshot(page, "06-warehouse-columns-mobile");
+  await page.getByLabel("Warehouse column 2").scrollIntoViewIfNeeded();
+  await screenshot(page, "06-warehouse-properties-mobile");
   await page.setViewportSize(desktop);
   await change("update warehouse_profiles set postcode = '02109' where user_id = 'wh-1'");
   await sync("Start with silent baseline", "start", 409);
@@ -669,7 +684,7 @@ async function warehouse(t, page, fixture, web) {
   await page.reload();
   await visible(page, "PK row_id · Klaviyo external ID user_id");
   await page.getByText("Profile mappings", { exact: true }).click();
-  for (const name of ["surname", "town", "state_code", "postcode", "nation"]) {
+  for (const name of ["surname", "town", "state_code", "postcode", "nation", "Loyalty tier", "tier", "VIP", "is_vip", "Points", "balance"]) {
     await page.getByText(name, { exact: true }).first().waitFor();
   }
   const stateCount = async () => Number((await db.pool.query(
@@ -703,15 +718,18 @@ async function warehouse(t, page, fixture, web) {
   assert.equal(changed.length, 2);
   assert.ok(changed.every(r => r.path === "profile" && r.status === 201 && !("subscriptions" in r.body.data.attributes)));
   assert.deepEqual(changed.map(r => r.body.data.attributes.external_id).sort(), ["wh-1", "wh-101"]);
-  const updated = { externalId: "wh-1", firstName: "Initial", location: { zip: "02108" }, events: [] };
+  const updated = { externalId: "wh-1", firstName: "Initial", location: { zip: "02108" },
+    properties: { VIP: false, Points: 0 }, events: [] };
   const added = { externalId: "wh-101", firstName: "New", lastName: "Rivera",
-    location: { city: "Boston", region: "MA", zip: "02109", country: "US" }, events: [] };
+    location: { city: "Boston", region: "MA", zip: "02109", country: "US" },
+    properties: { VIP: false, Points: 0 }, events: [] };
+  for (const row of changed) assert.deepEqual(row.body.data.attributes.properties, { VIP: false, Points: 0 });
   await vendor.check("Warehouse delta", [updated, added], ["wh-2", "wh-3"]);
   t.diagnostic("A postal-code-only edit queued one update. Independent GET confirmed leading zeros, surname and all four location fields.");
   assert.equal(await stateCount(), 101);
   t.diagnostic("Pause refused while pending. One new and one changed profile yielded exactly two profile requests, with zero subscription writes.");
 
-  await change("update warehouse_profiles set first_name = 'Recovered' where user_id = 'wh-101'");
+  await change("update warehouse_profiles set tier = 'Gold', is_vip = true, balance = 350 where user_id = 'wh-101'");
   await change("alter table warehouse_profiles rename to unavailable");
   await sync("Run changes", "run", 502);
   await visible(page, "Retry changes");
@@ -729,11 +747,11 @@ async function warehouse(t, page, fixture, web) {
   await drain();
   assert.equal(requests.length, before + 3);
   assert.equal(requests.at(-1).status, 200);
-  assert.equal(requests.at(-1).body.data.attributes.first_name, "Recovered");
+  added.properties = { "Loyalty tier": "Gold", VIP: true, Points: 350 };
+  assert.deepEqual(requests.at(-1).body.data.attributes.properties, added.properties);
   assert.equal((await sync("Run changes", "run")).events_emitted, 0);
-  added.firstName = "Recovered";
   await vendor.check("Warehouse recovery and repeat", [updated, added], ["wh-2", "wh-3"]);
-  t.diagnostic("Query failure cleared stale totals and retained the checkpoint. Repair emitted the outstanding change exactly once.");
+  t.diagnostic("Query failure retained the checkpoint. Repair sent a properties-only change once. GET confirmed text, boolean and numeric values.");
 
   await change("update warehouse_profiles set first_name = 'Revoke before delivery' where user_id = 'wh-1'");
   const queued = await sync("Run changes", "run");

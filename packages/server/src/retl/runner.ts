@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EXTERNAL_WAREHOUSE_KINDS } from "@archwayai/connections-cdp";
-import { ConsentScope, EventName, Identity, parseEvent, satisfies } from "@archwayai/connections-spec";
+import { ConsentScope, EventName, Identity, Traits, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinations";
@@ -218,7 +218,7 @@ function ownCell(row: Record<string, unknown>, col: string): unknown {
   return Object.hasOwn(row, col) ? row[col] : undefined;
 }
 
-function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<ProjectedRow, "rowHash"> {
+function projectRow(row: Record<string, unknown>, sync: RetlSyncRow, testOnly: boolean): Omit<ProjectedRow, "rowHash"> {
   const rowKey = asString(ownCell(row, sync.primaryKeyColumn));
   if (!rowKey) throw new RetlSafeError(`Reverse ETL row is missing primary key column '${sync.primaryKeyColumn}'`);
 
@@ -229,6 +229,14 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
   const instanceId = m.instance_id ? asString(ownCell(row, m.instance_id)) : undefined;
   if (instanceId) identity.instance_id = instanceId;
 
+  let consent: { scope: ConsentScopeValue } | undefined;
+  if (m.consent_scope) {
+    const rawScope = asString(ownCell(row, m.consent_scope))?.toLowerCase();
+    const parsed = ConsentScope.safeParse(rawScope);
+    consent = { scope: parsed.success ? parsed.data : "unknown" };
+  }
+  const effectiveConsentScope: ConsentScopeValue = consent?.scope ?? sync.defaultConsentScope;
+
   const traits: Record<string, unknown> = {};
   for (const field of profileFields) {
     const col = m[field];
@@ -238,11 +246,20 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
     }
   }
   const extraTraits: Record<string, string | number | boolean | null> = {};
-  for (const [traitKey, col] of Object.entries(m.traits ?? {})) {
+  const custom = testOnly && effectiveConsentScope !== "marketing" ? undefined : m.traits;
+  for (const [traitKey, col] of Object.entries(custom ?? {})) {
     if (FORBIDDEN_MAP_KEYS.has(traitKey)) continue;
     const v = ownCell(row, col);
+    if (testOnly && v === null) continue;
+    if (testOnly && typeof v === "number" && (!Number.isFinite(v) || Math.abs(v) > Number.MAX_SAFE_INTEGER)) {
+      throw new RetlSafeError("Use finite numbers within the safe range for custom properties.");
+    }
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) extraTraits[traitKey] = v;
-    else if (v instanceof Date) extraTraits[traitKey] = v.toISOString();
+    else if (v instanceof Date && (!testOnly || Number.isFinite(v.getTime()))) extraTraits[traitKey] = v.toISOString();
+    else if (testOnly) throw new RetlSafeError("Use text, numbers, booleans or dates for custom properties.");
+  }
+  if (testOnly && custom && !Traits.shape.extra.safeParse(extraTraits).success) {
+    throw new RetlSafeError("Check the lengths of custom properties.");
   }
   if (Object.keys(extraTraits).length > 0) traits.extra = extraTraits;
 
@@ -261,14 +278,6 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
     if (v !== undefined) properties[propKey] = v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : v;
   }
 
-  let consent: { scope: ConsentScopeValue } | undefined;
-  if (m.consent_scope) {
-    const rawScope = asString(ownCell(row, m.consent_scope))?.toLowerCase();
-    const parsed = ConsentScope.safeParse(rawScope);
-    consent = { scope: parsed.success ? parsed.data : "unknown" };
-  }
-
-  const effectiveConsentScope: ConsentScopeValue = consent?.scope ?? sync.defaultConsentScope;
   const storedIdentity: RetlRowIdentityRecord = satisfies(effectiveConsentScope, "analytics")
     ? {
         ...(identity.user_id ? { user_id: identity.user_id } : {}),
@@ -298,7 +307,7 @@ function withdrawalsFromRejectedSnapshot(rawRows: Record<string, unknown>[], syn
   const { primaryKeyColumn } = sync;
   const { user_id = primaryKeyColumn, consent_scope, email } = sync.columnMapping;
   if (!consent_scope || !email) return [];
-  const columns = mappedProfileColumns(sync.columnMapping);
+  const columns = [...mappedProfileColumns(sync.columnMapping), ...Object.values(sync.columnMapping.traits ?? {})];
   const keyByCustomer = new Map<string, string>();
   for (const prior of existing.values()) {
     if (prior.lastConsentScope === "marketing" && prior.lastIdentity.user_id) {
@@ -339,14 +348,14 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
   const columns = testOnly ? mappedProfileColumns(sync.columnMapping) : [];
   if (testOnly) {
     const { email, consent_scope } = sync.columnMapping;
-    const required = [sync.primaryKeyColumn, matchColumn, consent_scope, ...columns];
+    const required = [sync.primaryKeyColumn, matchColumn, consent_scope, ...columns, ...Object.values(sync.columnMapping.traits ?? {})];
     if (!email || rawRows.some(row => required.some(key => !key || !Object.hasOwn(row, key)))) {
       throw new RetlSafeError("Check the primary key, profile and consent columns in the model.");
     }
   }
   const projected = new Map<string, ProjectedRow>();
   for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
-    const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync));
+    const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync, testOnly));
     const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
       ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
     ));

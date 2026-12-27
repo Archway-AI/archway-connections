@@ -11,6 +11,25 @@ import {
   projectRetlRows, RetlSafeError, type RetlSyncRow, runRetlSync,
 } from "./runner.ts";
 
+const reservedNames = new Set([
+  ...Object.keys(Traits.shape), "id", "identity", "external_id", "profile_id", "customer_id", "anonymous_id",
+  "user_id", "session_id", "instance_id", "group_id", "klaviyo_id", "kx", "phone_number", "organization", "title",
+  "address", "location", "zip", "latitude", "longitude", "timezone", "properties", "subscriptions", "subscription",
+  "opt_in", "opt_out", "scope", "prototype", ...Object.getOwnPropertyNames(Object.prototype),
+].map(name => name.toLowerCase().replaceAll("_", "")));
+
+// Inspect the input keys before the record parser discards __proto__.
+const profileProperties = z.unknown().refine(value => {
+  if (!value || typeof value !== "object") return false;
+  const names = Object.keys(value);
+  if (!names.length || names.length > 32 || new Set(names.map(name => name.toLowerCase())).size !== names.length) return false;
+  return names.every(name => {
+    const key = name.toLowerCase().replace(/[ _-]/g, "");
+    return /^[A-Za-z][A-Za-z0-9 _-]{0,63}$/.test(name) && !name.endsWith(" ") &&
+      !reservedNames.has(key) && !key.includes("consent");
+  });
+}, { abort: true }).pipe(z.record(z.string(), RetlColumnName));
+
 const definition = z.strictObject({
   name: z.string().trim().min(1).max(96),
   driver: z.enum(["postgres", "bigquery"]),
@@ -20,11 +39,15 @@ const definition = z.strictObject({
   column_mapping: z.strictObject({
     user_id: RetlColumnName.optional(), email: RetlColumnName,
     ...OptionalProfileColumns.shape, consent_scope: RetlColumnName,
+    traits: profileProperties.optional(),
   }),
   schedule_minutes: z.number().int().min(1).max(10_080).nullable(),
-}).refine(({ primary_key_column, column_mapping: { consent_scope, ...profile } }) =>
-  consent_scope !== primary_key_column && !Object.values(profile).includes(consent_scope),
-"Keep consent separate from the row key and profile columns.");
+}).refine(({ primary_key_column, column_mapping: { consent_scope, traits, ...profile } }) => {
+  const columns = [primary_key_column, ...Object.values(profile)];
+  if (columns.includes(consent_scope)) return false;
+  const protectedColumns = new Set([...columns, consent_scope].map(name => name?.toLowerCase()));
+  return Object.values(traits ?? {}).every(name => !protectedColumns.has(name.toLowerCase()));
+}, "Keep custom properties separate from consent, the row key and profile columns.");
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 export const KlaviyoSyncAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("preview"), definition }),

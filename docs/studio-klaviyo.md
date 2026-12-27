@@ -39,6 +39,10 @@ Selecting an export does not authenticate its origin. Confirm that it comes from
 
 Open **Profile mappings** to check the saved column names after a reload. Location fields go to Klaviyo’s profile location, with postal code mapped to `zip`. A null cell omits the field from the update. It does not clear an existing value in Klaviyo.
 
+Use **Add property** for extra columns. For example, select `tier` from your model and enter **Loyalty tier** as the Klaviyo property. Studio accepts up to 32 mappings. Use a different name for each property, ignoring case. Start with an English letter and use up to 64 letters, digits, spaces, underscores or hyphens. Keep contact, identity, subscription and consent fields separate. Editing a mapping requires a new preview.
+
+Return text, booleans, numbers in the safe range or timestamps. The sync preserves `false` and `0`, converts date objects to ISO strings and omits nulls. A missing mapped column stops the run. Changes to custom properties alone can queue a profile update. The saved configuration records names under `column_mapping.traits` as property name to source column. The [Klaviyo profile import](https://developers.klaviyo.com/en/reference/create_or_update_profile) receives those values in `attributes.properties`. This step never subscribes a customer.
+
 An invalid optional contact field does not override a withdrawal. If a previously matched row changes customer ID, the sync rejects the new match. When a key moves or two keys swap, a withdrawal holds the queued profiles associated with both the original key and the known customer ID. The hold also applies if a mapped profile column disappears from the results. Repair the model before retrying.
 
 ### Check the saved configuration
@@ -65,7 +69,7 @@ The test uses real navigation, signed OIDC login, Studio’s backend proxy, Post
 
 The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
-The warehouse checks cover the silent baseline, a postal-code-only change, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
+The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
 A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, checks that a pending checkout becomes `blocked_consent` after withdrawal and compares the restored settings across the API, CLI and MCP. The extra events go to `commerce-receipts.json` and `commerce-readback.json` so the three-trigger qualification receipt stays separate.
 

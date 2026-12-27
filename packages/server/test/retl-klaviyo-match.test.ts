@@ -88,6 +88,87 @@ it("binds reviewed profile fields to the baseline and maps a postal-code-only ch
   assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
 });
 
+it("reviews named profile properties and queues a property-only change once, preserving scalar types", async ctx => {
+  const { t, mapped, warehouse, preview, start, run } = await setup(ctx);
+  await warehouse.query(`ALTER TABLE profiles ADD COLUMN tier text, ADD COLUMN is_vip boolean,
+    ADD COLUMN balance float8, ADD COLUMN joined timestamptz, ADD COLUMN optional text`);
+  await warehouse.query(`UPDATE profiles SET tier = 'Silver', is_vip = false, balance = 12.75, joined = '2026-01-01T00:00:00Z'`);
+  const model = {
+    ...definition, query_sql: "SELECT * FROM profiles",
+    column_mapping: { ...definition.column_mapping, traits: {
+      "Loyalty tier": "tier", VIP: "is_vip", Balance: "balance", Joined: "joined", Notes: "optional",
+    } },
+  };
+  const review = await preview(model);
+  assert.equal(review.status, 200, review.text);
+  assert.doesNotMatch(review.text, /Silver|12\.75/);
+  const renamed = { ...definition.column_mapping, traits: { Membership: "tier" } };
+  assert.equal((await start(review.json.revision, { ...model, column_mapping: renamed })).status, 409);
+  await warehouse.query("UPDATE profiles SET tier = 'Gold' WHERE row_id = 1");
+  assert.equal((await start(review.json.revision, model)).status, 409);
+  const started = await start((await preview(model)).json.revision, model);
+  assert.equal(started.status, 200, started.text);
+  assert.deepEqual(await t.db.select().from(events), []);
+  const config = await t.call("GET", "/admin/v1/workspaces/shop/config/export", { admin: true });
+  assert.deepEqual(config.json.config.resources.retlSyncs[0].columnMapping, model.column_mapping);
+  await warehouse.query("UPDATE profiles SET tier = 'Platinum' WHERE row_id = 1");
+  assert.equal((await run(started.json.id)).json.queued_for_test, 1);
+  assert.equal((await run(started.json.id)).json.unchanged, 2);
+  await runWorkerOnce(t.deps);
+  assert.deepEqual(mapped, [{ endpoint: "profile-import", body: { data: { type: "profile", attributes: {
+    external_id: "member-1", email: "one@example.test",
+    properties: { "Loyalty tier": "Platinum", VIP: false, Balance: 12.75, Joined: "2026-01-01T00:00:00.000Z" },
+  } } } }]);
+  assert.equal(t.vendor.requests.length, 0);
+});
+
+it("refuses reserved or duplicate property names, protected source columns and invalid property values", async ctx => {
+  const { preview } = await setup(ctx);
+  const model = (traits: unknown, value = "'Gold'") => ({
+    ...definition, query_sql: `SELECT *, 'Boston' AS town, ${value} AS tier FROM profiles`,
+    column_mapping: { ...definition.column_mapping, city: "town", traits },
+  });
+  for (const malformed of [[null], { constructor: null }, { "invalid!": 1 }]) {
+    assert.equal((await preview(model(malformed))).status, 400);
+  }
+  for (const name of ["Email", "USER ID", "ConsentScope", "$id", "external_id", "first-name", "constructor", "__proto__",
+    "prototype", "toString", "Tier ", "x".repeat(65), "vip"]) {
+    assert.equal((await preview(model({ VIP: "tier", [name]: "tier" }))).status, 400, name);
+  }
+  for (const column of ["email", "MEMBER", "row_id", "scope", "town"]) {
+    assert.equal((await preview(model({ Level: column }))).status, 400, column);
+  }
+  const properties = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`P${i}`, "tier"]));
+  assert.equal((await preview(model(properties))).status, 400);
+  for (const value of ["ARRAY[1]", "'NaN'::float8", "9007199254740992::float8", "repeat('x', 1025)"]) {
+    assert.equal((await preview(model({ Level: "tier" }, value))).status, 409, value);
+  }
+});
+
+it("withdraws a queued grant even if a different customer has invalid custom properties", async ctx => {
+  const { t, warehouse, preview, start, run } = await setup(ctx);
+  await warehouse.query("ALTER TABLE profiles ADD COLUMN tier jsonb");
+  const model = {
+    ...definition, query_sql: "SELECT * FROM profiles",
+    column_mapping: { ...definition.column_mapping, traits: { Level: "tier" } },
+  };
+  const started = await start((await preview(model)).json.revision, model);
+  assert.equal(started.status, 200);
+  const { id } = started.json;
+  await warehouse.query(`UPDATE profiles SET tier = '"Gold"' WHERE row_id = 1`);
+  assert.equal((await run(id)).json.queued_for_test, 1);
+  assert.equal((await t.db.select().from(deliveries))[0]?.status, "pending");
+  await warehouse.query(`UPDATE profiles SET scope = CASE WHEN row_id = 1 THEN 'denied' ELSE 'marketing' END,
+    tier = '{"malformed":true}'`);
+  const rejected = await run(id);
+  assert.equal(rejected.status, 409);
+  assert.doesNotMatch(rejected.text, /malformed/);
+  const state = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  assert.deepEqual(state.map(r => [r.lastConsentScope, r.lastIdentity]), [["denied", {}], ["denied", {}]]);
+  assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
+  assert.equal((await t.db.select().from(deliveries))[0]?.status, "blocked_consent");
+});
+
 it("binds each warehouse key to one valid customer ID across preview and silent baseline", async ctx => {
   const { t, warehouse, preview, start, run } = await setup(ctx);
   const review = await preview();
@@ -151,13 +232,14 @@ for (const [change, sql] of [
   ["the email column disappears", "ALTER TABLE profiles RENAME COLUMN email TO old_email"],
   ["the name column disappears", "ALTER TABLE profiles RENAME COLUMN name TO old_name"],
   ["the city column disappears", "ALTER TABLE profiles RENAME COLUMN town TO old_town"],
+  ["a custom property column disappears", "ALTER TABLE profiles RENAME COLUMN tier TO old_tier"],
 ] as const) {
   it(`blocks queued marketing after withdrawal when ${change}`, async ctx => {
     const { t, warehouse, preview, start, run } = await setup(ctx);
-    await warehouse.query("ALTER TABLE profiles ADD COLUMN name text, ADD COLUMN town text");
+    await warehouse.query("ALTER TABLE profiles ADD COLUMN name text, ADD COLUMN town text, ADD COLUMN tier text");
     const model = {
       ...definition, query_sql: "SELECT * FROM profiles",
-      column_mapping: { ...definition.column_mapping, first_name: "name", city: "town" },
+      column_mapping: { ...definition.column_mapping, first_name: "name", city: "town", traits: { Level: "tier" } },
     };
     const started = await start((await preview(model)).json.revision, model);
     assert.equal(started.status, 200);
