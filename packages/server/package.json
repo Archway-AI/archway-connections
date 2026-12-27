@@ -12,6 +12,7 @@
     "@archwayai/connections-cdp": "workspace:*",
     "@archwayai/connections-destinations": "workspace:*",
     "@archwayai/connections-links": "workspace:*",
+    "@archwayai/connections-mcp": "workspace:*",
     "@archwayai/connections-sdk": "workspace:*",
     "@archwayai/connections-spec": "workspace:*",
     "@archwayai/connections-studio": "workspace:*",
@@ -22,7 +23,6 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@archwayai/connections-mcp": "workspace:*",
     "@archwayai/connections-node": "workspace:*",
     "@archwayai/connections-web": "workspace:*"
   }

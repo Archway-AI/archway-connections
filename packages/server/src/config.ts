@@ -154,6 +154,7 @@ export async function depsFromEnv(
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
+    ...(consoleOidc && flag(env.CONNECTIONS_WORKSPACE_MCP_ENABLED) ? { workspaceMcpEnabled: true } : {}),
     ...(cdpRealtime ? { cdpRealtime } : {}),
     ...(shopifyAppProfiles ? { shopifyAppProfiles: true } : {}),
     cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, shadowFence, logSkippedDeliveries,

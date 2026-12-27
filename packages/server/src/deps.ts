@@ -77,6 +77,8 @@ export type Deps = {
   attributionAfterRefusals?: (tx: Deps) => Promise<void>;
   /** Where alerts go (dead letters, lag, breaker open). Absent: no alerts. */
   notifier?: Notifier;
+  /** Opt into read-only workspace MCP over HTTP with the caller's Console OIDC grant. */
+  workspaceMcpEnabled?: boolean;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
   /**

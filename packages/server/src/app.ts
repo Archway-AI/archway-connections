@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { klaviyoAdapter, klaviyoPreviewSkip, previewKlaviyoRequest, type KlaviyoItem } from "@archwayai/connections-destinations";
+import { handleWorkspaceMcp } from "@archwayai/connections-mcp";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { buildConnectionsMcpManifest, canonicalJsonV1, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
@@ -26,7 +27,7 @@ import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncRetirements, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlCancelled, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
-import { cancelRetlRun, getRetlRun, listRetlRuns } from "./retl/history.ts";
+import { cancelRetlRun, findRetlSyncs, getRetlRun, listRetlRuns } from "./retl/history.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { mountKlaviyoSubscriptionTest } from "./cdp/klaviyo-subscriptions.ts";
 import { registerRetlRetirementRoutes } from "./retl/retirement.ts";
@@ -119,6 +120,7 @@ export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const READ_ONLY_ADMIN_POST_RE = /^\/admin\/v1\/workspaces\/[^/]+\/config\/(?:validate|diff)$/;
+const WORKSPACE_MCP_RE = /^\/admin\/v1\/workspaces\/[^/]+\/mcp$/;
 const ANALYTICS_OVERVIEW_PATH_RE = /^\/admin\/v1\/workspaces\/[^/]+\/analytics\/overview$/;
 const STATIC_ADMIN_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
   authSource: "static_key",
@@ -1865,7 +1867,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         auth.principal.localRole === "read_only" &&
         method !== "GET" &&
         method !== "HEAD" &&
-        !(method === "POST" && READ_ONLY_ADMIN_POST_RE.test(normPath))
+        !(method === "POST" && READ_ONLY_ADMIN_POST_RE.test(normPath)) &&
+        !(deps.workspaceMcpEnabled && method === "POST" && WORKSPACE_MCP_RE.test(normPath))
       ) {
         return c.json({ error: "forbidden" }, 403);
       }
@@ -1942,6 +1945,17 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     await runWithWorkspaceScope(w.id, () => next());
   };
 
+  const workspaceMcpPath = "/workspaces/:ws/mcp";
+  if (deps.workspaceMcpEnabled) {
+    // Reject keys and slugs before the normal guard can resolve a slug with system privileges.
+    admin.use(workspaceMcpPath, async (c, next) => {
+      const caller = principalByRequest.get(c.req.raw);
+      if (caller?.authSource !== "console_oidc" || !UUID_RE.test(c.req.param("ws"))) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+      await next();
+    });
+  }
   admin.use("/workspaces/:ws", guardWorkspaceRequest);
   admin.use("/workspaces/:ws/*", guardWorkspaceRequest);
 
@@ -2581,6 +2595,28 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const [r] = await deps.db.select().from(retlSyncs).where(and(eq(retlSyncs.id, id), eq(retlSyncs.workspaceId, workspaceId)));
     return r;
   };
+
+  if (deps.workspaceMcpEnabled) {
+    admin.all(workspaceMcpPath, async (c) => {
+      const [workspace] = await deps.db.select({ id: workspaces.id }).from(workspaces)
+        .where(eq(workspaces.id, c.req.param("ws")));
+      if (!workspace) return c.json({ error: "not_found" }, 404);
+      const workspaceId = workspace.id;
+      return handleWorkspaceMcp(c.req.raw, {
+        findSyncs: (limit, cursor) => findRetlSyncs(deps, workspaceId, limit, cursor),
+        async listRuns(id, limit, cursor) {
+          const [sync] = await deps.db.select({ id: retlSyncs.id }).from(retlSyncs)
+            .where(and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, id)));
+          return sync && listRetlRuns(deps, { workspaceId, id }, limit, cursor);
+        },
+        getRun: (id, runId) => getRetlRun(deps, { workspaceId, id }, runId),
+        async explain(id) {
+          const sync = await retlOf(workspaceId, id);
+          return sync && diagnoseRetlSync(sync, syncRevision(sync));
+        },
+      });
+    });
+  }
 
   admin.post("/workspaces/:ws/retl/klaviyo", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

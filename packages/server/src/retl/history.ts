@@ -1,4 +1,5 @@
-import { and, desc, eq, isNull, lt } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt } from "drizzle-orm";
+import { z } from "zod";
 import { retlSyncRuns, retlSyncs, retlSyncTriggers as requests, sources } from "../db/schema.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import type { RetlSyncRow } from "./runner.ts";
@@ -29,16 +30,36 @@ function attempts(deps: Deps) {
     .innerJoin(sources, and(eq(sources.id, retlSyncs.sourceId), eq(sources.workspaceId, retlSyncs.workspaceId)));
 }
 
+// JSONB can hold more than its TypeScript type. Expose only the runner's recorded counts and timing.
+const count = z.int().nonnegative();
+const runSummary = z.object({
+  as_of: z.iso.datetime({ offset: true }).optional(), phase: z.literal("Silent baseline").optional(),
+  marketing: count.optional(), held_by_consent: count.optional(), queued_for_test: count.optional(),
+  dry_run: z.boolean(), rows_scanned: count, added: count, updated: count, removed: count, unchanged: count,
+  events_emitted: count, events_accepted: count, events_rejected: count, duration_ms: count,
+}).nullable().catch(null);
+
 function view({ run, token, until, environment, kind }: Awaited<ReturnType<typeof attempts>>[number], now: Date) {
   const expired = !run.finishedAt && (token !== run.leaseToken || !until || until <= now);
   const status = expired ? "expired" : run.status;
   return {
     id: run.id, sync_id: run.syncId, status, trigger: run.trigger,
     started_at: run.startedAt.toISOString(), finished_at: run.finishedAt?.toISOString() ?? null,
-    summary: run.summary,
+    summary: runSummary.parse(run.summary),
     ...(status === "cancelled" ? { warehouse_stop: run.warehouseStop ?? "unconfirmed" } : {}),
     can_cancel: status === "reading" && environment === "test" && kind === "reverse_etl",
   };
+}
+
+export async function findRetlSyncs(deps: Deps, workspaceId: string, limit: number, cursor?: string) {
+  // Fetch the anchor with the page so membership and pagination use the same snapshot.
+  const rows = await deps.db.select({
+    id: retlSyncs.id, name: retlSyncs.name, driver: retlSyncs.driver, enabled: retlSyncs.enabled,
+    last_run_at: retlSyncs.lastRunAt, last_run_status: retlSyncs.lastRunStatus,
+  }).from(retlSyncs).where(and(eq(retlSyncs.workspaceId, workspaceId), cursor ? gte(retlSyncs.id, cursor) : undefined))
+    .orderBy(retlSyncs.id).limit(cursor ? limit + 2 : limit + 1);
+  if (cursor && rows.shift()?.id !== cursor.toLowerCase()) return null;
+  return { syncs: rows.slice(0, limit), next_cursor: rows.length > limit ? rows[limit - 1]!.id : null };
 }
 
 export async function listRetlRuns(deps: Deps, sync: Sync, limit: number, cursor?: string) {
