@@ -357,7 +357,7 @@ Use that sync UUID, even if the sync is paused. Run the CLI command or call
 archway-connections cdp klaviyo-membership "$workspace" "$sync_id" --json
 ```
 
-Each comparison reads the configured list using the sync's saved connection.
+Each comparison reads the configured list using the sync's saved connection. The CLI rejects `--dry-run` before making a request.
 Klaviyo's [profile ID lookup](https://developers.klaviyo.com/en/reference/get_profile_ids_for_list)
 requires `lists:read` and `profiles:read`. The command returns counts and a timestamp
 without exposing list or profile IDs. It leaves delivery status and

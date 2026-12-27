@@ -64,6 +64,7 @@ it("accepts only an audience sync UUID and workspace, without list overrides or 
   assert.equal((await mcp({ ...ref, sync_id: "list-id" })).isError, true);
   assert.equal((await mcp({ ...ref, list_id: "private-marker" })).isError, true);
   assert.equal((await cli("--confirm")).code, 2);
+  assert.equal((await cli("--dry-run")).code, 2);
   assert.equal((await cli("extra-list")).code, 2);
   assert.equal(calls.length, 0);
 });
