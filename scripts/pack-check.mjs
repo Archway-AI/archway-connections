@@ -235,7 +235,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 132);
+assert.equal(listRes.result.tools.length, 133);
 assert.ok(listRes.result.tools.some(t => t.name === "connections_get_retl_draft_query" && t.annotations.readOnlyHint));
 assert.ok(listRes.result.tools.some(t => t.name === "connections_propose_retl_query" && !t.annotations.readOnlyHint));
 assert.ok(listRes.result.tools.some(t => t.name === "connections_withdraw_retl_draft"));
@@ -264,7 +264,7 @@ for (const name of [
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",
-  "cdp_list_audience_syncs", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
+  "cdp_list_audience_syncs", "cdp_klaviyo_membership", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
   "connections_reconciliation_report", "connections_google_ads_diagnostics", "cdp_journey_lift", "cdp_evaluate_predictive_triggers",
   "connections_list_erasure_certificates", "connections_verify_erasure_chain", "connections_export_consent_audit",
   "connections_links_attribution_report", "connections_creator_credit_report", "connections_governance_attention", "connections_dry_run_transform",

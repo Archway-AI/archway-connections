@@ -69,6 +69,7 @@ Usage:
   archway-connections cdp put-data-graph <workspace> --graph-json JSON [--confirm]
   archway-connections cdp put-idr-policy <workspace> --policy-json JSON [--confirm]
   archway-connections cdp split-profile <workspace> <profileId> --id-type TYPE --id-value VALUE --reason REASON [--confirm]
+  archway-connections cdp klaviyo-membership <workspace> <sync-id>   Compare a Klaviyo list with an audience sync
   archway-connections cdp klaviyo-subscriptions <workspace> <profile-id>
   archway-connections cdp test-klaviyo-subscription <workspace> <profile-id> <email|sms> <subscribe|unsubscribe> --revision HEX [--confirm --approval-digest HEX]
   archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
@@ -703,6 +704,15 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "put-data-graph") return await invoke("cdp_put_data_graph", { workspace: positionals[2], graph: parseJsonArg("--graph-json", values["graph-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "put-idr-policy") return await invoke("cdp_put_idr_policy", { workspace: positionals[2], policy: parseJsonArg("--policy-json", values["policy-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "split-profile") return await invoke("cdp_split_profile", { workspace: positionals[2], profile_id: positionals[3], id_type: values["id-type"], id_value_norm: values["id-value"], reason: values.reason, confirm: values.confirm, approval_digest: values["approval-digest"] });
+        if (sub === "klaviyo-membership") {
+          const allowed = new Set(["json", "pretty", "compact", "url", "admin-key-env", "dry-run"]);
+          const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+          if (positionals.length !== 4 || flags.some(key => !allowed.delete(key))) {
+            emitError("USAGE_ERROR", "Specify one workspace and audience sync UUID. Use each supported option once.");
+            return 2;
+          }
+          return await invoke("cdp_klaviyo_membership", { workspace: positionals[2], sync_id: positionals[3] });
+        }
         if (sub === "klaviyo-subscriptions" || sub === "test-klaviyo-subscription") {
           const target = { workspace: positionals[2], profile_id: positionals[3] };
           if (sub === "klaviyo-subscriptions") return await invoke("cdp_klaviyo_subscriptions", target);

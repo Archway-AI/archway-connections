@@ -16,7 +16,7 @@ Compare `base_revision` with a fresh diagnosis. Discard a stale suggestion. To s
 
 ## Tools
 
-24 tools here, 130 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+The table covers 25 of the 133 tools available on the full MCP server. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
@@ -30,6 +30,7 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 | `cdp_evaluate_predictive_triggers` | `POST /cdp/triggers/evaluate`, always `dry_run: true` | read |
 | `cdp_preview_warehouse_materialize` | `POST /cdp/audiences/warehouse-materialize` | read |
 | `cdp_profile_decision` | `POST /cdp/profiles/decision` | read |
+| `cdp_klaviyo_membership` | `GET /cdp/audience-syncs/:syncId/klaviyo-membership` | [list comparison](../packages/mcp/README.md#compare-a-klaviyo-list-with-an-audience-sync) |
 | `connections_list_erasure_certificates` | `GET /compliance/certificates?limit&before_seq` | read |
 | `connections_get_erasure_certificate` | `GET /compliance/certificates/:id` | read |
 | `connections_verify_erasure_chain` | `POST /compliance/certificates/verify-chain` | read |
@@ -48,6 +49,8 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 | `connections_preview_growth_pack` | none | offline |
 
 Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the server's route schema, so a bad input fails in the tool before any request.
+
+After an uncertain list update, call `cdp_klaviyo_membership` with the workspace and audience sync UUID. It reads the configured Klaviyo list on demand. Check `missing`, `pending` and `dead_letter` before considering another run. Members counted in `other` can come from other sources. Leave them in place. This comparison cannot establish consent or settle a pending delivery.
 
 For test warehouse syncs, see [review a schedule or profile mapping with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-or-profile-mapping-with-a-second-operator). When `review_policy` is `owners`, a different Console owner must decide the draft. An author with `can_withdraw: true` can close it through `connections_withdraw_retl_draft`. Check both versions and repeat the proposed field and column for mappings. Verify `withdrawn` in history before submitting a replacement.
 

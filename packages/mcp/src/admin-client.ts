@@ -68,6 +68,19 @@ const RetlTriggerView = z.object({
 
 export const RetlCursor = z.string().regex(/^[A-Za-z0-9_-]{1,512}$/);
 const RunCount = z.int().nonnegative();
+const KlaviyoMembership = z.strictObject({
+  sync_id: z.uuid(),
+  checked_at: z.iso.datetime(),
+  expected: RunCount,
+  observed: RunCount,
+  matched: RunCount,
+  missing: RunCount,
+  other: RunCount,
+  pages: z.int().positive(),
+  pending: RunCount,
+  dead_letter: RunCount,
+}).refine(row => row.expected === row.matched + row.missing && row.observed === row.matched + row.other);
+
 const RetlRun = z.object({
   id: z.uuid(),
   sync_id: z.uuid(),
@@ -303,6 +316,23 @@ export class AdminApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+function membershipError(error: unknown): never {
+  if (!(error instanceof AdminApiError) || !error.status) throw new AdminApiError(0, "Klaviyo comparison request failed.");
+  const body = error.body;
+  const code = body && typeof body === "object" && "error" in body ? body.error : undefined;
+  const failures = [
+    [404, "not_found", "Check the workspace and Klaviyo audience sync ID."],
+    [409, "membership_changed", "The sync changed during comparison. Read it again."],
+    [409, "membership_unavailable", "Check the sync configuration and workspace mode."],
+    [422, "membership_limit", "The list or sync exceeded the comparison limit. No partial counts returned."],
+    [502, "membership_read_failed", "Check Klaviyo read access and retry the comparison."],
+  ] as const;
+  const known = failures.find(([status, name]) => status === error.status && name === code);
+  if (!known) throw new AdminApiError(error.status, `Admin API HTTP ${error.status}`);
+  const [status, name, message] = known;
+  throw new AdminApiError(status, `${message} (${name})`, { code: name });
 }
 
 function draftRequestError(error: unknown, decision?: DraftDecision): never {
@@ -742,6 +772,17 @@ export class ConnectionsAdminClient {
     query: { search?: string; audience_id?: string; limit?: number; offset?: number } = {},
   ): Promise<unknown> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles`, undefined, query);
+  }
+
+  async klaviyoMembership(workspace: string, syncId: string) {
+    const id = z.uuid().parse(syncId).toLowerCase();
+    const path = `/admin/v1/workspaces/${seg(workspace)}/cdp/audience-syncs/${id}/klaviyo-membership`;
+    const response = await this.callWithStatus("GET", path).catch(membershipError);
+    const result = KlaviyoMembership.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.sync_id.toLowerCase() !== id) {
+      throw new Error("Unexpected Klaviyo membership comparison. Check the sync and read it again.");
+    }
+    return result.data;
   }
 
   async klaviyoSubscriptions(workspace: string, profileId: string, change?: z.infer<typeof SubscriptionChange>) {

@@ -347,6 +347,32 @@ The tools `cdp_upsert_trait`, `cdp_delete_trait`, `cdp_compute_traits`, `cdp_com
 `cdp_run_audience_sync` require the reviewed proposal digest, confirmation and enabled mutations.
 Use the identical workspace and inputs at execution. Proposals and success replies omit credentials.
 
+### Compare a Klaviyo list with an audience sync
+
+Find the `sync_id` of the `klaviyo_list` sync with `cdp_list_audience_syncs`.
+Use that sync UUID, even if the sync is paused. Run the CLI command or call
+`cdp_klaviyo_membership` with `workspace` and `sync_id`.
+
+```sh
+archway-connections cdp klaviyo-membership "$workspace" "$sync_id" --json
+```
+
+Each comparison reads the configured list using the sync's saved connection.
+Klaviyo's [profile ID lookup](https://developers.klaviyo.com/en/reference/get_profile_ids_for_list)
+requires `lists:read` and `profiles:read`. The command returns counts and a timestamp
+without exposing list or profile IDs. It leaves delivery status and
+[marketing consent](https://developers.klaviyo.com/en/reference/remove_profiles_from_list) unchanged.
+
+- `expected` counts distinct profile IDs the sync intends to include. `observed` counts
+  those on the list. `matched` counts IDs in both sets.
+- `missing` counts expected IDs absent from the list. `other` counts list members
+  outside this sync, including people added by other sources. Preserve them.
+- `pending` includes queued and in-progress deliveries. Check `dead_letter` for
+  exhausted deliveries. Matching counts alone cannot confirm a particular write.
+
+If the sync changes during the read, repeat the comparison. A failed or over-limit
+read yields no counts. Treat membership as unknown until a complete read succeeds.
+
 ### Static lists and portable assets
 
 A static list keeps the same members until you add or remove profiles or a

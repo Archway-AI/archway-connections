@@ -187,6 +187,7 @@ const triggerEffects = {
   reset_cdc: "Advance the checkpoint without sending profiles. Later incremental runs will skip these changes.",
 };
 const SubscriptionRef = z.strictObject({ workspace: WorkspaceRef, profile_id: z.uuid() });
+const CohortSyncRef = z.strictObject({ workspace: WorkspaceRef, sync_id: z.uuid() });
 const SubscriptionInput = SubscriptionRef.extend({ ...SubscriptionChange.shape, ...v11Confirmation });
 const v11Record = z.record(z.string(), z.unknown());
 const SummaryCount = z.number().int().nonnegative().optional().catch(undefined);
@@ -1142,6 +1143,15 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
       async execute(input, ctx) {
         const { workspace, ...query } = input;
         return requireClient(ctx).listCdpProfiles(workspace, query);
+      },
+    },
+    {
+      name: "cdp_klaviyo_membership",
+      description: "Read the configured Klaviyo list and compare its profile counts with one audience sync. Other members may belong to unrelated sources. This does not change membership or verify marketing consent.",
+      inputSchema: CohortSyncRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id }: z.infer<typeof CohortSyncRef>, ctx) {
+        return requireClient(ctx).klaviyoMembership(workspace, sync_id);
       },
     },
     {

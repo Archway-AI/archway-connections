@@ -101,6 +101,7 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "cdp_split_profile",
   "cdp_list_traits",
   "cdp_list_audience_syncs",
+  "cdp_klaviyo_membership",
   "cdp_list_cohort_outbox",
   "cdp_upsert_trait",
   "cdp_delete_trait",
