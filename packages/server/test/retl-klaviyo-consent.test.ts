@@ -4,8 +4,9 @@ import { ADAPTERS } from "@archwayai/connections-destinations";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { eq } from "drizzle-orm";
 import { createApp } from "../src/app.ts";
-import { deliveries, destinations, events, retlSyncs, retlSyncState, sources } from "../src/db/schema.ts";
+import { consentWithdrawals, deliveries, destinations, events, retlSyncs, retlSyncState, sources } from "../src/db/schema.ts";
 import { createActionLedgerBridge, type GovernedMutationRequest } from "../src/governance/action-ledger-bridge.ts";
+import { erasureHashOf } from "../src/lifecycle.ts";
 import { runDueRetlSyncs } from "../src/retl/scheduler.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb } from "./helpers.ts";
@@ -167,7 +168,9 @@ it("requires approval for the reviewed resume and leaves preview read-only", asy
   assert.equal((await post(resume)).status, 428);
   assert.equal((await post(resume)).status, 428);
   assert.deepEqual(proposals.map(p => p.idempotencyKey), Array(2).fill("warehouse-resume-" + revision));
-  assert.deepEqual(proposals[0]?.impactPreview, { operation: "resume", target: "Klaviyo", test_mode: true, schedule_minutes: 15 });
+  assert.deepEqual(proposals[0]?.impactPreview, {
+    operation: "resume", target: "Klaviyo", test_mode: true, schedule_minutes: 15, apply_reviewed_consent_holds: true,
+  });
   assert.equal((await list()).enabled, false);
 });
 
@@ -195,6 +198,58 @@ it("keeps a paused warehouse route quiet and never resumes with outstanding deli
     assert.equal((await list()).enabled, false);
   }
   assert.equal(t.vendor.requests.length, 0);
+});
+
+it("honors a reviewed withdrawal before the next run even if the customer leaves the model", async ctx => {
+  const { t, warehouse, action, pause, changes, resume, id, now } = await profiles(ctx);
+  await warehouse.query("UPDATE profiles SET name = 'Edited'");
+  assert.equal((await action({ action: "run", id })).json.queued_for_test, 2);
+  await runWorkerOnce(t.deps);
+  const [direct] = await t.db.select().from(destinations);
+  const replay = () => t.call("POST", "/admin/v1/workspaces/isolated/destinations/" + direct!.id + "/replay", {
+    admin: true, body: { from: "2026-01-01T00:00:00Z", to: now.toISOString(), mode: "all" },
+  });
+  assert.equal((await pause()).status, 200);
+  now.setMinutes(1);
+  await warehouse.query("UPDATE profiles SET scope = 'denied' WHERE id = 'one'");
+  const review = await changes(null);
+  assert.equal(review.json.held, 1);
+  assert.equal((await resume(review.json.revision, 15)).status, 409);
+  assert.equal((await t.db.select().from(consentWithdrawals)).length, 0);
+  const before = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+  assert.equal((await resume(review.json.revision, null)).status, 200);
+  assert.deepEqual(await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey), before);
+  assert.equal((await t.db.select().from(events)).length, 2);
+  const first = await replay();
+  assert.equal(first.json.requeued, 1, first.text);
+  assert.equal(first.json.blocked_consent, 1);
+  await runWorkerOnce(t.deps);
+  await warehouse.query("DELETE FROM profiles WHERE id = 'one'");
+  now.setMinutes(2);
+  assert.equal((await action({ action: "run", id })).json.unchanged, 1);
+  const after = await replay();
+  assert.equal(after.json.requeued, 1, after.text);
+  assert.equal(after.json.blocked_consent, 1);
+});
+
+it("preserves UUID aliases without rebuilding erased customer data on resume", async ctx => {
+  const { t, warehouse, pause, changes, resume, now } = await profiles(ctx);
+  assert.equal((await pause()).status, 200);
+  now.setMinutes(1);
+  const userId = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+  await warehouse.query("INSERT INTO profiles VALUES ($1, null, null, 'analytics')", [userId]);
+  await warehouse.query("UPDATE profiles SET scope = 'denied' WHERE id = 'one'");
+  const review = await changes(null);
+  assert.equal(review.json.held, 2);
+  const [source] = await t.db.select().from(sources);
+  await t.pool.query(
+    "INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'removed')",
+    [source!.workspaceId, erasureHashOf("uid:one")],
+  );
+  assert.equal((await resume(review.json.revision, null)).status, 200);
+  const rows = await t.db.select().from(consentWithdrawals);
+  assert.deepEqual(rows.map(row => row.personKey).sort(), ["uid:" + userId, "uid:" + userId.toLowerCase()]);
+  assert.ok(rows.every(row => row.scope === "analytics"));
 });
 
 it("refuses disabled sources, leases, unsafe routes and replacement syncs", async ctx => {

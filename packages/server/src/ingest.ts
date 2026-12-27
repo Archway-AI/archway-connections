@@ -12,7 +12,7 @@ import { errorFacts, isTransient } from "./safe-error.ts";
 import { WithdrawalSnapshot, normalizedWithdrawalKey, recordWithdrawal, recordWithdrawalsBatch, withdrawalFor } from "./consent-withdrawal.ts";
 import type { WithdrawalEntry, WithdrawalRow } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
-import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
+import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, findErasureTombstones, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds, shopifyCustomerPersonKeys } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
@@ -40,7 +40,10 @@ const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
   tx.cdpEnabled && !tx.shopifyAppProfiles && isShopifyAppSource(source.name) ? { ...tx, cdpEnabled: false } : tx;
 
 export function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
-  const base = [...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)];
+  return withCanonicalUids([...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)]);
+}
+
+function withCanonicalUids(base: string[]): string[] {
   const out = new Set<string>(base);
   for (const k of base) {
     if (k.startsWith("uid:")) {
@@ -400,6 +403,30 @@ function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>)
   if (!uids?.length) return personKeys;
   const uidErased = item.revocationUidTombstoneHashes?.some((hash) => tombstones.has(hash)) ?? false;
   return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
+}
+
+// A reviewed model can withdraw consent without emitting an event. Use the same
+// UID aliases, erasure guards and cohort rules as event-backed withdrawals.
+export async function applyReviewedWithdrawals(
+  tx: Deps, workspaceId: string, dests: DestinationRow[], at: Date,
+  changes: readonly { userId: string; scope: Exclude<ConsentScope, "marketing"> }[],
+) {
+  if (!changes.length) return;
+  const entries = changes.map(({ userId, scope }) => {
+    const keys = withCanonicalUids(personKeysOf({ user_id: userId }));
+    return { keys, scope, at, guards: erasureGuardsForKeys(workspaceId, keys) };
+  });
+  const locks = splitProfileLocks(workspaceId, entries.flatMap(entry => entry.guards.lockKeys));
+  await acquireErasureLocks(tx.db, locks.nonProfileLocks);
+  const mapped = await resolveBatchCdpProfileIds(tx, workspaceId, entries.flatMap(entry => entry.keys));
+  await acquireErasureLocks(tx.db, [...locks.profileIds, ...mapped].map(id => profileLockKey(workspaceId, id)));
+  const erased = await findErasureTombstones(tx.db, workspaceId, entries.flatMap(entry => entry.guards.tombstoneHashes));
+  const live = entries.filter(entry => !entry.guards.tombstoneHashes.some(hash => erased.has(hash)));
+  await recordWithdrawalsBatch(tx, workspaceId, live, dests);
+  if (tx.cdpEnabled) {
+    const keys = live.flatMap(entry => entry.keys);
+    await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, keys));
+  }
 }
 
 async function applyEventWithdrawal(

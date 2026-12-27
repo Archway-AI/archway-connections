@@ -379,6 +379,11 @@ export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyn
                 Model consent for changed profiles · {formatCount(preview.marketing)} eligible for marketing · {formatCount(preview.held)} held by consent
               </p>
               <p>The next run reads the model again. Delivery checks current consent.</p>
+              {!sync.enabled && preview.held > 0 ? (
+                <p className="font-medium text-ds-foreground">
+                  Confirming applies these consent holds immediately across the test workspace, including to queued deliveries and replays.
+                </p>
+              ) : null}
             </div>
           ) : null}
           <div className="flex flex-wrap gap-2">

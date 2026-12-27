@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { Traits } from "@archwayai/connections-spec";
+import { Traits, type ConsentScope } from "@archwayai/connections-spec";
 import { and, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { changeDestinations } from "../admin/segment-bridge.ts";
 import { deliveries, destinations, retlSyncs, retlSyncState, sources } from "../db/schema.ts";
 import { nowOf, type Deps } from "../deps.ts";
+import { applyReviewedWithdrawals } from "../ingest.ts";
 import { sha256Hex } from "../secrets.ts";
 import {
   canonicalJson, checkTestWarehouse, OptionalProfileColumns, RetlColumnName, DEFAULT_RETL_MAX_ROWS, defaultRetlDriver,
@@ -142,7 +143,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     // Keep warehouse I/O outside the workspace lock. Bind the read to the same sync before comparing its checkpoint.
     const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
     if (rows.length > DEFAULT_RETL_MAX_ROWS) throw new RetlSafeError("Preview at most 10,000 rows.");
-    return changeDestinations(deps, workspaceId, async tx => {
+    return changeDestinations(deps, workspaceId, async (tx, routes) => {
       const [locked] = await testProfileSync(tx, workspaceId, sync.id).for("update");
       if (!locked || locked.disabledAt || locked.sourceConsent !== "unknown" || syncRevision(locked.sync) !== syncRevision(sync)) {
         throw new RetlSafeError("The sync changed. Preview changes again.");
@@ -157,6 +158,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
       const projected = projectRetlRows(rows, sync, true, existing);
       const counts = { rows: projected.size, added: 0, updated: 0, unchanged: 0, marketing: 0, held: 0 };
       const snapshot = [];
+      const holds: { userId: string; scope: Exclude<ConsentScope, "marketing"> }[] = [];
       for (const row of projected.values()) {
         snapshot.push(canonicalJson([row.rowKey, row.rowHash]));
         const kind = retlRowChange(existing.get(row.rowKey), row.rowHash, sync.syncMode);
@@ -164,12 +166,18 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
         if (kind === "unchanged") continue;
         if (!Traits.safeParse(row.traits).success) throw new RetlSafeError("Check the lengths of the mapped profile fields.");
         if (row.effectiveConsentScope === "marketing") counts.marketing++;
-        else counts.held++;
+        else {
+          holds.push({ userId: row.identity.user_id!, scope: row.effectiveConsentScope });
+          counts.held++;
+        }
       }
-      const revision = sha256Hex(canonicalJson([sync, direct, scheduleMinutes, checkpoint, snapshot.sort()]));
+      const revision = sha256Hex(canonicalJson(["warehouse-resume-with-holds-v1", sync, direct, scheduleMinutes, checkpoint, snapshot.sort()]));
       if (input.action === "preview_changes") return { ...counts, revision };
       if (revision !== input.revision) throw new RetlSafeError("The sync, route, schedule or rows changed. Preview changes again.");
       const updatedAt = nextRevisionTime(tx, sync);
+      // An operator can replay older deliveries as soon as the route reopens.
+      // Apply only reviewed restrictions, never a grant or checkpoint update.
+      await applyReviewedWithdrawals(tx, workspaceId, routes, updatedAt, holds);
       await tx.db.update(retlSyncs).set({
         enabled: true, scheduleMinutes, runningToken: null, runningUntil: null, updatedAt,
       }).where(eq(retlSyncs.id, sync.id));

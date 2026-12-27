@@ -2560,7 +2560,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         summary: summary[action.action],
         impactPreview: {
           operation: action.action, target: "Klaviyo", test_mode: true,
-          ...(action.action === "resume" && { schedule_minutes: action.schedule_minutes }),
+          ...(action.action === "resume" && { schedule_minutes: action.schedule_minutes, apply_reviewed_consent_holds: true }),
         },
         idempotencyKey: "warehouse-" + action.action + "-" + action.revision,
       }, execute);
