@@ -138,9 +138,35 @@ export const RetlDraftProposal = z.strictObject({
   schedule_minutes: ScheduleMinutes.describe("Interval in minutes, or null for manual runs only"),
   revision: DraftVersion.describe("The klaviyo_test_revision of the reviewed sync"),
 });
+const SyncChangeSchema = z.literal("archway.connections.sync-change/v1");
+const SyncChange = z.union([
+  z.strictObject({ schema: SyncChangeSchema, schedule_minutes: ScheduleMinutes }),
+  z.strictObject({
+    schema: SyncChangeSchema,
+    mapping_change: z.strictObject({ field: ProfileField, operation: z.enum(["set", "remove"]) }),
+  }),
+]);
+export const RetlPromotion = z.strictObject({
+  promotion: SyncChange,
+  column: ProfileColumn.unwrap().optional().describe("Local target column, required only for a set operation"),
+}).refine(({ promotion, column }) =>
+  ("mapping_change" in promotion && promotion.mapping_change.operation === "set") === (column !== undefined),
+  "Supply a local column only when setting a mapping.");
+export const RetlPromotionSubmission = RetlPromotion.safeExtend({
+  preview_version: DraftVersion.describe("Version from the target operator's current promotion preview"),
+});
+const PromotionPreview = z.strictObject({ sync_id: z.uuid(), preview_version: DraftVersion });
+const PromotionDiff = z.union([
+  PromotionPreview.extend({ before_schedule_minutes: ScheduleMinutes, proposed_schedule_minutes: ScheduleMinutes })
+    .refine(diff => diff.before_schedule_minutes !== diff.proposed_schedule_minutes),
+  PromotionPreview.extend({
+    mapping_change: z.strictObject({ field: ProfileField, before: ProfileColumn, after: ProfileColumn })
+      .refine(change => change.before !== change.after),
+  }),
+]);
 const DraftProposal = z.union([RetlDraftProposal, z.strictObject({
   revision: DraftVersion, mapping_change: RetlMappingChange,
-})]);
+}), RetlPromotionSubmission]);
 export const RetlDraftVersions = z.strictObject({
   draft_version: DraftVersion,
   resource_version: DraftVersion,
@@ -158,28 +184,46 @@ const DraftRecord = z.object({
   can_reject: z.boolean(),
   stale: z.boolean(),
 });
-const RetlDraft = z.union([
-  DraftRecord.extend({
-    before_schedule_minutes: ScheduleMinutes,
-    proposed_schedule_minutes: ScheduleMinutes,
-    current_schedule_minutes: ScheduleMinutes,
-    mapping_change: z.never().optional(),
-  }),
-  DraftRecord.extend({
-    before_schedule_minutes: z.never().optional(),
-    proposed_schedule_minutes: z.never().optional(),
-    current_schedule_minutes: z.never().optional(),
-    mapping_change: z.object({
-      field: ProfileField, before: ProfileColumn, after: ProfileColumn, current: ProfileColumn,
-      current_hidden: z.literal(true).optional(),
-    }).refine(change => change.before !== change.after && (!change.current_hidden || change.current === null)),
-  }),
-]).refine(draft => (draft.status === "pending") === (draft.decided_at === null));
+const ScheduleDraft = DraftRecord.extend({
+  before_schedule_minutes: ScheduleMinutes,
+  proposed_schedule_minutes: ScheduleMinutes,
+  current_schedule_minutes: ScheduleMinutes,
+  mapping_change: z.never().optional(),
+});
+const MappingDraft = DraftRecord.extend({
+  before_schedule_minutes: z.never().optional(),
+  proposed_schedule_minutes: z.never().optional(),
+  current_schedule_minutes: z.never().optional(),
+  mapping_change: z.object({
+    field: ProfileField, before: ProfileColumn, after: ProfileColumn, current: ProfileColumn,
+    current_hidden: z.literal(true).optional(),
+  }).refine(change => change.before !== change.after && (!change.current_hidden || change.current === null)),
+});
+const RetlDraft = z.union([ScheduleDraft, MappingDraft])
+  .refine(draft => (draft.status === "pending") === (draft.decided_at === null));
+const PromotionReceipt = z.union([ScheduleDraft.strict(), MappingDraft.strict()]).refine(draft => {
+  if (draft.stale || draft.decided_at !== null || draft.can_approve || draft.can_reject) return false;
+  const change = draft.mapping_change;
+  if (change) return !change.current_hidden && change.current === change.before;
+  return draft.current_schedule_minutes === draft.before_schedule_minutes &&
+    draft.before_schedule_minutes !== draft.proposed_schedule_minutes;
+});
 const RetlDraftPage = z.object({ drafts: z.array(RetlDraft).max(100), next_cursor: z.uuid().nullable() });
 
 function matchesMapping(draft: z.infer<typeof RetlDraft>, expected?: z.infer<typeof RetlMappingChange>) {
   if (!expected) return !draft.mapping_change;
   return draft.mapping_change?.field === expected.field && draft.mapping_change.after === expected.column;
+}
+
+function matchesPromotion(
+  result: z.infer<typeof PromotionDiff> | z.infer<typeof RetlDraft>,
+  { promotion, column }: z.infer<typeof RetlPromotion>,
+) {
+  if ("schedule_minutes" in promotion) {
+    return "proposed_schedule_minutes" in result && result.proposed_schedule_minutes === promotion.schedule_minutes;
+  }
+  return "mapping_change" in result && result.mapping_change?.field === promotion.mapping_change.field &&
+    result.mapping_change.after === (column ?? null);
 }
 
 function draftsPath(workspace: string, syncId?: string): string {
@@ -221,6 +265,18 @@ export class AdminApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+function draftRequestError(error: unknown): never {
+  if (error instanceof AdminApiError) {
+    if (error.status === 400) {
+      throw new AdminApiError(400, "Check the proposed schedule or mapping and the target warehouse columns.");
+    }
+    if (error.status === 409) {
+      throw new AdminApiError(409, "Check the target sync and its pending drafts. Review a fresh preview or revision before submitting.");
+    }
+  }
+  throw error;
 }
 
 function normalizeBaseUrl(raw: string): string {
@@ -493,17 +549,42 @@ export class ConnectionsAdminClient {
     return result.data;
   }
 
-  async proposeRetlDraft(workspace: string, syncId: string, input: z.infer<typeof DraftProposal>) {
-    const proposal = DraftProposal.parse(input);
-    const response = await this.callWithStatus("POST", draftsPath(workspace, syncId), proposal, undefined, true);
-    const result = RetlDraft.safeParse(response.data);
-    if (response.status !== 200 || !result.success || result.data.status !== "pending" || !result.data.is_author ||
-        result.data.sync_id !== syncId.toLowerCase() || ("mapping_change" in proposal
-          ? !matchesMapping(result.data, proposal.mapping_change)
-          : result.data.proposed_schedule_minutes !== proposal.schedule_minutes)) {
-      throw new Error("Submission not confirmed. Check the pending drafts before retrying.");
+  async exportRetlDraft(workspace: string, syncId: string, draftId: string) {
+    const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/export";
+    const response = await this.callWithStatus("GET", path, undefined, undefined, true);
+    const result = SyncChange.safeParse(response.data);
+    if (response.status !== 200 || !result.success) {
+      throw new Error("Unexpected export. Check the approved change on the source sync.");
     }
     return result.data;
+  }
+
+  async previewRetlPromotion(workspace: string, syncId: string, input: z.infer<typeof RetlPromotion>) {
+    const body = RetlPromotion.parse(input);
+    const response = await this.callWithStatus("POST", draftsPath(workspace, syncId) + "/preview", body, undefined, true)
+      .catch(draftRequestError);
+    const result = PromotionDiff.safeParse(response.data);
+    if (response.status !== 200 || !result.success || result.data.sync_id !== syncId.toLowerCase() ||
+        !matchesPromotion(result.data, body)) {
+      throw new Error("Unexpected promotion preview. Check the target sync and proposed change.");
+    }
+    return result.data;
+  }
+
+  async proposeRetlDraft(workspace: string, syncId: string, input: z.infer<typeof DraftProposal>) {
+    const proposal = DraftProposal.parse(input);
+    const response = await this.callWithStatus("POST", draftsPath(workspace, syncId), proposal, undefined, true)
+      .catch(draftRequestError);
+    const result = ("promotion" in proposal ? PromotionReceipt : RetlDraft).safeParse(response.data);
+    const draft = result.data;
+    const unconfirmed = "Submission not confirmed. Check the pending drafts before retrying.";
+    if (response.status !== 200 || !draft || draft.status !== "pending" || !draft.is_author ||
+        draft.sync_id !== syncId.toLowerCase()) throw new Error(unconfirmed);
+    if ("promotion" in proposal) {
+      if (!matchesPromotion(draft, proposal)) throw new Error(unconfirmed);
+    } else if ("mapping_change" in proposal ? !matchesMapping(draft, proposal.mapping_change)
+      : draft.proposed_schedule_minutes !== proposal.schedule_minutes) throw new Error(unconfirmed);
+    return draft;
   }
 
   async decideRetlDraft(

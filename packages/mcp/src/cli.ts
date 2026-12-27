@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { isConnectionsConfigV1, isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
 import { initConnectionsAgentPack } from "./agent-pack.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
@@ -45,6 +46,9 @@ Usage:
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
   archway-connections retl drafts <workspace> [syncId]            List schedule and mapping drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
   archway-connections retl draft <workspace> <syncId> <draftId>   Review the proposed change and both versions
+  archway-connections retl export-draft <workspace> <syncId> <draftId>   Export a portable approved change
+  archway-connections retl preview-promotion <workspace> <syncId> --promotion-json JSON [--column COLUMN]
+  archway-connections retl submit-promotion <workspace> <syncId>  --promotion-json JSON [--column COLUMN] --preview-version HEX [--confirm]
   archway-connections retl propose <workspace> <syncId>           --schedule-minutes N|manual --revision HEX [--confirm]
   archway-connections retl propose-mapping <workspace> <syncId>   --field FIELD (--column COLUMN | --remove) --revision HEX [--confirm]
   archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--field FIELD (--column COLUMN | --remove)] [--confirm]
@@ -213,6 +217,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "sync-slug": { type: "string" },
         "request-id": { type: "string" },
         "schedule-minutes": { type: "string" },
+        "promotion-json": { type: "string" },
+        "preview-version": { type: "string" },
         field: { type: "string" },
         column: { type: "string" },
         remove: { type: "boolean" },
@@ -291,7 +297,21 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   }
 
   const mappingFlags = values.field !== undefined || values.column !== undefined || values.remove;
-  if (mappingFlags || (positionals[0] === "retl" && positionals[1] === "propose-mapping")) {
+  const promotionCommand = positionals[0] === "retl" && ["export-draft", "preview-promotion", "submit-promotion"].includes(positionals[1] ?? "");
+  if (promotionCommand || values["promotion-json"] !== undefined || values["preview-version"] !== undefined) {
+    const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run"]);
+    const exporting = positionals[1] === "export-draft";
+    if (!exporting) allowed.add("promotion-json").add("column");
+    if (positionals[1] === "submit-promotion") allowed.add("preview-version").add("confirm");
+    const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
+    if (!promotionCommand || positionals.length !== (exporting ? 5 : 4) || flags.some(key => !allowed.delete(key))) {
+      io.stderr.write(JSON.stringify({ error: {
+        code: "INVALID_ARGUMENTS",
+        message: "For retl export-draft, preview-promotion or submit-promotion use each supported option once.",
+      } }) + "\n");
+      return 2;
+    }
+  } else if (mappingFlags || (positionals[0] === "retl" && positionals[1] === "propose-mapping")) {
     const sub = positionals[1];
     const allowed = new Set(["json", "compact", "pretty", "url", "admin-key-env", "dry-run", "confirm", "field", "column", "remove"]);
     if (sub === "propose-mapping") allowed.add("revision");
@@ -394,11 +414,12 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const parseJsonArg = (flag: string, raw: string | undefined): Record<string, unknown> | undefined => {
     if (!raw) return undefined;
     try {
-      const v = JSON.parse(raw);
+      const v = flag === "--promotion-json" ? parseUniqueJson(raw) : JSON.parse(raw);
       if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${flag} must be a JSON object`);
       return v as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`invalid ${flag}: expected a JSON object`, { cause: e });
+      const expected = flag === "--promotion-json" ? "a JSON object with unique property names" : "a JSON object";
+      throw new Error(`invalid ${flag}: expected ${expected}`, { cause: e });
     }
   };
 
@@ -518,6 +539,17 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           if (sub === "trigger-status") return await invoke("connections_get_retl_trigger", selector);
           return await invoke("connections_trigger_retl_sync", {
             ...selector, ...approval, request_id: values["request-id"], mode: values.mode,
+          });
+        }
+        if (promotionCommand) {
+          const target = { workspace: positionals[2], sync_id: positionals[3] };
+          if (sub === "export-draft") return await invoke("connections_export_retl_draft", { ...target, draft_id: positionals[4] });
+          const request = {
+            ...target, promotion: parseJsonArg("--promotion-json", values["promotion-json"]), column: values.column,
+          };
+          if (sub === "preview-promotion") return await invoke("connections_preview_retl_promotion", request);
+          return await invoke("connections_submit_retl_promotion", {
+            ...request, preview_version: values["preview-version"], confirm: values.confirm && !effectiveDryRun,
           });
         }
         if (sub === "drafts") {

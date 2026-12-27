@@ -180,6 +180,29 @@ Use `retl reject` with the same arguments to decline a change. Each write comman
 
 MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until a different operator decides it.
 
+## Promote an approved change between test environments
+
+Export one approved schedule or profile mapping that still applies to the source test sync. Use a Console owner or admin identity in each environment. The JSON carries the proposed interval or field operation. It omits the original warehouse column, identifiers, credentials and review versions. Treat it as an untrusted proposal. The target keeps its own warehouse, query and destination.
+
+```bash
+change=$(archway-connections retl export-draft "$source" "$source_sync" "$approved_draft")
+```
+
+Switch to the target environment and inspect the JSON. For example, `{"schema":"archway.connections.sync-change/v1","mapping_change":{"field":"first_name","operation":"set"}}` requires a local column from the target query. For `remove` and schedule changes, omit `--column`. A null `schedule_minutes` selects manual runs.
+
+```bash
+archway-connections retl preview-promotion "$target" "$target_sync" --promotion-json "$change" --column given_name
+archway-connections retl submit-promotion "$target" "$target_sync" --promotion-json "$change" --column given_name --preview-version "$preview_version"
+```
+
+Read the before and proposed values in the preview and use its `preview_version` with the same operator and inputs. Preview compares configuration only. Review the Decision Card, then repeat the submission with `--confirm` and mutations enabled. Submission checks a new column against the target warehouse and creates a pending draft. Have a different operator inspect and approve it. On conflict, check the target and its pending drafts before previewing again.
+
+| MCP tool | Inputs in addition to `workspace` and `sync_id` |
+| --- | --- |
+| `connections_export_retl_draft` | Source `draft_id` |
+| `connections_preview_retl_promotion` | `promotion` as the exported JSON object and `column` only for `set` |
+| `connections_submit_retl_promotion` | Same preview input plus `preview_version` and, after review, `confirm: true` |
+
 ## Rehearse one Klaviyo subscription
 
 Only the [isolated Studio test fixture](../../docs/studio-klaviyo.md#rehearse-email-and-sms-subscriptions) exposes this API. Read both channel states using `cdp_klaviyo_subscriptions` or the first command below. Only a ready channel has an action. Use its revision to preview `cdp_test_klaviyo_subscription`.

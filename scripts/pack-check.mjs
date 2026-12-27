@@ -151,6 +151,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { qualifyEventSession, parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import { compareMatchRates, EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset, compileTransformPipeline, previewTransform, verifyConnectorWebhook, diffDualRunEvents, synthesizeCutoverPlan } from "@archwayai/connections-sdk";
 import { compareDestinationContracts, recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature, retrieveDataManagerRequestStatus, encodeWarehouseParquet, buildIcebergTableMetadata } from "@archwayai/connections-destinations";
@@ -162,6 +163,8 @@ import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode
 import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
 import { createConnectionsWebClient, createFirstPartyCollectHandler, createStaticConsentAdapter, LIBRARY_VERSION as WEB_LIBRARY_VERSION } from "@archwayai/connections-web";
 
+assert.equal(parseUniqueJson('{"interval":15}').interval, 15);
+assert.throws(() => parseUniqueJson('{"interval":15,"interval":60}'));
 assert.equal(scoreProfilesBatch([]).engine, "wasm");
 assert.equal(createCohortScorer().engine, "wasm");
 assert.equal(computeHoldoutLift({ profiles: 100, converters: 20, netRevenue: 2000, netRevenueVariance: 500 }, { profiles: 100, converters: 10, netRevenue: 1000, netRevenueVariance: 200 }).engine, "wasm");
@@ -232,7 +235,10 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 126);
+assert.equal(listRes.result.tools.length, 129);
+assert.ok(listRes.result.tools.some(t => t.name === "connections_export_retl_draft"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_preview_retl_promotion"));
+assert.ok(listRes.result.tools.some(t => t.name === "connections_submit_retl_promotion"));
 assert.ok(listRes.result.tools.some(t => t.name === "connections_review_retl_deletion"));
 assert.ok(listRes.result.tools.some(t => t.name === "connections_delete_retl_sync"));
 assert.ok(listRes.result.tools.some(t => t.name === "connections_explain_retl_sync"));

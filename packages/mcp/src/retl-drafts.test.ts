@@ -158,6 +158,169 @@ const mappingDraft = {
   mapping_change: { field: mapping.field, before: null, after: mapping.column, current: null },
 };
 
+const schema = "archway.connections.sync-change/v1";
+const preview_version = "e".repeat(64);
+const setField = { schema, mapping_change: { field: mapping.field, operation: "set" } };
+const removeField = { schema, mapping_change: { field: mapping.field, operation: "remove" } };
+const manual = { schema, schedule_minutes: null };
+const diff = { sync_id: sync.sync_id, preview_version };
+
+it("exports only portable intent, previews the selected target and submits a pending draft behind both gates", async () => {
+  for (const request of [
+    { promotion: manual }, { promotion: { schema, schedule_minutes: 45 } },
+    { promotion: setField, column: mapping.column }, { promotion: removeField },
+  ]) {
+    const { promotion, column } = request;
+    const before = column ? null : "surname";
+    const change = "schedule_minutes" in promotion
+      ? { before_schedule_minutes: 30, proposed_schedule_minutes: promotion.schedule_minutes }
+      : { mapping_change: { field: mapping.field, before, after: column ?? null } };
+    const preview = { ...diff, ...change };
+    const draft = {
+      ...draftCore, is_author: true, can_approve: false, can_reject: false,
+      ...("mapping_change" in change
+        ? { mapping_change: { ...change.mapping_change, current: before } }
+        : { ...change, current_schedule_minutes: 30 }),
+    };
+    const responses = [promotion, promotion, preview, preview, draft, draft];
+    const { calls, mcp, cli } = fixture(() => Response.json(responses.shift()));
+    const inputs = [sync.workspace, sync.sync_id, "--promotion-json", JSON.stringify(promotion), ...(column ? ["--column", column] : [])];
+    assert.deepEqual((await mcp("export_retl_draft", target)).structuredContent, promotion);
+    assert.deepEqual(await cli("export-draft", sync.workspace, sync.sync_id, target.draft_id), { code: 0, result: promotion });
+    assert.deepEqual((await mcp("preview_retl_promotion", { ...sync, ...request })).structuredContent, preview);
+    assert.deepEqual(await cli("preview-promotion", ...inputs), { code: 0, result: preview });
+
+    const args = { ...sync, ...request, preview_version };
+    const command = ["submit-promotion", ...inputs, "--preview-version", preview_version];
+    const card = (await mcp("submit_retl_promotion", args, true)).structuredContent;
+    assert.equal(card.status, "proposal_required");
+    assert.deepEqual(card.decision_card?.payload, { sync_id: sync.sync_id, ...request, preview_version });
+    assert.equal((await mcp("submit_retl_promotion", { ...args, confirm: true })).structuredContent.status, "mutations_disabled");
+    assert.equal((await cli(...command, "--confirm", "--dry-run")).result.status, "proposal_required");
+    assert.equal(calls.length, 4);
+    assert.deepEqual((await mcp("submit_retl_promotion", { ...args, confirm: true }, true)).structuredContent.draft, draft);
+    assert.deepEqual((await cli(...command, "--confirm")).result.draft, draft);
+    assert.deepEqual(calls, [
+      ...Array(2).fill({ method: "GET", url: detail + "/export", body: undefined }),
+      ...Array(2).fill({ method: "POST", url: collection + "/preview", body: request }),
+      ...Array(2).fill({ method: "POST", url: collection, body: { ...request, preview_version } }),
+    ]);
+  }
+});
+
+it("refuses malformed or ambiguous promotions and never treats promotion flags as an ordinary write", async () => {
+  const { calls, mcp, cli } = fixture();
+  for (const invalid of [
+    { promotion: setField }, { promotion: removeField, column: "name" }, { promotion: manual, column: "name" },
+    { promotion: setField, column: "constructor" }, { promotion: setField, column: null },
+    { promotion: { ...manual, schema: "v2" } }, { promotion: { ...manual, ...removeField } },
+    { promotion: { ...manual, workspace: "source" } }, { promotion: { schema, schedule_minutes: 0 } },
+    { promotion: { schema, mapping_change: { field: "consent_scope", operation: "remove" } } },
+    { promotion: { schema, mapping_change: { ...removeField.mapping_change, column: "old_column" } } },
+    { promotion: "https://example.com/change.json" }, { promotion: manual, approval: true },
+  ]) {
+    const args = { ...sync, ...invalid };
+    assert.equal((await mcp("preview_retl_promotion", args)).isError, true);
+    assert.equal((await mcp("submit_retl_promotion", { ...args, preview_version, confirm: true }, true)).isError, true);
+  }
+  const flags = ["--promotion-json", JSON.stringify(manual)];
+  const submit = ["submit-promotion", sync.workspace, sync.sync_id, ...flags, "--preview-version", preview_version, "--confirm"];
+  for (const extras of [["--remove"], ["--column", "name"], ["--preview-version", preview_version], flags, ["--revision", proposal.revision], ["extra"]]) {
+    assert.equal((await cli(...submit, ...extras)).code, 2);
+  }
+  assert.equal((await cli("submit-promotion", sync.workspace, sync.sync_id, ...flags, "--confirm")).code, 2);
+  assert.equal((await cli("preview-promotion", sync.workspace, sync.sync_id, ...flags, "--confirm")).code, 2);
+  assert.equal((await cli("propose", sync.workspace, sync.sync_id, ...flags, "--schedule-minutes", "5", "--revision", proposal.revision, "--confirm")).code, 2);
+  assert.equal(calls.length, 0);
+});
+
+it("rejects nonportable exports, mismatched previews and incorrect promotion receipts", async () => {
+  const args = { ...sync, promotion: setField, column: mapping.column };
+  const review = { field: mapping.field, before: null, after: mapping.column };
+  for (const response of [
+    Response.json({ ...manual, key: "private-value" }), Response.json(setField, { status: 202 }),
+    Response.json({ schema, mapping_change: { ...setField.mapping_change, column: "private-value" } }),
+  ]) {
+    assert.equal((await fixture(() => response).mcp("export_retl_draft", target)).isError, true);
+  }
+  for (const response of [
+    { ...diff, mapping_change: { ...review, field: "city" } }, { ...diff, mapping_change: { ...review, after: "other" } },
+    { ...diff, mapping_change: { ...review, before: mapping.column } }, { ...diff, mapping_change: review, query_sql: "private-value" },
+    { ...diff, mapping_change: review, sync_id: target.draft_id }, { ...diff, mapping_change: review, preview_version: "invalid" },
+    { ...diff, before_schedule_minutes: 30, proposed_schedule_minutes: null },
+  ]) {
+    assert.equal((await fixture(() => Response.json(response)).mcp("preview_retl_promotion", args)).isError, true);
+  }
+  const expected = { ...mappingDraft, is_author: true, can_approve: false, can_reject: false };
+  for (const response of [
+    submitted, mappingDraft, { ...expected, sync_id: target.draft_id }, { ...expected, stale: true },
+    { ...expected, mapping_change: { ...mappingDraft.mapping_change, after: "other" } },
+    { ...expected, status: "approved", decided_at: approved.decided_at },
+  ]) {
+    const { mcp } = fixture(() => Response.json(response));
+    assert.equal((await mcp("submit_retl_promotion", { ...args, preview_version, confirm: true }, true)).isError, true);
+  }
+});
+
+it("gives target-specific guidance without disclosing errors from the warehouse", async () => {
+  const args = [sync.workspace, sync.sync_id, "--promotion-json", JSON.stringify(setField), "--column", mapping.column];
+  const invalid = fixture(() => Response.json({ error: "private-value" }, { status: 400 }));
+  const check = await invalid.cli("preview-promotion", ...args);
+  assert.equal(check.result.error.status, 400);
+  assert.match(check.result.error.message, /warehouse columns/);
+  const conflict = fixture(() => Response.json({ detail: "private-value" }, { status: 409 }));
+  const attempt = await conflict.cli("submit-promotion", ...args, "--preview-version", preview_version, "--confirm");
+  assert.equal(attempt.result.error.status, 409);
+  assert.match(attempt.result.error.message, /fresh preview/);
+  assert.equal(conflict.calls.length, 1);
+});
+
+it("rejects duplicate properties before preview or submission even when escaped or nested", async () => {
+  const { calls, cli } = fixture();
+  for (const text of [
+    '{"schema":"private-value","schema":"' + schema + '","schedule_minutes":60}',
+    '{"schema":"' + schema + '","schedule_minutes":"private-value","schedule_\\u006dinutes":null}',
+    '{"schema":"' + schema + '","mapping_change":{"field":"private-value","field":"city","operation":"remove"}}',
+    '{"schema":"' + schema + '","mapping_change":{"field":"city","op\\u0065ration":"private-value","operation":"remove"}}',
+  ]) {
+    const flags = [sync.workspace, sync.sync_id, "--promotion-json", text];
+    for (const result of [await cli("preview-promotion", ...flags),
+      await cli("submit-promotion", ...flags, "--preview-version", preview_version, "--confirm")]) {
+      assert.notEqual(result.code, 0);
+      assert.match(result.result.error.message, /promotion-json/);
+    }
+  }
+  assert.equal(calls.length, 0);
+});
+
+it("does not confirm promotion when pending draft state conflicts with the preview", async () => {
+  const draft = { ...mappingDraft, is_author: true, can_approve: false, can_reject: false };
+  const change = draft.mapping_change;
+  for (const response of [
+    { ...draft, mapping_change: { ...change, current_hidden: true } },
+    { ...draft, mapping_change: { ...change, current: "another" } },
+    { ...draft, current_schedule_minutes: 30 },
+    { ...draft, schedule_minutes: 30 },
+    { ...draft, stale: true },
+  ]) {
+    const { mcp } = fixture(() => Response.json(response));
+    const args = { ...sync, promotion: setField, column: mapping.column, preview_version, confirm: true };
+    assert.equal((await mcp("submit_retl_promotion", args, true)).isError, true);
+  }
+  for (const response of [
+    { ...submitted, current_schedule_minutes: 45 },
+    { ...submitted, before_schedule_minutes: null, current_schedule_minutes: null },
+    { ...submitted, mapping_change: change },
+    { ...submitted, stale: true },
+  ]) {
+    const { cli } = fixture(() => Response.json(response));
+    const result = await cli("submit-promotion", sync.workspace, sync.sync_id, "--promotion-json", JSON.stringify(manual),
+      "--preview-version", preview_version, "--confirm");
+    assert.equal(result.code, 1);
+    assert.match(result.result.error.message, /not confirmed/);
+  }
+});
+
 it("reads both draft kinds and strips unrelated row, SQL and mapping data", async () => {
   const raw = { ...mappingDraft, query_sql: "private-value", column_mapping: { email: "private-value" } };
   const page = fixture(() => Response.json({ drafts: [pending, raw], next_cursor: null }));

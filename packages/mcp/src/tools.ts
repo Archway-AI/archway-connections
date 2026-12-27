@@ -15,7 +15,8 @@ import {
 import { z } from "zod";
 import {
   AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
-  RetlDecision, RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlMappingChange, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
+  RetlDecision, RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlMappingChange, RetlPromotion,
+  RetlPromotionSubmission, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
 } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
@@ -78,6 +79,8 @@ const RetlRunPage = RetlSyncRef.extend({ limit: z.int().min(1).max(100).optional
 const RetlCancel = RetlRunRef.extend({ confirm: z.boolean().default(false) });
 const RetlDraftList = RetlDraftFilters.extend({ workspace: WorkspaceRef, sync_id: z.uuid().optional() });
 const RetlDraftRef = RetlSyncRef.extend({ draft_id: z.uuid() });
+const RetlPreviewPromotion = RetlPromotion.safeExtend(RetlSyncRef.shape);
+const RetlSubmitPromotion = RetlPromotionSubmission.safeExtend({ ...RetlSyncRef.shape, confirm: z.boolean().default(false) });
 const RetlDraftSubmit = RetlSyncRef.extend({ ...RetlDraftProposal.shape, confirm: z.boolean().default(false) });
 const RetlMappingSubmit = RetlSyncRef.extend({
   ...RetlMappingChange.shape, revision: RetlDraftProposal.shape.revision, confirm: z.boolean().default(false),
@@ -624,6 +627,24 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
       },
     },
     {
+      name: "connections_export_retl_draft",
+      description: "Export an approved change still effective on a test Klaviyo sync. The portable JSON omits local bindings and grants no authority.",
+      inputSchema: RetlDraftRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
+        return requireClient(ctx).exportRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_preview_retl_promotion",
+      description: "Compare portable sync change JSON with a target test sync. Supply column only for a set operation. Review the local diff and preview_version before submitting.",
+      inputSchema: RetlPreviewPromotion,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, ...request }: z.infer<typeof RetlPreviewPromotion>, ctx) {
+        return requireClient(ctx).previewRetlPromotion(workspace, sync_id, request);
+      },
+    },
+    {
       name: "connections_review_retl_deletion",
       description: "Review blockers, record counts and the exact deletion revision for one Klaviyo test sync.",
       inputSchema: RetlSyncRef,
@@ -940,6 +961,27 @@ function createTools(surface: "cli" | "mcp"): Map<string, ToolDefinition<unknown
         const blocked = gateMutation(confirm, ctx.allowMutations, card);
         if (blocked) return blocked;
         const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    {
+      name: "connections_submit_retl_promotion",
+      description: "Submit the previewed change for independent approval on the target test sync. Repeat the promotion, local column if applicable and preview_version. Requires confirmation and mutation permission.",
+      inputSchema: RetlSubmitPromotion,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, confirm, ...request }: z.infer<typeof RetlSubmitPromotion>, ctx) {
+        const card = buildDecisionCard({
+          action: "submit_retl_promotion",
+          title: "Submit a change for review on the target sync",
+          summary: "Create a pending draft using the target's local configuration. A second operator must approve it before it takes effect.",
+          risk: "medium",
+          workspace,
+          impact: { sync_id, test_only: true, changes_schedule: false, changes_mapping: false },
+          payload: { sync_id, ...request },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, request);
         return { status: "executed", decision_id: card.id, draft };
       },
     },
