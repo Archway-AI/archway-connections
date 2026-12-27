@@ -2,7 +2,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 
-const syntheticId = /^(?:ac1-[0-9a-f-]{36}-)?(?:web-[12]|wh-(?:[1-9]\d?|10[01])|bq-1)$/;
+const syntheticId = /^(?:ac1-[0-9a-f-]{36}-)?(?:web-[12]|wh-(?:[1-9]\d?|10[01])|bq-[12])$/;
 const links = { next: null, prev: null };
 
 export async function startReceiver(cleanup) {

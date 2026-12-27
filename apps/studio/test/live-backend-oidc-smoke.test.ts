@@ -20,6 +20,7 @@ import {
 import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
 import { GET as listWorkspaceDrafts } from "../src/app/api/studio/syncs/drafts/route.ts";
+import { GET as getCustomRun, POST as queueCustomRun } from "../src/app/api/studio/syncs/triggers/route.ts";
 import { GET as listDrafts, POST as submitDraft } from "../src/app/api/studio/syncs/[id]/drafts/route.ts";
 import { GET as inspectDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/route.ts";
 import { POST as decideDraft } from "../src/app/api/studio/syncs/[id]/drafts/[draftId]/[decision]/route.ts";
@@ -207,6 +208,57 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     const noCsrf = await applySubscriptionTest(write("owner"), context);
     assert.equal(noCsrf.status, 403);
     assert.equal((await noCsrf.json()).error, "csrf_invalid");
+  });
+
+  it("limits custom runs to one sync, a Console session and same-origin operator writes", async (t) => {
+    const origin = "http://localhost:4450";
+    const url = `${origin}/api/studio/syncs/triggers`;
+    const token = (org_role: string) => signJwt({ iss: process.env["CONSOLE_OIDC_ISSUER"], org_role });
+    const viewer = `Bearer ${token("member")}`;
+    const operator = `Bearer ${token("owner")}`;
+    const read = (query: string) => getCustomRun(new Request(`${url}?${query}`, { headers: { Authorization: viewer } }));
+    const body = { sync_id: SRC_A, mode: "incremental", revision: "a".repeat(64), request_id: WS_A, confirm: true };
+    const write = (authorization = operator, from = origin, query = "") => queueCustomRun(new Request(url + query, {
+      method: "POST",
+      headers: { Authorization: authorization, Origin: from, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+    const id = `sync_id=${SRC_A}`;
+    const slug = "sync_slug=klaviyo-test";
+    assert.equal((await getCustomRun(new Request(url))).status, 401);
+    assert.equal((await read(`${id}&workspace=${WS_B}`)).status, 403);
+    assert.equal((await write(viewer)).status, 403);
+    assert.equal((await write(operator, "https://example.com")).status, 403);
+
+    const upstream = `${apiBaseUrl}/admin/v1/workspaces/${WS_A}/retl/triggers`;
+    const calls: unknown[] = [];
+    const fetchOriginal = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith(upstream)) return fetchOriginal(input, init);
+      const headers = new Headers(init?.headers);
+      calls.push([String(input), init?.method, headers.get("Authorization") === (init?.method === "GET" ? viewer : operator),
+        headers.get("X-Workspace-Id"), init?.body]);
+      return Response.json({ sync_id: SRC_A }, { status: init?.method === "POST" ? 202 : 200 });
+    });
+    for (const query of ["", "sync_id=", slug + "%20", id + "&" + slug, id + "&" + id, slug + "&" + slug, id + "&sql=x"]) {
+      assert.equal((await read(query)).status, 400);
+    }
+    assert.equal((await write(operator, origin, "?" + id)).status, 400);
+    try {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "static";
+      assert.equal((await read(id)).status, 403);
+      assert.equal((await write()).status, 403);
+    } finally {
+      process.env["CONNECTIONS_BACKEND_AUTH_MODE"] = "oidc";
+    }
+    assert.equal((await read(id)).status, 200);
+    assert.equal((await read(slug)).status, 200);
+    assert.equal((await write()).status, 202);
+    assert.deepEqual(calls, [
+      [`${upstream}?${id}`, "GET", true, WS_A, undefined],
+      [`${upstream}?${slug}`, "GET", true, WS_A, undefined],
+      [upstream, "POST", true, WS_A, JSON.stringify(body)],
+    ]);
   });
 
   it("limits schedule draft reads to this workspace and decisions to same-origin operators", async () => {

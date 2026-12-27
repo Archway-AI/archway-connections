@@ -334,3 +334,54 @@ export async function rehearseSubscription({ apiBaseUrl, operatorKey, viewerKey 
     : (await callMcp(env, tool, { ...input, confirm: true, approval_digest: digest })).structuredContent;
   assert.equal(saved.status, "pending");
 }
+
+export async function compareTrigger({ apiBaseUrl, viewerKey }, view) {
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const [response, cli, mcp] = await Promise.all([
+    fetch(apiBaseUrl + "/admin/v1/workspaces/studio/retl/triggers?sync_id=" + view.sync_id, {
+      headers: { authorization: "Bearer " + viewerKey }, redirect: "error", signal: AbortSignal.timeout(15_000),
+    }),
+    run(env, "cli", ["retl", "trigger-status", "studio", "--sync-slug", view.sync_slug, "--json"]),
+    readMcp(env, "connections_get_retl_trigger", { sync_id: view.sync_id }),
+  ]);
+  assert.equal(response.status, 200);
+  for (const actual of [await response.json(), parse(cli), mcp]) {
+    assert.ok(isDeepStrictEqual(actual, { ...view, can_trigger: false }), "Viewer status differs from Studio");
+  }
+}
+
+export async function queueTrigger({ apiBaseUrl, operatorKey, viewerKey }, view, mode, requestId, fromCli) {
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const tool = "connections_trigger_retl_sync";
+  const selector = fromCli ? ["--sync-id", view.sync_id] : ["--sync-slug", view.sync_slug];
+  const args = ["retl", "trigger", "studio", ...selector, "--mode", mode, "--revision", view.revision,
+    "--request-id", requestId, "--json"];
+  const input = {
+    ...(fromCli ? { sync_id: view.sync_id } : { sync_slug: view.sync_slug }),
+    mode, revision: view.revision, request_id: requestId,
+  };
+  const preview = parse(await run(env, "cli", args));
+  const proposal = await callMcp(env, tool, input);
+  assert.equal(proposal.structuredContent.status, "proposal_required");
+  assert.equal(preview.status, "proposal_required");
+  const digest = preview.decision_card.payload.digest;
+  assert.equal(proposal.structuredContent.decision_card.payload.digest, digest);
+  const viewer = { ...env, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const denied = await callMcp(viewer, tool, input);
+  const rejected = await callMcp(viewer, tool, {
+    ...input, approval_digest: denied.structuredContent.decision_card.payload.digest, confirm: true,
+  });
+  assert.equal(rejected.isError, true);
+  await compareTrigger({ apiBaseUrl, viewerKey }, view);
+  const cli = async () => parse(await run(env, "cli", [...args, "--confirm", "--approval-digest", digest]));
+  const mcp = async () => (await callMcp(env, tool, { ...input, confirm: true, approval_digest: digest })).structuredContent;
+  const [send, repeat] = fromCli ? [cli, mcp] : [mcp, cli];
+  const saved = await send();
+  assert.equal(saved.status, "queued");
+  assert.equal(saved.result.request.id, requestId);
+  assert.equal(saved.accepted, true);
+  const replay = await repeat();
+  assert.equal(replay.accepted, false);
+  assert.deepEqual(replay.result, saved.result);
+  return saved.result;
+}

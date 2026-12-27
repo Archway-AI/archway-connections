@@ -6,10 +6,11 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { redactKlaviyoBody } from "@archwayai/connections-destinations";
 import { createStorefront } from "./stage1-pixel.mjs";
+import { runRetlSync } from "../packages/server/src/retl/runner.ts";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifyDebugger } from "./stage1-debugger.mjs";
-import { restoreSchedule, verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
+import { compareTrigger, queueTrigger, restoreSchedule, verifyConfigAccess, verifyDiagnosis, verifyRunHistory, verifyScheduleDrafts, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -1282,3 +1283,151 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     if (output) await writeFile(resolve(output, "draft-checks.json"), JSON.stringify(checks, null, 2) + "\n");
   }),
 );
+
+test("Queue a custom run behind an active warehouse read and reset the baseline silently", { timeout: 240_000 }, t =>
+  withWebsite(t, async (page, browser, _source, fixture) => {
+    const { db, deps, workspaceId, warehouse, vendor, drain, advance, appOrigin } = fixture;
+    const sync = (name, action) => post(page, name, "/api/studio/syncs", action);
+    warehouse.bigqueryRows.push(["bq-2", "bq2@example.test", "Second", "marketing", "false", "0"]);
+    warehouse.config.timeoutMs = 30_000;
+    await page.locator('a[href="/syncs"]:visible').first().click();
+    await click(page, "New Klaviyo sync");
+    await page.getByLabel("Warehouse driver").selectOption("bigquery");
+    await page.getByRole("combobox", { name: "Schedule", exact: true }).selectOption("");
+    await sync("Preview profiles", "preview");
+    const { id } = await sync("Start with silent baseline", "start");
+    const checkpoint = async () => (await db.pool.query(
+      "select row_hash, version from retl_sync_state where sync_id = $1 order by row_key", [id],
+    )).rows;
+    const initial = await checkpoint();
+    assert.equal(initial.length, 2);
+    const endpoint = "/api/studio/syncs/triggers";
+    const panel = page.getByRole("region", { name: "Custom run" });
+    const checks = [];
+    async function read(status, open = false) {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === "GET" && new URL(r.url()).pathname === endpoint),
+        click(open ? page : panel, open ? "Custom run" : "Check status"),
+      ]);
+      assert.equal(response.status(), 200);
+      const view = await response.json();
+      assert.equal(view.sync_id, id);
+      assert.equal(view.request?.status ?? null, status);
+      const badge = status ? status[0].toUpperCase() + status.slice(1) : "No custom runs requested.";
+      await panel.getByText(badge, { exact: true }).waitFor();
+      await compareTrigger(fixture, view);
+      checks.push({ mode: view.request?.mode ?? null, status, running: view.running, writes: vendor.requests.length });
+      return view;
+    }
+    const gate = warehouse.holdNextRead();
+    const active = runRetlSync(deps, id, { workspaceId });
+    let queued;
+    try {
+      await Promise.race([gate.started, active.then(() => assert.fail("Run ended before the model was read"))]);
+      const before = await read(null, true);
+      assert.ok(before.running && before.can_trigger);
+      await panel.getByLabel("Run mode").selectOption("full_resync");
+      await click(panel, "Queue run");
+      await page.setViewportSize(mobile);
+      await screenshot(page, "trigger-review-mobile");
+      await click(panel, "Go back");
+      await compareTrigger(fixture, before);
+      await click(panel, "Queue run");
+      // Lose the first request in transit. A fresh review must retain its ID and mode.
+      let lost;
+      await page.route("**" + endpoint, async route => {
+        lost = route.request().postDataJSON();
+        await route.abort();
+      }, { times: 1 });
+      await click(panel, "Confirm queue");
+      await visible(panel, "Could not confirm the request.");
+      assert.equal(await button(panel, "Queue run").count(), 0);
+      await click(panel, "Check status");
+      await visible(panel, "Retrying uses the same request ID.");
+      await click(panel, "Queue run");
+      queued = await post(page, "Confirm queue", endpoint, undefined, 202);
+      assert.equal(queued.request.id, lost.request_id);
+      assert.equal(lost.mode, "full_resync");
+      assert.equal(queued.request.mode, "full_resync");
+      assert.equal(queued.request.run_id, null);
+      assert.deepEqual(await read("queued"), queued);
+      assert.equal((await runDueRetlSyncs(deps)).executed, 0);
+      await screenshot(page, "trigger-queued-mobile");
+    } finally {
+      gate.release();
+      await active;
+    }
+    assert.deepEqual(await checkpoint(), initial);
+    warehouse.bigqueryRows[1][3] = "denied";
+    advance(1);
+    await page.setViewportSize(desktop);
+    const refresh = warehouse.holdNextRead();
+    const poll = runDueRetlSyncs(deps);
+    try {
+      await Promise.race([refresh.started, poll.then(() => assert.fail("Queued full resync did not start"))]);
+      const running = await read("running");
+      assert.equal(running.request.id, queued.request.id);
+      assert.ok(running.running && running.request.run_id);
+      assert.equal((await runDueRetlSyncs(deps)).executed, 0);
+    } finally {
+      refresh.release();
+      await poll;
+    }
+    assert.equal((await poll).executed, 1);
+    await drain();
+    const refreshed = await read("completed");
+    assert.equal(refreshed.request.id, queued.request.id);
+    await screenshot(page, "trigger-completed");
+    const profile = firstName => [{ externalId: "bq-1", firstName, events: [] }];
+    const [result] = (await poll).results;
+    assert.deepEqual([result.queued_for_test, result.held_by_consent], [1, 1]);
+    const outcomes = await db.pool.query("select status from deliveries order by status");
+    assert.deepEqual(outcomes.rows.map(row => row.status), ["blocked_consent", "delivered"]);
+    await vendor.check("Full resync after withdrawal", profile("Initial"), ["bq-2"]);
+    assert.equal(vendor.requests.length, 1);
+    const afterRefresh = await checkpoint();
+    assert.equal(afterRefresh[0].version, initial[0].version + 1);
+
+    async function run(view, mode, fromCli) {
+      advance(1);
+      const saved = await queueTrigger(fixture, view, mode, randomUUID(), fromCli);
+      assert.deepEqual(await read("queued"), saved);
+      assert.equal((await runDueRetlSyncs(deps)).executed, 1);
+      assert.equal((await runDueRetlSyncs(deps)).checked, 0);
+      await drain();
+      const completed = await read("completed");
+      assert.equal(completed.request.id, saved.request.id);
+      assert.ok(completed.request.run_id);
+      return completed;
+    }
+    warehouse.bigqueryRows[0][2] = "Silent";
+    const reset = await run(refreshed, "reset_cdc", true);
+    const baseline = await checkpoint();
+    assert.notEqual(baseline[0].row_hash, afterRefresh[0].row_hash);
+    assert.equal(baseline[0].version, afterRefresh[0].version + 1);
+    const unchanged = await run(reset, "incremental", false);
+    assert.deepEqual(await checkpoint(), baseline);
+    assert.equal(vendor.requests.length, 1);
+    await vendor.check("Silent reset and unchanged incremental", profile("Initial"), ["bq-2"]);
+    warehouse.bigqueryRows[0][2] = "Later";
+    await run(unchanged, "incremental", false);
+    assert.equal(vendor.requests.length, 2);
+    await vendor.check("New change after reset", profile("Later"), ["bq-2"]);
+    const runs = await db.pool.query("select count(*)::int n from retl_sync_runs where sync_id = $1", [id]);
+    assert.equal(runs.rows[0].n, 5);
+
+    fixture.nextViewerLogin();
+    const viewer = await browser.newPage({ viewport: mobile, reducedMotion: "reduce" });
+    await viewer.goto(appOrigin + "/syncs");
+    await click(viewer, "Custom run");
+    const readonly = viewer.getByRole("region", { name: "Custom run" });
+    await visible(readonly, "Only operators can queue a run.");
+    await visible(readonly, "Completed");
+    assert.equal(await button(readonly, "Queue run").count(), 0);
+    await screenshot(viewer, "trigger-viewer-mobile");
+    if (output) {
+      await writeReceipts(vendor, "trigger-");
+      await writeFile(resolve(output, "trigger-checks.json"), JSON.stringify(checks, null, 2) + "\n");
+    }
+    t.diagnostic("One active read and four custom runs. Studio, API, CLI and MCP agree. Two eligible test writes, none for the withdrawal or baseline reset.");
+  }));

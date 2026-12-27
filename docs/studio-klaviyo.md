@@ -75,6 +75,24 @@ Reload Studio and review the owner, enabled triggers, key columns and schedule. 
 
 After two successful runs, open **Compare last two runs** to see the counts, times and changes. A silent baseline does not count as a run for comparison. A failed attempt shows the last completed totals separately. After recovery the comparison uses the preceding successful run. A dash means that a count was unavailable. Check **Deliveries** to confirm the outcome of accepted events.
 
+### Queue one warehouse run
+
+On an enabled, isolated Klaviyo test profile sync, open **Custom run**. Check the sync name and mode, then choose **Queue run** to review. **Go back** leaves the queue unchanged. **Confirm queue** submits once. A viewer can check status. An operator can submit one waiting request while another run is active.
+
+| Run mode | Effect on the next successful read |
+| --- | --- |
+| Changes only | Send new and changed eligible profiles since the last checkpoint. |
+| Full resync | Send every eligible profile again, including unchanged rows. Recheck consent at execution. |
+| Reset baseline | Save changes without sending profiles. Later incremental runs skip those changes. Consent withdrawals still apply. |
+
+The warehouse worker must poll through `RETL_POLL_INTERVAL_MS` or the existing `/internal/cron/retl` job. Without a poll the request stays queued, including on manual schedules. A custom run uses the ordinary lease and updates the last run time. It leaves the configured interval unchanged. The next scheduled run may move.
+
+If confirmation is interrupted, choose **Check status** in the same tab. Studio can reuse an unconfirmed request ID after review. Check run history before making a new request. A stale request requires fresh review. A completed run records the warehouse result. Check destination deliveries for actual sends.
+
+The [CLI and MCP](../packages/mcp/README.md#queue-one-warehouse-run) use the workspace Admin API at `/retl/triggers`. This covers part of [Hightouch’s custom run operation](https://api.hightouch.io/api/swagger.json) using Connections IDs, revisions, confirmation and polling. It does not clear destination audiences, execute arbitrary SQL or change production routing.
+
+Before enabling submissions, migrate the database and upgrade every worker and manual runner. Older runners cannot see queued resets. Before rolling back to an older runner, stop submissions, drain or invalidate waiting requests and check for active runs. Keep production on Segment.
+
 ### Find and cancel a run
 
 Open **Run history** on a sync to see its most recent attempts. Each page holds ten runs. Use **Older runs** and **Newer runs** to page through them. **Refresh history** returns to the newest page. **View details** shows the run ID, timing and, on success, row and event counts. A failed or expired attempt may already have committed changes. Its missing summary does not mean zero rows. Check the previous completion and delivery outcomes before retrying.

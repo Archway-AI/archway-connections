@@ -21,6 +21,7 @@ import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import { KlaviyoProfileColumns, KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
+import { CustomRun } from "./CustomRun.tsx";
 import { ScheduleDrafts } from "./ScheduleDrafts.tsx";
 import { RunHistory } from "./RunHistory.tsx";
 import type { RetlRunSummary, SyncsResponse } from "../../lib/types.ts";
@@ -96,6 +97,7 @@ function WorkspaceSyncs() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [draftScope, setDraftScope] = useState<string | null>(null);
+  const [customRunId, setCustomRunId] = useState<string | null>(null);
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
 
   const loadSyncs = useCallback(async () => {
@@ -192,6 +194,8 @@ function WorkspaceSyncs() {
               <div className="space-y-3">
                 {syncs.map((sync) => {
                   const sqlOpen = expandedSqlId === sync.id;
+                  const customRunAvailable = sync.enabled && sync.klaviyo_test_revision &&
+                    sync.event_type === "identify" && sync.event_name === "identify" && sync.sync_mode === "upsert";
                   const summary = sync.last_run_summary;
                   return (
                     <div
@@ -239,6 +243,12 @@ function WorkspaceSyncs() {
                           <span className="aui-num text-ds-muted">
                             {formatRelativeTime(sync.last_run_at)}
                           </span>
+                          {customRunAvailable && (
+                            <Button size="sm" variant="secondary" aria-expanded={customRunId === sync.id}
+                              onClick={() => setCustomRunId(customRunId === sync.id ? null : sync.id)}>
+                              Custom run
+                            </Button>
+                          )}
                           {sync.klaviyo_test_revision && (
                             <Button size="sm" variant="secondary" aria-expanded={draftScope === sync.id}
                               onClick={() => setDraftScope(draftScope === sync.id ? null : sync.id)}>
@@ -254,6 +264,10 @@ function WorkspaceSyncs() {
                           </Button>
                         </div>
                       </div>
+
+                      {customRunId === sync.id && customRunAvailable && (
+                        <CustomRun key={sync.klaviyo_test_revision} sync={sync} />
+                      )}
 
                       {draftScope === sync.id && sync.klaviyo_test_revision && (
                         <ScheduleDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
