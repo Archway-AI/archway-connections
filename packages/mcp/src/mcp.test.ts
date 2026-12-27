@@ -136,7 +136,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 123);
+    assert.equal(tools.length, 125);
     assert.equal(new Set(tools.map(t => t.name)).size, tools.length);
     assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
     for (const name of [
@@ -151,6 +151,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       "connections_pack_verify",
       "connections_list_retl_runs",
       "connections_get_retl_trigger",
+      "connections_review_retl_deletion",
       "connections_get_retl_run",
       "connections_list_retl_drafts",
       "connections_get_retl_draft",
@@ -165,6 +166,9 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       assert.equal(tools.find(t => t.name === name)?.annotations.readOnlyHint, true, name);
     }
     assert.equal(tools.find(t => t.name === "connections_trigger_retl_sync")?.annotations.readOnlyHint, false);
+    assert.deepEqual(tools.find(t => t.name === "connections_delete_retl_sync")?.annotations, {
+      readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true,
+    });
     assert.equal(tools.find(t => t.name === "cdp_test_klaviyo_subscription")?.annotations.readOnlyHint, false);
     assert.equal(tools.find(t => t.name === "connections_apply_config")?.annotations.readOnlyHint, false);
     assert.equal(tools.find(t => t.name === "connections_config_apply")?.annotations.readOnlyHint, false);

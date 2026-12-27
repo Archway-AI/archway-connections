@@ -40,6 +40,8 @@ Usage:
   archway-connections retl list <workspace>                       List Reverse ETL syncs
   archway-connections retl trigger-status <workspace> (--sync-id UUID | --sync-slug SLUG)
   archway-connections retl trigger <workspace> (--sync-id UUID | --sync-slug SLUG) --mode incremental|full_resync|reset_cdc --revision HEX --request-id UUID [--approval-digest HEX --confirm]
+  archway-connections retl review-deletion <workspace> <syncId>   Inspect test sync blockers, counts and deletion revision
+  archway-connections retl delete <workspace> <syncId>            --revision HEX [--approval-digest HEX --confirm]
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
   archway-connections retl drafts <workspace> [syncId]            List schedule drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
   archway-connections retl draft <workspace> <syncId> <draftId>   Review the schedule change and both versions
@@ -453,21 +455,27 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         const sub = positionals[1];
         if (sub === "validate-sql") return await invoke("connections_validate_retl_sql", { query_sql: positionals[2] });
         if (sub === "list") return await invoke("connections_list_retl_syncs", { workspace: positionals[2] });
-        if (sub === "trigger-status" || sub === "trigger") {
-          const allowed = new Set(["sync-id", "sync-slug", "json", "pretty", "compact", "url", "admin-key-env", "dry-run"]);
-          if (sub === "trigger") {
-            for (const key of ["revision", "request-id", "mode", "confirm", "approval-digest"]) allowed.add(key);
-          }
+        if (sub === "trigger-status" || sub === "trigger" || sub === "review-deletion" || sub === "delete") {
+          const trigger = sub === "trigger-status" || sub === "trigger";
+          const allowed = new Set(["json", "pretty", "compact", "url", "admin-key-env", "dry-run"]);
+          if (trigger) allowed.add("sync-id").add("sync-slug");
+          if (sub === "trigger") allowed.add("request-id").add("mode");
+          if (sub === "trigger" || sub === "delete") allowed.add("revision").add("confirm").add("approval-digest");
           const flags = parsed.tokens.filter(t => t.kind === "option").map(t => t.name);
-          if (positionals.length !== 3 || flags.some(key => !allowed.delete(key))) {
+          if (positionals.length !== (trigger ? 3 : 4) || flags.some(key => !allowed.delete(key))) {
             emitError("USAGE_ERROR", "Specify one workspace and sync selector. Use each supported option once.");
             return 2;
+          }
+          const approval = { revision: values.revision, confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"] };
+          if (!trigger) {
+            const target = { workspace: positionals[2], sync_id: positionals[3] };
+            if (sub === "review-deletion") return await invoke("connections_review_retl_deletion", target);
+            return await invoke("connections_delete_retl_sync", { ...target, ...approval });
           }
           const selector = { workspace: positionals[2], sync_id: values["sync-id"], sync_slug: values["sync-slug"] };
           if (sub === "trigger-status") return await invoke("connections_get_retl_trigger", selector);
           return await invoke("connections_trigger_retl_sync", {
-            ...selector, request_id: values["request-id"], revision: values.revision, mode: values.mode,
-            confirm: values.confirm && !effectiveDryRun, approval_digest: values["approval-digest"],
+            ...selector, ...approval, request_id: values["request-id"], mode: values.mode,
           });
         }
         if (sub === "drafts") {
@@ -533,7 +541,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write("Usage: archway-connections retl <validate-sql|list|drafts|draft|propose|approve|reject|history|status|cancel|explain|preview|run> ...\n");
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|trigger-status|trigger|review-deletion|delete|drafts|draft|propose|approve|reject|history|status|cancel|explain|preview|run> ...\n");
         return 2;
       }
       case "replay":

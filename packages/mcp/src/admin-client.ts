@@ -94,6 +94,26 @@ const RetlRun = z.object({
 }).refine(run => (run.status === "completed") === (run.summary !== null) && (!run.can_cancel || run.status === "reading"));
 const RetlHistory = z.object({ runs: z.array(RetlRun).max(100), next_cursor: RetlCursor.nullable() });
 
+export const RetlDeletionRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const RetlDeletion = z.object({
+  sync_id: z.uuid(),
+  revision: RetlDeletionRevision,
+  impact: z.object({ checkpoint_rows: RunCount, runs: RunCount, drafts: RunCount, triggers: RunCount }),
+});
+const RetlDeletionReview = RetlDeletion.extend({
+  sync_revision: RetlDeletionRevision,
+  can_delete: z.boolean(),
+  blockers: z.array(z.enum([
+    "pause_required", "active_run", "unsettled_deliveries", "dependent_syncs",
+    "pending_drafts", "queued_runs", "route_changed",
+  ])),
+}).refine(review => review.can_delete === (review.blockers.length === 0));
+const RetlDeletionReceipt = RetlDeletion.extend({ deleted: z.literal(true) });
+
+function retirementPath(workspace: string, syncId: string) {
+  return `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${z.uuid().parse(syncId)}/retirement`;
+}
+
 const DraftStatus = z.enum(["pending", "approved", "rejected"]);
 const DraftVersion = z.string().regex(/^[a-f0-9]{64}$/);
 const ScheduleMinutes = z.int().min(1).max(10_080).nullable();
@@ -396,6 +416,26 @@ export class ConnectionsAdminClient {
 
   listRetlSyncs(workspace: string): Promise<unknown[]> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/retl/syncs`);
+  }
+
+  async reviewRetlDeletion(workspace: string, syncId: string) {
+    const response = await this.callWithStatus("GET", retirementPath(workspace, syncId), undefined, undefined, true);
+    const review = RetlDeletionReview.safeParse(response.data);
+    if (response.status !== 200 || !review.success || review.data.sync_id !== syncId.toLowerCase()) {
+      throw new Error("Unexpected sync deletion review. Check the selected sync.");
+    }
+    return review.data;
+  }
+
+  async deleteRetlSync(workspace: string, syncId: string, revision: string) {
+    const body = { revision: RetlDeletionRevision.parse(revision), confirm: true };
+    const response = await this.callWithStatus("DELETE", retirementPath(workspace, syncId), body, undefined, true);
+    const receipt = RetlDeletionReceipt.safeParse(response.data);
+    if (response.status !== 200 || !receipt.success || receipt.data.sync_id !== syncId.toLowerCase() ||
+        receipt.data.revision !== revision) {
+      throw new Error("Deletion not confirmed. Keep the original sync ID and revision if you retry.");
+    }
+    return receipt.data;
   }
 
   async listRetlDrafts(workspace: string, syncId?: string, filters: z.infer<typeof RetlDraftFilters> = {}) {

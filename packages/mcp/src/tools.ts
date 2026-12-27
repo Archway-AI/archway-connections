@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import {
   AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
-  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
+  RetlDeletionRevision, RetlDraftFilters, RetlDraftProposal, RetlDraftVersions, RetlTriggerSelector, RetlTriggerOrder, SubscriptionChange,
 } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
@@ -154,6 +154,10 @@ export function isToolResultFailure(res: unknown): boolean {
 }
 
 const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
+const RetlDelete = RetlSyncRef.extend({
+  revision: RetlDeletionRevision.describe("Use revision from connections_review_retl_deletion, distinct from sync_revision."),
+  ...v11Confirmation,
+});
 const TriggerRef = RetlTriggerSelector.safeExtend({ workspace: WorkspaceRef });
 const TriggerOrder = RetlTriggerOrder.safeExtend({ workspace: WorkspaceRef, ...v11Confirmation });
 const triggerEffects = {
@@ -529,6 +533,35 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       annotations: READ_API,
       async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
         return requireClient(ctx).getRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
+      name: "connections_review_retl_deletion",
+      description: "Review blockers, record counts and the exact deletion revision for one Klaviyo test sync.",
+      inputSchema: RetlSyncRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id }: z.infer<typeof RetlSyncRef>, ctx) {
+        return requireClient(ctx).reviewRetlDeletion(workspace, sync_id);
+      },
+    },
+    {
+      name: "connections_delete_retl_sync",
+      description: "Delete a paused Klaviyo test sync after connections_review_retl_deletion reports can_delete. Requires approval of the exact deletion revision.",
+      inputSchema: RetlDelete,
+      annotations: { ...DELETE_API, idempotentHint: true },
+      async execute({ workspace, sync_id, revision, confirm, approval_digest }: z.infer<typeof RetlDelete>, ctx) {
+        const client = requireClient(ctx);
+        const action = "connections_delete_retl_sync";
+        const digest = client.approvalDigest(action, { workspace, sync_id, revision });
+        const card = buildDecisionCard({
+          action, workspace, title: "Delete the paused warehouse sync", risk: "high",
+          summary: "Permanently remove this test sync, its checkpoint, runs, drafts and trigger history. The source is disabled and the route stays disabled. Events and Klaviyo profiles remain.",
+          impact: { test_only: true, sync_id, revision }, payload: { digest },
+        });
+        const blocked = gateComposableMutation({ confirm, approval_digest }, ctx, card);
+        if (blocked) return blocked;
+        const result = await client.deleteRetlSync(workspace, sync_id, revision);
+        return { status: "executed", decision_id: card.id, result };
       },
     },
     {

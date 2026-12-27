@@ -48,6 +48,24 @@ archway-connections retl run my-shop <sync-id>
 archway-connections retl cancel my-shop <sync-id> <run-id>
 ```
 
+## Delete a paused test sync
+
+Use a Console session with operator access and an organization owner or admin role. Review the exact sync UUID in its workspace. The review lists blockers and counts the checkpoint rows, runs, schedule drafts and trigger requests that deletion would permanently remove. Deletion disables the source and leaves the destination disabled. Events and Klaviyo profiles remain.
+
+```sh
+archway-connections retl review-deletion my-shop "$sync"
+```
+
+If `can_delete` is true, use the review's `revision` for the proposal. The separate `sync_revision` identifies the sync configuration.
+
+```sh
+archway-connections retl delete my-shop "$sync" --revision "$revision"
+```
+
+This prints a Decision Card without sending a request. After approval, repeat the command with `--approval-digest "$digest" --confirm` and mutations enabled. Use `decision_card.payload.digest` from the proposal. Adding `--dry-run` keeps it a proposal even with `--confirm`.
+
+The equivalent MCP tools are `connections_review_retl_deletion` and `connections_delete_retl_sync`. Both take `workspace` and `sync_id`. The second also needs `revision` and, to execute, `approval_digest` and `confirm: true`. On a lost acknowledgement, keep the same actor, workspace, ID and revision when retrying. A conflict requires a fresh review.
+
 ## Queue one warehouse run
 
 With a Console session for the workspace, use `connections_get_retl_trigger` to read the current revision and latest request. Supply `workspace` and exactly one of `sync_id` (UUID) or `sync_slug`. A missing or ambiguous slug requires the ID. Only operators can submit. Only enabled, isolated Klaviyo test profile syncs qualify.
