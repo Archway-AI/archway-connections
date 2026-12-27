@@ -272,7 +272,9 @@ export async function promoteSchedule({ apiBaseUrl, operatorKey }, syncId, promo
   assert.equal(result.status, "executed");
   assert.equal(result.draft.status, "pending");
   const saved = parse(await run(env, "cli", ["retl", "draft", "studio", syncId, result.draft.id, "--json"]));
-  assert.deepEqual(saved, result.draft);
+  // The v1 promotion receipt has a fixed shape. A fresh read adds the author's current permissions.
+  assert.deepEqual(saved, { ...result.draft, can_withdraw: true });
+  assert.ok(!("can_withdraw" in result.draft) && !("review_policy" in result.draft));
   return result.draft;
 }
 

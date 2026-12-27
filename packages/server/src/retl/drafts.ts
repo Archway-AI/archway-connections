@@ -368,9 +368,15 @@ export function registerRetlDraftRoutes(
       if (!input.success) fail(400, "invalid_body");
       change = { kind, id: draftId, input: input.data };
     }
+    const receipt = (draft: ReturnType<typeof view>) => {
+      if (!("promotion" in change.input)) return c.json(draft);
+      // Older v1 promotion clients require an exact receipt. GET still exposes current permissions.
+      const { can_withdraw: _withdraw, review_policy: _policy, ...v1 } = draft;
+      return c.json(v1);
+    };
     const target = { workspaceId, syncId };
     const preview = await inspect(deps, target, actor, change, false);
-    if (preview.kind === "replay") return c.json(preview.snapshot);
+    if (preview.kind === "replay") return receipt(preview.snapshot);
     const previous = preview.kind === "submit" ? preview.previous : undefined;
     const proposed = preview.kind === "submit" ? preview.proposed : preview.draft;
     const subject = proposed.mappingField ? "test profile mapping" : "test schedule";
@@ -393,7 +399,7 @@ export function registerRetlDraftRoutes(
           fail(400, "mapping_preview_failed");
         }
       }
-      return c.json(await applyChange(deps, target, actor, change, preview.version, previous));
+      return receipt(await applyChange(deps, target, actor, change, preview.version, previous));
     });
   };
   admin.post("/workspaces/:ws/retl/syncs/:id/drafts", c => mutate(c, "submit"));

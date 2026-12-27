@@ -119,7 +119,9 @@ For automation, use [the CLI or MCP](../packages/mcp/README.md#review-and-cancel
 
 By default, a Console owner or admin with operator access can approve or reject another operator's draft. To restrict both decisions to Console owners, set `CONNECTIONS_RETL_DRAFT_REVIEWERS=owners` on every Connections API instance. The default is `operators`. The policy covers all test sync drafts served by that instance, including pending requests and imported changes. Admins with operator access can still submit and withdraw their own drafts. Nobody can approve or reject their own draft.
 
-Apply migration `0042_retl_draft_withdrawal.sql` before enabling withdrawals. Upgrade every API instance and client so each recognizes **Withdrawn**. To restore the default review policy, set `operators` consistently across instances and restart them. Keep the migration and draft history in place.
+Upgrade Studio, CLI and MCP readers before the API so they recognize **Withdrawn** in history. Apply migration `0042_retl_draft_withdrawal.sql` before enabling withdrawals. Use the same review policy across all API instances. To restore the default review policy, set `operators` consistently across instances and restart them. Keep the migration and draft history in place.
+
+An imported change returns the original v1 submission receipt. Read the draft again for current permissions and review policy. If a client loses confirmation, check the pending history before submitting another change.
 
 ### Withdraw your draft
 

@@ -47,13 +47,21 @@ test("an approved, effective schedule exports only intent and needs independent 
   assert.equal(actions.length, 1);
   const created = await call("author", uppercase, request);
   assert.equal(created.status, 200);
-  assert.equal(created.json.status, "pending");
+  const { id: draftId, draft_version: localVersion, resource_version: localResource } = created.json;
+  assert.deepEqual(created.json, {
+    id: draftId, sync_id: id, status: "pending", draft_version: localVersion, resource_version: localResource,
+    before_schedule_minutes: 15, proposed_schedule_minutes: null, current_schedule_minutes: 15,
+    created_at: target.now.toISOString(), decided_at: null, is_author: true, can_approve: false, can_reject: false, stale: false,
+  });
+  const expectedRead = { ...created.json, can_withdraw: true };
+  assert.deepEqual((await call("author", path + "/" + draftId)).json, expectedRead);
+  assert.deepEqual((await call("author", path, await target.proposal(null))).json, expectedRead);
   assert.equal((await sync()).schedule_minutes, 15);
   assert.deepEqual(await call("author", path, request, server(true)), created);
   assert.equal(actions.length, 1);
   assert.equal((await call("author", url, input)).status, 409);
-  const review = uppercase + "/" + created.json.id.toUpperCase();
-  const versions = { draft_version: created.json.draft_version, resource_version: created.json.resource_version };
+  const review = uppercase + "/" + draftId.toUpperCase();
+  const versions = { draft_version: localVersion, resource_version: localResource };
   assert.equal((await call("author", review + "/approve", versions)).status, 403);
   assert.equal((await call("reviewer", review + "/approve", { draft_version, resource_version })).status, 409);
   assert.equal((await call("reviewer", review + "/approve", versions)).status, 200);
@@ -126,7 +134,7 @@ test("target preview cannot be reused by another operator, sync, change, revisio
 });
 
 test("mapping promotion requires a local column, rejects unknown fields and rechecks the destination after the warehouse read", async ctx => {
-  const { t, id, path, call, server, sync } = await setup(ctx);
+  const { t, id, path, call, server, sync, now } = await setup(ctx);
   const wh = await createTestDb();
   ctx.after(() => wh.drop());
   await wh.runtimePool.query(`CREATE TABLE private_profiles (id text, email text, scope text, local_city text);
@@ -134,7 +142,7 @@ test("mapping promotion requires a local column, rejects unknown fields and rech
   await t.db.update(retlSyncs).set({ querySql: "SELECT id,email,scope,local_city FROM private_profiles" })
     .where(eq(retlSyncs.id, id));
   let reads = 0;
-  const configured = server(false, { ...t.deps, credentials: { async get() {
+  const configured = server(false, { ...t.deps, retlDraftReviewers: "owners", credentials: { async get() {
     if (++reads === 1) await t.db.update(destinations).set({ name: "Replacement" });
     return { url: wh.runtimeUrl };
   } } });
@@ -175,8 +183,17 @@ test("mapping promotion requires a local column, rejects unknown fields and rech
     assert.deepEqual(await call("author", path, reviewed, configured), created);
     const { draft_version, resource_version } = created.json;
     const detail = path + "/" + created.json.id;
+    const before = column === null ? "local_city" : null;
+    assert.deepEqual(created.json, {
+      id: created.json.id, sync_id: id, status: "pending", draft_version, resource_version,
+      mapping_change: { field: "city", before, current: before, after: column },
+      created_at: now.toISOString(), decided_at: null, is_author: true, can_approve: false, can_reject: false, stale: false,
+    });
+    const expectedRead = { ...created.json, can_withdraw: true, review_policy: "owners" };
+    assert.deepEqual((await call("author", detail, undefined, configured)).json, expectedRead);
+    assert.deepEqual((await call("author", path + "?status=pending", undefined, configured)).json.drafts, [expectedRead]);
     const decision = { draft_version, resource_version, mapping_change: { field: "city", column } };
-    assert.equal((await call("reviewer", detail + "/approve", decision)).status, 200);
+    assert.equal((await call("reviewer", detail + "/approve", decision, configured)).status, 200);
     if (priorExport) assert.equal((await call("author", priorExport)).status, 409);
     priorExport = detail + "/export";
     assert.deepEqual((await call("author", priorExport)).json, change.promotion);
