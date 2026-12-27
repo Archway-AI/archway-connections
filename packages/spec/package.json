@@ -23,6 +23,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./unique-json": "./src/unique-json.ts",
     "./schema.json": "./schema/archway-event.v1.schema.json"
   },
   "files": [
@@ -43,6 +44,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
+      },
+      "./unique-json": {
+        "types": "./dist/unique-json.d.ts",
+        "import": "./dist/unique-json.js"
       },
       "./schema.json": "./schema/archway-event.v1.schema.json"
     }

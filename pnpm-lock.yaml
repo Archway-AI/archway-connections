@@ -68,6 +68,9 @@ importers:
       '@archwayai/connections-server':
         specifier: workspace:*
         version: link:../../packages/server
+      '@archwayai/connections-spec':
+        specifier: workspace:*
+        version: link:../../packages/spec
       '@archwayai/console-kit':
         specifier: 0.1.1
         version: 0.1.1

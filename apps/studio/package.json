@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@archwayai/connections-server": "workspace:*",
+    "@archwayai/connections-spec": "workspace:*",
     "@archwayai/console-kit": "0.1.1",
     "@archwayai/ui": "0.14.0",
     "@fontsource-variable/geist-mono": "5.3.1",

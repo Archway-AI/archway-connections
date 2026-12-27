@@ -1,4 +1,5 @@
 import { MAX_IMPORT_BYTES, parseSegmentImport } from "./segment-import.ts";
+import { parseUniqueJson as parseJson } from "@archwayai/connections-spec/unique-json";
 
 export const platforms = ["Segment", "Hightouch", "RudderStack"] as const;
 export type Platform = typeof platforms[number];
@@ -31,17 +32,6 @@ export type Snapshot =
 
 function record(value: unknown): value is Entry {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseJson(text: string): unknown {
-  let members = 0;
-  const input: unknown = JSON.parse(text, (_key, value: unknown) => {
-    if (record(value)) members += Object.keys(value).length;
-    return value;
-  });
-  const written = text.replace(/"(?:[^"\\]|\\.)*"/g, "").match(/:/g)?.length ?? 0;
-  if (written !== members) throw new Error("Duplicate keys");
-  return input;
 }
 
 function pagination(root: Entry, data: Entry, count: number): Pagination {
