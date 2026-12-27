@@ -1873,6 +1873,7 @@ export async function eraseOrders(
 
     const runOrderTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const beforeLock = await discoverVerifiedIn(tx, seedCheckouts, seedCheckoutRefs, seedKeys, seedProfiles, hasCdpTables);
         // Strict global lock hierarchy: Level 2 (order + checkout + keyed checkout_ref correlation locks)
@@ -2247,6 +2248,7 @@ export async function sweepLateCheckoutEvents(
 
     const runSweepTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const beforeLock = await discoverIn(tx, hasCdpTables);
         if (beforeLock.deleteIds.length === 0 && beforeLock.verifiedCheckouts.size === 0) {
@@ -2351,6 +2353,7 @@ export async function eraseBrowserVisits(
 
     const runBrowserTx = () =>
       inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, [baselineLock(workspaceId)], { shared: true });
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
         const discover = async () => {
           const rows = await tx.db.select({
