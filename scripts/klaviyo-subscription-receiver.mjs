@@ -20,10 +20,13 @@ export async function subscriptionReceiver(cleanup) {
   function add(id, email, phone) {
     assert.ok(email.endsWith(".test") && /^\+120255501\d\d$/.test(phone));
     const subscriptions = {
-      email: { marketing: { consent: "NEVER_SUBSCRIBED", suppression: [] } },
-      sms: { marketing: { consent: "NEVER_SUBSCRIBED" } },
+      email: { marketing: { consent: "NEVER_SUBSCRIBED", can_receive_email_marketing: false, suppression: [] } },
+      sms: { marketing: { consent: "NEVER_SUBSCRIBED", can_receive_sms_marketing: false } },
     };
-    const row = { type: "profile", id, attributes: { email, phone_number: phone, subscriptions } };
+    const row = {
+      type: "profile", id, links: { self: origin + "/api/profiles/" + id },
+      attributes: { email, phone_number: phone, subscriptions },
+    };
     for (const value of [email, phone]) {
       assert.ok(!people.has(value));
       people.set(value, row);
@@ -38,7 +41,7 @@ export async function subscriptionReceiver(cleanup) {
     const row = people.get(match[2]);
     assert.ok(row && row.attributes[match[1]] === match[2]);
     reads++;
-    return { data: [row], links: { next: null } };
+    return { data: [row], links: { self: url.href } };
   }
 
   const server = createServer(async (req, res) => {
@@ -100,7 +103,9 @@ export async function subscriptionReceiver(cleanup) {
       const job = pending.shift();
       assert.ok(job);
       assert.deepEqual([job.receipt.channel, job.receipt.consent], [channel, consent]);
-      job.row.attributes.subscriptions[channel].marketing.consent = consent;
+      const marketing = job.row.attributes.subscriptions[channel].marketing;
+      marketing.consent = consent;
+      marketing[`can_receive_${channel}_marketing`] = consent === "SUBSCRIBED";
       job.receipt.applied = true;
     },
     async read(email) {

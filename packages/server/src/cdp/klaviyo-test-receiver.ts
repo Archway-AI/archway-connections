@@ -16,16 +16,18 @@ const response = z.object({
   data: z.tuple([z.object({
     type: z.literal("profile"),
     id: z.string().min(1),
+    links: z.object({ self: z.url() }),
     attributes: z.object({
       email: z.string().nullish(),
       phone_number: z.string().nullish(),
       subscriptions: z.object({
-        email: z.object({ marketing }).optional(),
-        sms: z.object({ marketing }).optional(),
+        email: z.object({ marketing: marketing.extend({ can_receive_email_marketing: z.boolean() }) }).optional(),
+        sms: z.object({ marketing: marketing.extend({ can_receive_sms_marketing: z.boolean() }) }).optional(),
       }),
     }),
   })]),
-  links: z.object({ next: z.null() }),
+  // Only a complete single page can establish that the lookup is unambiguous.
+  links: z.object({ self: z.url(), next: z.null().optional(), prev: z.null().optional() }),
 });
 
 export function testReceiver(origin: string) {

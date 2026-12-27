@@ -32,7 +32,7 @@ async function setup(ctx: TestContext) {
     assert.equal(response.status, 201);
   };
   const provider = {
-    email: "NEVER_SUBSCRIBED", sms: "NEVER_SUBSCRIBED", suppressed: false, malformed: false, ambiguous: false, incomplete: false,
+    email: "NEVER_SUBSCRIBED", sms: "NEVER_SUBSCRIBED", suppressed: false, malformed: false, ambiguous: false, incomplete: false, paginated: false, previous: false,
     lost: false, reads: 0, requests: [] as object[], beforeLookup: async () => {}, beforeReceipt: async () => {},
   };
   const server = createServer(async (req, res) => {
@@ -46,14 +46,23 @@ async function setup(ctx: TestContext) {
       assert.ok([`equals(email,"${email}")`, `equals(phone_number,"${phone}")`].includes(url.searchParams.get("filter")!));
       provider.reads++;
       await provider.beforeLookup();
-      const profile = { type: "profile", id: "known", attributes: {
+      const profile = { type: "profile", id: "known", links: { self: origin + "/api/profiles/known" }, attributes: {
         email: provider.malformed ? "another@example.test" : email, phone_number: phone, subscriptions: {
-          email: { marketing: { consent: provider.email, suppression: provider.incomplete ? undefined : provider.suppressed ? [{ reason: "SPAM_REPORT" }] : [] } },
-          sms: { marketing: { consent: provider.sms } },
+          email: { marketing: {
+            consent: provider.email,
+            can_receive_email_marketing: provider.email === "SUBSCRIBED",
+            suppression: provider.incomplete ? undefined : provider.suppressed ? [{ reason: "SPAM_REPORT" }] : [],
+          } },
+          sms: { marketing: { consent: provider.sms, can_receive_sms_marketing: provider.sms === "SUBSCRIBED" } },
         },
       } };
       res.setHeader("content-type", "application/vnd.api+json");
-      res.end(JSON.stringify({ data: provider.ambiguous ? [profile, profile] : [profile], links: { next: null } }));
+      const links = {
+        self: origin + req.url,
+        next: provider.paginated ? origin + "/api/profiles?next" : null,
+        prev: provider.previous ? origin + "/api/profiles?prev" : undefined,
+      };
+      res.end(JSON.stringify({ data: provider.ambiguous ? [profile, profile] : [profile], links }));
     } else {
       assert.equal(req.method, "POST");
       assert.equal(req.headers["content-type"], "application/vnd.api+json");
@@ -300,7 +309,7 @@ test("provider ambiguity, suppression, opt-out and stale proof never send", asyn
   const { provider, read, consent, call } = await setup(ctx);
   await consent("email", "subscribed");
   const add = confirm((await read())[0]);
-  for (const issue of ["ambiguous", "malformed", "incomplete", "suppressed"] as const) {
+  for (const issue of ["ambiguous", "malformed", "incomplete", "suppressed", "paginated", "previous"] as const) {
     provider[issue] = true;
     const row = (await read())[0];
     assert.equal(row.state, "blocked");
