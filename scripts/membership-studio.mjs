@@ -120,10 +120,25 @@ test("Removing a member while editing a plan stops Studio, API, CLI and MCP acce
   await plans(orgKey, workspaceId, 403);
   await page.getByRole("dialog").getByRole("alert").waitFor();
   await capture("denied");
-  const reload = page.waitForResponse(r => r.url().endsWith("/api/studio/schemas"));
+  const deniedRead = await fetch(appOrigin + "/api/studio/schemas", {
+    headers: { authorization: "Bearer " + operatorKey }, signal: AbortSignal.timeout(15_000), redirect: "error",
+  });
+  assert.equal(deniedRead.status, 403);
+  const schemaReads = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/api/studio/schemas")) schemaReads.push(request.method());
+  });
+  const reload = page.waitForResponse(r => r.url().endsWith("/api/studio/overview"));
   await page.reload();
   assert.equal((await reload).status(), 403);
+  await button("Retry").waitFor();
+  const retry = page.waitForResponse(r => r.url().endsWith("/api/studio/overview"));
+  await button("Retry").click();
+  assert.equal((await retry).status(), 403);
+  await button("Retry").waitFor();
+  assert.deepEqual(schemaReads, [], "A removed member must not start a workspace read");
   assert.equal(await button("Edit plan").count(), 0);
+  await capture("workspace-denied");
   await verifyConfigAccess(apiBaseUrl, operatorKey, { denied: true });
   assert.deepEqual(await plans(readbackKey, workspaceId, 200), original);
   assert.equal((await verifyConfigAccess(apiBaseUrl, readbackKey)).revision, revision);

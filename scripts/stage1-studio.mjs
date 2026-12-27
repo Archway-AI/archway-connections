@@ -1755,9 +1755,26 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
       await visible(author, "Draft submitted for review.");
       return draft;
     };
-    async function review(draft) {
-      await reviewer.reload();
-      // The workspace toggle is visible before the client has loaded this sync.
+    async function review(draft, { retryWorkspace = false } = {}) {
+      if (retryWorkspace) {
+        const overview = "**/api/studio/overview";
+        const syncRequests = [];
+        const observe = request => {
+          if (new URL(request.url()).pathname === "/api/studio/syncs") syncRequests.push(request.method());
+        };
+        reviewer.on("request", observe);
+        await reviewer.route(overview, route => route.fulfill({ status: 503, json: { error: "unavailable" } }));
+        await reviewer.reload();
+        await button(reviewer, "Retry").waitFor();
+        assert.deepEqual(syncRequests, [], "Warehouse reads must wait for the workspace");
+        assert.equal(await button(reviewer, "Sync drafts").count(), 0);
+        await screenshot(reviewer, "workspace-retry");
+        await reviewer.unroute(overview);
+        reviewer.off("request", observe);
+        await click(reviewer, "Retry");
+      } else {
+        await reviewer.reload();
+      }
       await button(reviewer, "Draft history").waitFor();
       await click(reviewer, "Sync drafts");
       await button(reviewer, "Review draft").waitFor();
@@ -1793,7 +1810,7 @@ test("Review a warehouse schedule with a second Studio operator", { timeout: 300
     await button(author, "Draft history").waitFor();
     await click(author, "Sync drafts");
     await button(author, "Review draft").waitFor();
-    await review(first);
+    await review(first, { retryWorkspace: true });
     const rejected = await decide(first, false);
     await click(author, "Review draft");
     await author.getByText("Another operator already rejected this draft.").waitFor({ timeout: 12_000 });
