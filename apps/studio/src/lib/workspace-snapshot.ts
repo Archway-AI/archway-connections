@@ -229,10 +229,29 @@ function segmentPages(pages: Entry[]): Complete | null {
       if (!current.rows.length || !next || next.meta.previous !== current.meta.current) return null;
       current = next;
     }
-    if (pagesByCursor.size || all.some(p => p.meta.totalEntries != null && p.meta.totalEntries !== joined.length)) return null;
+    if (pagesByCursor.size || all.some(p => p.meta.totalEntries !== undefined && p.meta.totalEntries !== joined.length)) return null;
     data[key] = joined;
   }
   return { root: { data: { ...data, pagination: { current: "joined" } } }, scope: [...lists.keys()].sort() };
+}
+
+export function importSegmentFiles(files: string[]): ReturnType<typeof parseSegmentImport> {
+  if (files.length === 1) return parseSegmentImport(files[0]!);
+  if (!files.length || files.length > 100 ||
+      files.reduce((sum, text) => sum + new TextEncoder().encode(text).length, 0) > MAX_IMPORT_BYTES) {
+    return { ok: false, error: "Choose up to 100 JSON files with a combined size of 256 KiB or less." };
+  }
+  const incomplete = { ok: false, error: "Choose all pages of one complete Segment subscriptions export." } as const;
+  let pages: unknown[];
+  try {
+    pages = files.map(parseJson);
+  } catch {
+    return { ok: false, error: "Check the JSON in each file and remove duplicate keys." };
+  }
+  if (!pages.every(record)) return incomplete;
+  const joined = segmentPages(pages);
+  if (joined?.scope.length !== 1 || joined.scope[0] !== "subscriptions") return incomplete;
+  return parseSegmentImport(JSON.stringify(joined.root));
 }
 
 // Hightouch returns hasMore but the offset exists only on the request. Operators

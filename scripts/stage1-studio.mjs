@@ -120,9 +120,16 @@ test("Explicit checkout and order mappings in Studio", { timeout: 240_000 }, t =
   checkout.enabled = true;
   input.data.subscriptions.push({ ...checkout, id: "DemoSubscription5", name: "Order Completed",
     trigger: 'type = "track" and event = "Order Completed"' });
-  input.data.pagination.totalEntries = input.data.subscriptions.length;
   await page.locator('a[href="/migration"]:visible').first().click();
-  await page.getByLabel("Segment mappings").fill(JSON.stringify(input));
+  const exportPage = (rows, pagination) => ({
+    name: pagination.current + ".json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ data: { subscriptions: rows, pagination: { ...pagination, totalEntries: 5 } } })),
+  });
+  await page.getByLabel("Import Segment JSON").setInputFiles([
+    exportPage(input.data.subscriptions.slice(3), { current: "second", previous: "first" }),
+    exportPage(input.data.subscriptions.slice(0, 3), { current: "first", next: "second" }),
+  ]);
+  await visible(page, "5 subscriptions loaded.");
   const review = await migrate("Review mappings", "review");
   assert.deepEqual(review.mappings.filter(m => m.enabled).map(m => m.event),
     ["identify", "product_added", "product_view", "checkout_started", "purchase_observed"]);
@@ -189,7 +196,7 @@ test("Explicit checkout and order mappings in Studio", { timeout: 240_000 }, t =
   await migrate("Return to Segment", "apply");
   await visible(page, "Segment owns test delivery");
   assert.equal((await verifyConfigAccess(apiBaseUrl, readbackKey)).revision, original.revision);
-  t.diagnostic("Five opt-in mappings. Two commerce metrics confirmed by GET. One order duplicate and one withdrawn checkout stopped. Original config restored.");
+  t.diagnostic("Two out-of-order pages loaded five opt-in mappings. Two commerce metrics confirmed by GET. One order duplicate and one withdrawn checkout stopped. Original config restored.");
 }));
 
 async function post(page, name, endpoint, action, expected = 200) {

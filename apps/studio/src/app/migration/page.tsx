@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Checkbox, SelectField } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { MAX_IMPORT_BYTES, parseSegmentImport } from "../../lib/segment-import.ts";
+import { importSegmentFiles } from "../../lib/workspace-snapshot.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type { SourceRecord } from "../../lib/types.ts";
 import { Field, TextArea } from "../audiences/write-ui.tsx";
@@ -158,17 +159,17 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
     setDraft({ kind: "text", text });
   }
 
-  async function loadFile(file: File) {
+  async function loadFiles(files: File[]) {
     const version = ++fileVersion.current;
     setError(null);
     setDraft({ kind: "reading" });
     try {
-      if (file.size > MAX_IMPORT_BYTES) {
-        setError("Choose a JSON file up to 256 KiB.");
+      if (files.length > 100 || files.reduce((sum, file) => sum + file.size, 0) > MAX_IMPORT_BYTES) {
+        setError("Choose up to 100 JSON files with a combined size of 256 KiB or less.");
       } else {
-        const text = await file.text();
+        const pages = await Promise.all(files.map(file => file.text()));
         if (version !== fileVersion.current) return;
-        const result = parseSegmentImport(text);
+        const result = importSegmentFiles(pages);
         if (result.ok) {
           setDraft({ kind: "loaded", projection: result });
           return;
@@ -177,7 +178,7 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
       }
     } catch {
       if (version !== fileVersion.current) return;
-      setError("Studio couldn’t read the file. Choose another JSON file or paste the mappings.");
+      setError("Studio couldn’t read the selection. Choose the JSON files again or paste the mappings.");
     }
     setDraft({ kind: "text", text: "" });
   }
@@ -220,12 +221,12 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
           <>
             <div className="flex flex-wrap items-center gap-2">
               <input
-                hidden ref={fileInput} type="file" accept=".json,application/json"
+                hidden ref={fileInput} type="file" multiple accept=".json,application/json"
                 aria-label="Import Segment JSON" disabled={busy}
                 onChange={event => {
-                  const file = event.currentTarget.files?.[0];
+                  const files = Array.from(event.currentTarget.files ?? []);
                   event.currentTarget.value = "";
-                  if (file) void loadFile(file);
+                  if (files.length) void loadFiles(files);
                 }}
               />
               <Button variant="secondary" disabled={busy} onClick={() => fileInput.current?.click()}>Import Segment JSON</Button>
@@ -237,7 +238,7 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
                 {draft.projection.imported} {draft.projection.imported === 1 ? "subscription" : "subscriptions"} loaded.
               </p>
             )}
-            <Field htmlFor="segment-mappings" label="Segment mappings" hint="Up to 256 KiB. Omit keys, customer data and full workspace exports.">
+            <Field htmlFor="segment-mappings" label="Segment mappings" hint="Select all pages together, up to 256 KiB total. Omit keys, customer data and full workspace exports.">
               <TextArea
                 id="segment-mappings" rows={draft.kind === "loaded" ? 3 : 8} spellCheck={false} autoComplete="off"
                 placeholder={draft.kind === "loaded" ? "Paste JSON to replace these mappings" : "Or paste JSON here"}

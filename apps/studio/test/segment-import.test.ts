@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { MAX_IMPORT_BYTES, parseSegmentImport } from "../src/lib/segment-import.ts";
+import { importSegmentFiles } from "../src/lib/workspace-snapshot.ts";
 
 const example = readFileSync(new URL("../../../docs/examples/segment-klaviyo-subscriptions.json", import.meta.url), "utf8");
 const { subscriptions, pagination } = JSON.parse(example).data;
@@ -70,6 +71,32 @@ it("rejects partial pages, mixed destinations and ambiguous subscriptions", () =
   reject(response([]));
   reject(response([checkout]));
   reject(response([view, { ...checkout, enabled: true, settings: {} }]), /settings/);
+});
+
+it("joins only one complete Segment subscription list, independent of file order", () => {
+  const start = { current: "PRIVATE1", next: "PRIVATE2", totalEntries: 4 };
+  const end = { current: "PRIVATE2", previous: "PRIVATE1", totalEntries: 4 };
+  const first = response([view, identify], start);
+  const last = response([checkout, added], end);
+  assert.deepEqual(importSegmentFiles([last, first]), parseSegmentImport(example));
+  assert.deepEqual(importSegmentFiles([example]), parseSegmentImport(example));
+  assert.deepEqual(importSegmentFiles([JSON.stringify(manifest)]), parseSegmentImport(JSON.stringify(manifest)));
+  for (const files of [
+    [], [first], [last], [first, first], [first, last, last],
+    [first, response([checkout, added], { ...end, previous: "PRIVATE3" })],
+    [first, response([checkout, added], { ...end, totalEntries: 3 })],
+    [first, response([checkout, added], { ...end, totalEntries: null })],
+    [first, response([checkout, added], { ...end, next: start.current })],
+    [first, response([checkout, identify], end)],
+    [first, response([checkout, { ...added, destinationId: "PRIVATE" }], end)],
+    [first, last.replace('"data":', '"data":null,"data":')],
+    [first, last, JSON.stringify({ data: { sources: [], pagination: { current: "PRIVATE" } } })],
+    [first, last + " ".repeat(MAX_IMPORT_BYTES)],
+  ]) {
+    const result = importSegmentFiles(files);
+    assert.equal(result.ok, false);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|DemoSubscription|DemoKlaviyoDestination/);
+  }
 });
 
 it("accepts reviewed checkout and order metric paths without enabling other triggers", () => {

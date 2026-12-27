@@ -76,7 +76,7 @@ function readExport(input: unknown): ImportResult {
     pagination.next != null || pagination.previous != null ||
     (pagination.totalEntries !== undefined && pagination.totalEntries !== subscriptions.length)
   )) {
-    return { ok: false, error: "Import the complete destination in one page with no remaining page cursors." };
+    return { ok: false, error: "Import the complete destination. Select all subscription pages together." };
   }
   const ids = new Set<string>();
   const switches = new Map<string, boolean>();
