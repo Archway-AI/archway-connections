@@ -23,7 +23,7 @@ it("gates activation DDL, preserves pending legacy events and serializes optiona
   }
   await pool.query(CDP_OPTIONAL_SQL);
   const migration = "0011_cdp_v1_1a_composable_core.sql";
-  await pool.query(readFileSync(new URL("../migrations/" + migration, import.meta.url), "utf8"));
+  await pool.query(readFileSync(new URL("../migrations/cdp/" + migration, import.meta.url), "utf8"));
   await pool.query("CREATE TABLE cdp_schema_migrations(name text PRIMARY KEY, applied_at timestamptz DEFAULT now())");
   await pool.query("INSERT INTO cdp_schema_migrations(name) VALUES ($1)", [migration]);
   await pool.query("INSERT INTO cdp_cohort_outbox(workspace_id,event_id,payload_json) VALUES ($1,'legacy','{}')", [w.workspaceId]);

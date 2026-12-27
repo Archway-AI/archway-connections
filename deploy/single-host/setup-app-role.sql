@@ -105,6 +105,10 @@ BEGIN
     REVOKE ALL ON FUNCTION public.archway_force_workspace_rls() FROM connections_runtime;
   END IF;
 
+  IF to_regprocedure('public.archway_apply_table_comments()') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.archway_apply_table_comments() FROM connections_runtime;
+  END IF;
+
   -- 8. Default privileges for future tables/sequences created by the migration owner role
   --    (resolved via pg_database.datdba so running this script as `postgres` still grants
   --    default privileges for future tables created by the database owner role, e.g. `connections`).

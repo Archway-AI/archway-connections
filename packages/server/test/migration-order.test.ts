@@ -1,6 +1,6 @@
 // The order in which builds reach one database. Drizzle applies only what is newer than the newest migration applied, so a build whose older migration never ran must stop.
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -51,6 +51,35 @@ describe("the order of the migrations of two builds", () => {
 
   it("the times of the journal only rise", () => {
     ALL.forEach((e, i) => { if (i > 0) assert.ok(e.when > ALL[i - 1]!.when, e.tag); });
+  });
+
+  it("core migrations have zero duplicate numeric prefixes and match _journal.json 1-to-1; pure-CDP migrations live in migrations/cdp/", () => {
+    const coreFiles = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
+    const journalFiles = ALL.map((e) => `${e.tag}.sql`).sort();
+    assert.deepEqual(coreFiles, journalFiles, "packages/server/migrations/*.sql must match meta/_journal.json 1-to-1");
+
+    const seenCorePrefixes = new Map<string, string>();
+    for (const file of coreFiles) {
+      const m = /^(\d{4})_.+\.sql$/.exec(file);
+      assert.ok(m, `core migration filename must match NNNN_<name>.sql: ${file}`);
+      const prefix = m[1]!;
+      assert.equal(seenCorePrefixes.has(prefix), false, `duplicate core migration prefix ${prefix}: ${seenCorePrefixes.get(prefix)} and ${file}`);
+      seenCorePrefixes.set(prefix, file);
+    }
+
+    const cdpDir = join(MIGRATIONS_DIR, "cdp");
+    const cdpFiles = readdirSync(cdpDir).filter((f) => f.endsWith(".sql")).sort();
+    assert.ok(cdpFiles.length >= 6, `expected optional CDP migrations in migrations/cdp/, got ${cdpFiles.length}`);
+    const journalSet = new Set(journalFiles);
+    const seenCdpPrefixes = new Map<string, string>();
+    for (const file of cdpFiles) {
+      const m = /^(\d{4})_.+\.sql$/.exec(file);
+      assert.ok(m, `CDP migration filename must match NNNN_<name>.sql: ${file}`);
+      const prefix = m[1]!;
+      assert.equal(seenCdpPrefixes.has(prefix), false, `duplicate CDP migration prefix ${prefix}: ${seenCdpPrefixes.get(prefix)} and ${file}`);
+      assert.equal(journalSet.has(file), false, `pure-CDP migration ${file} must not appear in core _journal.json`);
+      seenCdpPrefixes.set(prefix, file);
+    }
   });
 
   it("a build with an older migration that never ran stops, names it and applies nothing", async () => {

@@ -274,6 +274,20 @@
       "when": 1799640000000,
       "tag": "0044_retl_query_drafts",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1799726400000,
+      "tag": "0045_table_comments",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1799812800000,
+      "tag": "0046_deliveries_notify",
+      "breakpoints": true
     }
   ]
 }
