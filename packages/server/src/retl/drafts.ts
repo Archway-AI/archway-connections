@@ -1,3 +1,4 @@
+import { parseUniqueJson } from "@archwayai/connections-spec/unique-json";
 import { and, desc, eq, gte, lt, or } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -25,10 +26,23 @@ const mappingChange = z.strictObject({
   field: fieldName,
   column: column.nullable(),
 });
-const proposal = z.union([
-  z.strictObject({ revision: version, schedule_minutes: z.number().int().min(1).max(10_080).nullable() }),
+const interval = z.number().int().min(1).max(10_080).nullable();
+const promotionSchema = z.literal("archway.connections.sync-change/v1");
+const promotionRequest = z.strictObject({
+  promotion: z.union([
+    z.strictObject({ schema: promotionSchema, schedule_minutes: interval }),
+    z.strictObject({
+      schema: promotionSchema,
+      mapping_change: z.strictObject({ field: fieldName, operation: z.enum(["set", "remove"]) }),
+    }),
+  ]),
+  column: column.optional(),
+});
+const localProposal = z.union([
+  z.strictObject({ revision: version, schedule_minutes: interval }),
   z.strictObject({ revision: version, mapping_change: mappingChange }),
 ]);
+const proposal = z.union([localProposal, promotionRequest.extend({ preview_version: version })]);
 const review = z.strictObject({
   draft_version: version, resource_version: version, mapping_change: mappingChange.optional(),
 });
@@ -42,6 +56,7 @@ const page = z.strictObject({
 type Draft = typeof drafts.$inferSelect;
 type Proposed = Pick<Draft, "beforeScheduleMinutes" | "proposedScheduleMinutes" | "mappingField" | "beforeColumn" | "proposedColumn">;
 type Target = { workspaceId: string; syncId: string };
+type Preview = { kind: "preview"; input: z.output<typeof promotionRequest> };
 type Change =
   | { kind: "submit"; input: z.output<typeof proposal> }
   | { kind: "approve" | "reject"; id: string; input: z.output<typeof review> };
@@ -56,7 +71,28 @@ function records(deps: Deps) {
     .innerJoin(sources, sourceJoin);
 }
 
-function propose(sync: RetlSyncRow, input: z.output<typeof proposal>): Proposed {
+function bind({ promotion, column }: Preview["input"]) {
+  if ("schedule_minutes" in promotion) {
+    if (column !== undefined) fail(400, "invalid_binding");
+    return promotion;
+  }
+  const { field, operation } = promotion.mapping_change;
+  if ((operation === "set") !== (column !== undefined)) fail(400, "invalid_binding");
+  return { mapping_change: { field, column: column ?? null } };
+}
+
+function exportChange(draft: Draft, sync: RetlSyncRow) {
+  if (draft.status !== "approved") fail(409, "draft_not_exportable");
+  const field = draft.mappingField;
+  if (field) {
+    if ((sync.columnMapping[field] ?? null) !== draft.proposedColumn) fail(409, "draft_not_exportable");
+    return { schema: promotionSchema.value, mapping_change: { field, operation: draft.proposedColumn === null ? "remove" : "set" } };
+  }
+  if (sync.scheduleMinutes !== draft.proposedScheduleMinutes) fail(409, "draft_not_exportable");
+  return { schema: promotionSchema.value, schedule_minutes: draft.proposedScheduleMinutes };
+}
+
+function propose(sync: RetlSyncRow, input: z.output<typeof localProposal> | ReturnType<typeof bind>): Proposed {
   if ("schedule_minutes" in input) {
     if (input.schedule_minutes === sync.scheduleMinutes) fail(409, "sync_changed_or_unavailable");
     return {
@@ -152,32 +188,43 @@ async function list(deps: Deps, workspaceId: string, syncId: string | undefined,
 
 // Validate once for the governance preview and again under the same locks as pause/resume.
 // A matching retry is a read, so it cannot consume another warrant or reopen a closed draft.
-async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor, change: Change, lock: boolean) {
+async function inspect(deps: Deps, { workspaceId, syncId }: Target, actor: Actor, change: Change | Preview, lock: boolean) {
   if (!actor.operator || !actor.hash) fail(403, "forbidden");
   const { current, routes } = await inspectProfile(deps, workspaceId, syncId, lock);
   const target = and(eq(retlSyncs.workspaceId, workspaceId), eq(retlSyncs.id, syncId));
   const query = deps.db.select().from(drafts).where(and(scope(workspaceId, syncId),
-    change.kind === "submit" ? undefined : eq(drafts.id, change.id),
-  )).orderBy(desc(drafts.position)).limit(1);
-  const [draft] = await (lock ? query.for("update") : query);
+    "id" in change ? eq(drafts.id, change.id) : undefined,
+  )).orderBy(desc(drafts.position)).limit("promotion" in change.input ? 2 : 1);
+  const [draft, previous] = await (lock ? query.for("update") : query);
   const now = nowOf(deps);
   const context = { current, routes, now, target, hash: actor.hash };
-  if (change.kind === "submit") {
+  if (change.kind === "submit" || change.kind === "preview") {
     const state = resource(current, routes, now);
-    if (!state.eligible || state.busy || syncRevision(current.sync) !== change.input.revision) {
+    const revision = syncRevision(current.sync);
+    if (!state.eligible || state.busy || ("revision" in change.input && revision !== change.input.revision)) {
       fail(409, "sync_changed_or_unavailable");
     }
-    const proposed = propose(current.sync, change.input);
+    const proposed = propose(current.sync, "promotion" in change.input ? bind(change.input) : change.input);
     const version = resourceVersion(state.version, proposed);
+    let previewVersion: string | undefined;
+    if ("promotion" in change.input) {
+      const predecessor = draft?.status === "pending" ? previous : draft;
+      previewVersion = sha256Hex(canonicalJson([
+        promotionSchema.value, workspaceId, syncId, actor.hash, revision, version, proposed, predecessor?.id ?? null,
+      ]));
+      if ("preview_version" in change.input && change.input.preview_version !== previewVersion) {
+        fail(409, "promotion_preview_changed");
+      }
+    }
     if (draft?.status === "pending") {
-      if (draft.authorHash !== actor.hash || draft.baseVersion !== version ||
+      if (change.kind === "preview" || draft.authorHash !== actor.hash || draft.baseVersion !== version ||
           draft.mappingField !== proposed.mappingField || draft.proposedColumn !== proposed.proposedColumn ||
           draft.proposedScheduleMinutes !== proposed.proposedScheduleMinutes) {
         fail(409, "pending_draft_exists");
       }
       return { kind: "replay", snapshot: view(draft, current, routes, actor, now) } as const;
     }
-    return { ...context, kind: "submit", previous: draft?.id, version, proposed } as const;
+    return { ...context, kind: "submit", previous: draft?.id, version, proposed, previewVersion } as const;
   }
   if (!draft) fail(404, "not_found");
   const snapshot = view(draft, current, routes, actor, now);
@@ -238,9 +285,11 @@ export function registerRetlDraftRoutes(
     c.header("cache-control", "no-store");
     const workspace = await workspaceOf(c.req.param("ws")!);
     if (!workspace) fail(404, "not_found");
-    const syncId = c.req.param("id");
+    const syncId = c.req.param("id")?.toLowerCase();
     if (syncId && !z.uuid().safeParse(syncId).success) fail(404, "not_found");
-    return { workspaceId: workspace.id, syncId, actor: actorOf(principals.get(c.req.raw), workspace.id) };
+    const draftId = c.req.param("draftId")?.toLowerCase();
+    if (draftId && !z.uuid().safeParse(draftId).success) fail(404, "not_found");
+    return { workspaceId: workspace.id, syncId, draftId, actor: actorOf(principals.get(c.req.raw), workspace.id) };
   };
   const directory = async (c: Context) => {
     const { workspaceId, syncId, actor } = await context(c);
@@ -255,31 +304,55 @@ export function registerRetlDraftRoutes(
   };
   admin.get("/workspaces/:ws/retl/drafts", directory);
   admin.get("/workspaces/:ws/retl/syncs/:id/drafts", directory);
-  admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId", async c => {
-    const { workspaceId, syncId, actor } = await context(c);
-    const id = c.req.param("draftId");
-    if (!z.uuid().safeParse(id).success) fail(404, "not_found");
-    const [row] = await records(deps).where(and(scope(workspaceId, syncId), eq(drafts.id, id)));
+  const detail = async (c: Context, download: boolean) => {
+    const { workspaceId, syncId, draftId, actor } = await context(c);
+    if (download && !actor.operator) fail(403, "forbidden");
+    if (!draftId) fail(404, "not_found");
+    const [row] = await records(deps).where(and(scope(workspaceId, syncId), eq(drafts.id, draftId)));
     if (!row) fail(404, "not_found");
-    return c.json(view(row.draft, row, await routing(deps, workspaceId, false), actor, nowOf(deps)));
-  });
-
-  const mutate = async (c: Context, kind: Change["kind"]) => {
+    const routes = await routing(deps, workspaceId, false);
+    const now = nowOf(deps);
+    if (!download) return c.json(view(row.draft, row, routes, actor, now));
+    if (!resource(row, routes, now).eligible) fail(409, "draft_not_exportable");
+    return c.json(exportChange(row.draft, row.sync));
+  };
+  admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId", c => detail(c, false));
+  admin.get("/workspaces/:ws/retl/syncs/:id/drafts/:draftId/export", c => detail(c, true));
+  const draftBody = (c: Context) => c.req.text().then(parseUniqueJson).catch(() => null);
+  admin.post("/workspaces/:ws/retl/syncs/:id/drafts/preview", async c => {
     const { workspaceId, syncId, actor } = await context(c);
     if (!syncId) fail(404, "not_found");
     if (!actor.operator) fail(403, "forbidden");
-    const body = await c.req.json().catch(() => null);
+    const input = promotionRequest.safeParse(await draftBody(c));
+    if (!input.success) fail(400, "invalid_body");
+    const check = await inspect(deps, { workspaceId, syncId }, actor, { kind: "preview", input: input.data }, false);
+    if (check.kind !== "submit") fail(409, "sync_changed_or_unavailable");
+    const { proposed, previewVersion } = check;
+    return c.json({
+      sync_id: syncId, preview_version: previewVersion,
+      ...(proposed.mappingField ? { mapping_change: {
+        field: proposed.mappingField, before: proposed.beforeColumn, after: proposed.proposedColumn,
+      } } : {
+        before_schedule_minutes: proposed.beforeScheduleMinutes, proposed_schedule_minutes: proposed.proposedScheduleMinutes,
+      }),
+    });
+  });
+
+  const mutate = async (c: Context, kind: Change["kind"]) => {
+    const { workspaceId, syncId, draftId, actor } = await context(c);
+    if (!syncId) fail(404, "not_found");
+    if (!actor.operator) fail(403, "forbidden");
+    const body = await draftBody(c);
     let change: Change;
     if (kind === "submit") {
       const input = proposal.safeParse(body);
       if (!input.success) fail(400, "invalid_body");
       change = { kind, input: input.data };
     } else {
-      const id = c.req.param("draftId");
-      if (!id || !z.uuid().safeParse(id).success) fail(404, "not_found");
+      if (!draftId) fail(404, "not_found");
       const input = review.safeParse(body);
       if (!input.success) fail(400, "invalid_body");
-      change = { kind, id, input: input.data };
+      change = { kind, id: draftId, input: input.data };
     }
     const target = { workspaceId, syncId };
     const preview = await inspect(deps, target, actor, change, false);
