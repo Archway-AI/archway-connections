@@ -351,6 +351,9 @@ export async function reviewFiles(platform: Platform, files: PageFile[]): Promis
     keys.set(label, key);
     const references = [row.sourceId, row.modelId, row.destinationId, row.actionId, row.actionSlug, row.syncTemplateId];
     if (references.some(value => value != null && value !== "" && !identifier(value))) ambiguous = true;
+    if (platform === "Hightouch" && (entry.kind === "Source" || entry.kind === "Destination")) {
+      references.push(row.type);
+    }
     if (platform === "RudderStack") {
       const definition = entry.kind === "Source" ? row.sourceDefinition
         : entry.kind === "Destination" ? row.destinationDefinition : undefined;

@@ -65,7 +65,7 @@ function Comparison({ baseline, current, onSave }: {
     <div className="space-y-2 rounded-ds-sm border border-ds-line p-3 text-sm">
       <h3 className="font-medium">Compare inventory</h3>
       <p className="text-ds-muted">
-        Compare resources, binding IDs, switches and review status in this tab. Settings, triggers, credentials and code are excluded. Use exports from the same workspace.
+        Compare resources, binding IDs, Hightouch connector types, RudderStack definitions, switches and review status in this tab. Settings, triggers, credentials and code are excluded. Use exports from the same workspace.
       </p>
       {!current.ready && <p role="alert">{current.reason}</p>}
       {diff && !diff.ok && <p role="alert">{diff.error}</p>}

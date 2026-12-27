@@ -205,6 +205,22 @@ it("compares independent Hightouch lists in any order and blocks changes in scop
   }
 });
 
+it("checks Hightouch connector types with stable IDs without exposing credentials or type names", async () => {
+  const review = (type: string, token: string) => reviewFiles("Hightouch", [
+    file({ hasMore: false, data: [{ id: 1, type, configuration: { token } }] }, "sources-offset-0.json"),
+    file({ hasMore: false, data: [{ id: 2, type, configuration: { token }, redactedFields: [] }] }, "destinations-offset-0.json"),
+  ]);
+  const first = await review("connector-a", "private-a");
+  const rotated = await review("connector-a", "private-b");
+  const moved = await review("connector-b", "private-b");
+  assert.ok(first.ok && first.comparison.ready && rotated.ok && rotated.comparison.ready && moved.ok && moved.comparison.ready);
+  assert.deepEqual(compareInventory(first.comparison, rotated.comparison), { ok: true, changes: [] });
+  assert.deepEqual(compareInventory(first.comparison, moved.comparison), {
+    ok: true, changes: ["Destination 1 · Binding changed", "Source 1 · Binding changed"],
+  });
+  assert.doesNotMatch(JSON.stringify([first, rotated, moved]), /connector-|private-/);
+});
+
 it("detects RudderStack definition changes while ignoring private settings and rejecting invalid definitions", async () => {
   const review = (sourceDefinition: unknown, destinationDefinition: unknown) => reviewFiles("RudderStack", [file({
     sources: [{ id: "a", sourceDefinition, destinations: [{ id: "b", destinationDefinition }] }],

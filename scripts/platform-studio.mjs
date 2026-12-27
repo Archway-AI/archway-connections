@@ -139,7 +139,16 @@ test("Studio reviews three exports privately and reads each holdout revision ind
       await upload([start, models, [end[0], { data: [{ ...sync, id: 41, modelId: 17 }], hasMore: false }]]);
       await visible("Sync 2 · Binding changed");
       await capture(page, "Hightouch-lists");
-      t.diagnostic("Hightouch model and sync lists matched in either order. Missing pages and lists blocked comparison. One changed binding was detected.");
+      await click("Clear baseline");
+      const destinations = type => ["destinations-offset-0", {
+        data: [{ id: 2, type, configuration: { token: sentinel }, redactedFields: ["token"] }], hasMore: false,
+      }];
+      await upload([models, start, end, destinations("klaviyo")]);
+      await click("Use as baseline");
+      await visible(/Baseline ready/);
+      await upload([models, start, end, destinations("webhook")]);
+      await visible("Destination 1 · Binding changed");
+      t.diagnostic("Hightouch model and sync lists matched in either order. Missing pages and lists blocked comparison. Studio detected both a changed model ID and a new destination type.");
     } else if (platform === "RudderStack") {
       const revised = structuredClone(rudder);
       const destination = revised.sources[0].destinations[0];
