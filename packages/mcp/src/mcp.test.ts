@@ -136,7 +136,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 114);
+    assert.equal(tools.length, 119);
     assert.equal(new Set(tools.map(t => t.name)).size, tools.length);
     assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
     for (const name of [
@@ -151,6 +151,8 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       "connections_pack_verify",
       "connections_list_retl_runs",
       "connections_get_retl_run",
+      "connections_list_retl_drafts",
+      "connections_get_retl_draft",
       "connections_import_segment_plan",
       "connections_import_rudderstack_config",
       "connections_import_elevar_config",

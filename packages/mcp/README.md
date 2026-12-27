@@ -56,6 +56,33 @@ archway-connections retl cancel my-shop <sync-id> <run-id>
 
 Cancellation discards the selected test run's results before changes start applying. The warehouse query may finish. The saved checkpoint and schedule stay in place. Refresh the run status if you receive an error or the request times out.
 
+## Review a warehouse schedule with a second operator
+
+An operator can submit a schedule draft for an enabled test Klaviyo warehouse sync. Another Console operator can approve or reject it. Each person must use their own authenticated Console identity. A static admin key cannot submit or decide a draft. Keep credentials out of command arguments.
+
+1. Find the sync in `retl list` and review its current schedule. Use its `klaviyo_test_revision` when proposing a change. The interval takes 1 through 10,080 minutes. Use `manual` to stop automatic runs while keeping the sync enabled.
+2. Submit the change for review. Submission leaves the current schedule in place. The reviewer can filter the workspace queue by status or inspect one sync. Use `--updated-since` with an ISO timestamp and `--cursor` with the previous page's `next_cursor` to narrow results.
+3. The reviewer opens the draft, compares the original, proposed and current intervals, and checks `stale`, `can_approve` and `can_reject`. Supply both versions from that inspection. Approval changes the interval and can make the sync due on the next poll. Rejection closes the draft without changing the schedule. After a conflict or timeout, read the draft again before deciding how to proceed.
+
+```bash
+archway-connections retl propose my-shop "$sync" --schedule-minutes 60 --revision "$revision"
+archway-connections retl drafts my-shop --status pending
+archway-connections retl drafts my-shop "$sync" --limit 10
+archway-connections retl draft my-shop "$sync" "$draft"
+archway-connections retl approve my-shop "$sync" "$draft" --draft-version "$draft_version" --resource-version "$resource_version"
+```
+
+Use `retl reject` with the same arguments to decline a change. Each write command above shows a Decision Card without making a request. After review, repeat that command with `--confirm` and mutations enabled. Adding `--dry-run` keeps it a preview.
+
+| MCP tool | Inputs in addition to `workspace` |
+| --- | --- |
+| `connections_list_retl_drafts` | Optional `sync_id`, `status`, `updated_since`, `limit`, `cursor` |
+| `connections_get_retl_draft` | `sync_id`, `draft_id` |
+| `connections_propose_retl_draft` | `sync_id`, `schedule_minutes` (null for manual), `revision` |
+| `connections_approve_retl_draft` or `connections_reject_retl_draft` | `sync_id`, `draft_id`, `draft_version`, `resource_version` |
+
+MCP writes require `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. Use the returned `draft.status` to verify the result. A submitted draft remains pending until a different operator decides it.
+
 ## Event fields and money
 
 Both tools run locally without credentials. They use the event specification bundled

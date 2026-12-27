@@ -39,6 +39,11 @@ Usage:
   archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
   archway-connections retl list <workspace>                       List Reverse ETL syncs
   archway-connections retl history <workspace> <syncId>           List attempts [--limit N] [--cursor VALUE]
+  archway-connections retl drafts <workspace> [syncId]            List schedule drafts [--status STATUS] [--updated-since ISO] [--limit N] [--cursor UUID]
+  archway-connections retl draft <workspace> <syncId> <draftId>   Review the schedule change and both versions
+  archway-connections retl propose <workspace> <syncId>           --schedule-minutes N|manual --revision HEX [--confirm]
+  archway-connections retl approve <workspace> <syncId> <draftId> --draft-version HEX --resource-version HEX [--confirm]
+  archway-connections retl reject <workspace> <syncId> <draftId>  --draft-version HEX --resource-version HEX [--confirm]
   archway-connections retl status <workspace> <syncId> <runId>    Inspect one attempt and its cancellation eligibility
   archway-connections retl cancel <workspace> <syncId> <runId>    Propose cancelling a test run during its warehouse read [--confirm]
   archway-connections retl explain <workspace> <syncId>           Compare recorded sync totals without exposing source rows
@@ -193,6 +198,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         purchase: { type: "string" },
         refund: { type: "string" },
         revision: { type: "string" },
+        "schedule-minutes": { type: "string" },
+        "draft-version": { type: "string" },
+        "resource-version": { type: "string" },
+        "updated-since": { type: "string" },
         url: { type: "string" },
         "admin-key-env": { type: "string" },
         hours: { type: "string" },
@@ -434,6 +443,39 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         const sub = positionals[1];
         if (sub === "validate-sql") return await invoke("connections_validate_retl_sql", { query_sql: positionals[2] });
         if (sub === "list") return await invoke("connections_list_retl_syncs", { workspace: positionals[2] });
+        if (sub === "drafts") {
+          if (positionals.length !== 3 && positionals.length !== 4) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl drafts <workspace> [syncId]");
+            return 2;
+          }
+          return await invoke("connections_list_retl_drafts", {
+            workspace: positionals[2], sync_id: positionals[3], status: values.status,
+            updated_since: values["updated-since"], limit: numArg(values.limit), cursor: values.cursor,
+          });
+        }
+        if (sub === "propose") {
+          const minutes = values["schedule-minutes"];
+          if (positionals.length !== 4 || !minutes || (minutes !== "manual" && !/^[0-9]+$/.test(minutes))) {
+            emitError("USAGE_ERROR", "Usage: archway-connections retl propose <workspace> <syncId> --schedule-minutes N|manual --revision HEX");
+            return 2;
+          }
+          return await invoke("connections_propose_retl_draft", {
+            workspace: positionals[2], sync_id: positionals[3], schedule_minutes: minutes === "manual" ? null : Number(minutes),
+            revision: values.revision, confirm: values.confirm && !effectiveDryRun,
+          });
+        }
+        if (sub === "draft" || sub === "approve" || sub === "reject") {
+          if (positionals.length !== 5) {
+            emitError("USAGE_ERROR", `Usage: archway-connections retl ${sub} <workspace> <syncId> <draftId>`);
+            return 2;
+          }
+          const target = { workspace: positionals[2], sync_id: positionals[3], draft_id: positionals[4] };
+          if (sub === "draft") return await invoke("connections_get_retl_draft", target);
+          return await invoke(`connections_${sub}_retl_draft`, {
+            ...target, draft_version: values["draft-version"], resource_version: values["resource-version"],
+            confirm: values.confirm && !effectiveDryRun,
+          });
+        }
         if (sub === "history") {
           return await invoke("connections_list_retl_runs", {
             workspace: positionals[2], sync_id: positionals[3], limit: numArg(values.limit), cursor: values.cursor,
@@ -464,7 +506,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write("Usage: archway-connections retl <validate-sql|list|history|status|cancel|explain|preview|run> ...\n");
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|drafts|draft|propose|approve|reject|history|status|cancel|explain|preview|run> ...\n");
         return 2;
       }
       case "replay":

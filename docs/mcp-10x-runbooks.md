@@ -16,7 +16,7 @@ An operator should compare `base_revision` with a fresh diagnosis before reviewi
 
 ## Tools
 
-22 tools here, 114 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+22 tools here, 119 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 Use `archway-connections retl explain <workspace> <syncId> --json` for counts and the time of each snapshot. A failed attempt has no current counts. Comparisons cover two completed syncs and skip silent baselines. A missing timestamp on an older record stays unknown. Report changes in accepted events separately from queued test deliveries. A difference in counts cannot establish a cause or prove delivery. This read does not expose SQL, credentials, raw errors or source rows.
 
@@ -46,6 +46,8 @@ Use `archway-connections retl explain <workspace> <syncId> --json` for counts an
 | `connections_preview_growth_pack` | none | offline |
 
 Routes are under `/admin/v1/workspaces/:ws`. Each input schema mirrors the server's route schema, so a bad input fails in the tool before any request.
+
+For test warehouse schedule changes, see [review a schedule with a second operator](../packages/mcp/README.md#review-a-warehouse-schedule-with-a-second-operator). The author cannot approve their own proposal. A reviewer checks both the draft and resource versions before confirming a change.
 
 ### Gated writes
 

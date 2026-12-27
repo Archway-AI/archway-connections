@@ -232,7 +232,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 114);
+assert.equal(listRes.result.tools.length, 119);
 assert.ok(listRes.result.tools.some(t => t.name === "connections_explain_retl_sync"));
 assert.equal(typeof compareDestinationContracts, "function");
 assert.equal(typeof qualifyEventSession, "function");

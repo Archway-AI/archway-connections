@@ -13,7 +13,10 @@ import {
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor } from "./admin-client.ts";
+import {
+  AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey, RetlCursor,
+  RetlDraftFilters, RetlDraftProposal, RetlDraftVersions,
+} from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
@@ -73,6 +76,38 @@ const RetlSyncRef = z.strictObject({ workspace: WorkspaceRef, sync_id: z.uuid() 
 const RetlRunRef = RetlSyncRef.extend({ run_id: z.uuid() });
 const RetlRunPage = RetlSyncRef.extend({ limit: z.int().min(1).max(100).optional(), cursor: RetlCursor.optional() });
 const RetlCancel = RetlRunRef.extend({ confirm: z.boolean().default(false) });
+const RetlDraftList = RetlDraftFilters.extend({ workspace: WorkspaceRef, sync_id: z.uuid().optional() });
+const RetlDraftRef = RetlSyncRef.extend({ draft_id: z.uuid() });
+const RetlDraftSubmit = RetlSyncRef.extend({ ...RetlDraftProposal.shape, confirm: z.boolean().default(false) });
+const RetlDraftDecision = RetlDraftRef.extend({ ...RetlDraftVersions.shape, confirm: z.boolean().default(false) });
+
+function draftDecision(decision: "approve" | "reject"): ToolDefinition<z.infer<typeof RetlDraftDecision>> {
+  const approve = decision === "approve";
+  const title = approve ? "Approve the test sync schedule" : "Reject the test sync schedule change";
+  return {
+    name: `connections_${decision}_retl_draft`,
+    description: `${title}. A different operator must inspect the draft and supply both reviewed versions. Requires confirmation and mutation permission.`,
+    inputSchema: RetlDraftDecision,
+    annotations: { ...WRITE_API, idempotentHint: true },
+    async execute({ workspace, sync_id, draft_id, confirm, ...versions }, ctx) {
+      const card = buildDecisionCard({
+        action: `${decision}_retl_draft`,
+        title,
+        summary: approve
+          ? "Apply the reviewed schedule. An enabled test sync may become due on the next poll."
+          : "Close the draft without applying the proposed schedule.",
+        risk: "medium",
+        workspace,
+        impact: { sync_id, draft_id, test_only: true, changes_schedule: approve },
+        payload: { sync_id, draft_id, ...versions },
+      });
+      const blocked = gateMutation(confirm, ctx.allowMutations, card);
+      if (blocked) return blocked;
+      const draft = await requireClient(ctx).decideRetlDraft(workspace, sync_id, draft_id, decision, versions);
+      return { status: "executed", decision_id: card.id, draft };
+    },
+  };
+}
 
 function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
   return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
@@ -470,6 +505,24 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_list_retl_drafts",
+      description: "List test sync schedule drafts in this workspace, optionally for one sync. Filter by status or updated_since and use next_cursor for older drafts.",
+      inputSchema: RetlDraftList,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, ...filters }: z.infer<typeof RetlDraftList>, ctx) {
+        return requireClient(ctx).listRetlDrafts(workspace, sync_id, filters);
+      },
+    },
+    {
+      name: "connections_get_retl_draft",
+      description: "Inspect the original, proposed and current test schedules. Review whether a decision is allowed and keep draft_version and resource_version together.",
+      inputSchema: RetlDraftRef,
+      annotations: READ_API,
+      async execute({ workspace, sync_id, draft_id }: z.infer<typeof RetlDraftRef>, ctx) {
+        return requireClient(ctx).getRetlDraft(workspace, sync_id, draft_id);
+      },
+    },
+    {
       name: "connections_list_retl_runs",
       description: "List Reverse ETL attempts, newest first. Pass next_cursor as cursor to read older attempts. Completed counts do not prove delivery.",
       inputSchema: RetlRunPage,
@@ -684,6 +737,29 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         return { status: "executed", decision_id: card.id, sync: created };
       },
     },
+    {
+      name: "connections_propose_retl_draft",
+      description: "Submit a schedule change for an enabled test Klaviyo warehouse sync. Requires confirmation and mutation permission. Another operator reviews the draft.",
+      inputSchema: RetlDraftSubmit,
+      annotations: WRITE_API,
+      async execute({ workspace, sync_id, confirm, ...proposal }: z.infer<typeof RetlDraftSubmit>, ctx) {
+        const card = buildDecisionCard({
+          action: "propose_retl_draft",
+          title: "Submit a test sync schedule for review",
+          summary: "Save a draft for another operator. The current schedule stays in effect.",
+          risk: "low",
+          workspace,
+          impact: { sync_id, test_only: true, schedule_minutes: proposal.schedule_minutes, changes_schedule: false },
+          payload: { sync_id, ...proposal },
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const draft = await requireClient(ctx).proposeRetlDraft(workspace, sync_id, proposal);
+        return { status: "executed", decision_id: card.id, draft };
+      },
+    },
+    draftDecision("approve"),
+    draftDecision("reject"),
     {
       name: "connections_cancel_retl_run",
       description: "Propose cancelling a specific test sync run during the warehouse read. Execution requires confirmation and mutation permission. The warehouse query may continue.",

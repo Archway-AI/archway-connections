@@ -43,6 +43,45 @@ const RetlRun = z.object({
 }).refine(run => (run.status === "completed") === (run.summary !== null) && (!run.can_cancel || run.status === "reading"));
 const RetlHistory = z.object({ runs: z.array(RetlRun).max(100), next_cursor: RetlCursor.nullable() });
 
+const DraftStatus = z.enum(["pending", "approved", "rejected"]);
+const DraftVersion = z.string().regex(/^[a-f0-9]{64}$/);
+const ScheduleMinutes = z.int().min(1).max(10_080).nullable();
+export const RetlDraftFilters = z.strictObject({
+  status: DraftStatus.optional(),
+  updated_since: z.iso.datetime({ offset: true }).optional(),
+  limit: z.int().min(1).max(100).optional(),
+  cursor: z.uuid().optional(),
+});
+export const RetlDraftProposal = z.strictObject({
+  schedule_minutes: ScheduleMinutes.describe("Interval in minutes, or null for manual runs only"),
+  revision: DraftVersion.describe("The klaviyo_test_revision of the reviewed sync"),
+});
+export const RetlDraftVersions = z.strictObject({
+  draft_version: DraftVersion,
+  resource_version: DraftVersion,
+});
+const RetlDraft = z.object({
+  id: z.uuid(),
+  sync_id: z.uuid(),
+  status: DraftStatus,
+  before_schedule_minutes: ScheduleMinutes,
+  proposed_schedule_minutes: ScheduleMinutes,
+  current_schedule_minutes: ScheduleMinutes,
+  ...RetlDraftVersions.shape,
+  created_at: z.iso.datetime(),
+  decided_at: z.iso.datetime().nullable(),
+  is_author: z.boolean(),
+  can_approve: z.boolean(),
+  can_reject: z.boolean(),
+  stale: z.boolean(),
+}).refine(draft => (draft.status === "pending") === (draft.decided_at === null));
+const RetlDraftPage = z.object({ drafts: z.array(RetlDraft).max(100), next_cursor: z.uuid().nullable() });
+
+function draftsPath(workspace: string, syncId?: string): string {
+  const base = `/admin/v1/workspaces/${seg(workspace)}/retl`;
+  return syncId === undefined ? base + "/drafts" : base + "/syncs/" + seg(syncId) + "/drafts";
+}
+
 export const DestinationMoneyRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const DestinationMoneyResponse = z.object({
   destination_id: z.string(),
@@ -302,6 +341,48 @@ export class ConnectionsAdminClient {
 
   listRetlSyncs(workspace: string): Promise<unknown[]> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/retl/syncs`);
+  }
+
+  async listRetlDrafts(workspace: string, syncId?: string, filters: z.infer<typeof RetlDraftFilters> = {}) {
+    const result = RetlDraftPage.safeParse(await this.call("GET", draftsPath(workspace, syncId), undefined, filters, true));
+    if (!result.success || result.data.drafts.some(draft =>
+      (syncId !== undefined && draft.sync_id !== syncId.toLowerCase()) ||
+      (filters.status !== undefined && draft.status !== filters.status))) {
+      throw new Error("Unexpected schedule drafts response.");
+    }
+    return result.data;
+  }
+
+  async getRetlDraft(workspace: string, syncId: string, draftId: string) {
+    const path = draftsPath(workspace, syncId) + "/" + seg(draftId);
+    const result = RetlDraft.safeParse(await this.call("GET", path, undefined, undefined, true));
+    if (!result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase()) {
+      throw new Error("Unexpected schedule draft response.");
+    }
+    return result.data;
+  }
+
+  async proposeRetlDraft(workspace: string, syncId: string, proposal: z.infer<typeof RetlDraftProposal>) {
+    const result = RetlDraft.safeParse(await this.call("POST", draftsPath(workspace, syncId), proposal, undefined, true));
+    if (!result.success || result.data.status !== "pending" || !result.data.is_author ||
+        result.data.sync_id !== syncId.toLowerCase() || result.data.proposed_schedule_minutes !== proposal.schedule_minutes) {
+      throw new Error("Submission not confirmed. Check the pending drafts before retrying.");
+    }
+    return result.data;
+  }
+
+  async decideRetlDraft(
+    workspace: string, syncId: string, draftId: string, decision: "approve" | "reject",
+    versions: z.infer<typeof RetlDraftVersions>,
+  ) {
+    const path = draftsPath(workspace, syncId) + "/" + seg(draftId) + "/" + seg(decision);
+    const result = RetlDraft.safeParse(await this.call("POST", path, versions, undefined, true));
+    if (!result.success || result.data.id !== draftId.toLowerCase() || result.data.sync_id !== syncId.toLowerCase() ||
+        result.data.draft_version !== versions.draft_version || result.data.is_author ||
+        result.data.status !== (decision === "approve" ? "approved" : "rejected")) {
+      throw new Error("Decision not confirmed. Read the schedule draft again before retrying.");
+    }
+    return result.data;
   }
 
   async listRetlRuns(workspace: string, syncId: string, page: { limit?: number; cursor?: string } = {}) {
