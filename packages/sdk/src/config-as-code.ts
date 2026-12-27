@@ -6,6 +6,7 @@ import type { FilterNode } from "./filter.ts";
 import { MoneyMappingSchema } from "./money.ts";
 import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.ts";
 import { isBlockedHostname } from "./ssrf.ts";
+import { searchParamNames } from "./search-param-names.ts";
 
 export const CONNECTIONS_CONFIG_SCHEMA_VERSION = "archway.connections.config/1" as const;
 export const DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE = 60_000;
@@ -58,7 +59,7 @@ const FORBIDDEN_SECRET_KEY_RE =
   /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
 
 const FORBIDDEN_SECRET_VALUE_RE =
-  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)/;
+  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)|\.(?<=\beyJ[A-Za-z0-9_-]{10,}\.)[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 
 export class ConfigSecretRejectedError extends Error {
   readonly fieldPath: string;
@@ -476,7 +477,7 @@ function canonicalJson(value: unknown): string {
 }
 
 function normalizeDomain(domain: string): string {
-  return domain.trim().toLowerCase().replace(/\.+$/, "");
+  return domain.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
 }
 
 function canonicalizeUrl(raw: string): string {
@@ -504,7 +505,7 @@ function containsUrlCredential(value: string, scope: AssetScope = "portable"): b
   const url = URL.parse(value);
   if (!url) return false;
   if (url.username || url.password) return true;
-  for (const key of url.searchParams.keys()) {
+  for (const key of searchParamNames(url)) {
     if (isAssetSecretKey(key) || CREDENTIAL_QUERY_SUFFIX.test(key)) return true;
     // Existing workspace URLs may use public parameters such as key or sort_key.
     if (scope === "portable" && /(?:^|[_-])key$/i.test(key)) return true;

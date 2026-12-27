@@ -3,12 +3,15 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
+  assertNoRawSecretsInConfig,
   buildConnectionsMcpManifest,
   buildEffectiveConnectionsConfigV1,
   canonicalizeConnectionsConfigV1,
   canonicalJsonV1,
   checkConnectionsConfigTreeBounds,
   computeConnectionsConfigDigest,
+  ConfigSecretRejectedError,
+  containsUriCredential,
   CdpListSchema,
   ConnectionsAssetSchema,
   ConnectionsConfigOverlayError,
@@ -21,10 +24,12 @@ import {
   diffConnectionsConfigV1,
   fromLegacyConnectionsConfig,
   getConnectionsConfigJsonSchema,
+  isBlockedHostname,
   MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
   mergeConnectionsConfigOverlay,
   MissingCredentials,
   revisionForConnectionsConfigV1,
+  scanRawSecretsInText,
   secretRefToDbRef,
   toLegacyConnectionsConfig,
   validateConnectionsAsset,
@@ -1060,6 +1065,52 @@ describe("Estate archway.connections.config.v1 engine, overlays, adapters, diff 
       },
     });
     assert.equal(badJourneyGraph.valid, false);
+  });
+});
+
+describe("secret values next to other text", () => {
+  const part = (letter: string) => letter.repeat(12);
+  const jwt = [`${["ey", "J"].join("")}${part("a")}`, part("b"), part("c")].join(".");
+  const found = (text: string) => scanRawSecretsInText(text) !== null;
+  const olderFinds = (text: string) => {
+    try {
+      assertNoRawSecretsInConfig({ list: { note: text } });
+      return false;
+    } catch (err) {
+      assert.ok(err instanceof ConfigSecretRejectedError);
+      return true;
+    }
+  };
+
+  it("finds a signed token at the start, in the middle and after dots, and needs all three parts", () => {
+    for (const text of [jwt, `see ${jwt} now`, `x.y.${jwt}`, `(${jwt})`]) {
+      assert.equal(found(text), true);
+      assert.equal(olderFinds(text), true);
+    }
+    for (const text of [jwt.split(".").slice(0, 2).join("."), `a${jwt}`]) {
+      assert.equal(found(text), false);
+      assert.equal(olderFinds(text), false);
+    }
+  });
+
+  it("finds credentials in an address wherever they are, and leaves ordinary addresses alone", () => {
+    const shop = "https://shop.example/";
+    for (const text of [
+      `see ${["https://user", "pass@shop.example"].join(":")},`,
+      [`x${"1".repeat(40)}://user`, "pass@shop.example"].join(":"),
+      `${shop}?a&b=1&a&to%6Ben=1`,
+      `${shop}?a=1#x ${shop}?api_key=1`,
+    ]) assert.equal(containsUriCredential(text), true, text);
+    for (const text of [`${shop}?a&a&b=token`, `(${shop}path,,.;)`, "mailto:user@shop.example"]) {
+      assert.equal(containsUriCredential(text), false, text);
+    }
+    assert.equal(olderFinds(`${shop}?a&b=1&a&to%6Ben=1`), true);
+    assert.equal(olderFinds(`${shop}?a&a&b=token`), false);
+  });
+
+  it("ignores trailing dots of a host name only", () => {
+    assert.equal(isBlockedHostname("localhost..."), true);
+    assert.equal(isBlockedHostname("shop..example"), isBlockedHostname("shop..example."));
   });
 });
 

@@ -18,6 +18,7 @@ import {
   validateConnectionsConfigV1,
 } from "./index.ts";
 import type { ConfigAdapter, ConfigPlanEnvelope, TenantContext } from "./index.ts";
+import { scanStringForRawSecrets } from "./config-adapter-kit-internal.ts";
 
 const VALID_SHA = "a".repeat(64);
 const VALID_SHA_B = "b".repeat(64);
@@ -400,5 +401,39 @@ describe("archway.config-adapter.v1 contract, scrubbing & guards", () => {
         }),
       (err: unknown) => err instanceof ConfigAdapterConformanceError && err.report.passed === false,
     );
+  });
+});
+
+describe("adapter secret scan next to other text", () => {
+  const token = (first: string) =>
+    [`${["ey", "J"].join("")}${first}`, `${["ey", "J"].join("")}bbbbbbbb`, "cccccccc"].join(".");
+  const key = (middle: string) => [["-----", "BEGIN"].join(""), "PRIVATE KEY-----"].join(middle);
+  const address = (before: string, credentials: string) =>
+    `${before}${["https:", "", `${credentials}@db.example`].join("/")}`;
+
+  for (const [text, rule] of [
+    [`see x.${token("aaaaaaaa")} now`, "jwt_token"],
+    [`a${token("aaaaaaaa")}`, null],
+    [token("aaaa"), null],
+    [key(" "), "pem_private_key"],
+    [key(" RSA "), "pem_private_key"],
+    [key("\nEC\n"), "pem_private_key"],
+    [key(""), null],
+    [key(" rsa "), null],
+    [address("", "user:pass"), "url_embedded_credentials"],
+    [[`x${"1".repeat(40)}:`, "", "user:pass@db.example"].join("/"), "url_embedded_credentials"],
+    [address("a+b.", ":pass"), "url_embedded_credentials"],
+    [address("", "user"), null],
+  ] as const) {
+    it(`${rule ?? "nothing"} in ${JSON.stringify(text.slice(0, 24))}`, () => {
+      assert.equal(scanStringForRawSecrets(text), rule);
+    });
+  }
+
+  it("permits an address with a placeholder, and finds the real one after it", () => {
+    const placeholder = address("DB_", "user:${PASS}");
+    const scan = (text: string) => scanStringForRawSecrets(text, { allowEnvPlaceholders: true });
+    assert.equal(scan(address("", "user:${PASS}")), null);
+    assert.equal(scan(`${placeholder},${address("", "user:pass")}`), "url_embedded_credentials");
   });
 });

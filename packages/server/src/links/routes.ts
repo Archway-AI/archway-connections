@@ -102,7 +102,7 @@ function requestHostname(c: Context): string | null {
     const close = raw.indexOf("]");
     return close > 0 ? raw.slice(0, close + 1) : null;
   }
-  return raw.split(":")[0]?.replace(/\.+$/, "") || null;
+  return raw.split(":")[0]?.replace(/(?<!\.)\.+$/, "") || null;
 }
 
 function detectCoarsePlatform(explicit: string | undefined, userAgent: string | undefined): "ios" | "android" | "web" {
@@ -939,7 +939,7 @@ export function mountAdminLinkRoutes(
 
     let customDomain: string | null = null;
     if (d.custom_domain != null) {
-      const normalized = d.custom_domain.trim().toLowerCase().replace(/\.+$/, "");
+      const normalized = d.custom_domain.trim().toLowerCase().replace(/(?<!\.)\.+$/, "");
       if (!CUSTOM_DOMAIN_RE.test(normalized)) {
         return c.json({ error: "invalid_custom_domain" }, 400);
       }
