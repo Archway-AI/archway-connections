@@ -91,6 +91,19 @@ export function rlsScopeSql(scope: RlsScope): string {
   );
 }
 
+// The root owns the checkout and can inspect both simple-protocol results before
+// handing it to a caller. Avoid compiling an anonymous block on every scoped read.
+async function beginScoped(client: pg.PoolClient, scope: RlsScope, config?: DbTransactionConfig) {
+  const workspace = scope.kind === "workspace" ? normalizeWorkspaceId(scope.workspaceId) : "";
+  const results = await client.query(`begin${txConfigSql(config)};
+    SELECT pg_catalog.set_config('app.workspace_id', '${workspace}', true),
+           pg_catalog.set_config('app.system_scope', '${scope.kind === "system" ? "1" : "0"}', true)
+    WHERE ${LEGACY_SCOPE_EMPTY_SQL}`);
+  if (!Array.isArray(results) || results.length !== 2 || results[1]?.rowCount !== 1) {
+    throw Object.assign(new Error("incompatible legacy RLS scope"), { code: "22023" });
+  }
+}
+
 function txConfigSql(config?: DbTransactionConfig): string {
   if (!config) return "";
   const chunks: string[] = [];
@@ -145,7 +158,7 @@ async function restorePriorGucs(tx: DbTx, prior: PriorGucs): Promise<void> {
  * synced with AsyncLocalStorage.
  *
  * Nesting contract:
- * - Root `db`: opens a dedicated transaction (`BEGIN; DO ...`), automatically reverted on commit/rollback.
+ * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT ...`), automatically reverted on commit/rollback.
  * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
  * - Different-workspace active `tx`: rejected (open a separate transaction on root `db` instead).
  * - Unscoped or system-scoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE
@@ -192,7 +205,7 @@ export async function withWorkspaceScope<T>(
  * cross-workspace background workers, maintenance jobs, or migrations, synced with AsyncLocalStorage.
  *
  * Nesting contract:
- * - Root `db`: opens a dedicated transaction (`BEGIN; DO ...`), automatically reverted on commit/rollback.
+ * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT ...`), automatically reverted on commit/rollback.
  * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
  * - Workspace-scoped active `tx`: rejected (never escalate an active workspace transaction to system scope).
  * - Unscoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE mutating, and
@@ -337,7 +350,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
         boundSession.schema,
       ) as unknown as DbTx;
       txScopes.set(tx, scope);
-      await client.query(`begin${txConfigSql(config)}; ${rlsScopeSql(scope)}`);
+      await beginScoped(client, scope, config);
       let result: Awaited<ReturnType<typeof run>>;
       try {
         try {
@@ -364,7 +377,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
   };
 
   // Standalone pool-backed Drizzle queries on root `db` (not `tx`): when an ALS RLS scope is active,
-  // execute inside a short transaction-local scoped client (`BEGIN; DO ...`, query, `COMMIT`)
+  // execute inside a short transaction-local scoped client (`BEGIN; SELECT ...`, query, `COMMIT`)
   // so no session-level GUC ever leaks across pooled connections. When no ALS scope is active, execute
   // directly on the pool so PG18 FORCE RLS fails closed (0 rows on SELECT, 42501 on INSERT).
   const origPrepareQuery = db._.session.prepareQuery.bind(db._.session);
@@ -413,7 +426,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
         if (baseInternal.joinsNotNullableMap) {
           boundPrepared.joinsNotNullableMap = baseInternal.joinsNotNullableMap;
         }
-        await client.query(`begin; ${rlsScopeSql(scope)}`);
+        await beginScoped(client, scope);
         let result: R;
         try {
           try {

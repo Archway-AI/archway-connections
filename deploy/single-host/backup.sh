@@ -282,9 +282,35 @@ FINAL_DUMP="$BACKUP_DIR/postgres-$STAMP-$$.dump"
     export PGPASSFILE="$TMP_PGPASS"
   fi
   export PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1"
-  if ! scope="$(psql -XAtw -v ON_ERROR_STOP=1 --dbname "$PG_DSN" \
-    -c "SELECT pg_catalog.current_setting('app.system_scope', true) = '1' AND public.archway_is_system_scope()")" || [ "$scope" != t ]; then
-    echo "backup: source requires 0047 or later and effective system scope" >&2
+  # The helper can survive a stale CDP replay. Check both 0047 policy shapes.
+  # The catalog-only search path forces pg_get_expr to qualify public helpers.
+  if ! scope="$(psql -XqAtw -v ON_ERROR_STOP=1 --dbname "$PG_DSN" \
+    -c 'SET search_path = pg_catalog' \
+    -c "SELECT pg_catalog.current_setting('app.system_scope', true) = '1' AND public.archway_is_system_scope()
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          LEFT JOIN pg_catalog.pg_policy p ON p.polrelid = c.oid
+          WHERE c.relrowsecurity
+            AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+            AND (p.polcmd IS DISTINCT FROM '*' OR NOT p.polpermissive
+              OR 0 <> ALL(p.polroles)
+              OR NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_depend d
+                WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid
+                  AND d.refclassid = 'pg_proc'::regclass
+                  AND d.refobjid = 'public.archway_is_system_scope()'::regprocedure
+              )
+              OR EXISTS (
+                SELECT 1 FROM (VALUES (pg_catalog.pg_get_expr(p.polqual, c.oid)),
+                                      (pg_catalog.pg_get_expr(p.polwithcheck, c.oid))) AS predicates(expr)
+                WHERE expr IS NULL OR expr LIKE '%current_setting(%'
+                  OR NOT (starts_with(expr, '(( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR ')
+                       OR expr LIKE '% OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))')
+              ))
+        )")" || [ "$scope" != t ]; then
+    echo "backup: source requires 0047 or later and effective system scope in every RLS policy" >&2
     exit 1
   fi
   pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"

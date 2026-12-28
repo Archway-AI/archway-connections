@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { LEGACY_SCOPE_EMPTY_SQL } from "@archwayai/connections-cdp";
 import { EnvCredentialSource, classifyByStatus, httpError, request } from "@archwayai/connections-sdk";
 import type { CredentialSource, DestinationAdapter, MappedItem } from "@archwayai/connections-sdk";
 import type { ConsentCategory } from "@archwayai/connections-spec";
@@ -185,7 +186,10 @@ const CONTROL_STMT_RE = /^(?:begin(?:\s+[^;]*)?|commit|rollback|savepoint\s+\S+|
 function isTxOrScopeControlSql(text: string): boolean {
   // The guarded preamble is one DO statement with internal semicolons.
   const parts = text.replace(/DO \$rls\$.*?\$rls\$/gis, "").split(";").map((s) => s.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every((part) => CONTROL_STMT_RE.test(part));
+  return parts.length > 0 && parts.every((part) =>
+    CONTROL_STMT_RE.test(part) ||
+    (part.startsWith("SELECT pg_catalog.set_config('app.workspace_id',") && part.endsWith(`WHERE ${LEGACY_SCOPE_EMPTY_SQL}`)),
+  );
 }
 
 /** Counts the statements sent through the pool. `count` is all matching wire queries; `dataCount` excludes pure transaction / RLS-scope control frames. */

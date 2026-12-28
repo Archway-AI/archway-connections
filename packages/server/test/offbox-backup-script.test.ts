@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
-import { assertServiceRejected, findPg18BinDir } from "./backup-drill.ts";
+import { assertServiceRejected, assertStalePolicyRejected, drillCli, drillConnection, findPg18BinDir } from "./backup-drill.ts";
 import { createTestDb, TEST_OWNER_ROLE } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/offbox-backup-and-restore-drill.sh", import.meta.url).pathname;
@@ -372,7 +372,7 @@ describe("offbox-backup-and-restore-drill.sh", () => {
       "-c statement_timeout=30000 -c app.system_scope=1",
     ]);
 
-    const checks = r.psqlCalls.split("\n").filter(line => line.includes("archway_is_system_scope"));
+    const checks = r.psqlCalls.split("\n").filter(line => line.includes("AND public.archway_is_system_scope()"));
     assert.equal(checks.length, 2);
     assert.match(checks[0]!, /connections@127\.0\.0\.1:5432\/connections\?sslmode=require/);
     assert.match(checks[1]!, /companion@127\.0\.0\.1:5432\/companion_app/);
@@ -477,16 +477,13 @@ describe("offbox-backup-and-restore-drill.sh", () => {
     const srcDb = await createTestDb({ cdpEnabled: true });
     const verifyDbName = `connections_offbox_verify_${randomBytes(5).toString("hex")}`;
     const inspectDbName = `connections_offbox_inspect_${randomBytes(5).toString("hex")}`;
-    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    const source = drillConnection(srcDb.runtimeUrl);
+    const verify = drillConnection(ADMIN_URL, verifyDbName);
+    const admin = new pg.Client(drillConnection(ADMIN_URL).config);
     await admin.connect();
     await admin.query(`CREATE DATABASE ${verifyDbName}`);
     await admin.query(`CREATE DATABASE ${inspectDbName} OWNER ${TEST_OWNER_ROLE}`);
-    const verifyUrl = new URL(ADMIN_URL);
-    verifyUrl.pathname = `/${verifyDbName}`;
-    const inspectUrl = new URL(srcDb.runtimeUrl);
-    const inspectPassword = decodeURIComponent(inspectUrl.password);
-    inspectUrl.password = "";
-    inspectUrl.pathname = `/${inspectDbName}`;
+    const inspect = drillConnection(srcDb.runtimeUrl, inspectDbName);
 
     try {
       const wsA = randomUUID();
@@ -576,19 +573,21 @@ cp "$prev" "${remote}/\${last##*/}"
       );
       chmodSync(join(stubs, "aws"), 0o755);
 
+      const cli = drillCli(liveDir, pgBin, source, verify);
       const dumpEnv = {
-        PATH: `${stubs}:${pgBin}:/usr/bin:/bin`,
+        ...cli,
+        PATH: `${stubs}:${cli.PATH}`,
         BACKUP_DIR: backups,
         BACKUP_STAMP: "20261223T040000Z",
         AGE_RECIPIENT: AGE_PUBKEY,
         OFFBOX_S3_URI: "s3://example-backups/postgres",
         OFFBOX_UPLOADER: "aws",
-        DATABASE_URL: srcDb.runtimeUrl,
-        RESTORE_TEST_DATABASE_URL: verifyUrl.toString(),
         PGOPTIONS: "-c application_name=offbox_rls_test",
       };
       assertServiceRejected(SCRIPT, liveDir, dumpEnv);
       assert.ok(!existsSync(backups));
+      await assertStalePolicyRejected(srcDb.pool, SCRIPT, dumpEnv);
+      assert.deepEqual(readdirSync(backups, { recursive: true }).filter(name => /\.dump/.test(String(name))), []);
       assert.deepEqual(readdirSync(remote), []);
       const res = spawnSync("/bin/sh", [SCRIPT, "--verify-restore"], {
         encoding: "utf8",
@@ -602,12 +601,12 @@ cp "$prev" "${remote}/\${last##*/}"
       assert.ok(existsSync(capturedDump), "expected uploaded dump artifact");
       const restoreRes = spawnSync(
         join(pgBin, "pg_restore"),
-        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", inspectUrl.toString(), capturedDump],
-        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGPASSWORD: inspectPassword } },
+        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", inspect.url.toString(), capturedDump],
+        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGPASSWORD: inspect.config.password } },
       );
       assert.equal(restoreRes.status, 0, `pg_restore failed:\n${restoreRes.stderr}`);
 
-      const inspected = new pg.Client({ connectionString: inspectUrl.toString(), password: inspectPassword });
+      const inspected = new pg.Client(inspect.config);
       await inspected.connect();
       try {
         assert.equal((await inspected.query("SELECT count(*)::int AS n FROM events")).rows[0].n, 0);

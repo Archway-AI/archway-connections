@@ -877,8 +877,8 @@ export function journeyRlsScopeSql(scope: JourneyRlsScope): string {
     IF NOT (${LEGACY_SCOPE_EMPTY_SQL}) THEN
       RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
     END IF;
-    PERFORM pg_catalog.set_config('app.workspace_id', '${workspace}', true);
-    PERFORM pg_catalog.set_config('app.system_scope', '${scope.kind === "system" ? "1" : "0"}', true);
+    PERFORM pg_catalog.set_config('app.workspace_id', '${workspace}', true),
+            pg_catalog.set_config('app.system_scope', '${scope.kind === "system" ? "1" : "0"}', true);
   END
   $rls$`;
 }
@@ -891,10 +891,32 @@ export interface JourneyQueryExecutor {
   ): Promise<{ readonly rows: readonly R[]; readonly rowCount: number | null }>;
 }
 
+// pg@8 exposes these fields at runtime but omits them from its TypeScript declarations.
+// Wrappers must forward live state. Missing readiness or queue information fails closed.
+interface PinnedJourneyClient {
+  getTransactionStatus(): string | null;
+  readonly readyForQuery?: boolean;
+  readonly activeQuery?: unknown;
+  readonly queryQueue?: readonly unknown[];
+  readonly pipeline?: boolean;
+  readonly _sentQueryQueue?: readonly unknown[];
+}
+
+function isIdleJourneyClient(client: PinnedJourneyClient): boolean {
+  // Status describes the last ReadyForQuery, even while a new BEGIN is in flight.
+  if (client.getTransactionStatus() !== "I" || client.readyForQuery !== true) return false;
+  // pg@8.23 deprecates its getters. The active slot is undefined on a fresh connection.
+  const active = "_activeQuery" in client ? client._activeQuery : client.activeQuery;
+  const queued = "_queryQueue" in client ? client._queryQueue : client.queryQueue;
+  return ("activeQuery" in client || "_activeQuery" in client) && active == null
+    && Array.isArray(queued) && queued.length === 0
+    && (!client.pipeline || client._sentQueryQueue?.length === 0);
+}
+
 /** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
 export type JourneySqlClient = JourneyQueryExecutor & (
   | { connect(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }> }
-  | { getTransactionStatus(): string | null }
+  | PinnedJourneyClient
 );
 
 /** Postgres 18 SKIP LOCKED runtime for live journey runs, exit-rule retraction, and version-pinned wakeups. */
@@ -913,7 +935,7 @@ export class PostgresJourneyRunner {
     const scopeSql = journeyRlsScopeSql(scope);
     // pg.Client also exposes connect(). Only take ownership of an idle pinned client.
     const pinned = "getTransactionStatus" in this.sql;
-    if (pinned && this.sql.getTransactionStatus() !== "I") {
+    if (pinned && !isIdleJourneyClient(this.sql)) {
       throw new Error("PostgresJourneyRunner requires an idle PostgreSQL client");
     }
     const pooledClient = pinned ? null : await this.sql.connect();

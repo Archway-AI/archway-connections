@@ -140,6 +140,9 @@ function fakeWorld(opts: { graph?: JourneyGraph; nodeStatuses?: Record<string, s
 
   const client = {
     getTransactionStatus: () => "I",
+    readyForQuery: true,
+    activeQuery: null,
+    queryQueue: [],
     query: async (config: string | { text: string }, params: unknown[] = []) => {
       const text = typeof config === "string" ? config : config.text;
       sql.push(text);

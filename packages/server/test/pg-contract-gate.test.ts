@@ -19,6 +19,7 @@ import {
   createDb,
   type DbTx,
   runCdpMigrations,
+  runWithSystemScope,
   splitSqlStatements,
   withScopedClient,
   withSystemScope,
@@ -384,6 +385,8 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         await workerConn.pool.query("SELECT set_config($1, $2, false)", [key, value]);
         try {
           await assert.rejects(withSystemScope(workerConn.db, unexpected), incompatible);
+          await workerConn.pool.query("SELECT set_config($1, $2, false)", [key, value]);
+          await assert.rejects(runWithSystemScope(async () => workerConn.db.execute(sql`SELECT 1`)), incompatible);
           await workerConn.pool.query("SELECT set_config($1, $2, false)", [key, value]);
           await assert.rejects(withScopedClient(workerConn.db, { kind: "workspace", workspaceId: wsB }, unexpected), incompatible);
         } finally {

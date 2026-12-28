@@ -22,6 +22,35 @@ import { erasePerson, profileLockKey } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
+it("rejects a pinned journey claim before the caller's BEGIN reply arrives", async () => {
+  const client = new pg.Client();
+  const sent: string[] = [];
+  const caller = "BEGIN; INSERT INTO pending_write VALUES (42); SET LOCAL archway.system_scope = '0'";
+  // Let pg manage its own queue and transaction status. Simulate only the wire replies.
+  const wire = Object.assign(client.connection, { connect() {}, query(text: string) { sent.push(text); } });
+  const connected = client.connect();
+  wire.emit("readyForQuery", { status: "I" });
+  await connected;
+  const runner = new PostgresJourneyRunner({
+    sql: client,
+    channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+  });
+  const pending = client.query(caller);
+  const claim = runner.claimDueBatch("busy-worker");
+  const nextTurn = new Promise<void>((resolve) => setImmediate(resolve));
+  await assert.rejects(Promise.race([claim, nextTurn]), /requires an idle PostgreSQL client/);
+  assert.equal(client.getTransactionStatus(), "I");
+  for (const text of ["BEGIN", "INSERT 0 1", "SET"]) wire.emit("commandComplete", { text });
+  wire.emit("readyForQuery", { status: "T" });
+  await pending;
+  assert.equal(client.getTransactionStatus(), "T");
+  const commit = client.query("COMMIT");
+  wire.emit("commandComplete", { text: "COMMIT" });
+  wire.emit("readyForQuery", { status: "I" });
+  await commit;
+  assert.deepEqual(sent, [caller, "COMMIT"]);
+});
+
 describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
   let t: TestApp;
   let wsA: Awaited<ReturnType<typeof seedWorkspace>>;
@@ -272,7 +301,9 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
       channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
     });
     try {
-      await client.query("BEGIN");
+      const pending = client.query("BEGIN");
+      await assert.rejects(runner.claimDueBatch("busy-worker"), /requires an idle PostgreSQL client/);
+      await pending;
       await client.query("CREATE TEMP TABLE pending_write (id int) ON COMMIT DROP");
       await client.query("INSERT INTO pending_write VALUES (42)");
       await client.query("SET LOCAL archway.system_scope = '0'");
@@ -294,14 +325,16 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     `)).rows[0];
     const bound: unknown[] = [];
     const runner = new PostgresJourneyRunner({
-      sql: {
-        getTransactionStatus: () => client.getTransactionStatus(),
-        async query(text, values) {
-          const result = await client.query(text, values?.slice());
-          if (text.startsWith("BEGIN")) bound.push(await readScope());
-          return result;
+      sql: new Proxy(client, {
+        get(target, key) {
+          if (key !== "query") return Reflect.get(target, key);
+          return async (text: string, values?: readonly unknown[]) => {
+            const result = await client.query(text, values?.slice());
+            if (text.startsWith("BEGIN")) bound.push(await readScope());
+            return result;
+          };
         },
-      },
+      }),
       now: () => new Date("1970-01-01T00:00:00Z"),
       channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
     });

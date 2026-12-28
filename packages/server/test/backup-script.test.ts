@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
-import { assertServiceRejected, findPg18BinDir } from "./backup-drill.ts";
+import { assertServiceRejected, assertStalePolicyRejected, drillCli, drillConnection, findPg18BinDir } from "./backup-drill.ts";
 import { createTestDb } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/backup.sh", import.meta.url).pathname;
@@ -325,13 +325,13 @@ esac
     const restoreDbName = `connections_backup_restore_${restoreSuffix}`;
     const restoreOwnerRole = `connections_restore_owner_${restoreSuffix}`;
     const restoreOwnerPass = randomBytes(16).toString("hex");
-    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    const source = drillConnection(srcDb.runtimeUrl);
+    const adminConfig = drillConnection(ADMIN_URL).config;
+    const admin = new pg.Client(adminConfig);
     await admin.connect();
     await admin.query(`CREATE ROLE ${restoreOwnerRole} LOGIN PASSWORD '${restoreOwnerPass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
     await admin.query(`CREATE DATABASE ${restoreDbName} OWNER ${restoreOwnerRole}`);
-    const restoreUrl = new URL(ADMIN_URL);
-    restoreUrl.pathname = `/${restoreDbName}`;
-    const restoreOwnerUrl = new URL(ADMIN_URL);
+    const restoreOwnerUrl = new URL(source.url);
     restoreOwnerUrl.username = restoreOwnerRole;
     restoreOwnerUrl.pathname = `/${restoreDbName}`;
 
@@ -420,13 +420,13 @@ esac
       // Execute deploy/single-host/backup.sh using srcDb.runtimeUrl (non-superuser NOBYPASSRLS table owner!).
       const backupsDir = join(root, "live-pg18-backup");
       const dumpEnv = {
-        PATH: `${pgBin}:/usr/bin:/bin`,
+        ...drillCli(root, pgBin, source),
         BACKUP_DIR: backupsDir,
-        DATABASE_URL: srcDb.runtimeUrl,
         CLICKHOUSE_URL: "",
         PGOPTIONS: "-c application_name=backup_rls_test",
       };
       assertServiceRejected(SCRIPT, root, dumpEnv);
+      await assertStalePolicyRejected(srcDb.pool, SCRIPT, dumpEnv);
       assert.deepEqual(readdirSync(backupsDir), []);
       const dumpRun = spawnSync("/bin/sh", [SCRIPT], {
         encoding: "utf8",
@@ -444,7 +444,7 @@ esac
       assert.equal(restoreRun.status, 0, `pg_restore failed:\n${restoreRun.stderr}`);
 
       // Verify restored DB enforces FORCE RLS even on the non-superuser DB owner when unscoped.
-      const ownerCheck = new pg.Client({ connectionString: restoreOwnerUrl.toString(), password: restoreOwnerPass });
+      const ownerCheck = new pg.Client({ ...adminConfig, database: restoreDbName, user: restoreOwnerRole, password: restoreOwnerPass });
       await ownerCheck.connect();
       try {
         const unscoped = await ownerCheck.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
@@ -461,7 +461,7 @@ esac
         await ownerCheck.end();
       }
 
-      const restored = new pg.Client({ connectionString: restoreUrl.toString() });
+      const restored = new pg.Client({ ...adminConfig, database: restoreDbName });
       await restored.connect();
       try {
         const wsRows = await restored.query<{ id: string }>("SELECT id FROM workspaces ORDER BY slug");
