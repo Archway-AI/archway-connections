@@ -44,7 +44,7 @@ function ensureTestOwnerRole(): Promise<void> {
   return ownerRoleReady;
 }
 
-export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
+export async function createTestDb(opts: { cdpEnabled?: boolean; migrationsFolder?: string } = {}) {
   await ensureTestOwnerRole();
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
@@ -64,7 +64,7 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   // pool (`runtimeDb` / `runtimePool`) runs migrations and ALL runtime code under PG18 FORCE RLS.
   const { db, pool } = createDb(url, { max: 12 });
   const { db: runtimeDb, pool: runtimePool } = createDb(runtimeUrl, { max: 12 });
-  await runMigrations(runtimeDb);
+  await runMigrations(runtimeDb, opts.migrationsFolder);
   if (opts.cdpEnabled) await runCdpMigrations(runtimeDb);
   return {
     db, pool, url,
@@ -183,7 +183,8 @@ export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: strin
 const CONTROL_STMT_RE = /^(?:begin(?:\s+[^;]*)?|commit|rollback|savepoint\s+\S+|release\s+savepoint\s+\S+|set\s+local\s+[^;]+|select\s+set_config\([^;]+\))$/i;
 
 function isTxOrScopeControlSql(text: string): boolean {
-  const parts = text.split(";").map((s) => s.trim()).filter(Boolean);
+  // The guarded preamble is one DO statement with internal semicolons.
+  const parts = text.replace(/DO \$rls\$.*?\$rls\$/gis, "").split(";").map((s) => s.trim()).filter(Boolean);
   return parts.length > 0 && parts.every((part) => CONTROL_STMT_RE.test(part));
 }
 

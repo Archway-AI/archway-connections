@@ -194,12 +194,23 @@ parse_pg_dsn() {
   case "$p_suffix" in
     *\?*)
       p_query="${p_suffix#*\?}"
-      case "&${p_query}&" in
-        *"&password="*|*"&PASSWORD="*|*"&Password="*)
-          printf 'offbox-backup: DSN for %s must not pass password in query parameters (use user:pass@host or ~/.pgpass)\n' "$p_label" >&2
-          return 1
-          ;;
-      esac
+      while [ -n "$p_query" ]; do
+        p_pair="${p_query%%&*}"
+        case "$p_query" in
+          *'&'*) p_query="${p_query#*&}" ;;
+          *) p_query="" ;;
+        esac
+        case "$(uri_decode "${p_pair%%=*}" | tr '[:upper:]' '[:lower:]')" in
+          password)
+            printf 'offbox-backup: DSN for %s must not pass password in query parameters (use user:pass@host or ~/.pgpass)\n' "$p_label" >&2
+            return 1
+            ;;
+          options|service)
+            printf 'offbox-backup: DSN for %s must not override dump options\n' "$p_label" >&2
+            return 1
+            ;;
+        esac
+      done
       ;;
   esac
 
@@ -375,6 +386,14 @@ if [ "$RESOLVED_UPLOADER" = "rclone" ]; then
 else
   REMOTE_BASE="$OFFBOX_S3_BASE"
 fi
+
+# A URI or inherited option that narrows scope can silently produce a partial dump.
+case "$(printf '%s' "${PGOPTIONS:-}" | tr -d '\\' | tr '[:upper:]-' '[:lower:]_')" in
+  *app.system_scope=*|*archway.system_scope=*|*app.workspace_id=*|*archway.workspace_id=*)
+    echo "backup: PGOPTIONS must not set workspace or system scope" >&2
+    exit 1
+    ;;
+esac
 
 # Validate optional RESTORE_TEST_DATABASE_URL upfront when --verify-restore is enabled.
 VERIFY_DB_DSN=""
@@ -631,7 +650,7 @@ while IFS="$(printf '\t')" read -r db_name db_dsn; do
     export PGPASSWORD="$PARSED_PG_PASS"
   fi
   dump_rc=0
-  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" pg_dump --enable-row-security --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
+  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1" pg_dump --enable-row-security --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
   unset PGPASSWORD || true
   if [ "$dump_rc" -ne 0 ]; then
     printf 'offbox-backup: pg_dump failed for database "%s"\n' "$db_name" >&2

@@ -3,7 +3,9 @@ export { depsFromEnv, numFromEnv, workerOptionsFromEnv } from "./config.ts";
 export {
   createDb,
   currentRlsScope,
+  /** @deprecated Read-only compatibility with the legacy system flag. */
   LEGACY_SYSTEM_SCOPE_GUC,
+  /** @deprecated Read-only compatibility with the legacy workspace key. */
   LEGACY_WORKSPACE_ID_GUC,
   rlsScopeSql,
   runCdpMigrations,

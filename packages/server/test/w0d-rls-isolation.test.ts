@@ -218,7 +218,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
       const dbOf = (): Db => (as === "NOBYPASSRLS runtime role" ? runtime.db : t.runtimeDb);
       const tag = as === "NOBYPASSRLS runtime role" ? "rt" : "own";
 
-      it(`fails closed with archway.workspace_id unset, as the ${as}`, async () => {
+      it(`fails closed with both workspace settings unset, as the ${as}`, async () => {
         const db = dbOf();
         await db.transaction(async (tx) => {
           for (const table of W0D_TABLES) {

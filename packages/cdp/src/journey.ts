@@ -861,25 +861,26 @@ type JourneyRlsScope =
   | { readonly kind: "workspace"; readonly workspaceId: string }
   | { readonly kind: "system" };
 
-function journeyRlsScopeSql(scope: JourneyRlsScope): string {
-  if (scope.kind === "system") {
-    return (
-      "set_config('app.workspace_id', '', true), " +
-      "set_config('archway.workspace_id', '', true), " +
-      "set_config('app.system_scope', '1', true), " +
-      "set_config('archway.system_scope', '1', true)"
-    );
-  }
-  const normalized = scope.workspaceId.trim().toLowerCase();
-  if (!JOURNEY_UUID_RE.test(normalized)) {
+// The server and the standalone journey runner share this transaction preamble.
+// Until the dual readers retire, even a legacy zero can conflict with a canonical scope.
+export const LEGACY_SCOPE_EMPTY_SQL = `
+  NULLIF(pg_catalog.btrim(pg_catalog.current_setting('archway.workspace_id', true)), '') IS NULL
+  AND NULLIF(pg_catalog.btrim(pg_catalog.current_setting('archway.system_scope', true)), '') IS NULL`;
+
+export function journeyRlsScopeSql(scope: JourneyRlsScope): string {
+  const workspace = scope.kind === "workspace" ? scope.workspaceId.trim().toLowerCase() : "";
+  if (scope.kind === "workspace" && !JOURNEY_UUID_RE.test(workspace)) {
     throw new Error("PostgresJourneyRunner: workspaceId must be a valid UUID");
   }
-  return (
-    "set_config('app.system_scope', '0', true), " +
-    "set_config('archway.system_scope', '0', true), " +
-    `set_config('app.workspace_id', '${normalized}', true), ` +
-    `set_config('archway.workspace_id', '${normalized}', true)`
-  );
+  return `DO $rls$
+  BEGIN
+    IF NOT (${LEGACY_SCOPE_EMPTY_SQL}) THEN
+      RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_catalog.set_config('app.workspace_id', '${workspace}', true);
+    PERFORM pg_catalog.set_config('app.system_scope', '${scope.kind === "system" ? "1" : "0"}', true);
+  END
+  $rls$`;
 }
 
 /** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */
@@ -913,23 +914,17 @@ export class PostgresJourneyRunner {
     const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
     const pooledClient = isPool ? await this.sql.connect!() : null;
     const client: JourneyQueryExecutor = pooledClient ?? this.sql;
-    let began = false;
     let broken = false;
     try {
-      await client.query(`BEGIN; SELECT ${scopeSql}`);
-      began = true;
+      await client.query(`BEGIN; ${scopeSql}`);
       const result = await fn(client);
       await client.query("COMMIT");
-      began = false;
       return result;
     } catch (err) {
-      if (began) {
-        try {
-          await client.query("ROLLBACK");
-        } catch {
-          broken = true;
-        }
-      } else {
+      // BEGIN may have succeeded even when the scope guard rejected the preamble.
+      try {
+        await client.query("ROLLBACK");
+      } catch {
         broken = true;
       }
       throw err;

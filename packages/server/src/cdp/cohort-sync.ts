@@ -285,7 +285,7 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
     let broken = false;
     try {
       for (let batch = 0; batch < 20; batch++) {
-        await client.query(`BEGIN; SELECT ${scopeSql}`);
+        await client.query(`BEGIN; ${scopeSql}`);
         inTx = true;
         const result = await client.query<Sync>(
           "SELECT * FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED",

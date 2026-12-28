@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
-import { createTestDb } from "./helpers.ts";
+import { createTestDb, TEST_OWNER_ROLE } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/offbox-backup-and-restore-drill.sh", import.meta.url).pathname;
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
@@ -315,6 +315,28 @@ describe("offbox-backup-and-restore-drill.sh", () => {
     assert.match(privKey.stderr, /never a private key/);
   });
 
+  it("rejects inherited scope and URI options on any target before the first dump", () => {
+    for (const key of ["archway.system_scope", "app.system_scope", "archway.workspace_id", "app.workspace_id"]) {
+      const inherited = setupRun(`inherited-${key}`, { withStubs: true, env: { PGOPTIONS: `-c ${key}=0` } });
+      assert.notEqual(inherited.status, 0);
+      assert.match(inherited.stderr, /PGOPTIONS/);
+      assert.equal(inherited.pgDumpCalls, "");
+
+      const override = setupRun(`override-${key}`, {
+        withStubs: true,
+        env: {
+          BACKUP_DATABASE_URLS: [
+            "first=postgresql://u@127.0.0.1:5432/db1",
+            `second=postgresql://u@127.0.0.1:5432/db2?sslmode=require&%6fptions=-c%20${key}%3D0`,
+          ].join("\n"),
+        },
+      });
+      assert.notEqual(override.status, 0);
+      assert.match(override.stderr, /override dump options/);
+      assert.equal(override.pgDumpCalls, "");
+    }
+  });
+
   it("dumps multiple DBs with decoded PGPASSWORD off argv, verifies restore, encrypts with age, writes SHA256SUMS, uploads manifest last, and prunes old stamps", () => {
     const dir = join(root, "full-run");
     const backups = join(dir, "backups");
@@ -354,8 +376,8 @@ describe("offbox-backup-and-restore-drill.sh", () => {
       assert.match(line, /(^| )--enable-row-security( |$)/);
     }
     assert.deepEqual(r.pgDumpOptions.trim().split("\n"), [
-      "-c statement_timeout=30000 -c archway.system_scope=1",
-      "-c statement_timeout=30000 -c archway.system_scope=1",
+      "-c statement_timeout=30000 -c app.system_scope=1",
+      "-c statement_timeout=30000 -c app.system_scope=1",
     ]);
 
     // Passwords stayed off every argv and did not leak across DB entries (DB 2 has no password).
@@ -461,10 +483,12 @@ describe("offbox-backup-and-restore-drill.sh", () => {
     const admin = new pg.Client({ connectionString: ADMIN_URL });
     await admin.connect();
     await admin.query(`CREATE DATABASE ${verifyDbName}`);
-    await admin.query(`CREATE DATABASE ${inspectDbName}`);
+    await admin.query(`CREATE DATABASE ${inspectDbName} OWNER ${TEST_OWNER_ROLE}`);
     const verifyUrl = new URL(ADMIN_URL);
     verifyUrl.pathname = `/${verifyDbName}`;
-    const inspectUrl = new URL(ADMIN_URL);
+    const inspectUrl = new URL(srcDb.runtimeUrl);
+    const inspectPassword = decodeURIComponent(inspectUrl.password);
+    inspectUrl.password = "";
     inspectUrl.pathname = `/${inspectDbName}`;
 
     try {
@@ -578,23 +602,30 @@ cp "$prev" "${remote}/\${last##*/}"
       const restoreRes = spawnSync(
         join(pgBin, "pg_restore"),
         ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", inspectUrl.toString(), capturedDump],
-        { encoding: "utf8" },
+        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGPASSWORD: inspectPassword } },
       );
       assert.equal(restoreRes.status, 0, `pg_restore failed:\n${restoreRes.stderr}`);
 
-      const inspected = new pg.Client({ connectionString: inspectUrl.toString() });
+      const inspected = new pg.Client({ connectionString: inspectUrl.toString(), password: inspectPassword });
       await inspected.connect();
       try {
+        assert.equal((await inspected.query("SELECT count(*)::int AS n FROM events")).rows[0].n, 0);
+        await inspected.query("BEGIN");
+        await inspected.query("SET LOCAL app.system_scope = '1'");
         const wsRows = await inspected.query<{ id: string }>("SELECT id FROM workspaces ORDER BY slug");
         assert.deepEqual(wsRows.rows.map((r) => r.id), [wsA, wsB]);
-        const evtRows = await inspected.query<{ event_id: string }>("SELECT event_id FROM events ORDER BY event_id");
-        assert.deepEqual(evtRows.rows.map((r) => r.event_id), ["offbox_evt_a1", "offbox_evt_b1"]);
+        const byWorkspace = `SELECT workspace_id, count(*)::int AS n, jsonb_agg(e ORDER BY event_id) AS events
+                             FROM events e GROUP BY workspace_id ORDER BY workspace_id`;
+        const seeded = await srcDb.pool.query(byWorkspace);
+        assert.deepEqual(seeded.rows.map(r => r.n), [1, 1]);
+        assert.deepEqual((await inspected.query(byWorkspace)).rows, seeded.rows);
         const profCount = await inspected.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_profiles");
         assert.equal(profCount.rows[0]?.n, 2);
         const codeRows = await inspected.query<{ code: string }>("SELECT code FROM creator_codes ORDER BY code");
         assert.deepEqual(codeRows.rows.map((r) => r.code), ["ANA10", "BEN10"]);
         const freqSendRows = await inspected.query<{ idempotency_key: string }>("SELECT idempotency_key FROM cdp_frequency_sends ORDER BY idempotency_key");
         assert.deepEqual(freqSendRows.rows.map((r) => r.idempotency_key), ["offbox-send-a", "offbox-send-b"]);
+        await inspected.query("COMMIT");
       } finally {
         await inspected.end();
       }

@@ -3,7 +3,7 @@
 -- Purpose:
 --   Separate schema ownership/migrations (owner role) from:
 --     1. `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`): ordinary workspace-scoped HTTP API
---        traffic. Fails closed unless a transaction binds `app.workspace_id` / `archway.workspace_id`.
+--        traffic. Fails closed unless a transaction binds `app.workspace_id` with `app.system_scope = '0'`.
 --        EXPLICITLY DENIED cross-workspace system scope (`public.archway_is_system_scope()` returns
 --        `false` even if `connections_runtime` executes `SET LOCAL app.system_scope = '1'`).
 --        Pre-auth lookups run strictly through narrow `SECURITY DEFINER` lookup functions.
@@ -12,7 +12,8 @@
 --        and is explicitly authorized for `public.archway_is_system_scope()` when opting in
 --        transaction-locally via `app.system_scope = '1'`.
 --
--- Usage (run as the database owner or a superuser after applying migrations):
+-- Run as a provisioning superuser after the owner applies migrations. PostgreSQL 18
+-- requires superuser rights to reassert NOSUPERUSER on existing roles.
 --   psql -v ON_ERROR_STOP=1 -d connections -f deploy/single-host/setup-app-role.sql
 --
 -- Password setup (never commit passwords into SQL or git):

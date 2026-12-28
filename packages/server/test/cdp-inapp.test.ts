@@ -243,6 +243,46 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.equal(Number((remainingMsgs.rows[0] as { c: number }).c), 0);
   });
 
+  it("rejects mixed journey scopes and clears both canonical settings on a pinned connection", async () => {
+    const client = await t.runtimePool.connect();
+    const readScope = async () => (await client.query(`
+      SELECT current_setting('app.workspace_id', true) AS ws,
+             current_setting('app.system_scope', true) AS sys,
+             nullif(current_setting('archway.workspace_id', true), '') AS legacy_ws,
+             nullif(current_setting('archway.system_scope', true), '') AS legacy_sys
+    `)).rows[0];
+    const bound: unknown[] = [];
+    const runner = new PostgresJourneyRunner({
+      sql: {
+        async query(text, values) {
+          const result = await client.query(text, values?.slice());
+          if (text.startsWith("BEGIN")) bound.push(await readScope());
+          return result;
+        },
+      },
+      now: () => new Date("1970-01-01T00:00:00Z"),
+      channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+    });
+    try {
+      await client.query("SET archway.system_scope = '0'");
+      await assert.rejects(runner.claimDueBatch("mixed-worker"), { code: "22023" });
+      await assert.rejects(runner.retryPendingRetractions(wsA.workspaceId), { code: "22023" });
+      const outer = await readScope();
+      assert.ok(!outer.ws && !outer.sys && !outer.legacy_ws);
+      assert.equal(outer.legacy_sys, "0");
+      await client.query("RESET archway.system_scope");
+      await runner.retryPendingRetractions(wsA.workspaceId);
+      await runner.claimDueBatch("canonical-worker");
+      assert.deepEqual(bound, [
+        { ws: wsA.workspaceId, sys: "0", legacy_ws: null, legacy_sys: null },
+        { ws: "", sys: "1", legacy_ws: null, legacy_sys: null },
+      ]);
+      assert.deepEqual(await readScope(), { ws: "", sys: "", legacy_ws: null, legacy_sys: null });
+    } finally {
+      client.release(true);
+    }
+  });
+
   it("executes 3-step PG AudienceIR sequences, LIKE escaping, and PostgresJourneyRunner atomic enroll/reclaim/exit on real Postgres 18", async () => {
     const pMatch = randomUUID();
     const pNoMatch = randomUUID();
@@ -292,7 +332,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const retractedLog: string[] = [];
     let currentClock = new Date("2026-12-11T12:00:00Z");
     const runner = new PostgresJourneyRunner({
-      sql: pool,
+      sql: t.runtimePool,
       now: () => currentClock,
       channelPort: {
         send: async () => ({ sendId: "s1", status: "sent" }),

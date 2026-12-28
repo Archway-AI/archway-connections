@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
-import { CDP_BASE_SQL, CDP_LISTS_SQL } from "@archwayai/connections-cdp";
+import { CDP_BASE_SQL, CDP_LISTS_SQL, journeyRlsScopeSql, LEGACY_SCOPE_EMPTY_SQL } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { drizzle, NodePgTransaction } from "drizzle-orm/node-postgres";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { PgDialect, type PgSession } from "drizzle-orm/pg-core";
 import pg from "pg";
 import { errorFacts } from "../safe-error.ts";
 import * as schema from "./schema.ts";
@@ -15,7 +16,9 @@ export type DbTransactionConfig = Parameters<Db["transaction"]>[1];
 
 export const WORKSPACE_ID_GUC = "app.workspace_id" as const;
 export const SYSTEM_SCOPE_GUC = "app.system_scope" as const;
+/** @deprecated Legacy reader compatibility only. Use the app.* setting for new scopes. */
 export const LEGACY_WORKSPACE_ID_GUC = "archway.workspace_id" as const;
+/** @deprecated Legacy reader compatibility only. Use the app.* setting for new scopes. */
 export const LEGACY_SYSTEM_SCOPE_GUC = "archway.system_scope" as const;
 
 /**
@@ -81,26 +84,10 @@ export function runWithSystemScope<T>(fn: () => T): T {
   return runInRlsScope({ kind: "system" }, fn);
 }
 
-/**
- * Returns the transaction-local `set_config(...)` SQL expression for `scope` (safe for embedding
- * in a simple-protocol `BEGIN; SELECT <rlsScopeSql>` preamble; workspaceId is strictly validated as lowercase UUID).
- * Dual-writes canonical (`app.*`) and legacy (`archway.*`) GUCs identically during zero-downtime migration.
- */
+/** Standalone transaction-local scope statement for the simple-protocol BEGIN preamble. */
 export function rlsScopeSql(scope: RlsScope): string {
-  if (scope.kind === "system") {
-    return (
-      "set_config('app.workspace_id', '', true), " +
-      "set_config('archway.workspace_id', '', true), " +
-      "set_config('app.system_scope', '1', true), " +
-      "set_config('archway.system_scope', '1', true)"
-    );
-  }
-  const normalized = normalizeWorkspaceId(scope.workspaceId);
-  return (
-    "set_config('app.system_scope', '0', true), " +
-    "set_config('archway.system_scope', '0', true), " +
-    `set_config('app.workspace_id', '${normalized}', true), ` +
-    `set_config('archway.workspace_id', '${normalized}', true)`
+  return journeyRlsScopeSql(
+    scope.kind === "workspace" ? { kind: "workspace", workspaceId: normalizeWorkspaceId(scope.workspaceId) } : scope,
   );
 }
 
@@ -118,53 +105,43 @@ function txConfigSql(config?: DbTransactionConfig): string {
 type PriorGucs = {
   prev_app_ws: string | null;
   prev_app_sys: string | null;
-  prev_legacy_ws: string | null;
-  prev_legacy_sys: string | null;
 };
 
 async function readPriorGucs(tx: DbTx): Promise<PriorGucs> {
-  // Always read prior GUC values in a dedicated statement BEFORE mutating any setting
-  // (PostgreSQL does not guarantee evaluation order within a single SELECT target list).
+  // Read before binding because PostgreSQL may evaluate SELECT targets in any order.
   const res = await tx.execute<PriorGucs>(sql`
     SELECT
       current_setting('app.workspace_id', true) AS prev_app_ws,
-      current_setting('app.system_scope', true) AS prev_app_sys,
-      current_setting('archway.workspace_id', true) AS prev_legacy_ws,
-      current_setting('archway.system_scope', true) AS prev_legacy_sys
+      current_setting('app.system_scope', true) AS prev_app_sys
   `);
-  return (
-    res.rows[0] ?? {
-      prev_app_ws: null,
-      prev_app_sys: null,
-      prev_legacy_ws: null,
-      prev_legacy_sys: null,
-    }
-  );
+  return res.rows[0]!;
 }
 
 async function restorePriorGucs(tx: DbTx, prior: PriorGucs): Promise<void> {
-  // Unconditionally restore ALL canonical and legacy GUC values (including empty strings '')
-  // before RELEASE SAVEPOINT so an initially unscoped outer transaction stays fail-closed.
-  await tx.execute(sql`
+  // A false guard skips both volatile calls. Throw inside the savepoint so
+  // rollback also undoes the incompatible writer.
+  const restored = await tx.execute(sql`
     SELECT
       set_config('app.workspace_id', ${prior.prev_app_ws ?? ""}, true),
-      set_config('app.system_scope', ${prior.prev_app_sys ?? ""}, true),
-      set_config('archway.workspace_id', ${prior.prev_legacy_ws ?? ""}, true),
-      set_config('archway.system_scope', ${prior.prev_legacy_sys ?? ""}, true)
+      set_config('app.system_scope', ${prior.prev_app_sys ?? ""}, true)
+    WHERE ${sql.raw(LEGACY_SCOPE_EMPTY_SQL)}
   `);
+  if (!restored.rowCount) {
+    throw Object.assign(new Error("incompatible legacy RLS scope"), { code: "22023" });
+  }
 }
 
 /**
  * Runs `fn` inside a transaction with strictly transaction-local RLS scope for `workspaceId`
- * (`app.workspace_id` + `archway.workspace_id` = `<uuid>`, `app.system_scope` + `archway.system_scope` = `'0'`),
+ * (`app.workspace_id` = `<uuid>`, `app.system_scope` = `'0'`),
  * synced with AsyncLocalStorage.
  *
  * Nesting contract:
- * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT set_config(...)`), automatically reverted on commit/rollback.
+ * - Root `db`: opens a dedicated transaction (`BEGIN; DO ...`), automatically reverted on commit/rollback.
  * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
  * - Different-workspace active `tx`: rejected (open a separate transaction on root `db` instead).
  * - Unscoped or system-scoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE
- *   mutating, and unconditionally restores ALL prior GUCs (including `''`) before `RELEASE SAVEPOINT` (rolling back
+ *   mutating, and unconditionally restores prior canonical GUCs (including `''`) before `RELEASE SAVEPOINT` (rolling back
  *   the savepoint automatically on error).
  */
 export async function withWorkspaceScope<T>(
@@ -190,13 +167,7 @@ export async function withWorkspaceScope<T>(
   return runWithWorkspaceScope(normalized, () =>
     db.transaction(async (tx) => {
       const prior = await readPriorGucs(tx);
-      await tx.execute(sql`
-        SELECT
-          set_config('app.system_scope', '0', true),
-          set_config('archway.system_scope', '0', true),
-          set_config('app.workspace_id', ${normalized}, true),
-          set_config('archway.workspace_id', ${normalized}, true)
-      `);
+      await tx.execute(sql.raw(rlsScopeSql(target)));
       txScopes.set(tx, target);
       const result = await fn(tx);
       await restorePriorGucs(tx, prior);
@@ -207,15 +178,15 @@ export async function withWorkspaceScope<T>(
 
 /**
  * Runs `fn` inside a transaction with strictly transaction-local system scope
- * (`app.system_scope` + `archway.system_scope` = `'1'`, workspace GUCs = `''`) for authorized
+ * (`app.system_scope` = `'1'`, `app.workspace_id` = `''`) for authorized
  * cross-workspace background workers, maintenance jobs, or migrations, synced with AsyncLocalStorage.
  *
  * Nesting contract:
- * - Root `db`: opens a dedicated transaction (`BEGIN; SELECT set_config(...)`), automatically reverted on commit/rollback.
+ * - Root `db`: opens a dedicated transaction (`BEGIN; DO ...`), automatically reverted on commit/rollback.
  * - Same-scope active `tx` (without custom `config`): reuses the active transaction directly.
  * - Workspace-scoped active `tx`: rejected (never escalate an active workspace transaction to system scope).
  * - Unscoped active `tx`: opens a savepoint, reads prior GUCs in a dedicated statement BEFORE mutating, and
- *   unconditionally restores ALL prior GUCs (including `''`) before `RELEASE SAVEPOINT`.
+ *   unconditionally restores prior canonical GUCs (including `''`) before `RELEASE SAVEPOINT`.
  */
 export async function withSystemScope<T>(
   db: Pick<Db, "transaction">,
@@ -238,13 +209,7 @@ export async function withSystemScope<T>(
   return runWithSystemScope(() =>
     db.transaction(async (tx) => {
       const prior = await readPriorGucs(tx);
-      await tx.execute(sql`
-        SELECT
-          set_config('app.workspace_id', '', true),
-          set_config('archway.workspace_id', '', true),
-          set_config('app.system_scope', '1', true),
-          set_config('archway.system_scope', '1', true)
-      `);
+      await tx.execute(sql.raw(rlsScopeSql(target)));
       txScopes.set(tx, target);
       const result = await fn(tx);
       await restorePriorGucs(tx, prior);
@@ -265,7 +230,7 @@ export type ScopedClientOptions = {
 };
 
 /**
- * Checks out a pool client, opens a transaction with `scope` (combining BEGIN + SELECT set_config + optional
+ * Checks out a pool client, opens a transaction with `scope` (combining BEGIN + guarded scope binding + optional
  * setupSql into a single round-trip), runs `fn(client)` inside AsyncLocalStorage scope, commits or rolls back
  * cleanly, and releases/destroys the client safely.
  */
@@ -286,7 +251,7 @@ export async function withScopedClient<T>(
   try {
     const preamble = [
       opts.beginSql ?? "BEGIN",
-      `SELECT ${rlsScopeSql(normalizedScope)}`,
+      rlsScopeSql(normalizedScope),
       ...(opts.setupSql ?? []),
     ].join("; ");
     await client.query(preamble);
@@ -360,7 +325,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
         boundSession.schema,
       ) as unknown as DbTx;
       txScopes.set(tx, scope);
-      await client.query(`begin${txConfigSql(config)}; select ${rlsScopeSql(scope)}`);
+      await client.query(`begin${txConfigSql(config)}; ${rlsScopeSql(scope)}`);
       let result: Awaited<ReturnType<typeof run>>;
       try {
         try {
@@ -387,7 +352,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
   };
 
   // Standalone pool-backed Drizzle queries on root `db` (not `tx`): when an ALS RLS scope is active,
-  // execute inside a short transaction-local scoped client (`BEGIN; SELECT set_config(...)`, query, `COMMIT`)
+  // execute inside a short transaction-local scoped client (`BEGIN; DO ...`, query, `COMMIT`)
   // so no session-level GUC ever leaks across pooled connections. When no ALS scope is active, execute
   // directly on the pool so PG18 FORCE RLS fails closed (0 rows on SELECT, 42501 on INSERT).
   const origPrepareQuery = db._.session.prepareQuery.bind(db._.session);
@@ -436,7 +401,7 @@ export function createDb(connectionString: string, options: { max?: number } = {
         if (baseInternal.joinsNotNullableMap) {
           boundPrepared.joinsNotNullableMap = baseInternal.joinsNotNullableMap;
         }
-        await client.query(`begin; select ${rlsScopeSql(scope)}`);
+        await client.query(`begin; ${rlsScopeSql(scope)}`);
         let result: R;
         try {
           try {
@@ -487,21 +452,32 @@ export const MIGRATIONS_DIR = new URL("../../migrations", import.meta.url).pathn
  * Drizzle applies only what is newer than the newest migration applied, and it says nothing about an older one that never ran. This stops the start instead, before anything is applied.
  * A migration is known by its time in the journal, as Drizzle knows it, so two migrations with one time count as one.
  */
-async function assertNoneSkipped(db: Db, migrationsFolder: string): Promise<void> {
+async function checkedJournal(db: Db, migrationsFolder: string) {
+  const { entries } = JSON.parse(readFileSync(`${migrationsFolder}/meta/_journal.json`, "utf8")) as { entries: { tag: string; when: number }[] };
   const table = await db.execute<{ found: boolean }>(sql`SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS found`);
-  if (!table.rows[0]!.found) return;
+  if (!table.rows[0]!.found) return entries;
   const applied = new Set((await db.execute<{ at: string }>(sql`SELECT created_at AS at FROM drizzle.__drizzle_migrations`)).rows.map((r) => Number(r.at)));
   const newest = Math.max(...applied);
-  const { entries } = JSON.parse(readFileSync(`${migrationsFolder}/meta/_journal.json`, "utf8")) as { entries: { tag: string; when: number }[] };
   const skipped = entries.filter((e) => e.when < newest && !applied.has(e.when)).map((e) => e.tag);
   if (skipped.length > 0) throw new Error(`these migrations are older than the newest one applied and never ran: ${skipped.join(", ")}. A build without them ran on this database first.`);
+  return entries;
 }
 
 /** Applies core Connections migrations (routing, rETL, order trace, and always-on privacy tombstones — zero CDP tables). */
 export async function runMigrations(db: Db, migrationsFolder = MIGRATIONS_DIR): Promise<void> {
   await runWithSystemScope(async () => {
-    await assertNoneSkipped(db, migrationsFolder);
-    await migrate(db, { migrationsFolder });
+    const journal = await checkedJournal(db, migrationsFolder);
+    const config = { migrationsFolder };
+    const migrations = readMigrationFiles(config);
+    // 0025 forced legacy-only policies. Bracket only the pending 0026 backfill
+    // inside Drizzle's transaction, preserving the hash of the original SQL.
+    const backfill = migrations[journal.findIndex((entry) => entry.tag === "0026_compliance_certificates")];
+    if (backfill) {
+      backfill.sql.unshift("SET LOCAL archway.system_scope = '1'");
+      backfill.sql.push("SET LOCAL archway.system_scope = ''");
+    }
+    // PgDialect.migrate expects the schema-erased session used by Drizzle's node-postgres migrator.
+    await new PgDialect().migrate(migrations, db._.session as unknown as PgSession, config);
   });
 }
 
@@ -654,11 +630,11 @@ export function splitSqlStatements(sqlText: string): string[] {
 }
 
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */
-export async function runCdpMigrations(db: Db): Promise<void> {
+export async function runCdpMigrations(db: Db, options: { through?: "0029" } = {}): Promise<void> {
   await runWithSystemScope(() =>
     db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('connections:cdp:migrate', 0))`);
-      await tx.execute(sql.raw(`SELECT ${rlsScopeSql({ kind: "system" })}`));
+      await tx.execute(sql.raw(rlsScopeSql({ kind: "system" })));
       await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
         name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
       )`);
@@ -686,8 +662,20 @@ export async function runCdpMigrations(db: Db): Promise<void> {
         { migration: "0031_cdp_object_feeds.sql", file: "cdp/0031_cdp_object_feeds.sql" },
         { migration: "0038_cdp_klaviyo_test_jobs.sql", file: "cdp/0038_cdp_klaviyo_test_jobs.sql" },
       ];
+      // Historical 0027 and 0028 overwrite these two installers. Preserve
+      // their installed bodies without replaying the core readers or definers.
+      const canonicalPoliciesSince = 1799899200000; // 0047 in the immutable core journal
+      const installed = await tx.execute<{ definition: string }>(sql`
+        SELECT pg_catalog.pg_get_functiondef(signature::regprocedure) AS definition
+        FROM (VALUES ('public.archway_apply_workspace_rls()'),
+                     ('public.archway_force_workspace_rls()')) AS installers(signature)
+        WHERE EXISTS (
+          SELECT 1 FROM drizzle.__drizzle_migrations WHERE created_at >= ${canonicalPoliciesSince}
+        )
+      `);
       let applied = 0;
       for (const { migration, file, ddl } of migrations) {
+        if (options.through && migration.slice(0, 4) > options.through) break;
         const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
           ON CONFLICT DO NOTHING RETURNING name`);
         if (!claimed.rowCount) continue;
@@ -698,27 +686,13 @@ export async function runCdpMigrations(db: Db): Promise<void> {
           }
         }
         await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${file}`, import.meta.url), "utf8")));
+        if (file === "0027_cdp_campaigns_parity.sql" || file === "0028_cdp_identities_lower_uuid_idx.sql") {
+          for (const { definition } of installed.rows) await tx.execute(sql.raw(definition));
+          // 0031 reads FORCE-protected custom objects before the final policy refresh.
+          if (file === "0027_cdp_campaigns_parity.sql") await tx.execute(sql`SELECT public.archway_apply_workspace_rls()`);
+        }
       }
       if (applied > 0) {
-        // Guard against deferred CDP installation regressing `archway_apply_workspace_rls()` via historical `0027`:
-        // whenever core migration `0047` (canonical RLS helpers) is installed, re-apply it idempotently before
-        // running `archway_apply_workspace_rls()`, `archway_force_workspace_rls()`, and `archway_apply_table_comments()`.
-        const hasCanonicalRls = (
-          await tx.execute<{ ok: boolean }>(
-            sql`SELECT to_regprocedure('public.archway_workspace_id()') IS NOT NULL AS ok`,
-          )
-        ).rows[0]?.ok;
-        if (hasCanonicalRls) {
-          const canonicalSql = readFileSync(
-            new URL("../../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url),
-            "utf8",
-          );
-          for (const chunk of canonicalSql.split("--> statement-breakpoint")) {
-            for (const stmt of splitSqlStatements(chunk)) {
-              await tx.execute(sql.raw(stmt));
-            }
-          }
-        }
         await tx.execute(sql`DO $$ BEGIN
           IF to_regprocedure('public.archway_apply_workspace_rls()') IS NOT NULL THEN
             PERFORM public.archway_apply_workspace_rls();
@@ -738,4 +712,10 @@ export async function runCdpMigrations(db: Db): Promise<void> {
       }
     }),
   );
+}
+
+/** Startup, recovery and schema generation must use the same core-first replay order. */
+export async function runStartupMigrations(db: Db, cdpEnabled: boolean): Promise<void> {
+  await runMigrations(db);
+  if (cdpEnabled) await runCdpMigrations(db);
 }

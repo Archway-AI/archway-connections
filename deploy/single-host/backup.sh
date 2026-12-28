@@ -57,6 +57,14 @@ pgpass_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'
 }
 
+# A URI or inherited option that narrows scope can silently produce a partial dump.
+case "$(printf '%s' "${PGOPTIONS:-}" | tr -d '\\' | tr '[:upper:]-' '[:lower:]_')" in
+  *app.system_scope=*|*archway.system_scope=*|*app.workspace_id=*|*archway.workspace_id=*)
+    echo "backup: PGOPTIONS must not set workspace or system scope" >&2
+    exit 1
+    ;;
+esac
+
 PG_DSN="${DATABASE_URL:-}"
 if [ -z "$PG_DSN" ]; then
   echo "backup: DATABASE_URL is required" >&2
@@ -264,10 +272,10 @@ chmod 600 "$TMP_DUMP"
 FINAL_DUMP="$BACKUP_DIR/postgres-$STAMP-$$.dump"
 
 if [ -n "$TMP_PGPASS" ]; then
-  PGPASSFILE="$TMP_PGPASS" PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" \
+  PGPASSFILE="$TMP_PGPASS" PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1" \
     pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"
 else
-  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" \
+  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1" \
     pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"
 fi
 

@@ -17,8 +17,10 @@ import { sql } from "drizzle-orm";
 import pg from "pg";
 import {
   createDb,
+  type DbTx,
   runCdpMigrations,
   splitSqlStatements,
+  withScopedClient,
   withSystemScope,
   withWorkspaceScope,
 } from "../src/db/client.ts";
@@ -39,6 +41,16 @@ const sqlState = (error: unknown): string | undefined => {
   const e = error as { code?: string; cause?: { code?: string } };
   return e.cause?.code ?? e.code;
 };
+
+async function assertScope(tx: DbTx, workspace: string, system: string) {
+  const result = await tx.execute(sql`
+    SELECT COALESCE(current_setting('app.workspace_id', true), '') AS workspace,
+           COALESCE(current_setting('app.system_scope', true), '') AS system,
+           COALESCE(current_setting('archway.workspace_id', true), '') AS legacy_ws,
+           COALESCE(current_setting('archway.system_scope', true), '') AS legacy_sys
+  `);
+  assert.deepEqual(result.rows[0], { workspace, system, legacy_ws: "", legacy_sys: "" });
+}
 
 function roleUrl(baseUrl: string, role: string, password: string): string {
   const u = new URL(baseUrl);
@@ -147,6 +159,19 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     });
 
     it("verifies PG18 helper function attributes (STABLE, SECURITY INVOKER, PARALLEL RESTRICTED, pinned search_path)", async () => {
+      for (const [pool, worker, owner] of [
+        [runtimeConn.pool, false, false],
+        [workerConn.pool, true, false],
+        [t.runtimePool, false, true],
+      ] as const) {
+        const { rows: [role] } = await pool.query(`
+          SELECT current_setting('server_version_num')::int BETWEEN 180000 AND 189999 AS pg18,
+            rolsuper, rolbypassrls, pg_has_role(current_user, 'connections_worker', 'MEMBER') AS worker,
+            oid = (SELECT datdba FROM pg_database WHERE datname = current_database()) AS db_owner,
+            oid = (SELECT relowner FROM pg_class WHERE oid = 'public.sources'::regclass) AS table_owner
+          FROM pg_roles WHERE rolname = current_user`);
+        assert.deepEqual(role, { pg18: true, rolsuper: false, rolbypassrls: false, worker, db_owner: owner, table_owner: owner });
+      }
       const { rows } = await t.pool.query<{
         proname: string;
         provolatile: string;
@@ -184,12 +209,16 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         prosecdef: boolean;
         proconfig: string[] | null;
         public_exec: boolean;
+        runtime_exec: boolean;
+        worker_exec: boolean;
       }>(`
         SELECT
           p.proname,
           p.prosecdef,
           p.proconfig,
-          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec
+          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+          pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE') AS runtime_exec,
+          pg_catalog.has_function_privilege($2, p.oid, 'EXECUTE') AS worker_exec
         FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
@@ -205,9 +234,11 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
             'archway_lookup_shopify_shop_workspace'
           )
         ORDER BY p.proname
-      `);
+      `, [runtimeRole, workerRole]);
       assert.equal(lookupRes.rows.length, 9);
       for (const fn of lookupRes.rows) {
+        assert.equal(fn.runtime_exec, true);
+        assert.equal(fn.worker_exec, true);
         assert.equal(fn.prosecdef, true, `${fn.proname} must be SECURITY DEFINER`);
         assert.equal(fn.public_exec, false, `${fn.proname} must not grant EXECUTE to PUBLIC`);
         assert.ok(
@@ -224,31 +255,15 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         assert.equal(beforeInner.rows[0]!.n, 0);
 
         const innerSeen = await withWorkspaceScope(outerTx, wsA, async (innerTx) => {
+          await assertScope(innerTx, wsA, "0");
           const rows = await innerTx.execute<{ id: string }>(sql`SELECT id FROM sources`);
           return rows.rows.map((r) => r.id);
         });
         assert.deepEqual(innerSeen, [srcA]);
 
-        // Critical regression check: outer unscoped tx must still see 0 rows AND all 4 GUCs must be empty ''!
-        const afterRelease = await outerTx.execute<{
-          n: number;
-          app_ws: string | null;
-          app_sys: string | null;
-          legacy_ws: string | null;
-          legacy_sys: string | null;
-        }>(sql`
-          SELECT
-            (SELECT count(*)::int FROM sources) AS n,
-            current_setting('app.workspace_id', true) AS app_ws,
-            current_setting('app.system_scope', true) AS app_sys,
-            current_setting('archway.workspace_id', true) AS legacy_ws,
-            current_setting('archway.system_scope', true) AS legacy_sys
-        `);
+        await assertScope(outerTx, "", "");
+        const afterRelease = await outerTx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM sources`);
         assert.equal(afterRelease.rows[0]!.n, 0, "outer unscoped tx leaked inner workspace scope after RELEASE SAVEPOINT");
-        assert.equal(afterRelease.rows[0]!.app_ws ?? "", "");
-        assert.equal(afterRelease.rows[0]!.app_sys ?? "", "");
-        assert.equal(afterRelease.rows[0]!.legacy_ws ?? "", "");
-        assert.equal(afterRelease.rows[0]!.legacy_sys ?? "", "");
 
         // 2. Nested savepoint rollback also preserves outer unscoped state and rolls back inner DML.
         const tempSrc = randomUUID();
@@ -262,6 +277,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           /nested savepoint abort/,
         );
 
+        await assertScope(outerTx, "", "");
         const afterRollback = await outerTx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM sources`);
         assert.equal(afterRollback.rows[0]!.n, 0);
         const checkTemp = await withWorkspaceScope(outerTx, wsA, async (innerTx) => {
@@ -273,8 +289,10 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
 
       // 3. Same-scope reuse, unsafe cross-workspace rejection, and workspace->system escalation rejection.
       await withWorkspaceScope(runtimeConn.db, wsA, async (outerTx) => {
+        await assertScope(outerTx, wsA, "0");
         const outerXid = (await outerTx.execute<{ xid: string }>(sql`SELECT txid_current()::text AS xid`)).rows[0]!.xid;
         const innerXid = await withWorkspaceScope(outerTx, wsA, async (reusedTx) => {
+          await assertScope(reusedTx, wsA, "0");
           const r = await reusedTx.execute<{ id: string; xid: string }>(
             sql`SELECT id, txid_current()::text AS xid FROM sources`,
           );
@@ -293,12 +311,19 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         );
       });
 
-      // 4. Single-backend connection pool reuse: Workspace A -> Workspace B -> Unscoped (0 rows).
+      // Reuse the same backend across a timeout, another workspace, and an unscoped read.
       const pidA = await withWorkspaceScope(runtimeConn.db, wsA, async (tx) => {
         const r = await tx.execute<{ id: string; pid: number }>(sql`SELECT id, pg_backend_pid() AS pid FROM sources`);
         assert.deepEqual(r.rows.map((x) => x.id), [srcA]);
         return r.rows[0]!.pid;
       });
+      await assert.rejects(withWorkspaceScope(runtimeConn.db, wsA, async tx => {
+        const current = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        assert.equal(current.rows[0]!.pid, pidA);
+        await tx.execute(sql`SET LOCAL statement_timeout = '50ms'`);
+        await tx.execute(sql`SELECT pg_sleep(5)`);
+      }), err => sqlState(err) === "57014");
+      await runtimeConn.db.transaction(tx => assertScope(tx, "", ""));
       const pidB = await withWorkspaceScope(runtimeConn.db, wsB, async (tx) => {
         const r = await tx.execute<{ id: string; pid: number }>(sql`SELECT id, pg_backend_pid() AS pid FROM sources`);
         assert.deepEqual(r.rows.map((x) => x.id), [srcB]);
@@ -312,6 +337,99 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       assert.equal(pidA, pidB);
       assert.equal(unscopedAfter.pid, pidA);
       assert.equal(unscopedAfter.n, 0);
+    });
+
+    it("binds only canonical worker settings and rejects mixed outer or inner transactions", async () => {
+      await withSystemScope(workerConn.db, async tx => {
+        await assertScope(tx, "", "1");
+        await withWorkspaceScope(tx, wsB, inner => assertScope(inner, wsB, "0"));
+        await assertScope(tx, "", "1");
+      });
+
+      const incompatible = (err: unknown) => sqlState(err) === "22023";
+      const unexpected = async () => assert.fail("mixed scope reached callback");
+      for (const [key, value] of [["archway.workspace_id", wsA], ["archway.system_scope", "0"], ["archway.system_scope", "1"]] as const) {
+        await workerConn.db.transaction(async outer => {
+          await outer.execute(sql`SELECT set_config(${key}, ${value}, true)`);
+          await assert.rejects(withWorkspaceScope(outer, wsA, unexpected), incompatible);
+          await assert.rejects(withSystemScope(outer, unexpected), incompatible);
+          const after = await outer.execute(sql`SELECT current_setting(${key}) AS prior`);
+          assert.equal(after.rows[0]!.prior, value);
+        });
+
+        await workerConn.db.transaction(async outer => {
+          await assert.rejects(withWorkspaceScope(outer, wsA, async inner => {
+            await inner.execute(sql`SELECT set_config(${key}, ${value}, true)`);
+          }), incompatible);
+          await assertScope(outer, "", "");
+        });
+
+        // Session defaults on an idle backend must fail before the scoped transaction invokes user code.
+        await workerConn.pool.query("SELECT set_config($1, $2, false)", [key, value]);
+        try {
+          await assert.rejects(withSystemScope(workerConn.db, unexpected), incompatible);
+          await workerConn.pool.query("SELECT set_config($1, $2, false)", [key, value]);
+          await assert.rejects(withScopedClient(workerConn.db, { kind: "workspace", workspaceId: wsB }, unexpected), incompatible);
+        } finally {
+          await workerConn.pool.query("SELECT set_config($1, '', false)", [key]);
+        }
+      }
+    });
+
+    it("restores the caller after success, miss and SQL errors in all nine canonical pre-auth routines", async () => {
+      await runtimeConn.db.transaction(async tx => {
+        await tx.execute(sql`SAVEPOINT fixtures`);
+        await tx.execute(sql`SELECT set_config('app.workspace_id', ${wsB}, true), set_config('app.system_scope', '0', true)`);
+        await tx.execute(sql`UPDATE workspaces SET shop_domain = 'gate.example' WHERE id = ${wsB}`);
+        await tx.execute(sql`UPDATE sources SET kind = 'engine', key_hash = 'fixture', hmac_secret_sealed = 'fixture' WHERE id = ${srcB}`);
+        await tx.execute(sql`INSERT INTO link_domain_configs (workspace_id, custom_domain, domain_verified_at)
+          VALUES (${wsB}, 'links.example', now())`);
+        await tx.execute(sql`INSERT INTO short_links (workspace_id, code, target_url) VALUES (${wsB}, 'gate', 'https://gate.example/')`);
+        await tx.execute(sql`INSERT INTO shopify_shops (workspace_id, shop_id, source_id, installation_generation)
+          VALUES (${wsB}, 'gate', ${srcB}, 1)`);
+        await tx.execute(sql`SELECT set_config('app.workspace_id', ${wsA}, true)`);
+
+        const lookups = [
+          [sql`archway_lookup_workspace('gate-b')`, sql`archway_lookup_workspace(NULL)`],
+          [sql`archway_list_workspaces(ARRAY[${wsB}::uuid])`, sql`archway_list_workspaces('{}')`],
+          [sql`archway_create_workspace('gate-c', 'Gate C')`, sql`archway_create_workspace('gate-b', 'duplicate')`],
+          [sql`archway_lookup_source_by_key_hash('fixture', true)`, sql`archway_lookup_source_by_key_hash(NULL)`],
+          [sql`archway_lookup_engine_source_by_shop('gate.example')`, sql`archway_lookup_engine_source_by_shop(NULL)`],
+          [sql`archway_lookup_source_by_id(${srcB})`, sql`archway_lookup_source_by_id(NULL)`],
+          [sql`archway_lookup_link_domain_config('links.example')`, sql`archway_lookup_link_domain_config(NULL)`],
+          [sql`archway_lookup_short_link('gate')`, sql`archway_lookup_short_link(NULL)`],
+          [sql`archway_lookup_shopify_shop_workspace('gate')`, sql`archway_lookup_shopify_shop_workspace(NULL)`],
+        ] as const;
+
+        for (const [hit, miss] of lookups) {
+          // row_security=off forces the NOBYPASSRLS definer's protected query to fail inside its exception handler.
+          await assert.rejects(tx.transaction(async sp => {
+            await sp.execute(sql`SET LOCAL row_security = off`);
+            await sp.execute(sql`SELECT * FROM public.${hit}`);
+          }), err => sqlState(err) === "42501");
+          await assertScope(tx, wsA, "0");
+
+          for (const [key, value] of [["archway.workspace_id", wsA], ["archway.system_scope", "0"]] as const) {
+            await assert.rejects(tx.transaction(async sp => {
+              await sp.execute(sql`SELECT set_config(${key}, ${value}, true)`);
+              await sp.execute(sql`SELECT * FROM public.${hit}`);
+            }), err => sqlState(err) === "22023");
+            await assertScope(tx, wsA, "0");
+          }
+
+          const found = await tx.execute(sql`SELECT * FROM public.${hit}`);
+          assert.equal(found.rowCount, 1);
+          await assertScope(tx, wsA, "0");
+          const empty = await tx.execute(sql`SELECT * FROM public.${miss}`);
+          if (empty.rows.length) {
+            // Shopify's scalar UUID result represents a miss as one NULL.
+            assert.deepEqual(empty.rows, [{ archway_lookup_shopify_shop_workspace: null }]);
+          }
+          await assertScope(tx, wsA, "0");
+        }
+        assert.deepEqual((await tx.execute(sql`SELECT id FROM sources`)).rows, [{ id: srcA }]);
+        await tx.execute(sql`ROLLBACK TO SAVEPOINT fixtures`);
+      });
     });
 
     it("enforces conflict-rejecting dual-GUC truth tables for archway_workspace_id() and archway_is_system_scope()", async () => {
@@ -391,6 +509,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           ["1", "0"],
           ["0", "1"],
           ["true", ""],
+          ["", "true"],
         ] as const) {
           await client.query("BEGIN");
           await client.query("SELECT set_config('app.system_scope', $1, true), set_config('archway.system_scope', $2, true)", [
@@ -415,7 +534,6 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       try {
         await rtClient.query("BEGIN");
         await rtClient.query("SET LOCAL app.system_scope = '1'");
-        await rtClient.query("SET LOCAL archway.system_scope = '1'");
         const check = await rtClient.query<{ sys_ok: boolean; src_count: number; ws_count: number }>(`
           SELECT
             public.archway_is_system_scope() AS sys_ok,
@@ -453,12 +571,18 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         `);
         assert.deepEqual(optedIn.rows[0], { sys_ok: true, src_count: 2, ws_count: 2 });
         await wkClient.query("ROLLBACK");
+
+        await wkClient.query("BEGIN");
+        await wkClient.query("SET LOCAL archway.system_scope = '1'");
+        const legacyOnly = await wkClient.query("SELECT count(*)::int AS n FROM public.sources");
+        assert.deepEqual(legacyOnly.rows, [{ n: 2 }]);
+        await wkClient.query("ROLLBACK");
       } finally {
         wkClient.release();
       }
 
       // 3. Narrow SECURITY DEFINER pre-auth lookup works for runtime role AND leaks zero GUCs to caller transaction.
-      await workerConn.db.transaction(async (tx) => {
+      await runtimeConn.db.transaction(async (tx) => {
         const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
         assert.equal(lookedUp.length, 1);
         assert.equal(lookedUp[0]!.id, wsA);
@@ -466,7 +590,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           SELECT
             public.archway_is_system_scope() AS sys_ok,
             current_setting('app.system_scope', true) AS app_sys,
-            current_setting('archway.system_scope', true) AS legacy_sys,
+            COALESCE(current_setting('archway.system_scope', true), '') AS legacy_sys,
             (SELECT count(*)::int FROM public.sources) AS src_count
         `);
         assert.deepEqual(afterLookup.rows[0], {

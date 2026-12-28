@@ -197,6 +197,7 @@ describe("backup.sh", () => {
       ["query-encoded-password", "postgresql://connections@127.0.0.1:5432/connections?%70assword=SECRET"],
       ["query-oauth-secret", "postgresql://connections@127.0.0.1:5432/connections?oauth_client_secret=SECRET"],
       ["query-sslpassword", "postgresql://connections@127.0.0.1:5432/connections?sslpassword=SECRET"],
+      ["query-canonical-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20app.system_scope%3D0"],
       ["query-options-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20archway.system_scope=0"],
       ["fragment-password", "postgresql://connections:pw@127.0.0.1:5432/connections#?password=SECRET"],
       ["fragment-bare", "postgresql://connections@127.0.0.1:5432/connections#frag"],
@@ -296,11 +297,20 @@ esac
     assert.deepEqual(readdirSync(failedList.backups), ["postgres-20200101T000000Z.dump"], "failed pg_restore --list must leave no unverified dump or temp file and must not prune");
   });
 
-  it("passes --enable-row-security and -c archway.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
+  it("rejects caller scope in PGOPTIONS before starting a dump", () => {
+    for (const key of ["archway.system_scope", "app.system_scope", "archway.workspace_id", "app.workspace_id"]) {
+      const r = run(`reject-${key}`, { PGOPTIONS: `-c ${key}=0` });
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /PGOPTIONS/);
+      assert.equal(r.pgArgv, "");
+    }
+  });
+
+  it("passes --enable-row-security and -c app.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
     const plain = run("rls-plain", { CLICKHOUSE_URL: "" });
     assert.equal(plain.status, 0, plain.stderr);
     assert.ok(plain.pgArgv.split("\n").includes("--enable-row-security"), plain.pgArgv);
-    assert.equal(plain.pgOptions, "-c archway.system_scope=1");
+    assert.equal(plain.pgOptions, "-c app.system_scope=1");
 
     const preserved = run("rls-preserve-pgoptions", {
       CLICKHOUSE_URL: "",
@@ -308,7 +318,7 @@ esac
     });
     assert.equal(preserved.status, 0, preserved.stderr);
     assert.ok(preserved.pgArgv.split("\n").includes("--enable-row-security"), preserved.pgArgv);
-    assert.equal(preserved.pgOptions, "-c statement_timeout=30000 -c archway.system_scope=1");
+    assert.equal(preserved.pgOptions, "-c statement_timeout=30000 -c app.system_scope=1");
   });
 
   it("dumps ALL rows across multiple workspaces from a real PG18 FORCE-RLS DB as non-superuser NOBYPASSRLS table owner and restores cleanly", async (ctx) => {
@@ -331,7 +341,6 @@ esac
     restoreUrl.pathname = `/${restoreDbName}`;
     const restoreOwnerUrl = new URL(ADMIN_URL);
     restoreOwnerUrl.username = restoreOwnerRole;
-    restoreOwnerUrl.password = restoreOwnerPass;
     restoreOwnerUrl.pathname = `/${restoreDbName}`;
 
     try {
@@ -435,16 +444,24 @@ esac
       const restoreRun = spawnSync(
         join(pgBin, "pg_restore"),
         ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restoreOwnerUrl.toString(), dumpFile],
-        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGOPTIONS: "-c archway.system_scope=1" } },
+        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGPASSWORD: restoreOwnerPass, PGOPTIONS: "-c app.system_scope=1" } },
       );
       assert.equal(restoreRun.status, 0, `pg_restore failed:\n${restoreRun.stderr}`);
 
       // Verify restored DB enforces FORCE RLS even on the non-superuser DB owner when unscoped.
-      const ownerCheck = new pg.Client({ connectionString: restoreOwnerUrl.toString() });
+      const ownerCheck = new pg.Client({ connectionString: restoreOwnerUrl.toString(), password: restoreOwnerPass });
       await ownerCheck.connect();
       try {
         const unscoped = await ownerCheck.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
         assert.equal(unscoped.rows[0]?.n, 0, "restored DB owner must fail closed when unscoped under FORCE RLS");
+        await ownerCheck.query("BEGIN");
+        await ownerCheck.query("SET LOCAL app.system_scope = '1'");
+        const byWorkspace = `SELECT workspace_id, count(*)::int AS n, jsonb_agg(e ORDER BY event_id) AS events
+                             FROM events e GROUP BY workspace_id ORDER BY workspace_id`;
+        const seeded = await srcDb.pool.query(byWorkspace);
+        assert.deepEqual(seeded.rows.map(r => r.n).sort(), [1, 2]);
+        assert.deepEqual((await ownerCheck.query(byWorkspace)).rows, seeded.rows);
+        await ownerCheck.query("COMMIT");
       } finally {
         await ownerCheck.end();
       }

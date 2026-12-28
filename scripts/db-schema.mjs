@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDb, runCdpMigrations, runMigrations } from "../packages/server/src/db/client.ts";
+import { createDb, runStartupMigrations } from "../packages/server/src/db/client.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const SCHEMA_PATH = path.join(ROOT, "packages", "server", "db", "schema.sql");
@@ -137,8 +137,7 @@ export async function generateSchemaSnapshot(adminUrl = DEFAULT_ADMIN_URL) {
     const scratchUrl = new URL(adminUrl);
     scratchUrl.pathname = `/${scratchDb}`;
     conn = createDb(scratchUrl.toString(), { max: 4 });
-    await runMigrations(conn.db);
-    await runCdpMigrations(conn.db);
+    await runStartupMigrations(conn.db, true);
     await conn.pool.end();
     conn = undefined;
     return runPgDumpSchema(scratchUrl.toString());
