@@ -51,11 +51,19 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     );
     const original = await read();
     assert.equal(original.length, 2);
+    // Only the marketing copies have prior receipts. The other route must still enqueue.
+    await t.pool.query("delete from deliveries where destination_id = $1", [w.dests.analytics]);
     const key = source.json.write_key;
     const result = await t.call("POST", "/v1/track", { key, body: track });
     assert.equal(result.status, 202, result.text);
-    await sendBatch(key, [batch]);
-    assert.deepEqual(await read(), original);
+    const [copy, fresh] = await sendBatch(key, [batch, evt({ event_id: "fresh_batch" })]);
+    const expected = { [w.dests.ads!]: "left_alone", [w.dests.analytics!]: "pending" };
+    assert.deepEqual(result.json.results[0].routed, expected);
+    assert.deepEqual(copy.routed, expected);
+    assert.deepEqual(fresh.routed, { [w.dests.ads!]: "pending", [w.dests.analytics!]: "pending" });
+    const [newDelivery, ...prior] = await read();
+    assert.equal(newDelivery.status, "pending");
+    assert.deepEqual(prior, original);
   });
 
   it("reuses existing and newly created iid profiles, preserving first accepted duplicates and rejecting erased neighbors", async () => {

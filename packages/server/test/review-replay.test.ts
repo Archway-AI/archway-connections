@@ -135,7 +135,7 @@ describe("replay while another transaction changes a delivery", () => {
     assert.deepEqual(await state(), [{ event_id: "replay_started", ...started }, withdrawn]);
     const all = await replay("all");
     assert.equal(all.status, 200, all.text);
-    assert.equal(all.json.requeued, 1);
+    assert.deepEqual([all.json.requeued, all.json.blocked_consent, all.json.left_alone], [1, 1, 0]);
     assert.deepEqual(await state(), [{ event_id: "replay_started", status: "pending", attempts: 0, send_started_at: null }, withdrawn]);
   });
 

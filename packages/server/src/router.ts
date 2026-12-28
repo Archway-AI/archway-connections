@@ -77,6 +77,21 @@ export type RouteDecision =
   | { kind: "skipped"; reason: string }
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
+type RouteOutcome = RouteDecision | { kind: "left_alone" };
+export type Routed = Record<string, RouteOutcome["kind"]>;
+
+// A plan explains filters and refusals. Only a successful write proves this event queued work.
+export function routeReceipt(planned: Record<string, RouteDecision["kind"]>, queued?: ReadonlySet<string>): Routed {
+  let corrected: Routed | undefined;
+  for (const id of Object.keys(planned)) {
+    if (planned[id] === "pending" && !queued?.has(id)) {
+      corrected ??= { ...planned };
+      corrected[id] = "left_alone";
+    }
+  }
+  return corrected ?? planned;
+}
+
 type ParsedDestConfig = { ok: true; data: unknown; hasTransform: boolean } | { ok: false };
 
 function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
@@ -284,8 +299,8 @@ async function persistDeliveries(
   deps: Deps,
   values: DeliveryInsert[],
   opts: RouteOptions | { replayIds: readonly string[]; mode: "failed" | "all" } = {},
-): Promise<Set<string>> {
-  const applied = new Set<string>();
+): Promise<Map<string, Set<string>>> {
+  const applied = new Map<string, Set<string>>();
   if (values.length === 0) return applied;
   // A withdrawal can stop a worker after dispatch. Only an explicit resend
   // that actually passes consent may clear that evidence.
@@ -326,7 +341,7 @@ async function persistDeliveries(
       created_at: v.createdAt instanceof Date ? v.createdAt.toISOString() : v.createdAt,
       updated_at: v.updatedAt instanceof Date ? v.updatedAt.toISOString() : v.updatedAt,
     }));
-    const result = await deps.db.execute<{ event_id: string } | { logged_count: number }>(sql`
+    const result = await deps.db.execute<{ event_id: string; destination_id: string }>(sql`
       WITH changed AS (
         INSERT INTO deliveries (
           workspace_id, destination_id, event_row_id, event_id, status, trust,
@@ -368,17 +383,21 @@ async function persistDeliveries(
         SELECT c.workspace_id, c.destination_id, c.id, c.event_id, 0, c.status, c.last_error, c.updated_at
         FROM changed c
         WHERE c.status = 'blocked_consent' OR (c.status = 'skipped' AND ${deps.logSkippedDeliveries !== false}::boolean)
-        RETURNING 1
       )
-      ${"replayIds" in opts ? sql`SELECT event_id FROM changed` : sql`SELECT count(*)::int AS logged_count FROM logged`}
+      SELECT event_id, destination_id FROM changed
+      ${"replayIds" in opts ? sql`` : sql`WHERE status = 'pending'`}
     `);
-    for (const row of result.rows) if ("event_id" in row) applied.add(row.event_id);
+    for (const { event_id, destination_id } of result.rows) {
+      const ids = applied.get(event_id);
+      if (ids) ids.add(destination_id);
+      else applied.set(event_id, new Set([destination_id]));
+    }
   }
   return applied;
 }
 
-export async function routeToDestination(deps: Deps, dest: DestinationRow, row: EventRow, opts: EventRouteOptions = {}): Promise<RouteDecision> {
-  const run = async (): Promise<RouteDecision> => {
+export async function routeToDestination(deps: Deps, dest: DestinationRow, row: EventRow, opts: EventRouteOptions = {}): Promise<RouteOutcome> {
+  const run = async (): Promise<RouteOutcome> => {
     const adapter = deps.adapters[dest.type];
     if (!adapter) return { kind: "skipped", reason: `no adapter for type ${dest.type}` };
     const now = nowOf(deps);
@@ -388,7 +407,10 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
       ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
       : false;
     const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
-    if (delivery) await persistDeliveries(deps, [delivery], opts);
+    if (delivery) {
+      const applied = await persistDeliveries(deps, [delivery], opts);
+      if (decision.kind === "pending" && !applied.get(row.eventId)?.has(dest.id)) return { kind: "left_alone" };
+    }
     return decision;
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(row.workspaceId, run);
@@ -396,7 +418,6 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
 
 type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
 type ReplayEvent = EventToRoute & { prior: Pick<typeof deliveries.$inferSelect, "id" | "status" | "trust"> | undefined };
-type ReplayDecision = RouteDecision | { kind: "left_alone" };
 
 /** Return decisions in input order for a wave of distinct event IDs. A consent refusal can preserve a previous receipt. */
 export async function routeEventsToDestination(
@@ -404,9 +425,9 @@ export async function routeEventsToDestination(
   dest: DestinationRow,
   eventsToRoute: readonly ReplayEvent[],
   mode: "failed" | "all",
-): Promise<ReplayDecision[]> {
+): Promise<RouteOutcome[]> {
   if (eventsToRoute.length === 0) return [];
-  const run = async (): Promise<ReplayDecision[]> => {
+  const run = async (): Promise<RouteOutcome[]> => {
     const adapter = deps.adapters[dest.type];
     if (!adapter) {
       const skipped: RouteDecision = { kind: "skipped", reason: `no adapter for type ${dest.type}` };
@@ -464,10 +485,10 @@ export async function routeEventsToDestination(
     const applied = await persistDeliveries(deps, deliveriesToWrite, { replayIds, mode });
     return decisions.map((decision, i) => {
       const { row, prior } = eventsToRoute[i]!;
-      if (decision.kind === "filtered" || applied.has(row.eventId)) return decision;
+      if (decision.kind === "filtered" || applied.get(row.eventId)?.has(dest.id)) return decision;
       // Report why this resend was refused without rewriting the locked receipt.
-      if (decision.kind === "blocked_consent" && prior && prior.trust <= row.trust
-        && (prior.status === "delivered" || prior.status === "maybe_delivered")) return decision;
+      if (mode === "all" && decision.kind === "blocked_consent" && prior && prior.trust <= row.trust
+        && (prior.status === "delivered" || prior.status === "maybe_delivered" || prior.status === "blocked_consent")) return decision;
       return { kind: "left_alone" };
     });
   };
@@ -475,9 +496,9 @@ export async function routeEventsToDestination(
 }
 
 /** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
-export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
+export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Routed[]> {
   if (eventsToRoute.length === 0) return [];
-  const run = async (): Promise<Record<string, RouteDecision["kind"]>[]> => {
+  const run = async (): Promise<Routed[]> => {
     const now = nowOf(deps);
     const rowByEventId = new Map<string, EventRow>();
     const toPlan: EventToPlan[] = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
@@ -510,15 +531,15 @@ export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRou
         updatedAt: now,
       };
     });
-    await persistDeliveries(deps, deliveriesToWrite, opts);
-    return planned.routed;
+    const applied = await persistDeliveries(deps, deliveriesToWrite, opts);
+    return planned.routed.map((routes, i) => routeReceipt(routes, applied.get(eventsToRoute[i]!.row.eventId)));
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(eventsToRoute[0]!.row.workspaceId, run);
 }
 
 /** Routes one stored event to every enabled destination of its workspace. */
-export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationRow[], opts: EventRouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>> {
-  const run = async (): Promise<Record<string, RouteDecision["kind"]>> => {
+export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationRow[], opts: EventRouteOptions = {}): Promise<Routed> {
+  const run = async (): Promise<Routed> => {
     const withdrawn = opts.withdrawn === undefined
       ? await withdrawalFor(deps, row.workspaceId, withdrawalKeysForEvent(row), row.occurredAt) ?? null
       : opts.withdrawn;
