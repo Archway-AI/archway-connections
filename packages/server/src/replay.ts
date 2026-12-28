@@ -18,15 +18,15 @@ export type ReplayResult = { examined: number; requeued: number; blocked_consent
 
 type ReplayRow = EventRow & { version: string; pastRetention: boolean; withdrawalKeys: string[] };
 class ReplayPageChanged extends Error {
-  readonly last: string;
-  readonly count: number;
+  readonly ids: string[];
   readonly busy: Set<string>;
+  readonly changed: string[];
 
-  constructor(page: EventRow[], busy: Set<string>) {
+  constructor(page: EventRow[], busy: Set<string>, changed: string[]) {
     super("Events changed during replay");
-    this.last = page.at(-1)!.id;
-    this.count = page.length;
+    this.ids = page.map(row => row.id);
     this.busy = busy;
+    this.changed = changed;
   }
 }
 
@@ -44,10 +44,14 @@ async function checkReplayPage(tx: Deps, workspaceId: string, page: EventRow[], 
     .orderBy(asc(events.id));
   const current = await (lock ? query.for(lock, { skipLocked: true }) : query);
   const versions = new Map(current.map(row => [row.id, row.version]));
-  if (rows.some(row => versions.get(row.id) !== row.version)) {
-    const busy = new Set(rows.filter(row => !versions.has(row.id)).map(row => row.id));
-    throw new ReplayPageChanged(page, busy);
+  const busy = new Set<string>();
+  const changed: string[] = [];
+  for (const row of rows) {
+    const version = versions.get(row.id);
+    if (version === undefined) busy.add(row.id);
+    else if (version !== row.version) changed.push(row.id);
   }
+  if (busy.size || changed.length) throw new ReplayPageChanged(page, busy, changed);
 }
 
 // A paused warehouse or migration candidate must drain before it can resume.
@@ -66,7 +70,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
   return runWithWorkspaceScope(dest.workspaceId, async () => {
     let committed: ReplayResult = { examined: 0, requeued: 0, blocked_consent: 0, skipped: 0, filtered: 0, left_alone: 0, past_retention: 0 };
     let after: string | null = null;
-    let busy: Set<string> | undefined;
+    let retry: { ids: string[]; busy: Set<string> } | undefined;
     for (;;) {
       const result = { ...committed };
       const next = await inTransaction(deps, async (tx): Promise<string | null> => {
@@ -82,23 +86,29 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           ) is true`,
         }).from(events)
           .leftJoin(destinations, eq(destinations.id, dest.id))
-          .where(and(eq(events.workspaceId, dest.workspaceId), gte(events.occurredAt, range.from), lte(events.occurredAt, range.to), after ? gt(events.id, after) : undefined))
+          .where(and(
+            eq(events.workspaceId, dest.workspaceId), gte(events.occurredAt, range.from), lte(events.occurredAt, range.to),
+            after ? gt(events.id, after) : undefined,
+            retry ? sql`${events.id} = ANY(${sql.param(retry.ids)}::uuid[])` : undefined,
+          ))
           .orderBy(asc(events.id)).limit(500);
-        if (page.length === 0) return null;
-        const last = page.at(-1)!.id;
+        // Keep the original cursor and count even if rows disappeared between attempts.
+        const count = retry?.ids.length ?? page.length;
+        if (count === 0) return null;
+        const last = retry?.ids.at(-1) ?? page.at(-1)!.id;
         if (!current || (!current.enabled && await requiresDrainBeforeResume(tx, current))) {
-          result.examined += page.length;
-          result.left_alone += page.length;
+          result.examined += count;
+          result.left_alone += count;
           return last;
         }
         // A route owns only future events. Even deliberate replay cannot send another route's history.
         const cutoff = current.eventFilter.handoff?.at ?? current.eventFilter.segment_since;
         const cutoffMs = cutoff ? new Date(cutoff).getTime() : null;
         const eligible = page
-          .filter(row => !busy?.has(row.id) && (cutoffMs === null || row.receivedAt.getTime() > cutoffMs))
+          .filter(row => !retry?.busy.has(row.id) && (cutoffMs === null || row.receivedAt.getTime() > cutoffMs))
           .map(row => ({ ...row, withdrawalKeys: withdrawalKeysForEvent(row) }));
-        result.examined += page.length - eligible.length;
-        result.left_alone += page.length - eligible.length;
+        result.examined += count - eligible.length;
+        result.left_alone += count - eligible.length;
         if (eligible.length === 0) return last;
         await lockReplayPeople(tx, dest.workspaceId, eligible);
         await checkReplayPage(tx, dest.workspaceId, page, eligible);
@@ -189,19 +199,19 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
         throw error;
       });
       if (next instanceof ReplayPageChanged) {
-        if (busy) {
-          committed.examined += next.count;
-          committed.left_alone += next.count;
-          after = next.last;
-          busy = undefined;
-          continue;
+        // Retry changed versions once with fresh consent. Freeze page membership
+        // so each later conflict excludes at least one of the original 500 rows.
+        if (!retry) {
+          retry = { ids: next.ids, busy: next.busy };
+        } else {
+          for (const id of next.busy) retry.busy.add(id);
+          for (const id of next.changed) retry.busy.add(id);
         }
-        busy = next.busy;
         continue;
       }
       if (!next) return committed;
       committed = result;
-      busy = undefined;
+      retry = undefined;
       after = next;
     }
   });

@@ -189,6 +189,41 @@ describe("replay while another transaction changes a delivery", () => {
     assert.deepEqual(rows, [{ status: "dead", attempts: 2 }, { status: "pending", attempts: 0 }]);
   });
 
+  it("requeues an unrelated failure after two different lock conflicts on the second page", async () => {
+    await post("replay_missing", clock.toISOString());
+    await post("replay_busy", clock.toISOString());
+    await post("replay_free", clock.toISOString());
+    await t.pool.query("delete from deliveries where event_id = 'replay_missing'");
+    await t.pool.query("update deliveries set status = 'dead', attempts = 3");
+    // These IDs sort ahead of the three ingested UUIDv7 rows and fill the first page.
+    await t.pool.query(`insert into events (id, workspace_id, source_id, event_id, event_name, type,
+        occurred_at, received_at, trust, consent_scope, payload, person_keys)
+      select ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid,
+        workspace_id, source_id, 'prior_event_' || n, event_name, type, occurred_at, received_at, trust, consent_scope,
+        payload || jsonb_build_object('event_id', 'prior_event_' || n), person_keys
+      from events cross join generate_series(1, 500) n where event_id = 'replay_free'`);
+    const state = async () => (await t.pool.query(`select
+      case when starts_with(event_id, 'prior_') then 'prior' else event_id end as name,
+      status, attempts, count(*)::int as n from deliveries group by 1, 2, 3 order by 1`)).rows;
+    const receipt = { examined: 503, blocked_consent: 0, skipped: 0, filtered: 0, past_retention: 0 };
+    const first = await t.db.transaction(async tx => {
+      // Only the missing delivery needs key share. The second lock conflicts at the final share check.
+      await tx.execute(sql`select id from events where event_id = 'replay_missing' for update`);
+      await tx.execute(sql`select id from events where event_id = 'replay_busy' for no key update`);
+      return replay("failed");
+    });
+    assert.equal(first.status, 200, first.text);
+    assert.deepEqual(first.json, { ...receipt, requeued: 501, left_alone: 2 });
+    const prior = { name: "prior", status: "pending", attempts: 0, n: 500 };
+    const free = { name: "replay_free", status: "pending", attempts: 0, n: 1 };
+    assert.deepEqual(await state(), [prior, { name: "replay_busy", status: "dead", attempts: 3, n: 1 }, free]);
+
+    const second = await replay("failed");
+    assert.equal(second.status, 200, second.text);
+    assert.deepEqual(second.json, { ...receipt, requeued: 2, left_alone: 501 });
+    assert.deepEqual(await state(), [prior, { ...free, name: "replay_busy" }, free, { ...free, name: "replay_missing" }]);
+  });
+
   it("does not wait for an event locked by enrichment when creating the first delivery", async () => {
     await post("replay_new_0001", clock.toISOString());
     await t.pool.query("delete from deliveries");
