@@ -209,6 +209,36 @@ test('disposable installs, replay, deferred upgrade and target CLI', { timeout: 
   assert.equal(await fileHashes(), files);
 });
 
+test('separate-owner bootstrap times out on a blocked CDP migration and cleans up', async () => {
+  const owner = 'blocked_migrator';
+  let name;
+  await assert.rejects(disposable(async ({ database, createRole }) => {
+    await createRole(owner);
+    const target = await database(owner);
+    name = target.name;
+    let blocker = await target.pool.connect();
+    // Release the lock even if bootstrap ignores its deadline.
+    const fallback = setTimeout(() => {
+      blocker.release(true);
+      blocker = null;
+    }, 5000);
+    const start = performance.now();
+    try {
+      await blocker.query("SELECT pg_advisory_lock(hashtextextended('connections:cdp:migrate', 0))");
+      await bootstrap(target, 'cdp', 1500);
+    } finally {
+      clearTimeout(fallback);
+      blocker?.release(true);
+      assert.ok(performance.now() - start < 4000, 'bootstrap exceeded its deadline tolerance');
+    }
+  }), { killed: true, signal: 'SIGKILL' });
+  await disposable(async ({ database, setup, createRole }) => {
+    await createRole(owner);
+    const { pool } = await database(setup);
+    assert.equal((await pool.query('SELECT 1 FROM pg_database WHERE datname=$1', [name])).rowCount, 0);
+  });
+});
+
 test('cleanup attempts all actions and preserves original failure', async () => {
   const errors = [];
   await assert.rejects(cleanup([() => { throw Error('drop failed'); }, () => errors.push('closed')]), AggregateError);
