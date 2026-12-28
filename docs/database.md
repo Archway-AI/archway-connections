@@ -25,10 +25,10 @@ The exported `rlsScopeSql` returns a complete guarded `DO` statement for use aft
 
 #### Deployment and rollback
 
-1. Verify migration `0047` on every primary database. Apply the C0 dual reader from the Step 5 release per the [warehouse upgrade procedure](warehouse-history.md#upgrade-existing-warehouses-after-retiring-legacy-writers) to each warehouse separately. Primary database migrations cannot change remote policies.
+1. Verify migration `0047` on every primary database. Apply the C0 dual reader from the Step 5 release per the [C0 warehouse upgrade procedure](warehouse-history.md#upgrade-warehouses-to-c0-dual-readers) to each warehouse separately. Primary database migrations cannot change remote policies.
 2. Drain dual-writing callers and recycle pooled sessions. Clear legacy defaults. Hold the build containing `0048` until old callers and rollback targets are retired. The migrator applies pending journal entries automatically.
 3. Verify runtime, journey, backup and recovery jobs. Use canonical dumps only on sources with `0047` or later. For older sources, use the compatible historical dump job to avoid silently losing rows under forced RLS. Compare per-workspace counts and content after restore.
-4. After the Step 5 rollback window closes, confirm that every writer uses canonical settings. Deploy `0049` and apply the [warehouse installer](warehouse-history.md) to every history target. Verify that legacy settings alone expose zero rows on each target.
+4. After the Step 5 writer rollback window closes, confirm that every writer uses canonical settings and obtain separate Step 6 approval. Only then deploy `0049` and follow the [C6 warehouse upgrade procedure](warehouse-history.md#upgrade-warehouses-to-c6-canonical-only-readers) for every history target. Verify that legacy settings alone expose zero rows on each target.
 5. Before rolling back writers, deploy a forward migration restoring dual readers on every primary and warehouse target. Restore compatible pre-auth functions before reverting outer callers. Verify reads and writes on both paths before resuming jobs.
 
 ### 3. Forward-Only Migrations

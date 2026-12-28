@@ -24,9 +24,15 @@ const result = await readWarehouseHistory(warehousePool, workspaceId, capture.ob
 
 The host owns scheduling and retries. A failed target transaction leaves its prior snapshot intact. Retry with the same selection. A retry at the same instant replaces that observation atomically. A later run captures the current state. The writer rejects an older clock to prevent labeling current data as an earlier observation. The reader returns the latest committed observation at or before the requested instant, or null before the first capture. An empty observation is authoritative.
 
-## Upgrade existing warehouses after retiring legacy writers
+## Upgrade warehouses to C0 dual readers
 
-Inventory each host's warehouse pools, scheduled jobs and restore targets. Confirm all writers and readers use `app.workspace_id` before installing the C6 helper. The primary database migrations cover only the source. For each existing v1 destination, pause captures and run `await warehousePool.query(WAREHOUSE_HISTORY_V1_SQL)` from the updated module above as the original warehouse owner. The host runs this SQL directly. Send the entire string as one query so PostgreSQL commits the policy changes together. Retry the same call after a failure. It preserves observations and erasure markers.
+Use the warehouse installer from the Step 5 release that contains the C0 dual-reader helper. Do not use the C6 installer below for this step. Inventory each host's warehouse pools, scheduled jobs and restore targets. Pause captures and run the C0 release's `WAREHOUSE_HISTORY_V1_SQL` as the original warehouse owner on each destination. Send the entire string as one query and retry after a failure. Primary database migrations do not change remote policies.
+
+Using a non-superuser runtime login without BYPASSRLS, verify six active `workspace` policies and a known observation. In separate transactions, set only `app.workspace_id` and then only `archway.workspace_id` to the workspace UUID. Each key must independently expose that observation, including through the traits view. Record each host, target and result before resuming captures. Repeat after restoring an older backup.
+
+## Upgrade warehouses to C6 canonical-only readers
+
+After the Step 5 writer rollback window closes and Step 6 is separately approved, use the C6 installer in this release. Inventory each host's warehouse pools, scheduled jobs and restore targets. Confirm all writers and readers use `app.workspace_id` before installing the C6 helper. The primary database migrations cover only the source. For each existing v1 destination, pause captures and run `await warehousePool.query(WAREHOUSE_HISTORY_V1_SQL)` from the updated module above as the original warehouse owner. The host runs this SQL directly. Send the entire string as one query so PostgreSQL commits the policy changes together. Retry the same call after a failure. It preserves observations and erasure markers.
 
 The helper grants execution to callers with schema access. Keep schema creation rights with the owner. A separate runtime role needs schema usage and its existing table and view privileges. Verify with a non-superuser runtime login without BYPASSRLS.
 

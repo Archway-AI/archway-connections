@@ -6,7 +6,7 @@ LANGUAGE plpgsql
 STABLE
 SECURITY INVOKER
 PARALLEL RESTRICTED
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   RETURN NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.workspace_id', true)), '')::uuid;
@@ -19,7 +19,7 @@ LANGUAGE plpgsql
 STABLE
 SECURITY INVOKER
 PARALLEL RESTRICTED
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.system_scope', true), ''));

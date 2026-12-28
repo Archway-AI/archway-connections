@@ -193,14 +193,14 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           provolatile: "s",
           prosecdef: false,
           proparallel: "r",
-          proconfig: ["search_path=pg_catalog"],
+          proconfig: ["search_path=pg_catalog, pg_temp"],
         },
         {
           proname: "archway_workspace_id",
           provolatile: "s",
           prosecdef: false,
           proparallel: "r",
-          proconfig: ["search_path=pg_catalog"],
+          proconfig: ["search_path=pg_catalog, pg_temp"],
         },
       ]);
 

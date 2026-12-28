@@ -514,7 +514,7 @@ $$;
 
 CREATE FUNCTION public.archway_is_system_scope() RETURNS boolean
     LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.system_scope', true), ''));
@@ -931,7 +931,7 @@ $$;
 
 CREATE FUNCTION public.archway_workspace_id() RETURNS uuid
     LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 BEGIN
   RETURN NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.workspace_id', true)), '')::uuid;

@@ -36,7 +36,7 @@ function through(t: TestContext, version: string) {
   return folder;
 }
 
-async function catalog(db: Fixture) {
+async function catalog(db: Fixture, retired = false) {
   const { rows } = await db.runtimePool.query<{ proname: string; prosrc: string; prosecdef: boolean; owned: boolean; proconfig: string[]; provolatile: string; proparallel: string }>(`
     SELECT proname, prosrc, prosecdef, proowner, proacl, proconfig, provolatile, proparallel, proisstrict, proleakproof,
            proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS owned,
@@ -50,7 +50,7 @@ async function catalog(db: Fixture) {
   assert.equal(rows.filter(r => r.prosecdef).length, 9);
   for (const row of rows) {
     assert.equal(row.owned, true);
-    assert.deepEqual(row.proconfig, ["search_path=pg_catalog"]);
+    assert.deepEqual(row.proconfig, [retired && !row.prosecdef ? "search_path=pg_catalog, pg_temp" : "search_path=pg_catalog"]);
     assert.equal(row.provolatile, row.prosecdef ? "v" : "s");
     assert.equal(row.proparallel, row.prosecdef ? "u" : "r");
   }
@@ -59,7 +59,7 @@ async function catalog(db: Fixture) {
 
 async function verifyLatest(db: Fixture) {
   await assertNoLegacy(db.runtimePool);
-  const rows = await catalog(db);
+  const rows = await catalog(db, true);
   for (const { proname, prosrc, prosecdef } of rows) {
     const start = snapshot.indexOf(`CREATE FUNCTION public.${proname}(`);
     assert.ok(start >= 0, proname);
@@ -185,6 +185,16 @@ it("C6 upgrades populated 0047 through 0048 and preserves definitions on retry a
     assert.equal(prosrc, ddl.split("AS $$")[1]!.split("$$;")[0], proname);
   }
   await verifyPreserved();
+  const ledger = async () => (await owner.query("SELECT * FROM drizzle.__drizzle_migrations ORDER BY id")).rows;
+  const c5Ledger = await ledger();
+  assert.equal(c5Ledger.length, journal.entries.length - 1);
+  const failedRetirement = through(t, "0049");
+  writeFileSync(join(failedRetirement, "0049_retire_legacy_scope_readers.sql"),
+    retirementSql + "\n--> statement-breakpoint\nSELECT 1/0;");
+  await assert.rejects(runMigrations(db.runtimeDb, failedRetirement), sqlState("22012"));
+  assert.deepEqual(await catalog(db), c5);
+  assert.deepEqual(await ledger(), c5Ledger);
+  await verifyPreserved();
   await runMigrations(db.runtimeDb);
   const upgraded = await verifyLatest(db);
   const guardStart = forwardSql.indexOf("  IF pg_catalog.btrim");
@@ -192,10 +202,12 @@ it("C6 upgrades populated 0047 through 0048 and preserves definitions on retry a
   assert.ok(guardStart >= 0 && guardEnd > guardStart);
   const guard = forwardSql.slice(guardStart, guardEnd + "  END IF;\n".length);
   for (const writer of c5.filter(r => r.prosecdef)) {
+    assert.ok(writer.prosrc.includes(guard), writer.proname);
     const body = writer.prosrc.replace(guard, "");
     assert.equal(upgraded.find(r => r.proname === writer.proname)?.prosrc, body, writer.proname);
   }
-  assert.deepEqual(upgraded.map(({ prosrc: _, ...metadata }) => metadata), initial.map(({ prosrc: _, ...metadata }) => metadata));
+  assert.deepEqual(upgraded.map(({ prosrc: _, proconfig: _config, ...metadata }) => metadata),
+    initial.map(({ prosrc: _, proconfig: _config, ...metadata }) => metadata));
   await verifyPreserved();
   await owner.query(retirementSql);
   assert.deepEqual(await verifyLatest(db), upgraded);
