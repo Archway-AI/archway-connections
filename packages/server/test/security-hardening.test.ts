@@ -441,6 +441,7 @@ for a in "$@"; do case "$a" in --file=*) printf 'PGDMP' > "\${a#--file=}";; esac
 `,
       );
       chmodSync(join(stubs, "pg_dump"), 0o755);
+      writeFileSync(join(stubs, "psql"), "#!/bin/sh\necho t\n", { mode: 0o755 });
       writeFileSync(
         join(stubs, "pg_restore"),
         `#!/bin/sh

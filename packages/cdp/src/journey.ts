@@ -892,10 +892,10 @@ export interface JourneyQueryExecutor {
 }
 
 /** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
-export interface JourneySqlClient extends JourneyQueryExecutor {
-  /** Optional pool checkout for pinning multi-statement transactions (present on `pg.Pool`). */
-  connect?(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }>;
-}
+export type JourneySqlClient = JourneyQueryExecutor & (
+  | { connect(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }> }
+  | { getTransactionStatus(): string | null }
+);
 
 /** Postgres 18 SKIP LOCKED runtime for live journey runs, exit-rule retraction, and version-pinned wakeups. */
 export class PostgresJourneyRunner {
@@ -911,12 +911,18 @@ export class PostgresJourneyRunner {
 
   private async withScopedTx<T>(scope: JourneyRlsScope, fn: (client: JourneyQueryExecutor) => Promise<T>): Promise<T> {
     const scopeSql = journeyRlsScopeSql(scope);
-    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
-    const pooledClient = isPool ? await this.sql.connect!() : null;
+    // pg.Client also exposes connect(). Only take ownership of an idle pinned client.
+    const pinned = "getTransactionStatus" in this.sql;
+    if (pinned && this.sql.getTransactionStatus() !== "I") {
+      throw new Error("PostgresJourneyRunner requires an idle PostgreSQL client");
+    }
+    const pooledClient = pinned ? null : await this.sql.connect();
     const client: JourneyQueryExecutor = pooledClient ?? this.sql;
-    let broken = false;
+    // Rollback restores session-level legacy settings, so discard rejected checkouts.
+    let broken = true;
     try {
       await client.query(`BEGIN; ${scopeSql}`);
+      broken = false;
       const result = await fn(client);
       await client.query("COMMIT");
       return result;

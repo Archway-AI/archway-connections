@@ -117,6 +117,14 @@ async function readPriorGucs(tx: DbTx): Promise<PriorGucs> {
   return res.rows[0]!;
 }
 
+async function checkScopeReuse(tx: DbTx): Promise<void> {
+  // Return a result instead of raising in SQL so the caller can still use its transaction.
+  const clean = await tx.execute(sql`SELECT 1 WHERE ${sql.raw(LEGACY_SCOPE_EMPTY_SQL)}`);
+  if (!clean.rowCount) {
+    throw Object.assign(new Error("incompatible legacy RLS scope"), { code: "22023" });
+  }
+}
+
 async function restorePriorGucs(tx: DbTx, prior: PriorGucs): Promise<void> {
   // A false guard skips both volatile calls. Throw inside the savepoint so
   // rollback also undoes the incompatible writer.
@@ -157,7 +165,9 @@ export async function withWorkspaceScope<T>(
   }
   const activeTxScope = txScopes.get(db);
   if (!config && sameScope(activeTxScope, target) && sameScope(currentRlsScope(), target)) {
-    return runWithWorkspaceScope(normalized, () => fn(db as unknown as DbTx));
+    const tx = db as unknown as DbTx;
+    await checkScopeReuse(tx);
+    return runWithWorkspaceScope(normalized, () => fn(tx));
   }
   if (activeTxScope?.kind === "workspace" && activeTxScope.workspaceId !== normalized) {
     throw new Error(
@@ -199,7 +209,9 @@ export async function withSystemScope<T>(
   }
   const activeTxScope = txScopes.get(db);
   if (!config && sameScope(activeTxScope, target) && sameScope(currentRlsScope(), target)) {
-    return runWithSystemScope(() => fn(db as unknown as DbTx));
+    const tx = db as unknown as DbTx;
+    await checkScopeReuse(tx);
+    return runWithSystemScope(() => fn(tx));
   }
   if (activeTxScope?.kind === "workspace") {
     throw new Error(

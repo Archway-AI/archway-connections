@@ -166,6 +166,7 @@ jobs:
           --health-timeout=3s
           --health-retries=20
     env:
+      ARCHWAY_REQUIRE_PG18_BACKUP_DRILL: "1"
       TEST_DATABASE_ADMIN_URL: postgresql://postgres:dev@127.0.0.1:5432/postgres
       TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
     steps:
@@ -178,6 +179,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install PostgreSQL 18 clients for backup drills
+        run: |
+          if [ ! -x /usr/lib/postgresql/18/bin/pg_dump ]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client-18
+          fi
       - run: pnpm test
         env:
           NODE_OPTIONS: --test-shard=${{ matrix.shard }}/6

@@ -553,24 +553,3 @@ END;
 $$;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION public.archway_lookup_shopify_shop_workspace(text) FROM PUBLIC;
---> statement-breakpoint
--- Grant narrow lookup helpers to existing runtime/worker roles automatically on upgrade.
-DO $$
-DECLARE
-  r text;
-BEGIN
-  FOREACH r IN ARRAY ARRAY['connections_runtime', 'connections_worker'] LOOP
-    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r) THEN
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_workspace(text) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_list_workspaces(uuid[]) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_create_workspace(text, text, text) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_source_by_key_hash(text, boolean) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_engine_source_by_shop(text) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_source_by_id(uuid, text) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_link_domain_config(text, text) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_short_link(text, text, text, timestamptz) TO %I', r);
-      EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.archway_lookup_shopify_shop_workspace(text) TO %I', r);
-    END IF;
-  END LOOP;
-END
-$$;

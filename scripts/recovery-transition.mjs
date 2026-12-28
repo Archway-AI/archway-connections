@@ -15,7 +15,7 @@ assert.ok(admin?.hostname === "127.0.0.1" && !admin.password && !admin.search &&
 const roots = process.argv.slice(2);
 assert.equal(roots.length, 3, "Pass the private, upstream and proposed checkouts, in that order.");
 const [previous, upstream, next] = roots.map(root => file => import(resolve(root, "packages/server", file)));
-const { createTestApp } = await next("test/helpers.ts");
+const { createTestApp, createTestDb } = await next("test/helpers.ts");
 const { createApp } = await next("src/app.ts");
 const { createDb, runCdpMigrations, runStartupMigrations } = await next("src/db/client.ts");
 const command = promisify(execFile);
@@ -76,18 +76,28 @@ async function copyBusinessData(source, target) {
   await restore;
 }
 
-async function verify(pool, cdp) {
-  assert.deepEqual(await history(pool), expected);
-  const routines = await pool.query(`
-    SELECT proname, prosrc, prosecdef FROM pg_proc
+async function scopeDefinitions(pool) {
+  const { rows } = await pool.query(`
+    SELECT proname, pg_get_functiondef(oid) AS definition FROM pg_proc
     WHERE pronamespace = 'public'::regnamespace AND (proname LIKE 'archway_lookup_%'
       OR proname IN ('archway_workspace_id','archway_is_system_scope','archway_list_workspaces','archway_create_workspace'))
+    ORDER BY proname
   `);
-  assert.equal(routines.rowCount, 11);
-  for (const { proname, prosrc, prosecdef } of routines.rows) {
-    if (prosecdef) assert.doesNotMatch(prosrc, /set_config\('archway\./, proname);
-    else assert.match(prosrc, /current_setting\('archway\./, proname);
-  }
+  assert.equal(rows.length, 11);
+  return rows;
+}
+
+const reference = await createTestDb();
+let expectedDefinitions;
+try {
+  expectedDefinitions = await scopeDefinitions(reference.pool);
+} finally {
+  await reference.drop();
+}
+
+async function verify(pool, cdp) {
+  assert.deepEqual(await history(pool), expected);
+  assert.deepEqual(await scopeDefinitions(pool), expectedDefinitions);
   const index = await pool.query(`
     SELECT indisvalid, indisready, pg_get_indexdef(indexrelid) AS definition
     FROM pg_index WHERE indexrelid = 'public.attribution_links_key_ix'::regclass
@@ -210,6 +220,7 @@ for (const cdp of [false, true]) {
     await erasePerson(source.deps, workspaceId, { user_id: "erased" });
     const target = await createTestApp({ adapters: ADAPTERS });
     ctx.after(() => target.drop());
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     if (cdp) {
       const sourceClient = createDb(source.runtimeUrl);
       try {
@@ -228,6 +239,7 @@ for (const cdp of [false, true]) {
         from cdp_custom_object_types where workspace_id=$1 and slug in ('visits','times')`, [workspaceId, person]);
     }
     const original = await history(source.pool);
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     const canonical = await history(target.pool);
     assert.deepEqual(canonical, expected);
     // Check each source claim against the target's immutable SQL, including
@@ -237,6 +249,7 @@ for (const cdp of [false, true]) {
     assert.equal(original.length, sourceVersions.length);
     const before = await state(source.pool);
     await copyBusinessData(source, target);
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     assert.deepEqual(await state(target.pool), before);
     await restart(target.runtimeUrl, cdp);
     const restored = await state(target.pool);

@@ -348,6 +348,22 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
 
       const incompatible = (err: unknown) => sqlState(err) === "22023";
       const unexpected = async () => assert.fail("mixed scope reached callback");
+      await withWorkspaceScope(runtimeConn.db, wsA, async outer => {
+        await outer.execute(sql`SET LOCAL archway.system_scope = '0'`);
+        await assert.rejects(withWorkspaceScope(outer, wsA, unexpected), incompatible);
+        const prior = await outer.execute(sql`SELECT current_setting('archway.system_scope') AS system`);
+        assert.equal(prior.rows[0]!.system, "0");
+        await outer.execute(sql`SET LOCAL archway.system_scope = ''`);
+        await assertScope(outer, wsA, "0");
+      });
+      await withSystemScope(workerConn.db, async outer => {
+        await outer.execute(sql`SELECT set_config('archway.workspace_id', ${wsB}, true)`);
+        await assert.rejects(withSystemScope(outer, unexpected), incompatible);
+        const prior = await outer.execute(sql`SELECT current_setting('archway.workspace_id') AS workspace`);
+        assert.equal(prior.rows[0]!.workspace, wsB);
+        await outer.execute(sql`SET LOCAL archway.workspace_id = ''`);
+        await assertScope(outer, "", "1");
+      });
       for (const [key, value] of [["archway.workspace_id", wsA], ["archway.system_scope", "0"], ["archway.system_scope", "1"]] as const) {
         await workerConn.db.transaction(async outer => {
           await outer.execute(sql`SELECT set_config(${key}, ${value}, true)`);

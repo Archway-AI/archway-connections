@@ -1,6 +1,6 @@
 #!/bin/sh
 # Nightly backup: a custom-format Postgres dump of the connections database and an optional ClickHouse BACKUP of its database, 14 days kept.
-# Needs: pg_dump and pg_restore on PATH, DATABASE_URL in the environment (and curl + CLICKHOUSE_URL when ClickHouse is enabled). Writes under BACKUP_DIR (default /var/backups/connections).
+# Needs: psql, pg_dump and pg_restore on PATH, DATABASE_URL in the environment (and curl + CLICKHOUSE_URL when ClickHouse is enabled). Writes under BACKUP_DIR (default /var/backups/connections).
 # ClickHouse writes its own backups to the `backups` disk (clickhouse-backups.xml), which maps to CLICKHOUSE_BACKUP_DIR (default /var/backups/clickhouse). That directory must be
 # writable by the user running this script, or the 14 day prune below fails (see deploy/single-host/README.md).
 # Exit status: 0 only when the dump, archive verification, optional ClickHouse backup and prunes succeeded. A failed prune is reported on stderr and fails the unit, so it shows in `systemctl status`.
@@ -56,6 +56,12 @@ uri_decode() {
 pgpass_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'
 }
+
+# A libpq service can replace PGOPTIONS, including our system scope.
+if [ -n "${PGSERVICE:-}" ] || [ -n "${PGSERVICEFILE:-}" ]; then
+  echo "backup: unset PGSERVICE and PGSERVICEFILE before backing up" >&2
+  exit 1
+fi
 
 # A URI or inherited option that narrows scope can silently produce a partial dump.
 case "$(printf '%s' "${PGOPTIONS:-}" | tr -d '\\' | tr '[:upper:]-' '[:lower:]_')" in
@@ -271,13 +277,18 @@ TMP_DUMP="$(mktemp "$BACKUP_DIR/.postgres-$STAMP.tmp.XXXXXX")"
 chmod 600 "$TMP_DUMP"
 FINAL_DUMP="$BACKUP_DIR/postgres-$STAMP-$$.dump"
 
-if [ -n "$TMP_PGPASS" ]; then
-  PGPASSFILE="$TMP_PGPASS" PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1" \
-    pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"
-else
-  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1" \
-    pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"
-fi
+(
+  if [ -n "$TMP_PGPASS" ]; then
+    export PGPASSFILE="$TMP_PGPASS"
+  fi
+  export PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1"
+  if ! scope="$(psql -XAtw -v ON_ERROR_STOP=1 --dbname "$PG_DSN" \
+    -c "SELECT pg_catalog.current_setting('app.system_scope', true) = '1' AND public.archway_is_system_scope()")" || [ "$scope" != t ]; then
+    echo "backup: source requires 0047 or later and effective system scope" >&2
+    exit 1
+  fi
+  pg_dump --enable-row-security --format=custom --file="$TMP_DUMP" "$PG_DSN"
+)
 
 # Validate the completed custom-format archive before atomic publication.
 pg_restore --list "$TMP_DUMP" >/dev/null

@@ -3,7 +3,8 @@
 -- Purpose:
 --   Separate schema ownership/migrations (owner role) from:
 --     1. `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`): ordinary workspace-scoped HTTP API
---        traffic. Fails closed unless a transaction binds `app.workspace_id` with `app.system_scope = '0'`.
+--        traffic. C5 writers bind `app.workspace_id` with `app.system_scope = '0'` locally.
+--        Readers accept both canonical and legacy keys until Step 6.
 --        EXPLICITLY DENIED cross-workspace system scope (`public.archway_is_system_scope()` returns
 --        `false` even if `connections_runtime` executes `SET LOCAL app.system_scope = '1'`).
 --        Pre-auth lookups run strictly through narrow `SECURITY DEFINER` lookup functions.

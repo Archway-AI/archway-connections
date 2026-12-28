@@ -18,6 +18,7 @@ const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.jso
 };
 const migrations = readMigrationFiles({ migrationsFolder: MIGRATIONS_DIR });
 const writers = "0048_canonical_scope_writers.sql";
+const priorSql = readFileSync(new URL("../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url), "utf8");
 const forwardSql = readFileSync(new URL("../migrations/0048_canonical_scope_writers.sql", import.meta.url), "utf8");
 const snapshot = readFileSync(new URL("../db/schema.sql", import.meta.url), "utf8");
 
@@ -96,38 +97,92 @@ it("C5 rolls back a failed populated 0047 upgrade, retries and preserves install
   t.after(() => db.drop());
   const owner = db.runtimePool;
   const { rows } = await owner.query("SELECT id FROM public.archway_create_workspace('upgrade','Upgrade')");
+  await db.pool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
+        CREATE ROLE connections_worker NOLOGIN NOINHERIT NOBYPASSRLS;
+      END IF;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN
+      NULL;
+    END $$`);
+  const privileges = async () => (await owner.query(`
+    SELECT has_function_privilege('connections_worker', p.oid, 'EXECUTE') AS worker,
+           EXISTS (SELECT 1 FROM aclexplode(p.proacl) WHERE grantee = 0) AS public_access
+    FROM pg_proc p WHERE p.oid = 'public.archway_lookup_workspace(text)'::regprocedure`)).rows;
+  await owner.query("GRANT EXECUTE ON FUNCTION public.archway_lookup_workspace(text) TO connections_worker");
+  assert.deepEqual(await privileges(), [{ worker: true, public_access: false }]);
+  await owner.query("REVOKE EXECUTE ON FUNCTION public.archway_lookup_workspace(text) FROM connections_worker");
   const initial = await catalog(db);
+  for (const { proname, prosrc } of initial) {
+    const ddl = priorSql.split(`CREATE OR REPLACE FUNCTION public.${proname}(`)[1]!;
+    assert.equal(prosrc, ddl.split("AS $$")[1]!.split("$$;")[0], proname);
+  }
   await runCdpMigrations(db.runtimeDb, { through: "0029" });
   assert.deepEqual(await catalog(db), initial);
+  await withSystemScope(db.runtimeDb, async tx => {
+    await tx.execute(sql`
+      INSERT INTO cdp_profiles(workspace_id,profile_id) SELECT id,uuidv7() FROM workspaces;
+      INSERT INTO cdp_custom_object_types(workspace_id,slug,name)
+        SELECT id,types.slug,types.slug FROM workspaces CROSS JOIN (VALUES ('visits'),('products')) AS types(slug);
+      INSERT INTO cdp_custom_object_records(workspace_id,object_type_id,record_id,profile_id)
+        SELECT workspace_id,object_type_id,slug,CASE WHEN slug = 'visits' THEN profile_id END
+        FROM cdp_custom_object_types JOIN cdp_profiles USING(workspace_id)
+    `);
+  });
+  const populated = async () => ({
+    profiles: (await db.pool.query("SELECT * FROM cdp_profiles ORDER BY profile_id")).rows,
+    types: (await db.pool.query("SELECT * FROM cdp_custom_object_types ORDER BY slug")).rows,
+    records: (await db.pool.query("SELECT * FROM cdp_custom_object_records ORDER BY record_id")).rows,
+    claims: (await owner.query("SELECT * FROM cdp_schema_migrations ORDER BY name")).rows,
+  });
+  const before = await populated();
+  assert.equal(before.profiles.length, 1);
+  assert.equal(before.types.length, 2);
+  assert.equal(before.records.length, 2);
+  assert.deepEqual(before.records.map(({ record_id, profile_id }) => ({ record_id, profile_id })), [
+    { record_id: "products", profile_id: null },
+    { record_id: "visits", profile_id: before.profiles[0].profile_id },
+  ]);
+  assert.deepEqual(before.claims.map(row => row.name), [
+    "0011_cdp_v1_1a_composable_core.sql",
+    "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
+    "0013_cdp_cohort_consent.sql",
+    "0014_cdp_lists.sql",
+    "0027_cdp_campaigns_parity.sql",
+    "0028_cdp_identities_lower_uuid_idx.sql",
+    "0029_frequency_caps_and_stripe_idx.sql",
+  ]);
+  const verifyPreserved = async () => {
+    assert.deepEqual(await privileges(), [{ worker: false, public_access: false }]);
+    assert.deepEqual(await populated(), before);
+  };
+  await verifyPreserved();
 
   const broken = through(t, "0048");
   const file = join(broken, writers);
   writeFileSync(file, forwardSql + "\n--> statement-breakpoint\nSELECT 1/0;");
   await assert.rejects(runMigrations(db.runtimeDb, broken), sqlState("22012"));
   assert.deepEqual(await catalog(db), initial);
+  await verifyPreserved();
   assert.equal((await owner.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows[0].n, journal.entries.length - 1);
   await runMigrations(db.runtimeDb);
   const upgraded = await verifyLatest(db);
   assert.deepEqual(upgraded.filter(r => !r.prosecdef), initial.filter(r => !r.prosecdef));
   assert.deepEqual(upgraded.map(({ prosrc: _, ...metadata }) => metadata), initial.map(({ prosrc: _, ...metadata }) => metadata));
-  await withSystemScope(db.runtimeDb, async tx => {
-    await tx.execute(sql`
-      INSERT INTO cdp_profiles(workspace_id,profile_id) SELECT id,uuidv7() FROM workspaces;
-      INSERT INTO cdp_custom_object_types(workspace_id,slug,name) SELECT id,'visits','Visits' FROM workspaces;
-      INSERT INTO cdp_custom_object_records(workspace_id,object_type_id,record_id,profile_id)
-        SELECT workspace_id,object_type_id,'visit',profile_id
-        FROM cdp_custom_object_types JOIN cdp_profiles USING(workspace_id)
-    `);
-  });
+  await verifyPreserved();
+  await owner.query(forwardSql);
+  assert.deepEqual(await verifyLatest(db), upgraded);
+  await verifyPreserved();
   await owner.query("CREATE TABLE cdp_klaviyo_test_jobs (bad_shape int)");
   await assert.rejects(runCdpMigrations(db.runtimeDb), sqlState("42P07"));
-  assert.equal((await owner.query("SELECT * FROM cdp_schema_migrations")).rowCount, 7);
+  await verifyPreserved();
   assert.deepEqual(await verifyLatest(db), upgraded);
   await owner.query("DROP TABLE cdp_klaviyo_test_jobs");
   await runCdpMigrations(db.runtimeDb);
   await withSystemScope(db.runtimeDb, async tx => {
-    const types = await tx.execute(sql`SELECT slug,has_profile_link FROM cdp_custom_object_types`);
-    assert.deepEqual(types.rows, [{ slug: "visits", has_profile_link: true }]);
+    const types = await tx.execute(sql`SELECT slug,has_profile_link FROM cdp_custom_object_types ORDER BY slug`);
+    assert.deepEqual(types.rows, [{ slug: "products", has_profile_link: false }, { slug: "visits", has_profile_link: true }]);
   });
   assert.deepEqual(await verifyLatest(db), upgraded);
   assert.deepEqual((await owner.query("SELECT id FROM public.archway_lookup_workspace('upgrade')")).rows, rows);
