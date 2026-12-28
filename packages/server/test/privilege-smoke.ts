@@ -78,21 +78,30 @@ export function composeLogins(target: string | URL, runtime: string, worker: str
 }
 
 export async function preflight(pool: pg.Pool, role: string) {
-  await pool.query("SET statement_timeout = '10s'");
-  const { rows } = await pool.query(`
-    SELECT session_user, current_user, rolcanlogin, rolinherit, rolsuper, rolbypassrls,
-      rolcreatedb, rolcreaterole, rolreplication,
-      datdba = r.oid AS owns_db, relowner = r.oid AS owns_table,
-      row_security_active(c.oid) AS active
-    FROM pg_roles r CROSS JOIN pg_database d CROSS JOIN pg_class c
-    WHERE r.rolname = current_user AND d.datname = current_database()
-      AND c.oid = 'public.sources'::regclass`);
-  assert.deepEqual(rows, [{
-    session_user: role, current_user: role, rolcanlogin: true, rolinherit: false, rolsuper: false,
-    rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false,
-    owns_db: false, owns_table: false, active: true,
-  }]);
-  await assert.rejects(pool.query("CREATE TEMP TABLE gate_temp (id int)"), { code: "42501" });
+  pool.options.statement_timeout = 10_000;
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query<{ pid: number }>(`
+      SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout,
+        session_user, current_user, rolcanlogin, rolinherit, rolsuper, rolbypassrls,
+        rolcreatedb, rolcreaterole, rolreplication,
+        datdba = r.oid AS owns_db, relowner = r.oid AS owns_table,
+        row_security_active(c.oid) AS active
+      FROM pg_roles r CROSS JOIN pg_database d CROSS JOIN pg_class c
+      WHERE r.rolname = current_user AND d.datname = current_database()
+        AND c.oid = 'public.sources'::regclass`);
+    const { pid, ...identity } = rows[0]!;
+    assert.deepEqual(identity, {
+      timeout: "10s",
+      session_user: role, current_user: role, rolcanlogin: true, rolinherit: false, rolsuper: false,
+      rolbypassrls: false, rolcreatedb: false, rolcreaterole: false, rolreplication: false,
+      owns_db: false, owns_table: false, active: true,
+    });
+    await assert.rejects(client.query("CREATE TEMP TABLE gate_temp (id int)"), { code: "42501" });
+    return pid;
+  } finally {
+    client.release();
+  }
 }
 
 async function deniedInsert(pool: pg.Pool, workspace: string, scope?: string) {
@@ -147,8 +156,9 @@ async function probe(
   worker: ReturnType<typeof createDb>,
   expected: readonly string[],
 ) {
-  await preflight(api.pool, expected[0]!);
-  await preflight(worker.pool, expected[1]!);
+  const apiPid = await preflight(api.pool, expected[0]!);
+  const workerPid = await preflight(worker.pool, expected[1]!);
+  const session = sql`SELECT pg_backend_pid() AS pid, current_setting('statement_timeout') AS timeout`;
   const a = randomUUID(), b = randomUUID(), sourceA = randomUUID(), sourceB = randomUUID();
   const parents = {
     text: "INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'A'), ($3, $4, 'B')",
@@ -156,8 +166,10 @@ async function probe(
     query_timeout: 10_000,
   };
   await admin.query(parents);
-  await withWorkspaceScope(api.db, a, tx =>
-    tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceA}, ${a}, 'http', 'smoke-a')`));
+  await withWorkspaceScope(api.db, a, async tx => {
+    assert.deepEqual((await tx.execute(session)).rows, [{ pid: apiPid, timeout: "10s" }]);
+    await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceA}, ${a}, 'http', 'smoke-a')`);
+  });
   await withWorkspaceScope(api.db, b, async tx => {
     await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceB}, ${b}, 'http', 'smoke-b')`);
     const rows = await tx.execute(sql`SELECT id FROM sources WHERE id IN (${sourceA}, ${sourceB})`);
@@ -178,7 +190,11 @@ async function probe(
   for (const connection of [api, worker]) {
     const hidden = [{ system: false, a: false, b: false }];
     assert.deepEqual((await connection.db.execute(visibility)).rows, hidden);
-    const scoped = await withSystemScope(connection.db, tx => tx.execute(visibility));
+    const scoped = await withSystemScope(connection.db, async tx => {
+      const pid = connection === worker ? workerPid : apiPid;
+      assert.deepEqual((await tx.execute(session)).rows, [{ pid, timeout: "10s" }]);
+      return tx.execute(visibility);
+    });
     assert.deepEqual(scoped.rows, connection === worker ? [{ system: true, a: true, b: true }] : hidden);
   }
 }

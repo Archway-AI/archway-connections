@@ -50,6 +50,12 @@ async function provisionAliases(pool: pg.Pool, runtime: string, worker: string, 
     await pool.query(`CREATE ROLE ${role} NOINHERIT`);
     owned.push(role);
   }
+  try {
+    await pool.query("CREATE ROLE connections_worker NOLOGIN NOINHERIT");
+    owned.push("connections_worker");
+  } catch (error) {
+    if ((error as pg.DatabaseError).code !== "42710") throw error;
+  }
   await pool.query(`GRANT connections_worker TO ${worker}`);
   return SETUP_APP_ROLE_SQL.replaceAll("connections_runtime", runtime).replaceAll("connections_worker", worker);
 }
@@ -490,6 +496,22 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           src_count: 0,
         });
       });
+    });
+
+    it("cancels a blocked runtime query on a replacement connection within the smoke deadline", { timeout: 60_000 }, async () => {
+      const blocker = await t.pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("LOCK TABLE public.sources IN ACCESS EXCLUSIVE MODE");
+        const client = await runtimeConn.pool.connect();
+        client.release(true);
+        await assert.rejects(runtimeConn.pool.query("SELECT 1 FROM public.sources"), {
+          code: "57014",
+          message: /statement timeout/,
+        });
+      } finally {
+        blocker.release(true);
+      }
     });
   });
 

@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { createDb } from '../packages/server/src/db/client.ts';
 import { capture, differences, serializePrivilegeManifest } from './db-privileges.mjs';
 import { readPrivilegeManifest } from './db-privilege-reader.mjs';
-import { assertPrivilegeContract } from './privilege-contract.mjs';
+import { assertPrivilegeContract, expectedPrivilegeContract } from './privilege-contract.mjs';
 import { bootstrap, cleanup, disposable, installs, logins, require18, setupSql } from './privilege-fixture.mjs';
 import { composeLogins, smoke } from './privilege-smoke.mjs';
 
@@ -16,6 +16,28 @@ const fileHashes = async () => (await promisify(execFile)('git', [
   'hash-object', 'packages/server/db/privileges-core.json', 'packages/server/db/privileges-cdp.json',
 ])).stdout;
 const runtime = logins[0];
+
+test('smoke entry point reports an unreachable database on early Node 24', async () => {
+  // Import with the script in argv[1] and no main-module flag. Keep the probe off live services.
+  const probe = `
+    import { Socket } from 'node:net';
+    Socket.prototype.connect = function () {
+      this.destroy(Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }));
+      return this;
+    };
+    await import('./scripts/privilege-smoke.mjs');
+  `;
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    '--input-type=module', '--eval', probe, 'scripts/privilege-smoke.mjs',
+  ], {
+    timeout: 15_000,
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, CI: process.env.CI,
+      CONNECTIONS_RUNTIME_PASSWORD: 'fixture', CONNECTIONS_WORKER_PASSWORD: 'fixture',
+      CONNECTIONS_SECRET_KEY: 'fixture', CONNECTIONS_ADMIN_KEY: 'fixture',
+    },
+  }), error => error.code === 1 && error.stderr.includes('ECONNREFUSED'));
+});
 
 for (const profile of ['core','cdp']) {
   test(`${profile} rejects malformed, missing and substituted records`, () => {
@@ -102,10 +124,6 @@ async function future({ pool, setup, owner }, profile) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Setup configures creator defaults independently of permission to create in this schema.
-    if (profile === 'cdp' && owner !== setup) {
-      await client.query(`GRANT USAGE, CREATE ON SCHEMA cdp_related TO "${owner.replaceAll('"','""')}"`);
-    }
     const schemas = profile === 'core' ? ['public'] : ['public','cdp_related'];
     const tables = ['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','TRIGGER','REFERENCES','MAINTAIN'];
     const sequence = ['USAGE','SELECT','UPDATE'];
@@ -144,12 +162,12 @@ async function future({ pool, setup, owner }, profile) {
   }
 }
 
-async function cli(target, profile, failure = false) {
+async function cli(target, profile, failure) {
   const args = ['db:privileges:check','--profile',profile,'--owner',target.owner,'--setup',target.setup];
   const env = { ...process.env, PRIVILEGE_TARGET_URL: target.url.href };
   const check = promisify(execFile)('pnpm', args, { env, timeout: 30000 });
   if (failure) {
-    await assert.rejects(check, error => error.code === 1 && /relations.public.sources.*TRUNCATE/.test(error.stderr));
+    await assert.rejects(check, error => error.code === 1 && failure.test(error.stderr));
   } else {
     const { stdout } = await check;
     assert.match(stdout, /Privilege manifest OK/);
@@ -162,17 +180,23 @@ test('disposable installs, replay, deferred upgrade and target CLI', { timeout: 
     await fixture.createRole('id');
     const checked = new Set();
     await installs(fixture, async ({ pool, owner, setup }, profile) => {
-      const bytes = await capture(pool, owner, setup, profile);
-      if (owner === setup) assert.ok(bytes === baseline(profile), profile + ' bytes differ');
-      return bytes;
+      const expected = owner === setup ? baseline(profile) : serializePrivilegeManifest(expectedPrivilegeContract(profile, true));
+      return capture(pool, owner, setup, profile, expected);
     }, async (target, profile, passwords) => {
       const { pool, owner, setup, url } = target;
+      await cli(target, profile);
       const key = profile + (owner === setup);
       if (!checked.has(key)) {
         checked.add(key);
-        await cli(target, profile);
+        const wrongOwner = owner === setup ? 'id' : setup;
+        await pool.query(`ALTER TABLE public.sources OWNER TO "${wrongOwner.replaceAll('"','""')}"`);
+        try {
+          await cli(target, profile, /relations.public.sources.*"field":"owner"/);
+        } finally {
+          await pool.query('ALTER TABLE public.sources OWNER TO "' + owner.replaceAll('"','""') + '"');
+        }
         await pool.query('GRANT TRUNCATE ON public.sources TO connections_runtime');
-        await cli(target, profile, true);
+        await cli(target, profile, /relations.public.sources.*TRUNCATE/);
         assert.equal((await pool.query("SELECT has_table_privilege('connections_runtime','public.sources','TRUNCATE') AS drift")).rows[0].drift, true);
         await pool.query('REVOKE TRUNCATE ON public.sources FROM connections_runtime');
         await future(target, profile);

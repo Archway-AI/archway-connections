@@ -1,9 +1,11 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createDb } from '../packages/server/src/db/client.ts';
 import { checkServices, composeServices, smoke } from '../packages/server/test/privilege-smoke.ts';
 
 export { smoke, composeLogins } from '../packages/server/test/privilege-smoke.ts';
 
-if (import.meta.main) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const deadline = setTimeout(() => {
     console.error('Compose role smoke exceeded 60 seconds');
     process.exit(1);

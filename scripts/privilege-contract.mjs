@@ -6,7 +6,7 @@ import { sortManifest } from './db-privilege-reader.mjs';
 // never writes it. Use its object names and policy expressions for both profiles.
 const ddl = readFileSync(new URL('../packages/server/db/schema.sql', import.meta.url), 'utf8');
 const logins = ['connections_worker', 'connections_runtime'];
-const databaseOwner = '<owner>';
+const owner = '<owner>';
 const publicOwner = 'pg_database_owner';
 const tableRights = 'SELECT INSERT UPDATE DELETE TRUNCATE REFERENCES TRIGGER MAINTAIN';
 const sequenceRights = 'USAGE SELECT UPDATE';
@@ -73,8 +73,7 @@ export function expectedPrivilegeContract(profile, distinct = false) {
   if (!['core', 'cdp'].includes(profile)) throw new Error('Unknown privilege profile');
   const cdp = profile === 'cdp';
   const include = name => cdp || !/^(cdp_|commerce_|in_app_|journey)/.test(name);
-  const owner = distinct ? '<setup>' : databaseOwner;
-  const creators = distinct ? [databaseOwner, owner] : [owner];
+  const creators = distinct ? [owner, '<setup>'] : [owner];
   const targets = [...logins, ...creators, publicOwner];
   const result = {
     version: 1,
@@ -87,7 +86,7 @@ export function expectedPrivilegeContract(profile, distinct = false) {
       role, target, member: role === target, usage: role === target, can_set: role === target,
     }))),
     database: [{
-      ...access(databaseOwner, 'CONNECT CREATE TEMPORARY', 'CONNECT', 'CONNECT'),
+      ...access(owner, 'CONNECT CREATE TEMPORARY', 'CONNECT', 'CONNECT'),
       effective: effective('CONNECT CREATE TEMP', 'CONNECT'),
     }],
     schemas: [

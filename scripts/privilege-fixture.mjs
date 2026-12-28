@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createDb } from '../packages/server/src/db/client.ts';
+import { createDb, runMigrations, runCdpMigrations } from '../packages/server/src/db/client.ts';
 
 export const setupSql = readFileSync(new URL('../deploy/single-host/setup-app-role.sql', import.meta.url), 'utf8');
 export const logins = ['connections_runtime', 'connections_worker'];
@@ -62,6 +62,24 @@ export async function disposable(run) {
 
 export async function bootstrap(target, profile) {
   const passwords = logins.map(() => randomBytes(24).toString('hex'));
+  if (target.owner !== target.setup) {
+    const migrationUrl = new URL(target.url);
+    migrationUrl.searchParams.set('options', '-c role=' + target.owner);
+    const { db, pool } = createDb(migrationUrl.href, { max: 1 });
+    try {
+      await runMigrations(db);
+      if (profile === 'cdp') await runCdpMigrations(db);
+    } finally {
+      await pool.end();
+    }
+    await target.pool.query(setupSql);
+    for (const [index, login] of logins.entries()) {
+      const { rows } = await target.pool.query(
+        "SELECT format('ALTER ROLE %I PASSWORD %L', $1::text, $2::text) AS statement", [login, passwords[index]]);
+      await target.pool.query(rows[0].statement);
+    }
+    return passwords;
+  }
   const { stdout } = await promisify(execFile)(process.execPath, ['scripts/quickstart-db-init.mjs'], {
     timeout: 60000,
     env: {

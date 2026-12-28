@@ -65,14 +65,15 @@ Role setup revokes database `TEMP` from `PUBLIC`, `connections_runtime`, and `co
 
 After enabling CDP on a Core database, run `deploy/single-host/setup-app-role.sql` again. Default table grants also apply to views created later; setup removes their write grants and restores `SELECT` access. The default grants for future tables remain in place.
 
-Check a provisioned PostgreSQL 18 database after migrations and role setup. Supply its URL through `PRIVILEGE_TARGET_URL` or `--url`. Set the expected database owner independently. Add `--setup "$MIGRATOR"` when a separate migration and setup role owns the application objects.
+Check a provisioned PostgreSQL 18 database after migrations and role setup. Supply its URL through `PRIVILEGE_TARGET_URL` or `--url`. Set `--owner` to the database owner that ran the migrations and owns the application objects. Quickstart uses the same role for setup. On a single host, add `--setup` for the administrator that ran `setup-app-role.sql`.
 
 ```sh
 PRIVILEGE_TARGET_URL="$CORE_URL" pnpm db:privileges:check --profile core --owner "$DB_OWNER"
 PRIVILEGE_TARGET_URL="$CDP_URL" pnpm db:privileges:check --profile cdp --owner "$DB_OWNER"
+PRIVILEGE_TARGET_URL="$SINGLE_HOST_URL" pnpm db:privileges:check --profile core --owner connections --setup postgres
 ```
 
-The check uses one repeatable-read, read-only snapshot and compares it with `packages/server/db/privileges-core.json` or `packages/server/db/privileges-cdp.json`. The separate-creator check also requires the setup role's grants and both creators' defaults. The reader needs catalog visibility for both logins. A missing role, empty database, contract violation or byte mismatch fails the command.
+The check uses one repeatable-read, read-only snapshot and compares it with `packages/server/db/privileges-core.json` or `packages/server/db/privileges-cdp.json`. When setup runs as a separate administrator, the check requires default privileges for both creators. The database owner still owns Drizzle, application tables, routines and the optional `cdp_related` schema. The reader needs catalog visibility for both logins. A missing role, empty database, contract violation or byte mismatch fails the command.
 
 For regeneration and CI use a disposable PostgreSQL 18 cluster with neither Connections login present. Set `TEST_DATABASE_ADMIN_URL` to its superuser connection and export `PRIVILEGE_DISPOSABLE=1`. Run `pnpm db:privileges:write` for intentional regeneration and review both JSON diffs. Run `node --test scripts/db-privileges.test.mjs` for fresh installs, replay, deferred activation, target checks, drift and service smoke. Each initializer has a 60-second limit.
 
