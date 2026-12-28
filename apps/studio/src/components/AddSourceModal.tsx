@@ -3,7 +3,7 @@ import { useDialogFocus } from "./useDialogFocus.ts";
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { Check, Contact, Copy, DollarSign, Grid2X2, Link2, Mail, MessageSquare, RefreshCw, Search, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Check, ChevronDown, Contact, Copy, DollarSign, Grid2X2, Link2, Mail, MessageSquare, RefreshCw, Search, TriangleAlert, type LucideIcon } from "lucide-react";
 import {
   Disclosure,
   DialogFooter,
@@ -579,7 +579,7 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
             </div>
             <DialogFooter>
               {featuredOnly && visible.length < catalog.length && (
-                <Button size="sm" variant="ghost" className="mr-auto" onClick={() => setExpanded(true)}>More sources</Button>
+                <Button size="sm" variant="ghost" className="mr-auto" onClick={() => setExpanded(true)}>More sources<ChevronDown aria-hidden className="size-3" /></Button>
               )}
               <Button size="sm" variant="secondary" onClick={() => handleOpenChange(false)}>
                 Cancel
@@ -632,7 +632,7 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                   <p id="add-source-secret-hint" className="text-[13px] text-ds-dim">
                     {mode === "engine"
                       ? "Leave blank to generate a secret. Copy a generated secret before closing."
-                      : `At least ${MIN_SIGNING_SECRET_LENGTH} characters. You cannot view it after saving.`}
+                      : `At least ${MIN_SIGNING_SECRET_LENGTH} characters. It is shown only once.`}
                   </p>
                 </div>
               ) : null}
@@ -655,7 +655,7 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                 </p>
               </div>
             </div>
-            <Disclosure openOnError summary="For developers" className="-mt-2 [&_summary]:flex-row-reverse [&_summary]:justify-between [&_summary]:px-4 [&_summary]:py-3 [&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground! open:[&_summary]:border-b open:[&_summary]:border-ds-line">
+            <Disclosure openOnError summary="For developers" className={mode === "write_key" ? "" : "[&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground!"}>
               <div className="mt-3 grid gap-1.5">
                 <Label htmlFor="add-source-env">Environment</Label>
                 <SelectField
@@ -749,8 +749,7 @@ function CredentialReceipt({
         </p>
       ) : null}
       {instructions && !created.write_key && !created.hmac_secret && <div><CopyButton value={instructions.snippet} label="Copy install code" /></div>}
-      <Disclosure summary="For developers">
-        {" "}
+      <Disclosure summary={instructions && (failed || created.hmac_secret) ? "Install code" : "For developers"}>
         <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-[0.6875rem] font-medium text-ds-muted">Source ID</span>
           <div className="flex min-w-0 items-center gap-2">

@@ -168,16 +168,17 @@ export function ObjectTypeDialog({
         <fieldset className="min-w-0 space-y-2.5">
           <legend className="sr-only">Fields</legend>
           <div className={edit ? "rounded-ds-md border border-ds-line px-3 py-2" : "space-y-2.5"}>
-          {edit && <div className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_6rem] gap-2 pb-2 text-xs text-ds-dim">
+          {edit && <div className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_8rem] gap-2 pb-2 text-xs text-ds-dim">
             <span>Field</span><span>Type</span><span>Required</span><span className="invisible">Edit</span>
           </div>}
           {rows.map((row, index) => edit && row.key < Object.keys(existing.fields).length && !editingFields.has(row.key) ? (
-            <div key={row.key} className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_6rem] items-center gap-2 border-t border-ds-line py-2 text-sm">
-              <button type="button" aria-label={`Edit ${row.name}`}
-                className="cursor-pointer text-left break-words underline-offset-2 first-letter:uppercase hover:underline focus-visible:underline"
-                onClick={() => setEditingFields(new Set([...editingFields, row.key]))}>{row.name.replaceAll("_", " ")}</button><span>{FIELD_TYPE_LABELS[row.type]}</span>
+            <div key={row.key} className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_8rem] items-center gap-2 border-t border-ds-line py-2 text-sm">
+              <span className="break-words first-letter:uppercase">{row.name.replaceAll("_", " ")}</span>
+              <span>{FIELD_TYPE_LABELS[row.type]}</span>
               <span>{row.required ? "Yes" : "No"}</span>
-              <div className="flex justify-end gap-1">
+              <div className="flex flex-wrap justify-end gap-1">
+                <Button size="sm" variant="ghost" type="button" className="px-1! text-ds-foreground!" aria-label={`Edit ${row.name}`}
+                  onClick={() => setEditingFields(new Set([...editingFields, row.key]))}>Edit</Button>
                 <Button size="sm" variant="ghost" type="button" className="px-1!" disabled={locked} aria-label={`Remove field ${index + 1}`}
                   onClick={() => setRows(prev => prev.filter(r => r.key !== row.key))}>{locked && <Lock className="size-3 shrink-0" aria-hidden="true" />}Remove</Button>
               </div>
@@ -272,7 +273,7 @@ export function ObjectTypeDialog({
 
         <DialogFooter>
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
-            Cancel
+            {edit ? "Discard" : "Cancel"}
           </Button>
           <Button type="submit" variant="primary" size="sm" disabled={action.pending}>
             {action.pending ? "Saving…" : edit ? "Save" : "Create record type"}

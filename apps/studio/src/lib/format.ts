@@ -60,6 +60,17 @@ export function formatCurrencyMinor(
   }).format(toMajor(minor, code));
 }
 
+export function formatProfileDate(iso: string | null | undefined, now = new Date()): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  const calendarOnly = iso.length === 10;
+  if (!calendarOnly && date.toDateString() === now.toDateString()) {
+    return `Today, ${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+  const year = calendarOnly ? date.getUTCFullYear() : date.getFullYear();
+  return formatCalendarDate(iso, year !== now.getFullYear()).replace("Sept", "Sep");
+}
+
 export function formatRelativeTime(iso: string | null | undefined, nowMs: number = Date.now()): string {
   if (!iso) return "-";
   const ts = Date.parse(iso);
@@ -70,7 +81,10 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs: number
   const relative = new Intl.RelativeTimeFormat("en", { style: "long" });
   if (seconds < 60) return relative.format(diffSec > 0 ? -seconds : seconds, "second");
   const direction = diffSec < 0 ? 1 : -1;
-  if (seconds < 3600) return relative.format(direction * Math.round(seconds / 60), "minute");
+  if (seconds < 3600) {
+    const minutes = Math.round(seconds / 60);
+    return diffSec < 0 ? `in ${minutes} min` : `${minutes} min ago`;
+  }
   if (seconds < 86400) return relative.format(direction * Math.round(seconds / 3600), "hour");
   if (seconds < 86400 * 30) return relative.format(direction * Math.round(seconds / 86400), "day");
   return formatCalendarDate(iso);

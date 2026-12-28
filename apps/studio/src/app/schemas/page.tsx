@@ -895,9 +895,9 @@ function SchemasInner() {
           message={error ?? "No deletion requests recorded."} onRetry={loadSchemas}
           columns={[
             { id: "request", label: "Request", phone: "primary", cell: (row) => row.reference ?? row.id },
-            { id: "keys", label: "Keys", phone: "extra", cell: (row) => formatCount(row.key_count) },
-            { id: "events", label: "Events deleted", phone: "value", cell: (row) => formatCount(row.events_deleted) },
-            { id: "deliveries", label: "Sends stopped", phone: "extra", cell: (row) => formatCount(row.deliveries_cancelled) },
+            { id: "keys", label: "For", phone: "extra", cell: (row) => row.key_count === 1 ? "One key" : `${formatCount(row.key_count)} keys` },
+            { id: "events", label: "Events deleted", align: "right", phone: "value", cell: (row) => formatCount(row.events_deleted) },
+            { id: "deliveries", label: "Sends stopped", align: "right", phone: "extra", cell: (row) => formatCount(row.deliveries_cancelled) },
             { id: "time", label: "Asked", phone: "secondary", cell: (row) => formatTimestamp(row.requested_at) },
             { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "completed" ? "Done" : eventLabel(row.status)} /> },
           ]} />
@@ -1298,9 +1298,7 @@ function TrackingPlanEditor({
             </CardContent>
           </Card>
 
-          <Disclosure open={mode === "raw" || undefined} openOnError summary="For developers" className={mode === "raw"
-            ? "min-w-0 lg:col-start-1 [&_summary]:px-4 [&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground! [&_summary]:flex-row-reverse [&_summary]:justify-between open:[&_summary]:border-b open:[&_summary]:border-ds-line"
-            : "min-w-0"}>
+          <Disclosure open={mode === "raw" || undefined} openOnError summary="For developers" className={mode === "raw" ? "min-w-0 lg:col-start-1" : "min-w-0"}>
             {mode === "visual" ? (
               <Button variant="secondary" size="sm" onClick={() => switchMode("raw")}>Edit rules JSON</Button>
             ) : (

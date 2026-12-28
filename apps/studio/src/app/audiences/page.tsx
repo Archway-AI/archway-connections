@@ -180,12 +180,20 @@ export default function AudiencesPage() {
             ]}
           />
         )}
+        {!data?.journeysUnavailable && !!data?.journeys.length && (
+          <Disclosure summary="Run counts and update times" className="[&_summary]:font-medium!">
+            <p>One person may have several runs. The number of distinct people is unavailable.</p>
+            {data.journeys.map((journey) => <p key={journey.journey_id}>
+              {journey.name} · Active runs {formatCount(journey.active_runs)} · Updated {formatTimestamp(journey.updated_at)}
+            </p>)}
+          </Disclosure>
+        )}
         {outbox && !data?.journeysUnavailable && (
           <>
             <MetricStrip label="Group membership deliveries" items={[
               { label: "Sends waiting", value: formatCount(outbox.counts.pending) },
               { label: "Being sent", value: formatCount(outbox.counts.leased) },
-              { label: "Delivered", value: formatCount(outbox.counts.delivered) },
+              { label: "Accepted", value: formatCount(outbox.counts.delivered) },
               { label: "Gave up", value: formatCount(outbox.counts.dead_letter) },
             ]} />
             <DataTable
@@ -193,22 +201,14 @@ export default function AudiencesPage() {
               rows={outbox.rows}
               rowId={(entry) => entry.id}
               columns={[
-                { id: "action", label: "Recent group membership changes", phone: "primary", cell: (row) => row.action === "add" ? "Added" : row.action === "remove" ? "Removed" : row.action },
+                { id: "action", label: "Recent group membership changes", phone: "primary", cell: (row) => row.action === "add" ? "Added 1 person" : row.action === "remove" ? "Removed 1 person" : row.action },
                 { id: "group", label: "Group", phone: "secondary", cell: (row) => groupNames.get(row.audience_id) ?? "Unknown group" },
-                { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} /> },
+                { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "delivered" ? "Accepted" : undefined} /> },
                 { id: "attempts", label: "Tries", align: "right", cell: (row) => formatCount(row.attempts) },
                 { id: "error", label: "Last error", phone: "extra", cell: (row) => <span className="break-words">{row.last_error ?? "—"}</span> },
               ]}
             />
           </>
-        )}
-        {!data?.journeysUnavailable && !!data?.journeys.length && (
-          <Disclosure summary="Run counts and updates">
-            <p>One person may have several runs. The number of distinct people is unavailable.</p>
-            {data.journeys.map((journey) => <p key={journey.journey_id}>
-              {journey.name} · Active runs {formatCount(journey.active_runs)} · Updated {formatTimestamp(journey.updated_at)}
-            </p>)}
-          </Disclosure>
         )}
       </TabsContent>
 

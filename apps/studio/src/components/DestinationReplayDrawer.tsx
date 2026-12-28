@@ -154,7 +154,7 @@ export function DestinationReplayDrawer({
         <DialogHeader className="gap-2 pb-0">
           <DialogTitle className={showRange && mode === "failed" ? "border-b border-ds-line pb-3 pr-8 text-sm! font-medium!" : "pr-8"}>{mode === "all" ? `Replay all events to ${destination.name}?` : showRange ? "Replay deliveries" : `Replay deliveries to ${destination.name}`}</DialogTitle>
           <DialogDescription>
-            {mode === "all" && <span className="mb-2 block">{destination.name} may count delivered events twice.</span>}
+            {mode === "all" && <span className="mb-2 block">{destination.name} may count accepted events twice.</span>}
             <span className={showRange ? "text-[13px]" : undefined}>
               {destination.needs_reauth && `Sign in to ${destination.name} first. `}
               Connections checks routing, consent and filters again{showRange && mode === "failed" ? ` for ${destination.name}` : ""}.
@@ -227,7 +227,7 @@ export function DestinationReplayDrawer({
             disabled={submitting || Boolean(receipt)}
             options={[
               { value: "failed", label: "Failed only", ...(showRange ? { description: `Includes events that did not reach ${destination.name}.` } : {}) },
-              { value: "all", label: "All events", description: showRange ? `${destination.name} may count delivered events twice.` : `Includes delivered events. ${destination.name} may count them twice.` },
+              { value: "all", label: "All events", description: showRange ? `${destination.name} may count accepted events twice.` : `Includes accepted events. ${destination.name} may count them twice.` },
             ]}
             onValueChange={(value) => {
               setMode(value === "all" ? "all" : "failed");

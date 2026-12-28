@@ -546,7 +546,7 @@ export function GeneralFields({
         </p>
       </div>
       <div className="min-w-0 space-y-1.5">
-        <Label htmlFor="dest-retry">Keep retrying for (hours)</Label>
+        <Label htmlFor="dest-retry">Keep trying for (hours)</Label>
         <Input
           id="dest-retry"
           type="number"
@@ -805,7 +805,7 @@ export function AddDestinationModal({
               <ProviderMark kind={item.type} compact />
               <span className="truncate text-sm font-medium text-ds-foreground" title={catalogName(item)}>{catalogName(item)}</span>
             </span>
-            {CATALOG_NAMES[item.type]?.[1] && <span className="text-xs text-ds-muted">{CATALOG_NAMES[item.type]?.[1]}</span>}
+            {CATALOG_NAMES[item.type]?.[1] && <span className="text-[13px] text-ds-muted">{CATALOG_NAMES[item.type]?.[1]}</span>}
           </button>
         </li>
       ))}
@@ -943,7 +943,7 @@ export function AddDestinationModal({
               ) : (
                 <>
                   {catalogCards(mainItems)}
-                  {showMore && <Disclosure summary="More destinations">{catalogCards(visible.filter((item) => !Object.hasOwn(CATALOG_NAMES, item.type)))}</Disclosure>}
+                  {showMore && <Disclosure summary="More destinations" className="[&_summary]:font-medium!">{catalogCards(visible.filter((item) => !Object.hasOwn(CATALOG_NAMES, item.type)))}</Disclosure>}
                 </>
               )}
             </div>

@@ -709,7 +709,7 @@ function importSection(ctx: ViewContext, editor: HTMLDialogElement): HTMLElement
         kv([["CSV", paste.value ? "Pasted CSV" : fileInput.files?.[0]?.name ?? "Selected file"],
           ["Email consent", emailConsent ? eventLabel(emailConsent) : "Leave unchanged"],
           ["Text consent", smsConsent ? eventLabel(smsConsent) : "Leave unchanged"]]),
-        el("p", { class: "muted" }, "You can also paste CSV. Text subscriptions need proof of consent."),
+        el("p", { class: "muted small" }, "You can also paste CSV. Text subscriptions need proof of consent."),
       ], "Import"))) return;
       const r = await ctx.api.importProfilesCsv(text, query);
       showResult(r);
@@ -940,9 +940,9 @@ function cohortSection(ctx: ViewContext, onCount: (total: number) => void): HTML
                   : actionButton("Run now", () => void runNow(s), `Run ${s.name} now`),
                 actionButton("Delete", () => void remove(s), `Delete ${s.name}`)))],
         }))) : empty("No cohort syncs."),
-        metrics([["Pending", outbox.counts.pending], ["Leased", outbox.counts.leased], ["Delivered", outbox.counts.delivered], ["Dead letter", outbox.counts.dead_letter]]),
+        metrics([["Pending", outbox.counts.pending], ["Leased", outbox.counts.leased], ["Accepted", outbox.counts.delivered], ["Dead letter", outbox.counts.dead_letter]]),
         outbox.rows.length ? table(["Updated", "Action", "Status", "Attempts", "Last error"], outbox.rows.slice(0, 25).map((r) => ({
-          cells: [when(typeof r.updated_at === "string" ? r.updated_at : null), String(r.action ?? ""), badge(String(r.status ?? ""), r.status === "dead_letter" ? "danger" : r.status === "delivered" ? "ok" : "neutral"), String(r.attempts ?? "—"), String(r.last_error ?? "—")],
+          cells: [when(typeof r.updated_at === "string" ? r.updated_at : null), String(r.action ?? ""), badge(r.status === "delivered" ? "Accepted" : String(r.status ?? ""), r.status === "dead_letter" ? "danger" : r.status === "delivered" ? "ok" : "neutral"), String(r.attempts ?? "—"), String(r.last_error ?? "—")],
         }))) : null);
     } catch (err) {
       if (isCdpDisabled(err)) return replace(box, cdpDisabledState());

@@ -45,8 +45,31 @@ textarea:not([aria-invalid="true"]):not(:focus) {
   line-height: 1.125rem;
 }
 
-.aui-table:is([aria-label='Destinations'], [aria-label='Received events']) th {
-  font-weight: 500;
+.aui-table:is([aria-label='Sources'], [aria-label='Destinations'], [aria-label='Received events']),
+.profile-events .aui-table[aria-label='Recent events'] {
+  th {
+    font-weight: 500;
+    color: var(--ds-muted);
+  }
+}
+
+@media (min-width: 48rem) {
+  .aui-table[aria-label='Destinations'] td {
+    height: 3.75rem;
+  }
+
+  .profile-events .aui-table[aria-label='Recent events'] td {
+    height: 3.5rem;
+    padding-inline: 1.25rem;
+  }
+
+  .profile-events .aui-table[aria-label='Recent events'] th {
+    padding-inline: 1.25rem;
+  }
+}
+
+.profile-events .aui-table[aria-label='Recent events'] td:nth-child(2) {
+  color: var(--ds-muted);
 }
 
 @media (min-width: 48rem) {
@@ -94,4 +117,13 @@ textarea:not([aria-invalid="true"]):not(:focus) {
     width: 6rem;
     text-align: left;
   }
+}
+
+[data-slot='empty-state'] > p {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+.overview-volume .aui-chart__axis {
+  display: none;
 }

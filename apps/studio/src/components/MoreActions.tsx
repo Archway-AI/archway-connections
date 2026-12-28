@@ -24,7 +24,7 @@ export function MoreActions({
       </PopoverTrigger>
       <PopoverContent align="end" className="grid max-h-[60vh] w-auto min-w-44 max-w-[90vw] overflow-y-auto gap-1 p-1">
         {actions.map(({ id, label, onSelect, disabled }) => (
-          <Button key={id ?? label} variant="ghost" size="sm" disabled={disabled} className="justify-start"
+          <Button key={id ?? label} variant="ghost" size="sm" disabled={disabled} className="justify-start text-sm! font-normal! text-ds-foreground!"
             onClick={() => { setOpen(false); onSelect(); }}>
             {label}
           </Button>
@@ -33,7 +33,7 @@ export function MoreActions({
           variant="ghost"
           size="sm"
           disabled={refreshing}
-          className="justify-start"
+          className="justify-start text-sm! font-normal! text-ds-foreground!"
           onClick={() => {
             setOpen(false);
             onRefresh();

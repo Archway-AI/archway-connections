@@ -67,7 +67,7 @@ code, pre, textarea.mono { font-family: var(--mono); font-size: .86em }
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; background: var(--surface); border: 1px solid var(--hairline); border-radius: 8px; padding: 12px; max-height: 420px; overflow: auto }
 :focus-visible { outline: 1px solid var(--accent); outline-offset: 2px }
 .wrap { width: min(1280px, 100% - 32px); margin-inline: auto }
-.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 64px; padding: 10px 0 }
+.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 55px; padding: 7px 0 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.02em }
 .brand svg { color: var(--ink) }
 header.chrome { background: var(--raised); border-bottom: 1px solid var(--hairline); padding: 0 20px }
@@ -77,8 +77,8 @@ header.chrome { background: var(--raised); border-bottom: 1px solid var(--hairli
 .studio-account summary { cursor: pointer; padding: 8px; min-height: 40px }
 .studio-account > div { position: absolute; z-index: 1; top: 100%; right: 0; min-width: 8rem; border: 1px solid var(--hairline); border-radius: 8px; padding: 6px; background: var(--raised); gap: 4px }
 .studio-account button[aria-pressed="true"] { background: var(--surface) }
-.studio-layout { padding: 0; min-height: calc(100dvh - 65px); background: var(--raised) }
-.studio-content { align-content: start; padding: clamp(16px, 3vw, 28px); min-width: 0 }
+.studio-layout { padding: 0; min-height: calc(100dvh - 56px); background: var(--raised) }
+.studio-content { align-content: start; padding: 12px clamp(16px, 3vw, 28px) 28px; min-width: 0 }
 .studio-sign-in { width: min(100%, 440px); margin: max(16px, 50dvh - 226px) auto 16px }
 form.studio-sign-in { border: 1px solid var(--hairline); border-radius: 12px; padding: 24px 16px; gap: 12px }
 .studio-sign-in h1 { font-size: 18px; line-height:24px; font-weight: 600; text-align: center }
@@ -180,7 +180,10 @@ button:disabled { opacity: .55; cursor: default }
 .loading-caption .table-skeleton { max-width: 190px }
 .loading-caption .table-skeleton + .table-skeleton { max-width: 105px; height: .6em }
 .activity-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start }
-.studio-content:has(.activity-split .activity-detail:not([hidden])) { margin-right: 440px }
+@media(min-width:1101px) {
+  .activity-view:has(.activity-detail:not([hidden])) > :is(nav, .activity-stream) { margin-right: 460px }
+  .activity-detail .inventory-frame .badge.ok { font-size:14px; color:var(--ink) }
+}
 .activity-tools { width: min(1080px, 100% - 32px); max-width: none; max-height: 90dvh; overflow: auto }
 .activity-tools .split { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) }
 .activity-tools textarea { min-height: 5rem }
@@ -190,6 +193,7 @@ button:disabled { opacity: .55; cursor: default }
 .activity-tools .card > button { justify-self:start }
 .activity-tools .tools-footer { justify-content:end; background:var(--surface); padding:12px 22px; margin:22px -22px -22px; border-top:1px solid var(--hairline) }
 .activity-tools input, .activity-tools select, .activity-tools textarea { font-family:var(--sans) }
+.confirm-dialog .muted.small { font-size:13px }
 .activity-detail { position:fixed; inset:0 0 0 auto; width:min(460px,100%); overflow:auto; background:var(--raised); z-index:1; padding:20px; border-left:1px solid var(--hairline); gap:12px }
 .activity-detail { align-content:start; grid-template-rows:auto auto auto auto auto auto 1fr; min-height:calc(100dvh - 225px) }
 .activity-detail .activity-footer { align-self:end; border-top:1px solid var(--hairline); padding-top:12px }
@@ -338,12 +342,12 @@ textarea.compact-input { min-height: 4rem }
 .confirm-dialog button.ghost { background: var(--raised) }
 
 @media(max-width:1100px) {
-  .studio-content:has(.activity-split .activity-detail:not([hidden])) { margin-right:0 }
   .activity-detail { z-index:3 }
 }
 @media(min-width:1101px) {
   body:not(.embed):has(.activity-detail:not([hidden])) header.chrome { position:sticky; top:0; z-index:4 }
-  body:not(.embed) .activity-detail { top:65px; min-height:0 }
+  body:not(.embed) .activity-detail { top:112px; min-height:0 }
+  body.embed .activity-detail { top:56px; min-height:0 }
 }
 .activity-detail > h3 { color:var(--muted); font-size:13px; font-weight:400 }
 .activity-detail .inventory-footer { align-items:center }
@@ -460,7 +464,7 @@ nav.tabs button[aria-selected=true] { font-weight:500 }
 .record-heading button:first-child { border:none; padding:0; color:var(--muted) }
 .record-heading button:last-child { margin-left:auto }
 .record-batch { font:14px/1.5 var(--sans) }
-.record-details summary { padding:12px 16px; border-bottom:1px solid var(--hairline); font-weight:500 }
+details.record-details > summary { font-size:14px; color:var(--ink); padding:12px 16px; border-bottom:1px solid var(--hairline); font-weight:500 }
 details.record-details > summary::before { float:right; margin-top:6px }
 .record-details > p { margin:8px 16px }
 .confirm-dialog label:has(.record-batch) + .muted { color:var(--muted) }

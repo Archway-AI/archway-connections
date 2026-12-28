@@ -330,7 +330,7 @@ function StudioWorkspaceFrame({
             </>
           ) : (
             <>
-              {error ? <p role="alert" className="text-sm text-ds-muted">{expired ? "Sign in again to continue." : error}</p> : <p>Sign in to go on.</p>}
+              {error ? <p role="alert" className="text-sm text-ds-muted">{expired ? "Sign in again to continue." : error}</p> : <p className="text-sm text-ds-muted">Sign in to go on.</p>}
               <Button
                 variant="primary"
                 disabled={signInBusy}
@@ -416,7 +416,7 @@ function StudioWorkspaceFrame({
             icon={<AlertTriangle aria-hidden="true" />}
             role="alert"
             title="Could not load overview"
-            description={["unavailable", "The request failed. Try again."].includes(overviewError) ? "Workspace figures are unavailable." : overviewError}
+            description={["unavailable", "The request failed. Try again.", "Could not load the workspace overview."].includes(overviewError) ? "Workspace figures are unavailable." : overviewError}
             primaryLabel="Try again"
             onPrimary={() => void refreshOverview()}
           />

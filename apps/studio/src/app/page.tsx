@@ -103,14 +103,14 @@ export default function StudioOverviewPage() {
   const currentStep = lifecycle.steps.findIndex((step) => !step.completed);
   const setup = (
     <section className="grid max-w-[760px] gap-4">
-      <h2 className="font-semibold">Set up Connections</h2>
+      <h2 className="text-[15px] font-semibold">Set up Connections</h2>
       <Card>
         <ol className="divide-y divide-ds-line">
           {lifecycle.steps.map((step, i) => (
             <li className="flex flex-wrap items-center gap-3 p-4 text-sm" key={step.id}>
               <span aria-hidden="true" className={
-                "grid size-6 shrink-0 place-items-center rounded-full border border-ds-edge " +
-                (step.completed ? "bg-ds-foreground text-ds-ground" : "text-ds-muted")
+                "grid size-6 shrink-0 place-items-center rounded-full border border-ds-edge text-xs " +
+                (step.completed ? "bg-ds-foreground text-ds-ground" : "text-ds-dim")
               }>{step.completed ? <Check className="size-3" /> : i + 1}</span>
               <div className="min-w-36 flex-1">
                 <p className="font-medium">
@@ -135,7 +135,7 @@ export default function StudioOverviewPage() {
               ) : (
                 <Link
                   className={
-                    "rounded-ds-sm border border-ds-line px-3 py-1.5 text-[13px] " +
+                    "rounded-ds-sm border border-ds-line px-3 py-1.5 text-[13px] font-medium " +
                     (i === currentStep
                       ? "bg-ds-foreground text-ds-ground"
                       : "")
@@ -153,7 +153,7 @@ export default function StudioOverviewPage() {
           ))}
         </ol>
       </Card>
-      <p className="text-sm text-ds-muted">
+      <p className="text-[13px] text-ds-muted">
         {lifecycle.completedCount} of {lifecycle.totalSteps} done
       </p>
     </section>
@@ -167,8 +167,7 @@ export default function StudioOverviewPage() {
         {deliveryNotices}
       {c.deliveries_uncertain_24h > 0 && <p role="status">{formatCount(c.deliveries_uncertain_24h)} uncertain deliveries in the last 24 hours.</p>}
         {setup}
-        <Button size="sm" variant="ghost" className="self-start" disabled={overviewLoading}
-          onClick={() => void refreshOverview()}>Refresh</Button>
+        <PageActions>{refresh}</PageActions>
         {modal}
       </>
     );
@@ -184,7 +183,7 @@ export default function StudioOverviewPage() {
       <MetricStrip
         label="Store activity"
         items={[
-          { label: "Events received", value: formatCount(c.events_24h), caption: <span className="text-[13px] text-ds-dim">{formatCount(c.sources_active)} active {c.sources_active === 1 ? "source" : "sources"}</span> },
+          { label: "Events received", value: formatCount(c.events_24h), caption: <span className="text-[13px] text-ds-dim">{formatCount(c.sources_active)} {c.sources_active !== c.sources_total && "active "}{c.sources_active === 1 ? "source" : "sources"}</span> },
           { label: "Failed to send", value: formatCount(c.deliveries_failed_24h), caption: failedForGood },
           { label: "Waiting to send", value: formatCount(c.deliveries_pending), caption: <span className="text-[13px] text-ds-dim">{queueDestination ? "All for " + queueDestination.name : "Current queue"}</span> },
           {
@@ -258,6 +257,7 @@ export default function StudioOverviewPage() {
             <Chart
               kind="bars"
               label="Events per day"
+              className="overview-volume"
               data={overview.event_volume_daily.map((d) => ({
                 label: new Date(d.day).toLocaleDateString("en-GB", {
                   day: "numeric",
@@ -294,7 +294,7 @@ export default function StudioOverviewPage() {
         <Facts
           items={[
             { label: "Events received in total", value: formatCount(c.events_total) },
-            { label: "Delivered, 24 h", value: formatCount(c.deliveries_delivered_24h) },
+            { label: "Accepted, 24 h", value: formatCount(c.deliveries_delivered_24h) },
             { label: "No consent, 24 h", value: formatCount(c.deliveries_blocked_consent_24h) },
             { label: "Failed for good", value: formatCount(c.deliveries_dead_total) },
 

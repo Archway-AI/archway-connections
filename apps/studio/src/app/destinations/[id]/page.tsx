@@ -425,7 +425,7 @@ function DestinationSettings({ destination, catalogItem, sources, moneyItem, can
               onValueChange={(value) => setGeneral({ ...general, consent: consentOverrideOf(value) })}
               options={CONSENT_OVERRIDE_OPTIONS.map((option) => option.value === "default" ? { ...option, label: "Usual rule" } : option)} />
           </SettingRow>
-          <SettingRow label="Keep retrying for" htmlFor="settings-retry" description="1 to 336 hours. Then the event is marked failed.">
+          <SettingRow label="Keep trying for" htmlFor="settings-retry" description="1 to 336 hours. Then the event is marked failed.">
             <div className="relative w-[120px]">
               <Input id="settings-retry" className="w-full pr-14" type="number" min={1} max={336}
                 value={general.retryHours} disabled={disabled}
@@ -450,7 +450,7 @@ function DestinationSettings({ destination, catalogItem, sources, moneyItem, can
                 </label>
               ))}
               {scope.mode === "selected" && <Button type="button" variant="secondary" size="sm"
-                className="justify-self-start" disabled={disabled}
+                className="justify-self-start text-ds-muted!" disabled={disabled}
                 onClick={() => { setScope({ mode: "all" }); setSourceError(false); }}>Use all sources</Button>}
               {sourceError && <p role="alert" className="text-sm text-ds-danger">Select at least one source or choose all sources.</p>}
             </CardContent>
@@ -677,7 +677,7 @@ function MoneyCard({
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-            <p className="text-ds-muted">Sample of up to 100 recent money events</p>
+            <p className="text-[13px] text-ds-muted">Sample of up to 100 recent money events</p>
             <Button variant="secondary" size="sm" disabled={!canWrite || !changed || working}
               onClick={() => void preview()}>{state.phase === "previewing" ? "Previewing…" : "Preview impact"}</Button>
           </div>
@@ -1333,7 +1333,7 @@ function DeliveryTab({
         <Button size="sm" onClick={() => void loadHealth()}>Try again</Button>
       </div>}
       <MetricStrip label="Delivery, 24 h" items={[
-        { label: "Delivered, 24 h", value: health ? formatCount(count("delivered")) : null },
+        { label: "Accepted, 24 h", value: health ? formatCount(count("delivered")) : null },
         { label: "Failed, 24 h", value: health ? formatCount(count("dead") + count("dropped")) : null },
         { label: "Waiting", value: health ? formatCount(health.queue.pending + health.queue.in_flight) : null },
         { label: "Success", value: health ? kpi(formatRate(health.success_rate)) : null },
@@ -1361,12 +1361,12 @@ function DeliveryTab({
       </Card>
       {!!funnel?.dryRun && <p>{formatCount(funnel.dryRun)} dry run</p>}
       {health && (funnel?.maybeDelivered || count("blocked_consent") > 0 || count("skipped") > 0 || health.last_error) ? (
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-ds-muted">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-ds-muted">
           {funnel?.maybeDelivered ? <p role="status" ><AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
             Unconfirmed, may have been sent twice · {formatCount(funnel.maybeDelivered)}
           </p> : null}
           {(count("blocked_consent") > 0 || count("skipped") > 0) && (
-            <dl className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-ds-muted">
+            <dl className="flex flex-wrap gap-x-3 gap-y-1 text-[13px] text-ds-muted">
               {count("blocked_consent") > 0 && <div className="flex gap-1.5"><dt>No consent</dt><dd>{formatCount(count("blocked_consent"))}</dd></div>}
               {count("skipped") > 0 && <div className="flex gap-1.5"><dt>Skipped</dt><dd>{formatCount(count("skipped"))}</dd></div>}
             </dl>
@@ -1797,7 +1797,7 @@ function DestinationWorkspace({ id }: { readonly id: string }) {
         onValueChange={setTab}
         className="flex min-w-0 flex-col gap-5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className={`flex flex-wrap items-center gap-3 ${tab === "delivery" ? "md:gap-8" : "justify-between"}`}>
           <div className={tab === "tester" ? "min-w-0 w-full overflow-x-auto md:flex-1" : "min-w-0 overflow-x-auto"}>
             <TabsList variant="page">
               {TABS.map((t) => (
@@ -1809,7 +1809,7 @@ function DestinationWorkspace({ id }: { readonly id: string }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            {(tab === "tester" || tab === "delivery") && <span className="text-[13px] leading-[18px] text-ds-muted">
+            {(tab === "tester" || tab === "delivery" || tab === "settings") && <span className="text-[13px] leading-[18px] text-ds-muted">
               {receivingFromLabel === "all sources" ? "All sources" : receivingFromLabel}
               {destination.enabled && !destination.needs_reauth && !destination.paused_reason && " · On"}
               {catalogItem && ` · ${humanizeConsentScope(effectiveConsent(catalogItem.category, destination.consent_category))}`}

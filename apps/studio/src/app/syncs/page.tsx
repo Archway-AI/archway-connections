@@ -503,7 +503,7 @@ function WorkspaceSyncs() {
             { id: "order", width: "9rem", label: "Order", phone: "primary", cell: (row) => <span className="font-medium">{row.order_id}</span> },
             { id: "consent", width: "11rem", label: "Consent", phone: "secondary", cell: (row) => row.consent_scope === "analytics" ? "Analytics only" : humanizeConsentScope(row.consent_scope) },
             { id: "clicks", label: "Ad clicks", phone: "extra", cell: (row) => adClickServices(row.click_ids) },
-            { id: "touches", width: "8.5rem", label: "Touches", phone: "extra", align: "right", cell: (row) => formatCount(row.touches.length) },
+            { id: "touches", width: "8.5rem", label: "Visits before", phone: "extra", align: "right", cell: (row) => formatCount(row.touches.length) },
             { id: "time", width: "9rem", label: "Ordered", phone: "value", align: "right", cell: (row) => formatTimestamp(row.ordered_at).replace(/^(\d{1,2}:\d{2})$/, "Today, $1") },
           ]}
           rowActions={(row) => (

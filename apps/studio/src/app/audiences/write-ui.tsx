@@ -205,7 +205,7 @@ export function Modal({
           </div>
         )}
         <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle className="pr-8 break-words">{title}</DialogTitle>
           <DialogDescription>{description ?? title}</DialogDescription>
         </DialogHeader>
         {children}

@@ -226,7 +226,7 @@ export function DestinationFieldMapper({
                 <div key={row.id} className="grid min-w-0 grid-cols-[1fr_auto_1fr_minmax(0,0.8fr)] items-center gap-3 py-2 break-words">
                   <span>{row.op === "set" ? "Fixed value" : row.op === "template" ? "Template" : fieldName(row.source || row.target)}</span>
                   <ChevronRight aria-hidden="true" className="size-4 text-ds-muted" />
-                  <span>{row.target.split(".").at(-1) || "Choose a field"}</span>
+                  <span>{fieldName(row.target)}</span>
                   {showPreview && previews[row.id] && <span className="text-right text-[13px] text-ds-muted">{row.op === "set" ? "Set" : previews[row.id]}</span>}
                   {rowErrors[row.id] && <p role="alert" className="col-span-full text-ds-danger">{rowErrors[row.id]}</p>}
                 </div>

@@ -92,7 +92,7 @@ export function governanceView(ctx: ViewContext): HTMLElement {
         const replaces = activePlan && activePlan.name !== plan.name
           ? ` This replaces the active ${activePlan.name} rules.` : "";
         editor.hidden = true;
-        const ok = await confirmDialog(`Activate ${plan.name}?`, (plan.enforcement_mode === "quarantine" ? "Events that fail its rules will be held." : ENFORCEMENT_HELP[plan.enforcement_mode]) + replaces,
+        const ok = await confirmDialog(`Activate ${plan.name}?`, el("p", { class: "muted" }, (plan.enforcement_mode === "quarantine" ? "Events that fail its rules will be held." : ENFORCEMENT_HELP[plan.enforcement_mode]) + replaces),
           "Activate rule set", { tone: plan.enforcement_mode === "drop" ? "danger" : "accent" });
         if (!ok) { editor.hidden = false; return; }
       }
@@ -128,7 +128,7 @@ export function governanceView(ctx: ViewContext): HTMLElement {
           cells: [eventLabel(row.event_name), brokenRuleLabel(row.rule_code),
             row.sample_path ? el("code", undefined, row.sample_path.replace(/^properties\./, "")) : "—",
             badge(ruleOutcomeLabel(row.action_taken), row.action_taken === "drop" || row.action_taken === "block" ? "danger" : "warn"),
-            when(row.occurred_at), button("Open event", () => ctx.openEvent(row.event_id), { class: "ghost text-action" })],
+            violationTime(row.occurred_at), button("Open event", () => ctx.openEvent(row.event_id), { class: "ghost text-action" })],
         }))) : empty("No rule misses recorded."),
         shown.length ? el("div", { class: "inventory-footer" },
           el("span", { class: "muted" }, `${Math.min(shownCount, shown.length)} of ${shown.length}`),
@@ -313,4 +313,13 @@ export function governanceView(ctx: ViewContext): HTMLElement {
   void loadConsent();
   void loadLedger();
   return el("div", { class: "stack" }, el("h2", undefined, "Event rules"), nav, events, rules, missed, rejected, deletions);
+}
+
+function violationTime(value: string): string {
+  const minutes = Math.round((Date.now() - Date.parse(value)) / 60000);
+  if (minutes < 0 || !Number.isFinite(minutes) || minutes >= 1440) return when(value);
+  if (!minutes) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} hour${hours === 1 ? "" : "s"} ago`;
 }

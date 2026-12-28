@@ -161,7 +161,7 @@ function SettingFact({ label, description, children }: {
         <span className="font-medium">{label}</span>
         {description && <span className="block text-[13px] text-ds-muted">{description}</span>}
       </dt>
-      <dd className="min-w-0 break-words">{children}</dd>
+      <dd className="min-w-0 break-words font-medium">{children}</dd>
     </dl>
   );
 }
@@ -268,7 +268,7 @@ export default function SettingsPage() {
               {graphFailed ? <div role="alert">Could not load the data graph.{" "}
                 <Button variant="secondary" size="sm" onClick={() => setGraphRevision((value) => value + 1)}>Try again</Button>
               </div> : graphCdpDisabled ? <p>People features are off.</p> : dataGraph ? (
-                <Facts className="py-0" items={[
+                <Facts className="py-0 [&_dd]:text-[13px]!" items={[
                   { label: "Way of working", value: dataGraph.isDefault ? "Default" : "Your own rules" },
                   { label: "Main record", value: dataGraph.graph?.parentModel ?? "Not known" },
                   { label: "Records and links", value: dataGraph.graph?.models && dataGraph.graph.relations
@@ -480,8 +480,7 @@ function ConfigAsCodeCard() {
             ]} />}
             {exportState.status === "blocked" && (
               <SettingsAlert warning>
-                <p>Save credentials as protected references before exporting.</p>
-                <p>{exportState.message}</p>
+                <p><span>Save credentials as protected references before exporting.</span>{" "}{exportState.message}</p>
               </SettingsAlert>
             )}
             {exportState.status === "error" && <SettingsAlert>{exportState.message}</SettingsAlert>}

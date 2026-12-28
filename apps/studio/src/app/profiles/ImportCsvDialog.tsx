@@ -189,6 +189,7 @@ export function ImportCsvDialog({
 
   const columnDetails = preview?.columns.length ? (
     <Disclosure summary="For developers">
+      {needsTcpaProof && <p>Opt-in proof uses 64 hexadecimal characters (SHA-256).</p>}
       {preview.columns.map((column) => <p key={column.name}>{column.name} · {column.role}</p>)}
     </Disclosure>
   ) : null;
@@ -253,18 +254,18 @@ export function ImportCsvDialog({
               <Input id="import-tcpa-sender" value={tcpaSenderId} maxLength={64} placeholder="Enter sender ID"
                 disabled={action.pending} onChange={(event) => setTcpaSenderId(event.target.value)} />
             </Field>
-            <Field label="Opt-in proof" htmlFor="import-tcpa-hash" hint="Required. Use the proof from your sign-up form (64 hexadecimal characters, SHA-256).">
+            <Field label="Opt-in proof" htmlFor="import-tcpa-hash" hint="Required. Use the proof from your sign-up form."
+              error={tcpaDisclosureHash && !/^[a-f0-9]{64}$/i.test(tcpaDisclosureHash.trim()) ? "Enter 64 hexadecimal characters (SHA-256)." : undefined}>
               <Input id="import-tcpa-hash" value={tcpaDisclosureHash} maxLength={64} placeholder="Enter proof"
                 disabled={action.pending} onChange={(event) => setTcpaDisclosureHash(event.target.value)} />
             </Field>
           </div>
         </> : <p className="text-[13px]! text-ds-muted">Subscribing people to texts requires a sender ID and proof of their opt-in.</p>}
-        {needsTcpaProof && columnDetails}
         {preview && <IssueTable title="Rows that will be skipped" rows={preview.rowIssues} tone="warn" />}
 
         <ErrorAlert code={action.code} message={action.error} />
         <IssueTable title="Errors" rows={failedRows} tone="err" />
-        {!needsTcpaProof && columnDetails}
+        {columnDetails}
       </div>
       <DialogFooter>
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>

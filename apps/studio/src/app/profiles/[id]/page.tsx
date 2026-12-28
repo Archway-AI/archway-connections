@@ -28,7 +28,7 @@ import { useStudio } from "../../../components/StudioProvider.tsx";
 import { StudioApiError } from "../../../lib/studio-client.ts";
 import {
   eventLabel,
-  formatCalendarDate,
+  formatProfileDate,
   formatCurrencyMinor,
   formatRelativeTime,
   formatTimestamp,
@@ -43,7 +43,7 @@ import type {
 import { errorText, useStudioWriteAccess } from "../../../lib/cdp-write-client.ts";
 import { describeJson, ErrorAlert, ReadOnlyBanner } from "../../audiences/write-ui.tsx";
 import { KlaviyoSubscriptions } from "../KlaviyoSubscriptions.tsx";
-import { ProfileControls, profileMergeReasonLabel } from "../ProfileControls.tsx";
+import { IdentityDetails, ProfileControls, profileMergeReasonLabel } from "../ProfileControls.tsx";
 
 interface LinkedRecords {
   readonly type: ObjectTypeRecord;
@@ -85,10 +85,7 @@ const eventColumns: DataTableColumn<ProfileDetailResponse["recent_events"][numbe
     return typeof title === "string" ? title : "—";
   } },
   { id: "when", label: "When", phone: "value", align: "right", cell: (event) => {
-    const date = new Date(event.effective_at);
-    return date.toDateString() === new Date().toDateString()
-      ? "Today, " + formatTimestamp(event.effective_at)
-      : formatCalendarDate(event.effective_at).replace(/\s\d{4}$/, "");
+    return formatProfileDate(event.effective_at);
   } },
 ];
 
@@ -268,21 +265,21 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
   const events = detail.recent_events.filter((event) => typeof event.event_id === "string" && typeof event.event_name === "string");
 
   return (
-    <div className="grid min-w-0 gap-5">
+    <div className={activeTab === "events" ? "profile-events grid min-w-0 gap-4" : "grid min-w-0 gap-5"}>
       <ErrorAlert message={access.error} />
       <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
       {detail.suppressed && <div><Badge tone="bad">All channels blocked</Badge></div>}
-      <MetricStrip className={activeTab === "events" ? "grid-cols-2" : "grid-cols-2 lg:grid-cols-4"} label="Recent order activity" items={[
+      <MetricStrip className={activeTab === "events" ? "grid-cols-2 [&>div]:gap-0 [&>div]:py-3.5 [&_.aui-num]:text-[23px]" : "grid-cols-2 lg:grid-cols-4"} label="Recent order activity" items={[
         { label: "Spent", value: [...spent].map(([code, amount]) => formatCurrencyMinor(amount, code)).join(", ") || null },
         { label: "Orders", value: orders.length },
         { label: "Last order", value: orders[0]?.created_at ? formatRelativeTime(orders[0].created_at) : null },
         { label: "Likely to buy again", value: null },
       ]} />
-      {(orders.length >= 25 || missingAmount || missingCurrency) && <p className="-mt-3 text-xs text-ds-muted">
-        {orders.length >= 25 && "Figures cover up to 25 recent orders."}
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        Figures cover up to 25 recent orders.
         {missingCurrency && " Spent excludes orders without a currency."}
         {missingAmount && " Spent excludes orders without a valid amount."}
-      </p>}
+      </p>
       <ProfileTabs value={activeTab} onChange={setActiveTab} groupCount={groupIds.length}>
       <ProfileControls
         detail={detail}
@@ -344,7 +341,7 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
                 </div>}</> },
               { id: "value", label: "Value", phone: "secondary", align: "right", cell: (row) => <span className="break-words">{
                 typeof row.value === "string" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(row.value) &&
-                  Number.isFinite(Date.parse(row.value)) ? formatCalendarDate(row.value) : describeJson(row.value, 240)
+                  Number.isFinite(Date.parse(row.value)) ? formatProfileDate(row.value) : describeJson(row.value, 240)
               }</span> },
             ]}
           />
@@ -386,15 +383,18 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
       )}
       {activeTab === "groups" && <GroupMemberships ids={groupIds} />}
       {activeTab === "identities" && (
+        <>
         <Card>
           <CardHeader><CardTitle>Merges</CardTitle></CardHeader>
           {detail.merges.length ? <ul className="divide-y divide-ds-line">
             {detail.merges.map(merge => <li key={merge.merge_id} className="flex justify-between gap-4 px-4 py-3 text-[13px]">
               <span className="text-ds-muted">Profile ending {merge.from_profile_id.slice(-4)} joined this person. {profileMergeReasonLabel(merge.reason)}</span>
-              <time className="text-ds-muted" dateTime={merge.merged_at}>{formatCalendarDate(merge.merged_at)}</time>
+              <time className="text-ds-muted" dateTime={merge.merged_at}>{formatProfileDate(merge.merged_at)}</time>
             </li>)}
           </ul> : <p className="p-4 text-sm">No merges yet.</p>}
         </Card>
+        <IdentityDetails detail={detail} />
+        </>
       )}
       </ProfileTabs>
     </div>

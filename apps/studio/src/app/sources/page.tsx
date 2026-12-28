@@ -243,8 +243,8 @@ function SourcesInventory() {
       {previous && canWrite && (
         <div role="status" className="fixed bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-ds-md bg-ds-foreground px-4 py-3 text-xs text-ds-background shadow-lg">
           <Check className="size-4 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{name(previous)} is off.</span>
-          <button type="button" className="shrink-0 cursor-pointer font-semibold" onClick={() => { setChangeError(false); setReview({ source: previous, restoring: true }); }}>Restore settings</button>
+          <span className="min-w-0 break-words">Source settings saved. {name(previous)} is off.</span>
+          <button type="button" className="shrink-0 cursor-pointer text-[13px] font-medium" onClick={() => { setChangeError(false); setReview({ source: previous, restoring: true }); }}>Restore settings</button>
         </div>
       )}
       {review && <Dialog open onOpenChange={(open) => { if (!open && !changing) setReview(null); }}>
@@ -285,7 +285,7 @@ function SourcesInventory() {
         onSearch={setSearch}
         filters={
           <div className="grid gap-3">
-            <label className="grid gap-1">Status
+            <label className="grid gap-1 text-[13px] font-medium">Status
             <SelectField
               aria-label="Filter by status"
               value={statusFilter}
@@ -298,9 +298,9 @@ function SourcesInventory() {
               ]}
               className="w-full"
             />
-            <span className="text-xs text-ds-muted">Active, No recent data or Disabled</span>
+            <span className="text-[13px] font-normal text-ds-dim">Active, No recent data or Disabled</span>
             </label>
-            <label className="grid gap-1">Environment
+            <label className="grid gap-1 text-[13px] font-medium">Environment
             <SelectField
               aria-label="Filter by environment"
               value={envFilter}
@@ -313,7 +313,7 @@ function SourcesInventory() {
               ]}
               className="w-full"
             />
-            <span className="text-xs text-ds-muted">Production, Preview or Test</span>
+            <span className="text-[13px] font-normal text-ds-dim">Production, Preview or Test</span>
             </label>
           </div>
         }
@@ -473,7 +473,7 @@ function SourcesInventory() {
             id: "last",
             label: "Last event",
             phone: "value",
-            cell: (r) => (!known(r) ? "—" : r.last_event_at ? formatRelativeTime(r.last_event_at) : "Never"),
+            cell: (r) => <span className="text-ds-muted">{!known(r) ? "—" : r.last_event_at ? formatRelativeTime(r.last_event_at) : "Never"}</span>,
           },
           {
             id: "status",
@@ -485,14 +485,14 @@ function SourcesInventory() {
               ) : known(r) && !r.events_24h ? (
                 <Badge tone="warn">No recent events</Badge>
               ) : (
-                <Badge tone="ok">On</Badge>
+                <span className="text-sm font-normal text-ds-foreground">On</span>
               ),
           },
         ]}
       />
       </div>
       </>}
-      {!emptyList && sources && <div className="justify-self-end min-[460px]:hidden">
+      {!emptyList && sources && <div className="justify-self-start min-[460px]:hidden">
         <MoreActions onRefresh={reload} refreshing={loading} actions={[
           ...dismissReceipt,
           { label: showFilters ? "Hide filters" : search || connectionTab !== "all" || envFilter !== "all" || statusFilter !== "all" ? "Filtered" : "Search and filter",

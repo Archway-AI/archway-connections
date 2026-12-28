@@ -7,7 +7,7 @@ import { PageActions } from "@archwayai/ui/frame";
 import { Badge, Button, DataTable, DialogFooter, Disclosure, Input, RadioGroup, SelectField } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { LINK_BUTTON } from "../../components/AddDestinationModal.tsx";
-import { eventLabel, formatCalendarDate, profileDisplayName } from "../../lib/format.ts";
+import { eventLabel, formatCalendarDate, formatProfileDate, profileDisplayName } from "../../lib/format.ts";
 import type { ProfileDetailResponse, ProfileIdentity } from "../../lib/types.ts";
 import {
   SPLIT_ID_TYPES,
@@ -99,6 +99,17 @@ function channelSuppressed(detail: ProfileDetailResponse, channel: SuppressionCh
   return eps.some((e) => e.status.toLowerCase().includes("suppress"));
 }
 
+export function IdentityDetails({ detail }: { readonly detail: ProfileDetailResponse }) {
+  return (
+    (detail.identities.length > 0 || detail.merges.length > 0) && <Disclosure summary="For developers">
+          <pre className="whitespace-pre-wrap break-all">{JSON.stringify(detail.merges, null, 2)}</pre>
+          <ul className="grid gap-1 break-all">{detail.identities.map((identity) => <li key={`${identity.id_type}:${identity.id_value_norm}`}>
+            {identityName(identity)} · {identity.id_type} · {identity.id_value_norm}
+          </li>)}</ul>
+        </Disclosure>
+  );
+}
+
 export function ProfileControls(props: ControlProps) {
   const { detail, canWrite, workspaceId, onChanged, activeTab, onRefresh, loading } = props;
   const [open, setOpen] = useState<Open>(null);
@@ -122,7 +133,7 @@ export function ProfileControls(props: ControlProps) {
   return (
     <>
       <PageActions title={name} back={{ label: "Profiles", href: "/profiles" }}
-        {...(email ? { titleBadge: <span className="break-all text-[13px] text-ds-muted">{email}</span> } : {})}
+        {...(email ? { titleBadge: <span className={activeTab === "events" ? "break-all text-sm text-ds-muted" : "break-all text-[13px] text-ds-muted"}>{email}</span> } : {})}
       >
         {activeTab !== "events" && <>
           <WriteButton canWrite={canWrite} variant="secondary" size="sm" onClick={() => setOpen("attributes")}>
@@ -190,7 +201,7 @@ export function ProfileControls(props: ControlProps) {
             { id: "kind", width: "16%", label: "Kind", phone: "primary", cell: identityName },
             { id: "value", width: "56%", label: "Value", phone: "secondary", cell: (identity) =>
               <span className="block truncate" title={identityValue(identity)} tabIndex={0}>{identityValue(identity)}</span> },
-            { id: "seen", label: "Last seen", phone: "value", cell: (identity) => formatCalendarDate(identity.last_seen_at) },
+            { id: "seen", label: "Last seen", phone: "value", cell: (identity) => formatProfileDate(identity.last_seen_at) },
           ]}
           rowActions={(identity) => SPLIT_ID_TYPES.some((kind) => kind === identity.id_type) && (
             <WriteButton canWrite={canWrite} variant="secondary" size="sm" onClick={() => {
@@ -199,12 +210,6 @@ export function ProfileControls(props: ControlProps) {
             }}>Split off</WriteButton>
           )}
         />
-        {(detail.identities.length > 0 || detail.merges.length > 0) && <Disclosure summary="For developers">
-          <pre className="whitespace-pre-wrap break-all">{JSON.stringify(detail.merges, null, 2)}</pre>
-          <ul className="grid gap-1 break-all">{detail.identities.map((identity) => <li key={`${identity.id_type}:${identity.id_value_norm}`}>
-            {identityName(identity)} · {identity.id_type} · {identity.id_value_norm}
-          </li>)}</ul>
-        </Disclosure>}
       </>}
 
       {open === "attributes" ? (
@@ -539,7 +544,7 @@ function MergeDialog({
         e.preventDefault();
         void submit();
       }}>
-        <RadioGroup legend={<span className="sr-only">Which profile should stay?</span>} name="merge-direction" value={direction} disabled={action.pending}
+        <div className="pb-3"><RadioGroup legend={<span className="sr-only">Which profile should stay?</span>} name="merge-direction" value={direction} disabled={action.pending}
           options={[
             { value: "into_this", label: `Keep ${currentLabel}`, description: orderCount(detail) },
             { value: "this_into_other", label: `Keep ${otherLabel}`, description: otherProfile ? orderCount(otherProfile) : undefined },
@@ -548,6 +553,7 @@ function MergeDialog({
             setDirection(value === "this_into_other" ? "this_into_other" : "into_this");
             setTyped("");
           }} />
+        </div>
         <Field label="Other profile ID" htmlFor="merge-other">
           <Input id="merge-other" value={otherId} disabled={action.pending} onChange={(e) => {
             setOtherId(e.target.value);

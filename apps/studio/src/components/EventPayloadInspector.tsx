@@ -202,6 +202,7 @@ export interface EventPayloadInspectorProps {
   readonly sourceKind?: string | undefined;
   readonly onClose?: (() => void) | undefined;
   readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string; readonly needsReauth?: boolean }>;
+  readonly rulesState?: "loading" | "failed" | "limited" | "ready";
   readonly violations?: readonly TrackingViolationRecord[] | undefined;
   readonly onTraceOrder?: ((orderId: string) => void) | undefined;
   readonly onViewInSchema?: ((eventName: string) => void) | undefined;
@@ -215,6 +216,7 @@ export function EventPayloadInspector({
   onClose,
   destinationMap,
   violations,
+  rulesState,
   onTraceOrder,
   onViewInSchema,
   fetchEventLog,
@@ -491,19 +493,23 @@ export function EventPayloadInspector({
         </dl>
 
         {!onViewInSchema && deliverySection}
-        {review && orderId && onTraceOrder && <button type="button" className="cursor-pointer text-sm hover:underline" onClick={() => onTraceOrder(orderId)}>Follow order</button>}
-        {matchingViolations.length > 0 && (
+        {(rulesState || matchingViolations.length > 0) && (
           <section className="min-w-0 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-ds-foreground">Broken rules</h3>
+              <h3 className="text-sm font-medium">Broken rules</h3>
               <Link
                 href="/schemas?tab=violations"
-                className="text-xs font-medium text-ds-accent hover:underline"
+                className="px-2 py-1.5 text-[13px] font-medium text-ds-muted hover:underline"
               >
                 Open event rules
               </Link>
             </div>
-            <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
+            {matchingViolations.length === 0 ? (
+              <p className="text-[13px] text-ds-muted">
+                {rulesState === "loading" ? "Checking rules…" : rulesState === "failed" ? "Rules unavailable" :
+                  rulesState === "limited" ? "No match in the latest 100 broken rules" : "No broken rules"}
+              </p>
+            ) : <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
               {matchingViolations.map((v) => (
                 <div
                   key={String(v.id)}
@@ -522,8 +528,11 @@ export function EventPayloadInspector({
                   </span>
                 </div>
               ))}
-            </div>
+            </div>}
           </section>
+        )}
+        {review && orderId && onTraceOrder && (
+          <Button variant="ghost" size="sm" onClick={() => onTraceOrder(orderId)}>Follow order</Button>
         )}
         {onViewInSchema && (
           <Link href={`/debugger?source=${encodeURIComponent(event.source_id)}&event_id=${encodeURIComponent(event.event_id)}`}>

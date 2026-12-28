@@ -69,7 +69,7 @@ export function StatusPill({
   readonly status: string;
   readonly label?: string | undefined;
 }) {
-  const display = label ?? status.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  const display = label ?? (status === "delivered" ? "Accepted" : status === "maybe_delivered" ? "Unconfirmed" : status.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase()));
   const tone = deliveryStatusTone(status);
   return <Badge className={quiet ? "text-[13px]! font-normal! text-ds-muted!" : ""} tone={quiet && tone === "err" ? "bad" : tone}>{display}</Badge>;
 }

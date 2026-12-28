@@ -17,7 +17,7 @@ import {
   EmptyState,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatCount, formatRelativeTime } from "../../lib/format.ts";
+import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import {
   serviceName,
   type CohortSyncRecord,
@@ -180,30 +180,13 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           onRetry={load}
           message={error ?? undefined}
           columns={[
-            { id: "name", label: "Sync", width: "23%", phone: "primary", cell: (sync) => (
-              <>
-                <span className="block max-w-[16rem] truncate" title={sync.name} tabIndex={0}>{sync.name}</span>
-                {rowErrors[sync.sync_id] && <p role="alert" className="mt-1 text-sm before:content-['⚠_']">{rowErrors[sync.sync_id]}</p>}
-              </>
-            ) },
-            { id: "group", label: "Group", width: "16%", phone: "secondary", cell: (sync) => <span className="block max-w-[12rem] truncate" title={audienceName(sync.audience_id)} tabIndex={0}>{audienceName(sync.audience_id)}</span> },
-            { id: "destination", label: "Sends to", cell: (sync) => serviceName(sync.destination_type) },
-            { id: "schedule", label: "How often", cell: (sync) => syncInterval(sync.schedule_minutes) },
-            { id: "last", label: "Last sync", phone: "value", cell: (sync) => formatRelativeTime(sync.last_synced_at) },
-            { id: "status", label: "Status", phone: "state", cell: (sync) =>
-              <Badge tone={sync.enabled ? "ok" : "idle"}>{sync.enabled ? "On" : "Paused"}</Badge> },
-          ]}
-          rowActions={(sync) => {
+            { id: "name", label: "Sync", width: "23%", phone: "primary", cell: (sync) => {
             const pending = busyIds.has(sync.sync_id);
             const pick = (next: Dialog) => { setMenuId(null); setDialog(next); };
             return (
-              <div className="flex items-center justify-end gap-1 whitespace-nowrap">
-                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap" size="sm" disabled={pending}
-                  onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
-                  {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
-                </Button>}
+              <>
                 <Popover open={menuId === sync.sync_id} onOpenChange={(open) => setMenuId(open ? sync.sync_id : null)}>
-                  <PopoverTrigger asChild><Button variant="ghost" size="sm" className="shrink-0" aria-label={`More for ${sync.name}`} disabled={pending}>More</Button></PopoverTrigger>
+                  <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
                   <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
                     <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
                     {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || loading} />}
@@ -218,6 +201,25 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
                     </>}
                   </PopoverContent>
                 </Popover>
+                {rowErrors[sync.sync_id] && <p role="alert" className="mt-1 text-sm before:content-['⚠_']">{rowErrors[sync.sync_id]}</p>}
+              </>
+            );
+          } },
+            { id: "group", label: "Group", width: "16%", phone: "secondary", cell: (sync) => <span className="block max-w-[12rem] truncate" title={audienceName(sync.audience_id)} tabIndex={0}>{audienceName(sync.audience_id)}</span> },
+            { id: "destination", label: "Sends to", cell: (sync) => serviceName(sync.destination_type) },
+            { id: "schedule", label: "How often", cell: (sync) => syncInterval(sync.schedule_minutes) },
+            { id: "last", label: "Last sync", phone: "value", cell: (sync) => formatRelativeTime(sync.last_synced_at) },
+            { id: "status", label: "Status", phone: "state", cell: (sync) =>
+              <Badge tone={sync.enabled ? "ok" : "idle"}>{sync.enabled ? "On" : "Paused"}</Badge> },
+          ]}
+          rowActions={(sync) => {
+            const pending = busyIds.has(sync.sync_id);
+            return (
+              <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap" size="sm" disabled={pending}
+                  onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
+                  {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
+                </Button>}
               </div>
             );
           }}
@@ -279,12 +281,12 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
             columns={[
               { id: "action", label: "Membership change", phone: "primary", cell: (row) => row["action"] === "add" ? "Added" : row["action"] === "remove" ? "Removed" : "—" },
               { id: "group", label: "Group", phone: "secondary", cell: () => audienceName(dialog.sync.audience_id) },
-              { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={String(row["status"] ?? "—")} /> },
+              { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={String(row["status"] ?? "—")} label={row["status"] === "delivered" ? "Accepted" : undefined} /> },
               { id: "tries", label: "Tries", cell: (row) => typeof row["attempts"] === "number" ? formatCount(row["attempts"]) : "—" },
               { id: "error", label: "Last error", cell: (row) => String(row["last_error"] ?? "—") },
-              { id: "time", label: "Updated", phone: "value", cell: (row) => formatRelativeTime(String(row["updated_at"] ?? "")) },
+              { id: "time", label: "Updated", phone: "value", cell: (row) => formatTimestamp(String(row["updated_at"] ?? "")) },
             ]} />
-          <p className="aui-table__footer">Across all syncs · {formatCount(data.outbox.counts.pending)} waiting · {formatCount(data.outbox.counts.leased)} being sent · {formatCount(data.outbox.counts.delivered)} delivered</p></Card>}
+          <p className="aui-table__footer">Across all syncs · {formatCount(data.outbox.counts.pending)} waiting · {formatCount(data.outbox.counts.leased)} being sent · {formatCount(data.outbox.counts.delivered)} accepted</p></Card>}
         </section>
       ) : null}
     </div>

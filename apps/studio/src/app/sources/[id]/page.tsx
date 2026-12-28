@@ -155,7 +155,7 @@ function SourceStateHeader({ name, tab = "overview" }: { readonly name?: string;
       <Tabs value={tab}>
         <div className="min-w-0 overflow-x-auto">
           <TabsList variant="page">
-            {TABS.map((value) => <TabsTrigger key={value} value={value} disabled>{TAB_LABELS[value]}</TabsTrigger>)}
+            {TABS.map((value) => <TabsTrigger key={value} value={value} className={value === "overview" ? "data-[state=active]:font-semibold!" : ""} disabled>{TAB_LABELS[value]}</TabsTrigger>)}
           </TabsList>
         </div>
       </Tabs>
@@ -321,7 +321,7 @@ function SourceWorkspace() {
         <div className="min-w-0 overflow-x-auto">
           <TabsList variant="page">
             {TABS.map((t) => (
-              <TabsTrigger key={t} value={t}>
+              <TabsTrigger key={t} value={t} className={t === "overview" ? "data-[state=active]:font-semibold!" : ""}>
                 {TAB_LABELS[t]}
               </TabsTrigger>
             ))}
@@ -636,7 +636,7 @@ function OverviewTab({
         </>
       )}
       {metricsUnavailable ? (
-        <div className="flex justify-end gap-5 rounded-ds-sm border border-ds-line px-3 py-2 text-xs text-ds-muted [&>span:first-child]:mr-auto" aria-hidden="true">
+        <div className="flex justify-end gap-5 rounded-ds-sm border border-ds-line px-3 py-2 text-xs font-medium text-ds-muted [&>span:first-child]:mr-auto" aria-hidden="true">
           <span>Event</span><span>Received, 24 h</span><span>Did not match</span><span>Last received</span>
         </div>
       ) : <>
@@ -658,7 +658,7 @@ function OverviewTab({
           { id: "misses", phone: "state", label: "Did not match", align: "right",
             cell: (row) => formatCount(row.did_not_match) },
           { id: "last", phone: "secondary", label: "Last received",
-            cell: (row) => formatRelativeTime(row.last_received_at) },
+            cell: (row) => <span className="text-ds-muted">{formatRelativeTime(row.last_received_at)}</span> },
         ]}
       />
       </>}
@@ -1468,6 +1468,7 @@ function SettingsTab({
         >
           <SelectField
             id="source-consent"
+            triggerClassName="text-[13px]! font-medium!"
             value={form.consent}
             disabled={!editable || saving}
             onValueChange={(v) => setForm({ ...form, consent: v as SourceConsentScope })}
@@ -1574,7 +1575,7 @@ function ApiKeysCard({
             "System sources have no keys to rotate."
           ) : (
             <>
-              <span>{mode === "write_key" ? "Key" : "Verification key"}</span>
+              <span className="font-medium">{mode === "write_key" ? "Key" : "Verification key"}</span>
               <Button variant="secondary" size="sm" disabled={!canWrite} onClick={() => setOpen(true)}>
                 {mode === "write_key" ? "Make a new key" : "Replace key"}
               </Button>

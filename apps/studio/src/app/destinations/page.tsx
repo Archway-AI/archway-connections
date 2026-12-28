@@ -43,6 +43,7 @@ import type {
 
 function deliveryResult(status: string): string {
   switch (status) {
+    case "delivered": return "Accepted";
     case "dead": return "Failed";
     case "pending": return "Waiting";
     case "reauth": return "Sign-in needed";
@@ -434,16 +435,16 @@ function DestinationsInner() {
           onSearch={setSearch}
           filters={
             <div className="grid gap-3">
-              <label className="grid gap-1">Status
+              <label className="grid gap-1 text-[13px] font-medium">Status
               <SelectField
                 aria-label="Status"
                 value={statusFilter}
                 onValueChange={setStatusFilter}
                 options={STATUS_FILTERS}
               />
-              <span className="text-[13px] text-ds-muted">Enabled, Disabled, Paused or Needs sign-in</span>
+              <span className="text-[13px] font-normal text-ds-dim">Enabled, Disabled, Paused or Needs sign-in</span>
               </label>
-              <label className="grid gap-1">Delivery kind
+              <label className="grid gap-1 text-[13px] font-medium">Delivery kind
               <SelectField
                 aria-label="Delivery kind"
                 value={connectionTab}
@@ -455,7 +456,7 @@ function DestinationsInner() {
                   { value: "event_streams", label: "Event streams" },
                 ]}
               />
-              <span className="text-[13px] text-ds-muted">Storage, Bridge or Event streams</span>
+              <span className="text-[13px] font-normal text-ds-dim">Storage, Bridge or Event streams</span>
               </label>
             </div>
           }
@@ -560,7 +561,7 @@ function DestinationsInner() {
           ]}
           rowActions={(d) => (
             <div className="flex flex-wrap items-center justify-end gap-1 xl:flex-nowrap">
-              {d.needs_reauth && <Link className="whitespace-nowrap px-2 py-1 text-[13px]! text-ds-muted! hover:underline"
+              {d.needs_reauth && <Link className="whitespace-nowrap px-2 py-1 text-[13px]! font-medium! text-ds-muted! hover:underline"
                 href={`/destinations/${encodeURIComponent(d.id)}?tab=settings`}>Review connection</Link>}
               {!d.needs_reauth && measured(d) && d.failed_24h > 0 && (
                 <Button variant="ghost" size="sm" onClick={() => {
@@ -655,7 +656,7 @@ function DestinationsInner() {
                     <h3 className="px-4 py-2 text-xs text-ds-dim">Delivery, last 7 days</h3>
                     <dl className="divide-y divide-ds-line border-t border-ds-line text-sm">
                       {[
-                        ["Delivered", week?.counts ? formatCount(week.counts["delivered"] ?? 0) : "—"],
+                        ["Accepted", week?.counts ? formatCount(week.counts["delivered"] ?? 0) : "—"],
                         ["Failed", week?.counts ? formatCount((week.counts["dead"] ?? 0) + (week.counts["dropped"] ?? 0)) : "—"],
                         ["Blocked by consent", week?.counts ? formatCount(week.counts["blocked_consent"] ?? 0) : "—"],
                         ["Waiting", week?.queue ? formatCount(week.queue.pending + week.queue.in_flight) : "—"],
@@ -730,7 +731,7 @@ function DestinationsInner() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <FilterChips label="Delivery result" value={logStatusFilter} onValueChange={setLogStatusFilter}
             options={[
-              { value: "all", label: "All" }, { value: "delivered", label: "Delivered" }, { value: "dry_run", label: "Dry run" }, { value: "retry", label: "Try again" },
+              { value: "all", label: "All" }, { value: "delivered", label: "Accepted" }, { value: "dry_run", label: "Dry run" }, { value: "retry", label: "Try again" },
               { value: "dead", label: "Failed" }, { value: "dropped", label: "Dropped" }, { value: "reauth", label: "Sign-in needed" },
             ]} />
           <div className="grid min-w-0 grid-cols-2 items-center gap-2 sm:grid-cols-[9rem_12rem]">

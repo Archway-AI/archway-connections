@@ -101,10 +101,10 @@ function membershipChanges(ctx: ViewContext) {
       const names = new Map(groups.audiences.map((group) => [group.audience_id, group.name]));
       const counts = outbox.counts;
       replace(box, metrics([["Sends waiting", counts.pending], ["Being sent", counts.leased],
-        ["Delivered", counts.delivered], ["Gave up", counts.dead_letter]]),
+        ["Accepted", counts.delivered], ["Gave up", counts.dead_letter]]),
         outbox.rows.length ? el("div", { class: "inventory-frame" }, table(columns, outbox.rows.slice(0, 25).map((row) => ({
-          cells: [row.action === "add" ? "Added" : row.action === "remove" ? "Removed" : "—",
-            names.get(String(row.audience_id)) ?? "Unknown group", badge(row.status === "pending" ? "Waiting" : row.status === "leased" ? "Being sent" : eventLabel(String(row.status ?? "—")), row.status === "delivered" ? "ok" : row.status === "dead_letter" ? "danger" : "warn"),
+          cells: [row.action === "add" ? "Added 1 person" : row.action === "remove" ? "Removed 1 person" : "—",
+            names.get(String(row.audience_id)) ?? "Unknown group", badge(row.status === "pending" ? "Waiting" : row.status === "leased" ? "Being sent" : row.status === "delivered" ? "Accepted" : eventLabel(String(row.status ?? "—")), row.status === "delivered" ? "ok" : row.status === "dead_letter" ? "danger" : "warn"),
             typeof row.attempts === "number" ? row.attempts : "—", String(row.last_error ?? "—"), when(String(row.updated_at ?? ""))],
         })))) : empty("No recent group membership changes."));
     } catch (error) {
@@ -168,8 +168,10 @@ function canvasStudio(ctx: ViewContext, journeys: readonly JourneySummary[]): HT
   const draw = () => {
     const layout = layoutJourney(graph);
     const names = new Map(graph.nodes.map((node) => [node.id, stepLabel(node)]));
-    replace(steps, graph.nodes.map((node, index) => [
-      index && graph.nodes[index - 1]?.next === node.id ? el("span", { class: "muted" }, "→") : null,
+    const reachable = new Set(layout.boxes.filter(box => box.reachable).map(box => box.id));
+    const chain = graph.nodes.filter(node => reachable.has(node.id));
+    replace(steps, chain.map((node, index) => [
+      index && chain[index - 1]?.next === node.id ? el("span", { class: "muted" }, "→") : null,
       el("div", { class: "row" }, button(stepLabel(node), () => {
         selectedNode = node.id;
         renderNode();
@@ -574,7 +576,7 @@ function frequencyCapSection(ctx: ViewContext): HTMLDetailsElement {
     const current = settings(currentPolicy);
     const proposed = settings(r.ok ? r.policy : null);
     replace(checkBox, r.ok
-      ? table(["Rule", "Current", "Proposed"], [...new Set([...current.keys(), ...proposed.keys()])].map(key => ({
+      ? table(["Rule", "Current", "Proposed"], [...new Set([...current.keys(), ...proposed.keys()])].filter(key => current.get(key)?.value !== proposed.get(key)?.value).map(key => ({
         cells: [proposed.get(key)?.label ?? current.get(key)?.label ?? "Rule", current.get(key)?.value ?? "None", proposed.get(key)?.value ?? "None"],
       })))
       : el("ul", { class: "status error" }, r.errors.map((e) => el("li", undefined, e))));
@@ -684,7 +686,7 @@ function frequencyCapSection(ctx: ViewContext): HTMLDetailsElement {
         field("Earlier sends", earlier)),
       priorFields,
       el("label", {class:"row transactional"}, transactional, "Transactional message"),
-      el("p", {class:"muted"}, "Workspace-wide. Transactional sends skip quiet hours and cooldowns."),
+      el("p", {class:"muted"}, "Limits apply to the whole workspace. Transactional messages skip quiet hours and cooldowns. Other limits apply unless a rule excludes them."),
       el("div", { class:"row limit-actions" }, serverButtons[2], serverButtons[1], serverButtons[0]),
       verdictBox, checkBox,
       policyDetails));

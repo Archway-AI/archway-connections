@@ -28,7 +28,7 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
         const log = await ctx.api.deliveryLog({ limit: 100 });
         if (request !== generation) return;
         replace(content, log.entries.length ? table(["Destination", "Result", "Why", "When"], log.entries.map(entry => ({
-          cells: [destinations.find(d => d.id === entry.destinationId)?.name ?? "—", eventLabel(entry.outcome), entry.error ?? "—", when(entry.createdAt)],
+          cells: [destinations.find(d => d.id === entry.destinationId)?.name ?? "—", entry.outcome === "delivered" ? "Accepted" : entry.outcome === "maybe_delivered" ? "Unconfirmed" : eventLabel(entry.outcome), entry.error ?? "—", when(entry.createdAt)],
         }))) : empty("No delivery attempts."));
         return;
       }
@@ -112,7 +112,7 @@ function reviewReplay(name: string, start: string, end: string, initialMode: Rep
   return new Promise<{ from: string; to: string; mode: ReplayMode } | null>(resolve => {
     const dialog = el("dialog", { class: "editor-dialog confirm-dialog replay-review", "aria-labelledby": "replay-heading" });
     const title = el("h2", { id: "replay-heading" });
-    const duplicate = el("p", undefined, `${name} may count delivered events twice.`);
+    const duplicate = el("p", undefined, `${name} may count accepted events twice.`);
     const issue = el("p", { role: "alert", class: "status error" });
     const typed = input({ autocomplete: "off", spellcheck: "false" });
     const prompt = field("Type REPLAY ALL to confirm", typed);
@@ -181,7 +181,7 @@ function reviewReplay(name: string, start: string, end: string, initialMode: Rep
       el("p", undefined, `Time zone · ${Intl.DateTimeFormat().resolvedOptions().timeZone}`),
       el("fieldset", { class: "replay-modes" }, el("legend", undefined, "Replay mode"),
         choice("failed", "Failed only"), el("p", undefined, `Includes events that did not reach ${name}.`),
-        choice("all", "All events"), el("p", undefined, `${name} may count delivered events twice.`)),
+        choice("all", "All events"), el("p", undefined, `${name} may count accepted events twice.`)),
       prompt),
     el("div", { class: "row dialog-actions" }, button("Cancel", () => dialog.close(), { class: "ghost" }), submit));
     refresh();
@@ -221,7 +221,7 @@ export function destinationsView(ctx: ViewContext): HTMLElement {
     try {
       const r = reconcile(await ctx.api.analyticsOverview({ days: 7 }));
       replace(reconBox,
-        metrics([["Delivered", r.delivered], ["Failed", r.failed], ["Blocked by consent", r.blockedConsent], ["Pending", r.pending], ["Delivery rate", r.deliveryRate], ["Marketing consent", r.marketingConsentShare]]),
+        metrics([["Accepted", r.delivered], ["Failed", r.failed], ["Blocked by consent", r.blockedConsent], ["Pending", r.pending], ["Delivery rate", r.deliveryRate], ["Marketing consent", r.marketingConsentShare]]),
         el("p", { class: "muted" }, "Last 7 days. Blocked by consent is a correct outcome and does not count as a failure."),
         r.attention.length ? null : el("p", { class: "status ok" }, "Every destination is within its delivery target."));
       replace(attention, r.attention.length ? table(["Needs attention, last 7 days", "Why"],
@@ -253,7 +253,7 @@ export function destinationsView(ctx: ViewContext): HTMLElement {
           badge(c.state.replace("_", " "), c.tone === "neutral" ? "neutral" : c.tone),
           c.circuitOpen ? badge("circuit open", "danger") : badge("circuit closed", "ok"),
           d.test_mode ? badge("test mode", "accent") : null),
-        metrics([["Delivered", c.delivered], ["Failed", c.failed], ["Blocked consent", c.blockedConsent], ["Failed for good", c.deadLetter], ["Queued", c.queued], ["Success", c.successRate]]),
+        metrics([["Accepted", c.delivered], ["Failed", c.failed], ["Blocked consent", c.blockedConsent], ["Failed for good", c.deadLetter], ["Queued", c.queued], ["Success", c.successRate]]),
         c.pausedReason ? el("p", { class: "status error" }, `Paused: ${c.pausedReason}`) : null,
         h.last_error ? el("p", { class: "status warn" }, `Last error ${when(h.last_error.at)}: ${h.last_error.outcome}${h.last_error.http_status ? ` HTTP ${h.last_error.http_status}` : ""}${h.last_error.message ? ` · ${h.last_error.message}` : ""}`) : null,
         coverage.length ? el("p", { class: "muted" }, "Match inputs: ", coverage.map((m) => badge(`${m.input} ${(m.share * 100).toFixed(0)}%`))) : null);
@@ -343,7 +343,7 @@ export function destinationsView(ctx: ViewContext): HTMLElement {
         const confirmed = ctx.hosted
           ? await reviewReplay(d.name, from.value, to.value, mode)
           : await confirmDialog(`Replay ${all ? "all" : "failed"} events to ${d.name}?`, [
-            all ? el("p", undefined, `${d.name} may count delivered events twice.`) : null,
+            all ? el("p", undefined, `${d.name} may count accepted events twice.`) : null,
             el("p", undefined, "Consent, filters and handoffs still apply."),
             kv([["From", when(range.from)], ["To", when(range.to)], ["Time zone", Intl.DateTimeFormat().resolvedOptions().timeZone || "Not known"], ["Mode", all ? "All events" : "Failed only"]]),
           ], "Replay deliveries", all ? { contextLabel: "Without Console", typeToConfirm: d.name, confirmPrompt: "Type the destination name" } : {})

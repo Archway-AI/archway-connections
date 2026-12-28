@@ -168,7 +168,7 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
         </Field>
 
         {edit ? (
-          <dl className="grid grid-cols-[auto_1fr] gap-2 text-sm">
+          <dl className="grid grid-cols-[auto_1fr] gap-2 text-[13px]">
             <dt className="pl-4 text-ds-muted">Group</dt><dd className="text-right">{audienceName}</dd>
             <dt className="pl-4 text-ds-muted">Destination</dt><dd className="text-right">{serviceName(destinationType)}</dd>
           </dl>

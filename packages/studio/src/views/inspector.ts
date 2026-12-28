@@ -83,6 +83,7 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
   const destName = (id: string) => destinations.get(id)?.name ?? "Unknown destination";
   const sourceName = (id: string) => sources.find((s) => s.id === id)?.name ?? "Unknown source";
   const resultLabel = (status: string): string => {
+    if (status === "delivered") return "Accepted";
     if (status === "blocked_consent") return "No consent";
     if (status === "maybe_delivered") return "Unconfirmed";
     if (status === "dead" || status === "failed" || status === "dropped") return "Failed";
@@ -132,7 +133,7 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
               el("strong", undefined, eventLabel(event.event_name)),
               order ? `Order ${order}` : typeof title === "string" ? title : sourceName(event.source_id),
               when(event.received_at),
-              status === "delivered" ? "Delivered" : status ? badge(resultLabel(status), statusTone(status)) : "No destinations",
+              status === "delivered" ? "Accepted" : status ? badge(resultLabel(status), statusTone(status)) : "No destinations",
             ],
           };
         }),
@@ -271,10 +272,10 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
         e.amount ? el("span", { class: "mono" }, e.amount) : null),
       el("div", { class: "muted" }, when(e.at), e.eventId ? [" · ", el("span", { class: "mono" }, e.eventId)] : null),
       e.note ? el("div", undefined, e.note) : null,
-      e.deliveries.length ? el("div", { class: "row" }, e.deliveries.map((d) => badge(`${d.destination_name}: ${d.status}${d.last_error ? ` (${d.last_error})` : ""}`, statusTone(d.status)))) : null);
+      e.deliveries.length ? el("div", { class: "row" }, e.deliveries.map((d) => badge(`${d.destination_name}: ${resultLabel(d.status)}${d.last_error ? ` (${d.last_error})` : ""}`, statusTone(d.status)))) : null);
     replace(traceBox,
       el("div", { class: "row" }, verdictBadge, s.pairedShop ? badge("paired shop", "accent") : badge("unpaired shop")),
-      metrics([["Delivered", s.deliveredCount], ["Held browser", s.heldBrowserDeliveries], ["Blocked by consent", s.blockedConsentCount], ["Refunds", s.refundTotal ?? "none"]]),
+      metrics([["Accepted", s.deliveredCount], ["Held browser", s.heldBrowserDeliveries], ["Blocked by consent", s.blockedConsentCount], ["Refunds", s.refundTotal ?? "none"]]),
       s.pairedShop ? el("p", { class: "muted" }, "For paired shops, browser purchases wait for the verified server order, which is the one destinations receive.") : null,
       s.days.length ? s.days.map((d) => [el("h3", undefined, d.day), el("ol", { class: "timeline" }, d.entries.map(entry))]) : empty("Nothing recorded for this order id."));
   };
@@ -370,7 +371,7 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
   const controls = el("div", { class: "row inventory-actions" },
     liveBadge, el("details", { class: "inventory-filter" }, el("summary", undefined, "More"),
       el("div", { class: "card stack activity-menu" }, field("Consent", consentSelect), button("For developers", () => developerDialog.showModal(), { class: "ghost" }))), pause);
-  const stream = el("div", { class: "stack" },
+  const stream = el("div", { class: "stack activity-stream" },
     el("div", { class: "activity-split" },
       el("section", { class: "stack" },
         el("div", { class: "row" }, outcomes,
@@ -394,7 +395,7 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
   }
   chooseTrace(false);
   startFeed();
-  return el("div", { class: "stack" },
+  return el("div", { class: "stack activity-view" },
     el("div", { class: "row" }, el("h2", undefined, "Activity"), titleSource, controls),
     el("nav", { class: "tabs", role: "tablist", "aria-label": "Activity views" }, liveTab, traceTab),
     stream, tracePanel, developerDialog);

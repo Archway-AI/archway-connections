@@ -87,7 +87,8 @@ export function ConsoleAuthCallbackClient({
           <span className="grid size-10 place-items-center rounded-ds-sm bg-ds-foreground text-ds-background">
             <ArchwayMark size={24} />
           </span>
-          <h1 id="store-refused-title" className="text-xl font-semibold">You do not have access to this store</h1>
+          <h1 id="store-refused-title" className="text-lg font-semibold">You do not have access to this store</h1>
+          <p className="text-sm text-ds-muted">Choose a store you can open in Console.</p>
           <p className="text-sm text-ds-muted" role="alert">{error}</p>
           <div className="flex flex-wrap justify-center gap-2">
             {storesUrl && <a href={storesUrl} className={LINK_BUTTON.primary}>Choose another store in Console</a>}

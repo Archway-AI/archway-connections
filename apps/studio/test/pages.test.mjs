@@ -273,6 +273,8 @@ for (const mode of ["live", "test"])
       await button(p, real ? "Send live event" : "Send test event").click();
       assert.equal((await request).postDataJSON().live, useSettings);
       await visible(p, useSettings ? "Accepted by Order journal" : "Simulated");
+      const outcomes = await p.locator("p").filter({ hasText: /^Outcomes$/ }).locator("..").textContent();
+      assert.equal(outcomes, useSettings ? "OutcomesAccepted" : "OutcomesSimulated");
       assert.equal(await p.getByRole("heading", { name: "Result", exact: true }).count(), 1);
       assert.equal(
         await p.getByText("No event was sent.", { exact: true }).count(),
@@ -986,10 +988,10 @@ test("Destination settings save all edited fields together and preserve a refuse
     });
     await go(p, "/destinations/d1?tab=settings");
     await p.getByRole("switch", { name: "Send live events" }).click();
-    await p.getByRole("spinbutton", { name: "Keep retrying for" }).fill("48");
+    await p.getByRole("spinbutton", { name: "Keep trying for" }).fill("48");
     await button(p, "Save").click();
     await p.getByRole("alert").first().waitFor();
-    assert.equal(await p.getByRole("spinbutton", { name: "Keep retrying for" }).inputValue(), "48");
+    assert.equal(await p.getByRole("spinbutton", { name: "Keep trying for" }).inputValue(), "48");
     assert.equal(await p.getByRole("switch", { name: "Send live events" }).getAttribute("aria-checked"), "false");
     await button(p, "Save").click();
     await p.getByRole("status").filter({ hasText: /Saved/ }).waitFor();
@@ -1373,6 +1375,7 @@ test("A sync awaiting removals cannot be deleted again from the refusal", async 
   const failure = p.getByRole("alert").filter({ hasText: "Run now failed" });
   await failure.waitFor();
   assert.match(await failure.innerText(), /temporarily unavailable/i);
+  assert.equal(await button(p, "More for Shoppers").innerText(), "Shoppers");
   await button(p, "More for Shoppers").click();
   await button(p, "Delete").click();
   assert.equal(await button(p, "Keep sync").count(), 1);
@@ -1575,7 +1578,7 @@ test("Editing a record type keeps its short name and discards unsaved changes", 
   assert.equal(await dialog.getByRole("heading", { name: "Edit record type" }).count(), 1);
   await dialog.getByText("membership", { exact: true }).waitFor();
   await dialog.locator("#object-name").fill("New name");
-  await button(dialog, "Cancel").click();
+  await button(dialog, "Discard").click();
   await button(p, "Edit Membership").click();
   assert.equal(await dialog.locator("#object-name").inputValue(), "Membership");
 });
@@ -1616,6 +1619,7 @@ test("A saved field cannot be removed when records depend on it", async (t) => {
   await go(p, "/objects");
   await button(p, "Edit Membership").click();
   assert.ok(await button(p, "Remove field 1").isDisabled());
+  assert.equal(await button(p, "Edit plan").innerText(), "Edit");
   await button(p, "Edit plan").click();
   assert.ok(await button(p, "Remove field 1").isDisabled());
 });
@@ -2142,3 +2146,44 @@ test("A paused sync keeps its status visible and offers list comparison in More"
   await button(dialog, "Done").click();
   await dialog.waitFor({ state: "hidden" });
 });
+
+test("Mapping summary names the target while the editor preserves its path", async t => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  await go(p, "/destinations/d1?tab=mappings");
+  await button(p, "Add field").click();
+  const target = p.getByLabel("Destination target field").last();
+  await p.getByLabel("Source path or constant").last().fill("properties.amount");
+  await target.fill("properties.purchase_total");
+  assert.equal(await target.inputValue(), "properties.purchase_total");
+  await p.getByText("Purchase total", { exact: true }).first().waitFor({ timeout: 3000 });
+});
+
+test("Delivery totals describe request acceptance", async t => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  await p.route("**/api/studio/deliveries?*", route => route.fulfill({ json: {
+    deliveries: [
+      { id: "request", event_name: "purchase", status: "delivered", attempts: 1, updated_at: now },
+      { id: "unanswered", event_name: "refund", status: "maybe_delivered", attempts: 1, updated_at: now },
+    ],
+  } }));
+  await go(p, "/destinations/d1?tab=delivery");
+  await visible(p, "Purchase");
+  assert.equal(await p.getByRole("table", { name: "Recent deliveries" }).getByText("Accepted", { exact: true }).count(), 1);
+  assert.equal(await p.getByRole("table", { name: "Recent deliveries" }).getByText("Unconfirmed", { exact: true }).count(), 1);
+  await p.getByText("Accepted, 24 h", { exact: true }).first().waitFor({ timeout: 3000 });
+});
+
+for (const [status, expected] of [[200, "No broken rules"], [503, "Rules unavailable"]]) {
+  test("Activity rule sample shows " + expected, async t => {
+    const p = await open(browser);
+    t.after(() => p.close());
+    await p.route("**/api/studio/schemas", route => route.fulfill({ status, json: { violations: [] } }));
+    await go(p, "/debugger");
+    await button(p, "Open Purchase").click();
+    const panel = p.getByRole("dialog");
+    await panel.getByText(expected, { exact: true }).waitFor({ timeout: 3000 });
+    assert.equal(await panel.getByRole("link", { name: "Open event rules" }).count(), 1);
+  });
+}

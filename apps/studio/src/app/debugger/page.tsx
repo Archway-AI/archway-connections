@@ -110,7 +110,7 @@ function Trace({ trace: t }: { trace: OrderTraceResponse }) {
   const inputs = new Set(t.deliveries.flatMap(delivery => delivery.match_inputs));
   const items = [
     ...t.deliveries.map((d) => ({
-      event: d.destination_name + ", " + (d.status === "pending" ? "waiting" : d.status === "delivered" ? "delivered" : d.status === "dead" || d.status === "dropped" ? "Failed" : eventLabel(d.status)),
+      event: d.destination_name + ", " + (d.status === "pending" ? "waiting" : d.status === "delivered" ? "accepted" : d.status === "dead" || d.status === "dropped" ? "Failed" : eventLabel(d.status)),
       who: [d.event_name && !(d.status === "pending" && d.last_error) ? eventLabel(d.event_name) : null, d.last_error].filter(Boolean).join(" · "),
       when: formatTimestamp(d.delivered_at),
       time: d.delivered_at,
@@ -165,7 +165,7 @@ function Trace({ trace: t }: { trace: OrderTraceResponse }) {
               (t.browser_observations.length === 1 ? " event" : " events"),
           },
           {
-            label: "Delivered",
+            label: "Accepted",
             caption: waiting.length ? <span className="text-[13px] text-ds-dim">{waiting.length === 1 ? waiting[0]!.destination_name + " is waiting"
               : formatCount(waiting.length) + " deliveries waiting"}</span> : undefined,
             value: t.deliveries.filter((d) => d.status === "delivered").length + " of " + t.deliveries.length,
@@ -272,7 +272,7 @@ function DebuggerInner() {
     eventName: debouncedEventNameFilter, limit: 200, live: streaming && activeTab === "stream",
   });
   const [selection, setSelection] = useState<{ id: string; rowId?: string; title: string; order?: string | null; time?: string } | null>(null);
-  const [violations, setViolations] = useState<readonly TrackingViolationRecord[]>([]);
+  const [violations, setViolations] = useState<readonly TrackingViolationRecord[] | "loading" | "failed">("loading");
 
   // Order Trace state
   const [orderInput, setOrderInput] = useState<string>(initialOrder);
@@ -296,14 +296,14 @@ function DebuggerInner() {
     return map;
   }, [overview?.destinations_summary]);
 
-  // Violations only decorate the stream, so a failed load stays silent.
   useEffect(() => {
     let active = true;
+    setViolations("loading");
     fetchJson<SchemasResponse>("/api/studio/schemas").then(
       (res) => {
-        if (active) setViolations(res.violations ?? []);
+        if (active) setViolations(res.violations ?? "failed");
       },
-      () => {},
+      () => { if (active) setViolations("failed"); },
     );
     return () => {
       active = false;
@@ -312,6 +312,7 @@ function DebuggerInner() {
 
   const violationsByEventId = useMemo(() => {
     const map = new Map<string, TrackingViolationRecord[]>();
+    if (typeof violations === "string") return map;
     for (const v of violations) {
       const key = v.source_id + ":" + v.event_id;
       const list = map.get(key);
@@ -515,7 +516,7 @@ function DebuggerInner() {
           <div role="status" className={`flex flex-wrap items-center gap-2 ${streaming ? "text-sm text-ds-foreground rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3" : "text-[13px] text-ds-muted"}`}>
             {streaming && <AlertTriangle className="size-3.5 shrink-0 text-ds-danger" aria-hidden="true" />}
             <span className="min-w-40 flex-1">
-              {streaming && <span className="block font-medium">Live events stopped updating</span>}
+              {streaming && <span className="mr-2 font-medium">Live events stopped updating</span>}
               <span className="text-[13px] text-ds-muted">Last updated {formatTimestamp(lastLoadedAt)}{streaming && notice ? ` · ${notice}` : ""}</span>
             </span>
             {streaming && <Button variant="secondary" size="sm" disabled={eventsLoading} onClick={() => void loadEvents()}>Refresh</Button>}
@@ -558,7 +559,7 @@ function DebuggerInner() {
             setSelection({ id: e.event_id, rowId: String(e.id), title: eventLabel(e.event_name), order: extractOrderId(e.payload), time: e.received_at });
           }}
           columns={[
-            { id: "name", width: "35%", label: "Event", phone: "primary", cell: (e) => <span className="font-medium sm:font-semibold">{eventLabel(e.event_name)}</span> },
+            { id: "name", width: "35%", label: "Event", phone: "primary", cell: (e) => <span className="max-sm:font-medium! sm:font-semibold">{eventLabel(e.event_name)}</span> },
             {
               id: "about",
               label: "About",
@@ -589,7 +590,7 @@ function DebuggerInner() {
                 const broken = violationsByEventId.has(e.source_id + ":" + e.event_id);
                 const pending = statuses.find(status => status !== "delivered");
                 const result = statuses.some(status => ["dead", "dropped", "failed"].includes(status))
-                  ? <Badge tone="bad" className="text-ds-danger!">Failed</Badge>
+                  ? <Badge tone="bad" className="max-sm:text-ds-muted! sm:text-ds-danger!">Failed</Badge>
                   : statuses.includes("maybe_delivered") ? <Badge tone="warn">Unconfirmed</Badge>
                   : statuses.includes("blocked_consent") ? <Badge tone="idle">No consent</Badge>
                   : pending ? <StatusPill status={pending} />
@@ -606,6 +607,7 @@ function DebuggerInner() {
             sourceName={sourceMap.get(selectedEvent.source_id)?.name ?? "Unknown source"}
             sourceKind={sourceMap.get(selectedEvent.source_id)?.kind}
             destinationMap={destinationMap} violations={violationsByEventId.get(selectedEvent.source_id + ":" + selectedEvent.event_id)}
+            rulesState={typeof violations === "string" ? violations : violations.length >= 100 ? "limited" : "ready"}
             onTraceOrder={handleTraceOrder} fetchEventLog={fetchEventLog} onClose={() => setSelection(null)} />
         )}
         {selection && !selectedEvent && (

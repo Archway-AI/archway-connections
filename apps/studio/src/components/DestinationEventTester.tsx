@@ -376,7 +376,7 @@ function ResultPanel({ result, destination, inPanel, detailsTarget }: {
           <div className="flex flex-wrap gap-1.5">
             {r.outcomes.map((outcome, index) => (
               <Badge key={index} tone={outcome.ok ? "ok" : "err"}>
-                {outcome.ok ? "Accepted" : "Failed"}
+                {!outcome.ok ? "Failed" : r.dry_run ? "Simulated" : "Accepted"}
                 {!outcome.ok && typeof outcome.status === "number" ? (
                   <span className="aui-num">&nbsp;· {outcome.status}</span>
                 ) : null}
