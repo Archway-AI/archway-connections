@@ -31,7 +31,9 @@
     "prune": "node packages/server/src/prune-main.ts",
     "sink:backfill": "node packages/server/src/sinks/backfill-main.ts",
     "sink:export-log": "node packages/server/src/sinks/export-log-main.ts",
-    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm pack:verify && pnpm test && pnpm pack:check"
+    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm pack:verify && pnpm test && pnpm pack:check",
+    "db:privileges:write": "node scripts/db-privileges.mjs --write",
+    "db:privileges:check": "node scripts/db-privileges.mjs --check"
   },
   "devDependencies": {
     "@archwayai/connections-cdp": "workspace:*",

@@ -24,13 +24,11 @@ import {
 } from "../src/db/client.ts";
 import { lookupWorkspacesByRef } from "../src/db/preauth-lookups.ts";
 import { createTestDb } from "./helpers.ts";
+import { composeLogins, preflight, smoke } from "./privilege-smoke.ts";
+import { cleanup } from "../../../scripts/privilege-fixture.mjs";
 
 const SETUP_APP_ROLE_SQL = readFileSync(
   new URL("../../../deploy/single-host/setup-app-role.sql", import.meta.url),
-  "utf8",
-);
-const COMPOSE_QUICKSTART_YML = readFileSync(
-  new URL("../../../compose.quickstart.yml", import.meta.url),
   "utf8",
 );
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
@@ -45,6 +43,26 @@ function roleUrl(baseUrl: string, role: string, password: string): string {
   u.username = role;
   u.password = password;
   return u.toString();
+}
+
+async function provisionAliases(pool: pg.Pool, runtime: string, worker: string, owned: string[]) {
+  for (const role of [runtime, worker]) {
+    await pool.query(`CREATE ROLE ${role} NOINHERIT`);
+    owned.push(role);
+  }
+  try {
+    await pool.query("CREATE ROLE connections_worker NOLOGIN NOINHERIT");
+    owned.push("connections_worker");
+  } catch (error) {
+    if ((error as pg.DatabaseError).code !== "42710") throw error;
+  }
+  await pool.query(`GRANT connections_worker TO ${worker}`);
+  return SETUP_APP_ROLE_SQL.replaceAll("connections_runtime", runtime).replaceAll("connections_worker", worker);
+}
+
+async function dropAliases(owned: string[]) {
+  const admin = new pg.Pool({ connectionString: ADMIN_URL, max: 1 });
+  await cleanup([...owned.map(role => () => admin.query(`DROP ROLE ${role}`)), () => admin.end()]);
 }
 
 describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
@@ -82,6 +100,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     let workerRole: string;
     let runtimeConn: ReturnType<typeof createDb>;
     let workerConn: ReturnType<typeof createDb>;
+    const aliases: string[] = [];
     let wsA: string;
     let wsB: string;
     let srcA: string;
@@ -94,22 +113,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       const runtimePassword = randomBytes(16).toString("hex");
       const workerPassword = randomBytes(16).toString("hex");
 
-      await t.pool.query(`
-        DO $$ BEGIN
-          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_worker') THEN
-            CREATE ROLE connections_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
-          END IF;
-        EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
-        END $$
-      `);
-      await t.pool.query(
-        SETUP_APP_ROLE_SQL
-          .replaceAll("connections_runtime", runtimeRole)
-          .replaceAll("connections_worker", workerRole),
-      );
+      await t.pool.query(await provisionAliases(t.pool, runtimeRole, workerRole, aliases));
       await t.pool.query(`ALTER ROLE ${runtimeRole} PASSWORD '${runtimePassword}'`);
       await t.pool.query(`ALTER ROLE ${workerRole} PASSWORD '${workerPassword}'`);
-      await t.pool.query(`GRANT connections_worker TO ${workerRole}`);
+      runtimeConn = createDb(roleUrl(t.url, runtimeRole, runtimePassword), { max: 1 });
+      workerConn = createDb(roleUrl(t.url, workerRole, workerPassword), { max: 1 });
+      await preflight(runtimeConn.pool, runtimeRole);
+      await preflight(workerConn.pool, workerRole);
 
       wsA = randomUUID();
       wsB = randomUUID();
@@ -124,26 +134,15 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         "INSERT INTO sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'src-a'), ($3, $4, 'http', 'src-b')",
         [srcA, wsA, srcB, wsB],
       );
-
-      // Single-connection pools so every pooling test proves reuse on one exact PostgreSQL backend.
-      runtimeConn = createDb(roleUrl(t.url, runtimeRole, runtimePassword), { max: 1 });
-      workerConn = createDb(roleUrl(t.url, workerRole, workerPassword), { max: 1 });
     });
 
     after(async () => {
-      if (runtimeConn) await runtimeConn.pool.end().catch(() => {});
-      if (workerConn) await workerConn.pool.end().catch(() => {});
-      if (t) {
-        await t.drop();
-        const admin = new pg.Client({ connectionString: ADMIN_URL });
-        await admin.connect();
-        try {
-          await admin.query(`DROP ROLE IF EXISTS ${runtimeRole}`);
-          await admin.query(`DROP ROLE IF EXISTS ${workerRole}`);
-        } finally {
-          await admin.end();
-        }
-      }
+      await cleanup([
+        async () => runtimeConn?.pool.end(),
+        async () => workerConn?.pool.end(),
+        async () => t?.drop(),
+        () => dropAliases(aliases),
+      ]);
     });
 
     it("verifies PG18 helper function attributes (STABLE, SECURITY INVOKER, PARALLEL RESTRICTED, pinned search_path)", async () => {
@@ -184,12 +183,16 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         prosecdef: boolean;
         proconfig: string[] | null;
         public_exec: boolean;
+        runtime_exec: boolean;
+        worker_exec: boolean;
       }>(`
         SELECT
           p.proname,
           p.prosecdef,
           p.proconfig,
-          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec
+          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+          pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE') AS runtime_exec,
+          pg_catalog.has_function_privilege($2, p.oid, 'EXECUTE') AS worker_exec
         FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
@@ -205,11 +208,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
             'archway_lookup_shopify_shop_workspace'
           )
         ORDER BY p.proname
-      `);
+      `, [runtimeRole, workerRole]);
       assert.equal(lookupRes.rows.length, 9);
       for (const fn of lookupRes.rows) {
         assert.equal(fn.prosecdef, true, `${fn.proname} must be SECURITY DEFINER`);
         assert.equal(fn.public_exec, false, `${fn.proname} must not grant EXECUTE to PUBLIC`);
+        assert.equal(fn.runtime_exec, true, `${fn.proname} must be executable by runtime`);
+        assert.equal(fn.worker_exec, true, `${fn.proname} must be executable by worker`);
         assert.ok(
           fn.proconfig?.includes("search_path=pg_catalog"),
           `${fn.proname} must pin search_path=pg_catalog`,
@@ -405,12 +410,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           await client.query("ROLLBACK");
         }
       } finally {
-        client.release();
+        try { await client.query("ROLLBACK"); } finally { client.release(); }
       }
     });
 
     it("denies cross-workspace escalation when connections_runtime sets app.system_scope='1', while authorizing connections_worker", async () => {
       // 1. Wrong-role escalation attempt as least-privilege runtime role:
+      const escalated = randomUUID();
       const rtClient = await runtimeConn.pool.connect();
       try {
         await rtClient.query("BEGIN");
@@ -425,15 +431,17 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         assert.deepEqual(check.rows[0], { sys_ok: false, src_count: 0, ws_count: 0 });
         await assert.rejects(
           rtClient.query("INSERT INTO public.sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'escalated')", [
-            randomUUID(),
+            escalated,
             wsA,
           ]),
           (err) => sqlState(err) === "42501",
         );
-        await rtClient.query("ROLLBACK");
       } finally {
-        rtClient.release();
+        try { await rtClient.query("ROLLBACK"); } finally { rtClient.release(); }
       }
+      await withWorkspaceScope(runtimeConn.db, wsA, async tx => {
+        assert.deepEqual((await tx.execute(sql`SELECT id FROM sources WHERE id = ${escalated}`)).rows, []);
+      });
 
       // 2. Authorized connections_worker role: fail-closed when unscoped, succeeds when opting into app.system_scope='1'.
       const wkClient = await workerConn.pool.connect();
@@ -452,12 +460,24 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
             (SELECT count(*)::int FROM public.workspaces) AS ws_count
         `);
         assert.deepEqual(optedIn.rows[0], { sys_ok: true, src_count: 2, ws_count: 2 });
-        await wkClient.query("ROLLBACK");
       } finally {
-        wkClient.release();
+        try { await wkClient.query("ROLLBACK"); } finally { wkClient.release(); }
       }
 
       // 3. Narrow SECURITY DEFINER pre-auth lookup works for runtime role AND leaks zero GUCs to caller transaction.
+      await runtimeConn.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.workspace_id', ${wsA}, true), set_config('archway.workspace_id', ${wsA}, true), set_config('app.system_scope', '0', true), set_config('archway.system_scope', '0', true)`);
+        const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
+        assert.equal(lookedUp[0]?.id, wsA);
+        const settings = await tx.execute<{ app_ws: string; legacy_ws: string; app_sys: string; legacy_sys: string }>(sql`
+          SELECT current_setting('app.workspace_id') AS app_ws,
+                 current_setting('archway.workspace_id') AS legacy_ws,
+                 current_setting('app.system_scope') AS app_sys,
+                 current_setting('archway.system_scope') AS legacy_sys
+        `);
+        assert.deepEqual(settings.rows[0], { app_ws: wsA, legacy_ws: wsA, app_sys: "0", legacy_sys: "0" });
+      });
+
       await workerConn.db.transaction(async (tx) => {
         const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
         assert.equal(lookedUp.length, 1);
@@ -476,6 +496,22 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           src_count: 0,
         });
       });
+    });
+
+    it("cancels a blocked runtime query on a replacement connection within the smoke deadline", { timeout: 60_000 }, async () => {
+      const blocker = await t.pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("LOCK TABLE public.sources IN ACCESS EXCLUSIVE MODE");
+        const client = await runtimeConn.pool.connect();
+        client.release(true);
+        await assert.rejects(runtimeConn.pool.query("SELECT 1 FROM public.sources"), {
+          code: "57014",
+          message: /statement timeout/,
+        });
+      } finally {
+        blocker.release(true);
+      }
     });
   });
 
@@ -576,13 +612,45 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     await assertCatalogCanonical(cdpDb.pool, "core+CDP fresh install", 70);
   });
 
-  it("configures compose.quickstart.yml for least-privilege db-init -> connections_runtime API + connections_worker worker", () => {
-    assert.match(COMPOSE_QUICKSTART_YML, /^\s+db-init:/m);
-    assert.match(COMPOSE_QUICKSTART_YML, /scripts\/quickstart-db-init\.mjs/);
-    assert.match(COMPOSE_QUICKSTART_YML, /DATABASE_URL:\s*postgresql:\/\/connections_runtime:/);
-    assert.match(COMPOSE_QUICKSTART_YML, /DATABASE_URL:\s*postgresql:\/\/connections_worker:/);
-    assert.match(COMPOSE_QUICKSTART_YML, /RUN_WORKER:\s*"0"/);
-    assert.match(COMPOSE_QUICKSTART_YML, /CONNECTIONS_MIGRATE:\s*"0"/);
-    assert.match(COMPOSE_QUICKSTART_YML, /condition:\s*service_completed_successfully/);
+  it("proves committed runtime writes, isolation and TEMP denial before and after a deferred CDP upgrade", { timeout: 90_000 }, async () => {
+    const fixture = await createTestDb({ cdpEnabled: false });
+    const runtimeRole = `connections_smoke_rt_${randomBytes(5).toString("hex")}`;
+    const workerRole = `connections_smoke_wk_${randomBytes(5).toString("hex")}`;
+    const password = randomBytes(16).toString("hex");
+    const aliases: string[] = [];
+    const runSmoke = () => smoke(fixture.pool, roleUrl(fixture.url, runtimeRole, password),
+      roleUrl(fixture.url, workerRole, password), [runtimeRole, workerRole]);
+    let original;
+    try {
+      const setup = await provisionAliases(fixture.pool, runtimeRole, workerRole, aliases);
+      await fixture.pool.query(setup);
+      await fixture.pool.query(`ALTER ROLE ${runtimeRole} PASSWORD '${password}'`);
+      await fixture.pool.query(`ALTER ROLE ${workerRole} PASSWORD '${password}'`);
+      await runSmoke();
+      await fixture.pool.query(setup);
+      await runSmoke();
+      await runCdpMigrations(fixture.runtimeDb);
+      await fixture.pool.query(setup);
+      for (const role of [runtimeRole, workerRole]) {
+        for (const view of ["cdp_effective_consent", "cdp_consent_transitions"]) {
+          const grants = await fixture.pool.query<{ privilege: string; allowed: boolean }>(
+            "SELECT privilege, has_table_privilege($1, $2, privilege) AS allowed FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) privilege ORDER BY privilege", [role, `public.${view}`],
+          );
+          assert.deepEqual(grants.rows.filter((row) => row.allowed).map((row) => row.privilege), ["SELECT"]);
+        }
+      }
+      await runSmoke();
+      await fixture.pool.query(setup);
+      await runSmoke();
+    } catch (error) {
+      original = error;
+      throw error;
+    } finally {
+      await cleanup([() => fixture.drop(), () => dropAliases(aliases)], original);
+    }
+  });
+
+  it("resolves distinct quickstart API and worker commands, migration switches, init dependencies and login URLs", () => {
+    composeLogins(ADMIN_URL, randomBytes(12).toString("hex"), randomBytes(12).toString("hex"));
   });
 });
