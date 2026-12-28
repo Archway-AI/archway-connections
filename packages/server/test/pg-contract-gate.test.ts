@@ -184,12 +184,16 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         prosecdef: boolean;
         proconfig: string[] | null;
         public_exec: boolean;
+        runtime_exec: boolean;
+        worker_exec: boolean;
       }>(`
         SELECT
           p.proname,
           p.prosecdef,
           p.proconfig,
-          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec
+          pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+          pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE') AS runtime_exec,
+          pg_catalog.has_function_privilege($2, p.oid, 'EXECUTE') AS worker_exec
         FROM pg_catalog.pg_proc p
         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
@@ -205,11 +209,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
             'archway_lookup_shopify_shop_workspace'
           )
         ORDER BY p.proname
-      `);
+      `, [runtimeRole, workerRole]);
       assert.equal(lookupRes.rows.length, 9);
       for (const fn of lookupRes.rows) {
         assert.equal(fn.prosecdef, true, `${fn.proname} must be SECURITY DEFINER`);
         assert.equal(fn.public_exec, false, `${fn.proname} must not grant EXECUTE to PUBLIC`);
+        assert.equal(fn.runtime_exec, true, `${fn.proname} must be executable by runtime`);
+        assert.equal(fn.worker_exec, true, `${fn.proname} must be executable by worker`);
         assert.ok(
           fn.proconfig?.includes("search_path=pg_catalog"),
           `${fn.proname} must pin search_path=pg_catalog`,
@@ -458,6 +464,19 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       }
 
       // 3. Narrow SECURITY DEFINER pre-auth lookup works for runtime role AND leaks zero GUCs to caller transaction.
+      await runtimeConn.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.workspace_id', ${wsA}, true), set_config('archway.workspace_id', ${wsA}, true), set_config('app.system_scope', '0', true), set_config('archway.system_scope', '0', true)`);
+        const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
+        assert.equal(lookedUp[0]?.id, wsA);
+        const settings = await tx.execute<{ app_ws: string; legacy_ws: string; app_sys: string; legacy_sys: string }>(sql`
+          SELECT current_setting('app.workspace_id') AS app_ws,
+                 current_setting('archway.workspace_id') AS legacy_ws,
+                 current_setting('app.system_scope') AS app_sys,
+                 current_setting('archway.system_scope') AS legacy_sys
+        `);
+        assert.deepEqual(settings.rows[0], { app_ws: wsA, legacy_ws: wsA, app_sys: "0", legacy_sys: "0" });
+      });
+
       await workerConn.db.transaction(async (tx) => {
         const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
         assert.equal(lookedUp.length, 1);
@@ -574,6 +593,87 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     const cdpDb = await createTestDb({ cdpEnabled: true });
     ctx.after(() => cdpDb.drop());
     await assertCatalogCanonical(cdpDb.pool, "core+CDP fresh install", 70);
+  });
+
+  it("proves committed runtime writes, isolation and TEMP denial before and after a deferred CDP upgrade", async () => {
+    const fixture = await createTestDb({ cdpEnabled: false });
+    const runtimeRole = `connections_smoke_rt_${randomBytes(5).toString("hex")}`;
+    const workerRole = `connections_smoke_wk_${randomBytes(5).toString("hex")}`;
+    const password = randomBytes(16).toString("hex");
+    const setup = SETUP_APP_ROLE_SQL.replaceAll("connections_runtime", runtimeRole).replaceAll("connections_worker", workerRole);
+    let runtime: ReturnType<typeof createDb> | undefined;
+    let worker: ReturnType<typeof createDb> | undefined;
+    try {
+      await fixture.pool.query(setup);
+      await fixture.pool.query(`ALTER ROLE ${runtimeRole} PASSWORD '${password}'`);
+      await fixture.pool.query(`ALTER ROLE ${workerRole} PASSWORD '${password}'`);
+      runtime = createDb(roleUrl(fixture.url, runtimeRole, password), { max: 1 });
+      worker = createDb(roleUrl(fixture.url, workerRole, password), { max: 1 });
+
+      const smoke = async () => {
+        for (const [role, connection] of [[runtimeRole, runtime!], [workerRole, worker!]] as const) {
+          const identity = await connection.pool.query<{ session_user: string; current_user: string; active: boolean }>(
+            "SELECT session_user, current_user, row_security_active('public.sources') AS active",
+          );
+          assert.deepEqual(identity.rows[0], { session_user: role, current_user: role, active: true });
+          await assert.rejects(connection.pool.query("CREATE TEMP TABLE gate_temp (id int)"), (err) => sqlState(err) === "42501");
+        }
+        const a = randomUUID();
+        const b = randomUUID();
+        const sourceA = randomUUID();
+        const sourceB = randomUUID();
+        await fixture.pool.query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'A'), ($3, $4, 'B')", [a, a, b, b]);
+        await withWorkspaceScope(runtime!.db, a, async (tx) => {
+          await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceA}, ${a}, 'http', 'smoke-a')`);
+        });
+        await withWorkspaceScope(runtime!.db, b, async (tx) => {
+          await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceB}, ${b}, 'http', 'smoke-b')`);
+          const rows = await tx.execute<{ id: string }>(sql`SELECT id FROM sources WHERE id IN (${sourceA}, ${sourceB})`);
+          assert.deepEqual(rows.rows.map((row) => row.id), [sourceB]);
+          const changed = await tx.execute(sql`UPDATE sources SET name = 'wrong' WHERE id = ${sourceA} RETURNING id`);
+          assert.equal(changed.rows.length, 0);
+        });
+        await assert.rejects(withWorkspaceScope(runtime!.db, b, async (tx) => {
+          await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${randomUUID()}, ${a}, 'http', 'wrong')`);
+        }), (err) => sqlState(err) === "42501");
+        const unscoped = await runtime!.db.execute<{ id: string }>(sql`SELECT id FROM sources WHERE id = ${sourceA}`);
+        assert.deepEqual(unscoped.rows, []);
+        await assert.rejects(runtime!.db.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${randomUUID()}, ${a}, 'http', 'unscoped')`), (err) => sqlState(err) === "42501");
+        await withWorkspaceScope(runtime!.db, a, async (tx) => {
+          const rows = await tx.execute<{ name: string }>(sql`SELECT name FROM sources WHERE id = ${sourceA}`);
+          assert.deepEqual(rows.rows, [{ name: "smoke-a" }]);
+        });
+      };
+
+      await smoke();
+      await fixture.pool.query(setup);
+      await smoke();
+      await runCdpMigrations(fixture.runtimeDb);
+      await fixture.pool.query(setup);
+      for (const role of [runtimeRole, workerRole]) {
+        for (const view of ["cdp_effective_consent", "cdp_consent_transitions"]) {
+          const grants = await fixture.pool.query<{ privilege: string; allowed: boolean }>(
+            "SELECT privilege, has_table_privilege($1, $2, privilege) AS allowed FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) privilege ORDER BY privilege", [role, `public.${view}`],
+          );
+          assert.deepEqual(grants.rows.filter((row) => row.allowed).map((row) => row.privilege), ["SELECT"]);
+        }
+      }
+      await smoke();
+      await fixture.pool.query(setup);
+      await smoke();
+    } finally {
+      await runtime?.pool.end();
+      await worker?.pool.end();
+      await fixture.drop();
+      const admin = new pg.Client({ connectionString: ADMIN_URL });
+      await admin.connect();
+      try {
+        await admin.query(`DROP ROLE IF EXISTS ${runtimeRole}`);
+        await admin.query(`DROP ROLE IF EXISTS ${workerRole}`);
+      } finally {
+        await admin.end();
+      }
+    }
   });
 
   it("configures compose.quickstart.yml for least-privilege db-init -> connections_runtime API + connections_worker worker", () => {

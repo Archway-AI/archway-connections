@@ -12,6 +12,8 @@ export CONNECTIONS_ADMIN_KEY="$(openssl rand -hex 24)"
 docker compose -f compose.quickstart.yml up --build -d
 ```
 
+The database role setup, privilege manifest commands, and open full-stack startup measurements are described in [Database Architecture](database.md#6-role-setup-and-privilege-manifests).
+
 To enable the optional **Composable CDP, Unified JourneyEngine, and Signed-Token Bell Inbox** on the same database with zero data loss or re-tracking:
 
 ```sh
