@@ -6,51 +6,71 @@ import { nowOf, type Deps } from "../deps.ts";
 import { erasureHashOf } from "../lifecycle.ts";
 import { loadDataGraphSnapshot } from "./data-graph.ts";
 
-/** Install once, as the warehouse owner, in a separate PostgreSQL database. */
+/** Install or upgrade as the warehouse owner, in a separate PostgreSQL database. */
 export const WAREHOUSE_HISTORY_V1_SQL = `
-  CREATE SCHEMA connections_history_v1;
-  CREATE TABLE connections_history_v1.snapshots (
+  CREATE SCHEMA IF NOT EXISTS connections_history_v1;
+  CREATE OR REPLACE FUNCTION connections_history_v1.current_workspace_id()
+  RETURNS uuid
+  LANGUAGE plpgsql STABLE SECURITY INVOKER PARALLEL RESTRICTED
+  SET search_path = pg_catalog, pg_temp
+  AS $$
+  DECLARE
+    whitespace constant text := E' \\t\\n\\r\\f\\013';
+    canonical uuid := nullif(btrim(current_setting('app.workspace_id', true), whitespace), '')::uuid;
+    legacy uuid := nullif(btrim(current_setting('archway.workspace_id', true), whitespace), '')::uuid;
+  BEGIN
+    IF canonical <> legacy THEN
+      RAISE EXCEPTION 'Conflicting warehouse workspace settings' USING ERRCODE = '22023';
+    END IF;
+    RETURN coalesce(canonical, legacy);
+  END;
+  $$;
+  GRANT EXECUTE ON FUNCTION connections_history_v1.current_workspace_id() TO PUBLIC;
+
+  CREATE TABLE IF NOT EXISTS connections_history_v1.snapshots (
     workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, graph_version integer NOT NULL, graph_digest text NOT NULL,
     PRIMARY KEY (workspace_id, observed_at)
   );
-  CREATE TABLE connections_history_v1.profiles (
+  CREATE TABLE IF NOT EXISTS connections_history_v1.profiles (
     workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, profile_key text NOT NULL,
     attributes jsonb NOT NULL, traits jsonb NOT NULL,
     PRIMARY KEY (workspace_id, observed_at, profile_key),
     FOREIGN KEY (workspace_id, observed_at) REFERENCES connections_history_v1.snapshots ON DELETE CASCADE
   );
-  CREATE INDEX ON connections_history_v1.profiles (workspace_id, profile_key);
-  CREATE VIEW connections_history_v1.traits WITH (security_invoker = true) AS
+  CREATE INDEX IF NOT EXISTS profiles_workspace_id_profile_key_idx ON connections_history_v1.profiles (workspace_id, profile_key);
+  CREATE OR REPLACE VIEW connections_history_v1.traits WITH (security_invoker = true) AS
     SELECT workspace_id, observed_at, profile_key, entry.key AS trait, entry.value
     FROM connections_history_v1.profiles CROSS JOIN LATERAL jsonb_each(traits) entry;
-  CREATE TABLE connections_history_v1.identifiers (
+  CREATE TABLE IF NOT EXISTS connections_history_v1.identifiers (
     workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, profile_key text NOT NULL,
     kind text NOT NULL, identifier_key text NOT NULL,
     PRIMARY KEY (workspace_id, observed_at, kind, identifier_key),
     FOREIGN KEY (workspace_id, observed_at, profile_key) REFERENCES connections_history_v1.profiles ON DELETE CASCADE
   );
-  CREATE INDEX ON connections_history_v1.identifiers (workspace_id, observed_at, profile_key);
-  CREATE TABLE connections_history_v1.memberships (
+  CREATE INDEX IF NOT EXISTS identifiers_workspace_id_observed_at_profile_key_idx ON connections_history_v1.identifiers (workspace_id, observed_at, profile_key);
+  CREATE TABLE IF NOT EXISTS connections_history_v1.memberships (
     workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, profile_key text NOT NULL,
     list_id uuid NOT NULL,
     PRIMARY KEY (workspace_id, observed_at, profile_key, list_id),
     FOREIGN KEY (workspace_id, observed_at, profile_key) REFERENCES connections_history_v1.profiles ON DELETE CASCADE
   );
-  CREATE TABLE connections_history_v1.merges (
+  CREATE TABLE IF NOT EXISTS connections_history_v1.merges (
     workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, from_key text NOT NULL,
     to_key text NOT NULL, merged_at timestamptz NOT NULL, reason text NOT NULL,
     PRIMARY KEY (workspace_id, observed_at, from_key, to_key, merged_at),
     FOREIGN KEY (workspace_id, observed_at) REFERENCES connections_history_v1.snapshots ON DELETE CASCADE
   );
-  CREATE TABLE connections_history_v1.erasures (
+  CREATE TABLE IF NOT EXISTS connections_history_v1.erasures (
     workspace_id uuid NOT NULL, marker text NOT NULL, erased_at timestamptz NOT NULL,
     PRIMARY KEY (workspace_id, marker)
   );
   ${["snapshots", "profiles", "identifiers", "memberships", "merges", "erasures"].map(table => `
     ALTER TABLE connections_history_v1.${table} ENABLE ROW LEVEL SECURITY;
     ALTER TABLE connections_history_v1.${table} FORCE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS workspace ON connections_history_v1.${table};
     CREATE POLICY workspace ON connections_history_v1.${table}
-      USING (workspace_id::text = current_setting('archway.workspace_id', true));
+      USING (workspace_id = (SELECT connections_history_v1.current_workspace_id()))
+      WITH CHECK (workspace_id = (SELECT connections_history_v1.current_workspace_id()));
   `).join("\n")}
 `;
 
