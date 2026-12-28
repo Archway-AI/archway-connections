@@ -6,7 +6,7 @@
 // An event that states nothing (the source default applies) is not a statement and never withdraws. A stated denial can suppress a user by uid even when consent gating removes that id from the stored event.
 import { satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { invalidateProfileDecisionCache } from "./cdp/decision-api.ts";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
@@ -21,7 +21,7 @@ export const WITHDRAWN = "consent withdrawn";
 // transaction to a fraction of PostgreSQL's shared lock table.
 export const SUPPRESSION_TX_ENTRIES = 1_000;
 const RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
-const categoryOf = (deps: Deps, d: DestinationRow): ConsentCategory | undefined => {
+const categoryOf = (deps: Deps, d: Pick<DestinationRow, "type" | "consentCategory">): ConsentCategory | undefined => {
   const adapter = deps.adapters[d.type];
   return adapter ? stricter(adapter.category, d.consentCategory) : undefined;
 };
@@ -33,6 +33,40 @@ export type WithdrawalEntry = {
   readonly scope: ConsentScope;
   readonly at: Date;
 };
+
+function stopDeliveries(condition: SQL, nowIso: string) {
+  return sql`
+    stopped AS (
+      UPDATE deliveries d
+      SET status = 'blocked_consent',
+          lease_token = NULL,
+          locked_until = NULL,
+          last_error = ${WITHDRAWN},
+          last_error_class = NULL,
+          updated_at = ${nowIso}::timestamptz
+      WHERE d.status IN ('pending', 'in_flight') AND ${condition}
+      RETURNING d.id, d.workspace_id, d.destination_id, d.event_id, d.attempts
+    ),
+    logged AS (
+      INSERT INTO delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, error, created_at)
+      SELECT s.workspace_id, s.destination_id, s.id, s.event_id, s.attempts, 'blocked_consent', ${WITHDRAWN}, ${nowIso}::timestamptz
+      FROM stopped s
+      RETURNING 1
+    )
+    SELECT count(*)::int AS stopped_count FROM logged
+  `;
+}
+
+/** Enrichment can link an existing delivery to a withdrawal after its route was paused or changed. */
+export async function stopWithdrawnEvent(
+  deps: Deps, workspaceId: string, eventRowId: string, scope: ConsentScope, routes: readonly DestinationRow[],
+): Promise<void> {
+  const forbidden = routes.filter(route => !satisfies(scope, categoryOf(deps, route) ?? "marketing")).map(route => route.id);
+  if (!forbidden.length) return;
+  const condition = sql`d.workspace_id = ${workspaceId}::uuid AND d.event_row_id = ${eventRowId}::uuid
+    AND d.destination_id = ANY(${sql.param(forbidden)}::uuid[])`;
+  await deps.db.execute(sql`WITH ${stopDeliveries(condition, nowOf(deps).toISOString())}`);
+}
 
 /** Records a batch of withdrawals and stops every delivery they forbid. Runs in the ingest transaction. */
 export async function recordWithdrawalsBatch(
@@ -262,31 +296,12 @@ export async function recordWithdrawalsBatch(
       ${paddedIidUnion}
       ${paddedUidUnion}
     ),
-    stopped AS (
-      UPDATE deliveries d
-      SET status = 'blocked_consent',
-          lease_token = NULL,
-          locked_until = NULL,
-          last_error = ${WITHDRAWN},
-          last_error_class = NULL,
-          updated_at = ${nowIso}::timestamptz
-      WHERE d.destination_id = ANY(${sql.param(allForbidden)}::uuid[])
-        AND d.status IN ('pending', 'in_flight')
-        AND EXISTS (
+    ${stopDeliveries(sql`d.destination_id = ANY(${sql.param(allForbidden)}::uuid[]) AND EXISTS (
           SELECT 1
           FROM matched_event_scopes m
           JOIN w_dests wd ON wd.scope = m.scope AND wd.dest_id = d.destination_id
           WHERE m.event_row_id = d.event_row_id
-        )
-      RETURNING d.id, d.workspace_id, d.destination_id, d.event_id, d.attempts
-    ),
-    logged AS (
-      INSERT INTO delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, error, created_at)
-      SELECT s.workspace_id, s.destination_id, s.id, s.event_id, s.attempts, 'blocked_consent', ${WITHDRAWN}, ${nowIso}::timestamptz
-      FROM stopped s
-      RETURNING 1
-    )
-    SELECT count(*)::int AS stopped_count FROM logged
+        )`, nowIso)}
   `);
   return Number(res.rows[0]?.stopped_count ?? 0);
   };

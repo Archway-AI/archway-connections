@@ -75,6 +75,37 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     ]);
     assert.deepEqual([results[0].routed[w.dests.ads!], results[0].routed[w.dests.analytics!]], ["blocked_consent", "blocked_consent"]);
     assert.deepEqual([results[1].routed[w.dests.ads!], results[1].routed[w.dests.analytics!]], ["pending", "pending"]);
+
+    const replay = await t.call("POST", `/admin/v1/workspaces/batch-legacy-phone-withdrawal/destinations/${w.dests.ads}/replay`, {
+      admin: true, body: { from: "2026-12-06T09:00:00Z", to: now.toISOString(), mode: "failed" },
+    });
+    assert.equal(replay.status, 200, replay.text);
+    assert.deepEqual(replay.json, { examined: 2, blocked_consent: 1, requeued: 0, left_alone: 1, filtered: 0, skipped: 0, past_retention: 0 });
+    const { rows } = await t.pool.query("SELECT event_id, status FROM deliveries WHERE destination_id = $1 ORDER BY event_id", [w.dests.ads]);
+    assert.deepEqual(rows, [
+      { event_id: "legacy_phone_after", status: "pending" },
+      { event_id: "legacy_phone_late", status: "blocked_consent" },
+    ]);
+  });
+
+  it("matches a canonical withdrawal when replaying an event stored with a legacy phone key", async () => {
+    const w = await workspace("replay-old-phone");
+    const phoneKey = (digits: string) => "ph:" + createHash("sha256").update(digits).digest("hex");
+    const oldKey = phoneKey("5551234567");
+    await sendBatch(w.writeKey, [
+      evt({ event_id: "old_phone_event", traits: { phone: "5551234567" }, occurred_at: "2026-12-06T10:00:00Z" }),
+    ]);
+    await t.db.execute(sql`update events set person_keys = array[${oldKey}] where workspace_id = ${w.workspaceId}`);
+    await t.db.execute(sql`update deliveries set status = 'dead' where workspace_id = ${w.workspaceId}`);
+    await t.db.execute(sql`insert into consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      values (${w.workspaceId}, ${phoneKey("15551234567")}, 'denied', '2026-12-06T11:00:00Z')`);
+    const r = await t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests.ads}/replay`, {
+      admin: true, body: { from: "2026-12-06T09:00:00Z", to: now.toISOString(), mode: "failed" },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.blocked_consent, 1);
+    const stored = await t.pool.query("select person_keys from events where workspace_id = $1", [w.workspaceId]);
+    assert.deepEqual(stored.rows, [{ person_keys: [oldKey] }]);
   });
 
   it("applies a legacy bare 10-digit phone withdrawal to a single-event engine order of that phone", async () => {

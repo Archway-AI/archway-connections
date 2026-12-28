@@ -20,7 +20,7 @@ import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpA
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
 import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
-import { hasActiveEngineSource, isCommerceObservation, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
+import { hasActiveEngineSource, isCommerceObservation, legacyPhoneKeysForEvent, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
 import { resolveCorrections } from "./contracts/review.ts";
@@ -64,7 +64,7 @@ function withCanonicalUids(base: string[]): string[] {
 export function guardKeysOf(event: ArchwayEvent, raw?: unknown): string[] {
   const group = event.type === "group" || event.event_name === "group";
   // Ingest also guards a phone's legacy bare 10-digit hash, so an erasure under that hash hides the order too.
-  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  const legacyPhoneKeys = legacyPhoneKeysForEvent(event);
   return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event), ...legacyPhoneKeys])];
 }
 
@@ -76,9 +76,9 @@ export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
   const revocationSubject = group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event;
   // Data written before phones were canonical sits under the bare 10-digit hash: guard and look it up too, but never store it.
-  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(gated.traits?.phone);
+  const legacyPhoneKeys = legacyPhoneKeysForEvent(gated);
   const revocationKeys = stated && (scope === "denied" || scope === "unknown")
-    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhonePersonKeys(revocationSubject.traits?.phone)]
+    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhoneKeysForEvent(revocationSubject)]
     : undefined;
   // A denied user identifier is confined to suppression and erasure checks, never the stored event.
   // Lock it without letting its tombstone suppress a live device's withdrawal.
@@ -1601,11 +1601,13 @@ async function enrichServerPurchaseFromLateBrowser(
   }
   if (checkoutId) serverMatches.push(matchesCommerceId("checkout_id", checkoutId));
 
+  // Enrichment never changes event keys. Replay can hold KEY SHARE while
+  // waiting for this transaction's first delivery of the same purchase.
   const [serverRow] = await tx.db.select().from(events)
     .where(and(eq(events.workspaceId, source.workspaceId), eq(events.eventName, "purchase"), gte(events.trust, 2), or(...serverMatches)))
     .orderBy(desc(events.occurredAt))
     .limit(1)
-    .for("update");
+    .for("no key update");
   if (!serverRow) return;
 
   const fromPixel = source.name === SHOPIFY_PIXEL_SOURCE_NAME;
@@ -1670,7 +1672,7 @@ async function enrichServerPurchaseFromLateBrowser(
       ),
     ))
     .orderBy(events.id)
-    .for("update");
+    .for("no key update");
   for (const refundRow of refundRows) {
     const r = storedEvent(refundRow.payload);
     const canUnlockRefund = !refundRow.consentStated && refundRow.consentScope === "unknown";
