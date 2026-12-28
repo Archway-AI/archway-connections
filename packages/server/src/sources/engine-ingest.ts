@@ -6,7 +6,7 @@ import { parseEvent } from "@archwayai/connections-spec";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { engineRejections } from "../db/schema.ts";
-import { defaultsFor, storeEngineEvent } from "../ingest.ts";
+import { collectionReceipt, defaultsFor, storeEngineEvent } from "../ingest.ts";
 import type { IngestResult, SourceRow } from "../ingest.ts";
 import { engineEventFrom, extractEngineIds, sanitizeEngineId } from "./engine.ts";
 import type { EngineMapped } from "./engine.ts";
@@ -79,6 +79,7 @@ export async function ingestEnginePayload(
       const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
       return reject("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
     }
-    return { accepted: true, result: await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent) };
+    const result = await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent);
+    return { accepted: true, result: collectionReceipt(result) };
   });
 }

@@ -3,7 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import type { JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
-import { storeEngineEvent } from "../src/ingest.ts";
+import { ingestRaw, storeEngineEvent } from "../src/ingest.ts";
+import { sources } from "../src/db/schema.ts";
+import { signShopifyBody } from "../src/sources/engine.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -40,7 +42,9 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     assert.equal(source.status, 201, source.text);
     const track = evt({ event_id: "started_track" });
     const batch = evt({ event_id: "started_batch" });
-    await sendBatch(w.writeKey, [track, batch]);
+    const internal = evt({ event_id: "started_internal" });
+    const purchase = evt({ event_id: "purchase_7021" });
+    await sendBatch(w.writeKey, [track, batch, internal, purchase]);
     const read = async () => (await t.pool.query(
       "select event_row_id, status, attempts, send_started_at from deliveries where destination_id = $1 order by event_id",
       [w.dests.ads],
@@ -50,17 +54,32 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
       [now, w.dests.ads],
     );
     const original = await read();
-    assert.equal(original.length, 2);
+    assert.equal(original.length, 4);
     // Only the marketing copies have prior receipts. The other route must still enqueue.
     await t.pool.query("delete from deliveries where destination_id = $1", [w.dests.analytics]);
     const key = source.json.write_key;
     const result = await t.call("POST", "/v1/track", { key, body: track });
     assert.equal(result.status, 202, result.text);
     const [copy, fresh] = await sendBatch(key, [batch, evt({ event_id: "fresh_batch" })]);
-    const expected = { [w.dests.ads!]: "left_alone", [w.dests.analytics!]: "pending" };
-    assert.deepEqual(result.json.results[0].routed, expected);
-    assert.deepEqual(copy.routed, expected);
+    // Public results describe the source's plan, independent of delivery state.
+    assert.deepEqual(result.json.results[0].routed, fresh.routed);
+    assert.deepEqual(copy.routed, fresh.routed);
     assert.deepEqual(fresh.routed, { [w.dests.ads!]: "pending", [w.dests.analytics!]: "pending" });
+    const second = (await t.db.select().from(sources)).find((s) => s.id === source.json.id);
+    assert.ok(second);
+    const [receipt] = await ingestRaw(t.deps, second, [internal], {});
+    assert.ok(receipt?.status === "accepted");
+    assert.deepEqual(receipt.routed, { [w.dests.ads!]: "left_alone", [w.dests.analytics!]: "pending" });
+    const raw = JSON.stringify({ id: 7021, currency: "USD", totalMinor: "100", processed_at: now.toISOString() });
+    const signed = await t.call("POST", "/v1/sources/engine", {
+      raw, headers: {
+        "x-shopify-topic": "orders/paid",
+        "x-shopify-shop-domain": `${w.slug}.example.com`,
+        "x-shopify-hmac-sha256": signShopifyBody(raw, w.engineSecret),
+      },
+    });
+    assert.equal(signed.status, 202, signed.text);
+    assert.deepEqual(signed.json.routed, fresh.routed);
     const [newDelivery, ...prior] = await read();
     assert.equal(newDelivery.status, "pending");
     assert.deepEqual(prior, original);

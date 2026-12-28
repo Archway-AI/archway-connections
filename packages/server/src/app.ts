@@ -42,7 +42,7 @@ import { registerRetlTriggerRoutes } from "./retl/triggers.ts";
 import { registerRetlDraftRoutes } from "./retl/drafts.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
-import { ingestRaw } from "./ingest.ts";
+import { collectionReceipt, ingestRaw } from "./ingest.ts";
 import { MetricHistoryBusy } from "./cdp/metric-history.ts";
 import { metricAttributionInputs, parseMetricRequest } from "./metric-ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
@@ -1431,6 +1431,10 @@ export function createApp(deps: Deps) {
   const enginePreAuthLimiter = new MemoryRateLimiter();
   const engineShopLimiter = new MemoryRateLimiter();
   const meta = (c: Context) => ({ ip: proxyClientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
+  const collect = async (...args: Parameters<typeof ingestRaw>) => {
+    const results = await ingestRaw(...args);
+    return results.map(collectionReceipt);
+  };
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
     const rejected = results.filter((r) => r.status === "rejected").length;
     const dropped = results.filter((r) => r.status === "dropped_contract").length;
@@ -1499,7 +1503,7 @@ export function createApp(deps: Deps) {
       : [body];
     const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
+    const s = summarize(await collect(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
@@ -1524,7 +1528,7 @@ export function createApp(deps: Deps) {
         for (const body of validated.chunks) {
           const { kept, dropped, droppedAt } = filterWithIngressGuard(c.var.source, body.events, reqMeta);
           const saved = kept.length
-            ? await ingestRaw(deps, c.var.source, kept, { ...reqMeta, sentAt: body.sentAt }, body.consent, c.var.preloadedPlan)
+            ? await collect(deps, c.var.source, kept, { ...reqMeta, sentAt: body.sentAt }, body.consent, c.var.preloadedPlan)
             : [];
           stored.push(...saved);
           const ordered: typeof results = [...saved];
@@ -1548,7 +1552,7 @@ export function createApp(deps: Deps) {
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent, c.var.preloadedPlan));
+    const s = summarize(await collect(deps, c.var.source, kept, reqMeta, body.data.consent, c.var.preloadedPlan));
     return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: (s.body.dropped ?? 0) + dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
@@ -1561,7 +1565,7 @@ export function createApp(deps: Deps) {
     const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
+    const s = summarize(await collect(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
 
@@ -1570,7 +1574,7 @@ export function createApp(deps: Deps) {
     if (!parsed) return c.json({ error: "invalid_metrics" }, 400);
     const reqMeta = mode === "backfill" ? {} : meta(c);
     const { kept, dropped } = filterWithIngressGuard(source, parsed.messages, reqMeta);
-    const results = await ingestRaw(deps, parsed.source, kept, reqMeta, undefined, plan);
+    const results = await collect(deps, parsed.source, kept, reqMeta, undefined, plan);
     const summary = summarize(results);
     const duplicate = results.filter(r => r.status === "duplicate").length;
     return c.json({
@@ -1633,7 +1637,7 @@ export function createApp(deps: Deps) {
       if (mapped === "ignored") return c.json({ status: "ignored" }, 202);
       const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
       if (dropped.length) return c.json(dropped[0]!, 202);
-      const [result] = await ingestRaw(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
+      const [result] = await collect(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
       if (!result || result.status === "rejected") return c.json({ error: "invalid_event" }, 400);
       return c.json(result.status === "duplicate" ? { ...result, status: "deduplicated" } : result, 202);
     });

@@ -154,6 +154,19 @@ export type IngestResult =
   | { event_id: string | null; status: "duplicate" }
   | { event_id: string | null; status: "rejected"; issues: { path: string; message: string }[] };
 
+// HTTP reports this source's routing plan. Only internal callers receive exact
+// queue receipts because delivery state is shared across sources.
+export function collectionReceipt(result: IngestResult): IngestResult {
+  if (result.status !== "accepted") return result;
+  let plan: Routed | undefined;
+  for (const id of Object.keys(result.routed)) {
+    if (result.routed[id] !== "left_alone") continue;
+    plan ??= { ...result.routed };
+    plan[id] = "pending";
+  }
+  return plan ? { ...result, routed: plan } : result;
+}
+
 export type RequestMeta = { ip?: string; userAgent?: string; origin?: string; sentAt?: string };
 
 export function defaultsFor(source: SourceRow, meta: RequestMeta, deps: Pick<Deps, "now">): NormalizeDefaults {
