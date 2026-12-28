@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import type { LiftSummary } from "../../lib/cdp-types.ts";
-import { formatCount, formatRate } from "../../lib/format.ts";
+import { formatCount, formatRate, formatCurrencyMinor, formatCurrencyEstimate } from "../../lib/format.ts";
 import { ErrorAlert } from "../audiences/write-ui.tsx";
 
 type Journey = { name: string; journey_id: string };
@@ -22,6 +22,7 @@ function LiftResult({ data }: { data: LiftSummary }) {
   const { experiment, arms, net_revenue_per_user: revenue } = data;
   const interval = revenue.ci95_minor;
   const { absolute_lift: difference, ci95 } = data.conversion;
+  const estimate = (minor: number) => formatCurrencyEstimate(minor, data.currency);
   const decimal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
   return (
     <div role="region" aria-label="Journey results" aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
@@ -39,14 +40,14 @@ function LiftResult({ data }: { data: LiftSummary }) {
         {experiment.journey_version_id && <>Version {experiment.journey_version_id} · </>}
         {data.split_node_id && <>Split {data.split_node_id} · </>}{data.window_days} days per profile
       </p>
-      <p>Conversion counts profiles with positive net revenue. Amounts are in {data.currency} minor units.</p>
+      <p>Conversion counts profiles with positive net revenue. Amounts are in {data.currency}.</p>
       <div className="grid gap-6 sm:grid-cols-2 sm:gap-8">
         {(["treatment", "holdout"] as const).map(key => {
           const arm = arms[key];
-          const label = key === "treatment" ? "Treatment" : "Holdout";
+          const label = key === "treatment" ? "Treatment" : "Comparison group";
           const { profiles, converters, conversion_rate: rate, net_revenue_per_user_minor: average } = arm;
           return (
-            <div key={key} role="group" aria-label={label} className="space-y-2 tabular-nums">
+            <div key={key} role="group" aria-label={label} className="space-y-2 rounded-ds-md border border-ds-line p-4 tabular-nums">
               <h3 className="font-medium">{label}</h3>
               <p>{formatCount(profiles)} included of {formatCount(experiment.assigned_profiles[key])} assigned</p>
               {profiles === 0 ? <p className="text-ds-muted">No included profiles</p> : <>
@@ -57,11 +58,11 @@ function LiftResult({ data }: { data: LiftSummary }) {
                     <div className="h-full rounded-full bg-ds-accent" style={{ width: `${rate * 100}%` }} />
                   </div>
                 )}
-                <dl className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1 text-right">
-                  <dt className="text-left">Gross</dt><dd>{formatCount(arm.gross_revenue_minor)}</dd>
-                  <dt className="text-left">Refunds</dt><dd>{formatCount(arm.refunds_minor)}</dd>
-                  <dt className="text-left">Net</dt><dd>{formatCount(arm.net_revenue_minor)}</dd>
-                  <dt className="text-left">Net per profile</dt><dd>{average === null ? "Unavailable" : decimal(average)}</dd>
+                <dl className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1 text-right text-[13px] [&_dt]:text-ds-muted">
+                  <dt className="text-left">Gross</dt><dd>{formatCurrencyMinor(arm.gross_revenue_minor, data.currency)}</dd>
+                  <dt className="text-left">Refunds</dt><dd>{formatCurrencyMinor(arm.refunds_minor, data.currency)}</dd>
+                  <dt className="text-left">Net</dt><dd>{formatCurrencyMinor(arm.net_revenue_minor, data.currency)}</dd>
+                  <dt className="text-left">Net per profile</dt><dd>{average === null ? "Unavailable" : estimate(average)}</dd>
                 </dl>
               </>}
             </div>
@@ -73,16 +74,18 @@ function LiftResult({ data }: { data: LiftSummary }) {
         {" "}Open observation windows · {formatCount(experiment.incomplete_profiles)}. Late orders and refunds can change these results.
       </p>
       <p className="text-xs text-ds-muted">As of {data.as_of}</p>
-      <p>Net revenue difference per profile in {data.currency} minor units</p>
+      <div className="grid gap-2 rounded-ds-md border border-ds-line p-4 sm:grid-cols-[auto_1fr] sm:[&_p:nth-child(even)]:text-right">
+      <p>Net revenue difference per profile</p>
       <p className="font-medium tabular-nums">
-        {revenue.absolute_lift_minor === null ? "Unavailable" : decimal(revenue.absolute_lift_minor)}
-        {interval ? ` · 95% interval ${decimal(interval[0])} to ${decimal(interval[1])}` : " · Interval unavailable"}
+        {revenue.absolute_lift_minor === null ? "Unavailable" : estimate(revenue.absolute_lift_minor)}
+        {interval ? ` · 95% interval ${estimate(interval[0])} to ${estimate(interval[1])}` : " · Interval unavailable"}
       </p>
       <p>Conversion difference in percentage points</p>
       <p className="font-medium tabular-nums">
         {difference === null ? "Unavailable" : decimal(difference * 100)}
         {ci95 ? ` · 95% interval ${decimal(ci95[0] * 100)} to ${decimal(ci95[1] * 100)}` : " · Interval unavailable"}
       </p>
+      </div>
       <p className="text-xs text-ds-muted">
         {experiment.recommendation === "review_only" ? "Review only." : "Withhold activation."} This report cannot enable delivery or change a journey.
       </p>
@@ -121,15 +124,18 @@ export function JourneyLift() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Journey lift</CardTitle>
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle>Journey lift</CardTitle>
+          <Button variant="secondary" onClick={() => { setReport(undefined); setRefresh(v => v + 1); }}>Reload lift</Button>
+        </div>
         <CardDescription>Compare net revenue for randomly assigned treatment and holdout groups. Suppressed and erased profiles are excluded.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="flex flex-wrap items-end gap-3">
           {journeys.length > 0 && <>
             <div className="min-w-0 flex-1 basis-56 space-y-1 text-sm">
-              <span>Journey</span>
-              <SelectField aria-label="Journey" className="w-full" value={journey}
+              <span className="text-[13px] text-ds-dim">Journey</span>
+              <SelectField aria-label="Journey" triggerClassName="text-[13px]! font-medium!" className="w-full" value={journey}
                 options={journeys.map(j => ({ value: j.journey_id, label: j.name }))}
                 onValueChange={value => { setJourney(value); setSelection({}); }} />
             </div>
@@ -138,7 +144,6 @@ export function JourneyLift() {
                 maxLength={3} onChange={e => setCurrency(e.target.value.toUpperCase())} />
             </label>
           </>}
-          <Button variant="secondary" onClick={() => { setReport(undefined); setRefresh(v => v + 1); }}>Reload lift</Button>
         </div>
         <ErrorAlert message={error ?? null} />
         {!/^[A-Z]{3}$/.test(currency) ? <p>Enter a three-letter currency code.</p> :

@@ -561,9 +561,9 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                           className="h-full w-full cursor-pointer rounded-ds-md border border-ds-line p-3 text-left text-sm hover:bg-ds-hover aria-pressed:border-ds-foreground"
                           onClick={() => setChoice(entry.kind)}
                         >
-                          <span className="flex items-center gap-2 font-medium">
+                          <span className={`flex items-center gap-2 ${entry.kind === "engine" || entry.kind === "pixel" ? "font-semibold" : "font-medium"}`}>
                             {Icon ? <Icon aria-hidden="true" className="size-4" /> :
-                              <span className="[&>svg]:size-4 [&>span]:size-4"><ProviderMark kind={entry.kind} /></span>}
+                              <span className="[&>svg]:size-4! [&>span]:size-4!"><ProviderMark kind={entry.kind} /></span>}
                             {featuredOnly && entry.kind === "zendesk" ? "Zendesk" : entry.label}
                           </span>
                           <span className="mt-1 block max-w-[17ch] text-[13px] text-ds-muted">

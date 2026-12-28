@@ -20,7 +20,7 @@ import {
   type BadgeTone,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { eventLabel, formatCount, formatTimestamp } from "../../lib/format.ts";
+import { eventLabel, formatCount, formatSensitiveFields, formatTimestamp } from "../../lib/format.ts";
 import { settingsSection } from "../../lib/settings-navigation.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type {
@@ -274,6 +274,7 @@ export default function SettingsPage() {
                   { label: "Records and links", value: dataGraph.graph?.models && dataGraph.graph.relations
                     ? `${formatCount(Object.keys(dataGraph.graph.models).length)} record types, ${formatCount(dataGraph.graph.relations.length)} links`
                     : "Not known" },
+                  { label: "Sensitive fields", value: formatSensitiveFields(dataGraph.graph) },
                 ]} />
               ) : <p>Data graph information is unavailable.</p>}
             </CardContent>

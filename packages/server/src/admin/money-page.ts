@@ -144,7 +144,7 @@ const styles = `
   dialog table { width: 100%; text-align: left; border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 12px }
   dialog :is(th,td) { padding: 12px clamp(6px, 2vw, 16px); font-weight: 400 }
   dialog thead th { font-size: 12px; color: light-dark(#78716c,#a8a29e); padding-block: 9px }
-  dialog th:first-child { width: 24% }
+  dialog th:first-child { width: max(24%, 5.5rem); white-space: nowrap }
   dialog th:nth-child(2) { width: 30% }
   dialog tbody :is(th,td) { border-top: 1px solid var(--line); height: 48px }
   body { margin: 0; background: Canvas; color: CanvasText; font: 14px/1.5 "Instrument Sans", system-ui, sans-serif; overflow-wrap: anywhere }

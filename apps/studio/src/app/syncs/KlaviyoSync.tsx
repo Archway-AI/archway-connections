@@ -32,6 +32,7 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
+  const [customId, setCustomId] = useState(false);
   const [propertyRows, setPropertyRows] = useState<number[]>([]);
 
   function invalidatePreview() {
@@ -84,6 +85,7 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
       setPreview(null);
       changeRows([]);
       setReceipt(`Silent baseline saved. ${formatCount(result.rows)} ${result.rows === 1 ? "row" : "rows"}, 0 events emitted.`);
+      setCustomId(false);
       onClose();
       await Promise.all([refresh(), refreshOverview()]);
     } catch (err) {
@@ -107,6 +109,7 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
           <Button size="sm" variant="secondary" disabled={busy}
             onClick={() => {
               setReceipt(null);
+              setCustomId(false);
               onClose();
               changeRows([]);
             }}>Cancel</Button>
@@ -125,7 +128,7 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
                 <Input name="name" required maxLength={96} defaultValue="Warehouse profiles" />
               </label>
               <label className="min-w-0 space-y-1">
-                <span>Warehouse driver</span>
+                <span>Warehouse</span>
                 <select name="driver" className={fieldStyle}>
                   <option value="postgres">PostgreSQL</option>
                   <option value="bigquery">BigQuery</option>
@@ -154,12 +157,20 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
               </label>
               <label className="min-w-0 space-y-1">
                 <span>Klaviyo external ID column</span>
-                <Input name="user_id" placeholder="Use primary key" maxLength={128} />
+                <select className={fieldStyle} value={customId ? "custom" : "primary"}
+                  onChange={event => setCustomId(event.target.value === "custom")}>
+                  <option value="primary">Use primary key</option>
+                  <option value="custom">Use another column</option>
+                </select>
               </label>
+              {customId && <label className="min-w-0 space-y-1">
+                <span>External ID column name</span>
+                <Input name="user_id" required pattern=".*\S.*" maxLength={128} />
+              </label>}
             </div>
             <p className="text-xs text-ds-muted">
               The primary key tracks changes to each row. Klaviyo matches customers by external ID.
-              Use a unique, stable value for each. Leave the external ID column blank to use the primary key for both.
+              Use a unique, stable value for each. Choose Use primary key to use the same column for both.
             </p>
             <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
               <label className="min-w-0 space-y-1">
@@ -217,7 +228,8 @@ export function KlaviyoSetup({ refresh, open, onClose }: Refresh & { open: boole
               </Button>
             </fieldset>
             {preview ? (
-              <div role="status" className="space-y-1 rounded-ds-sm bg-ds-subtle p-3 text-sm">
+              <div role="status" className="space-y-1 rounded-ds-sm border border-ds-line p-3 text-sm">
+                <h3 className="font-medium">Preview</h3>
                 <p className="aui-num font-semibold">
                   {formatCount(preview.rows)} {preview.rows === 1 ? "row" : "rows"} · {formatCount(preview.marketing)} marketing · {formatCount(preview.held)} held by consent
                 </p>
@@ -399,8 +411,8 @@ export function KlaviyoSyncControls({ sync, refresh, onDeleted }: Refresh & { sy
               </p>
               <p>The next run reads the model again. Delivery checks current consent.</p>
               {!sync.enabled && preview.held > 0 ? (
-                <p className="font-medium text-ds-foreground">
-                  Confirming applies these consent holds immediately across the test workspace, including to queued deliveries and replays.
+                <p className="rounded-ds-sm border border-ds-line p-3 font-medium text-ds-foreground">
+                  {formatCount(preview.held)} held by consent. Confirming applies these consent holds immediately across the test workspace, including to queued deliveries and replays.
                   {" "}Applied holds remain in place if the resume is interrupted.
                 </p>
               ) : null}
@@ -431,7 +443,7 @@ export function KlaviyoSyncControls({ sync, refresh, onDeleted }: Refresh & { sy
               </Button>
             ) : null}
             {review || (!sync.enabled && (error || schedule !== sync.schedule_minutes)) ? (
-              <Button size="sm" variant="secondary" disabled={busy}
+              <Button size="sm" variant="secondary" className="order-first" disabled={busy}
                 onClick={() => resetReview(sync.schedule_minutes)}>Cancel</Button>
             ) : null}
           </div>

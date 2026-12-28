@@ -183,7 +183,7 @@ export function ImportCsvDialog({
           </p>
         ) : <IssueTable title="Warnings" rows={result.warnings} tone="warn" />}
       </div>
-      <DialogFooter><Button variant="primary" size="sm" onClick={onClose}>Close</Button></DialogFooter>
+      <DialogFooter className="max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:bg-ds-card"><Button variant="primary" size="sm" onClick={onClose}>Close</Button></DialogFooter>
     </Modal>
   );
 
@@ -267,7 +267,10 @@ export function ImportCsvDialog({
         <IssueTable title="Errors" rows={failedRows} tone="err" />
         {columnDetails}
       </div>
-      <DialogFooter>
+      <DialogFooter className="max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:bg-ds-card">
+          {preview && preview.rowIssues.length > 0 && <span className="mr-auto self-center text-[13px] text-ds-muted sm:hidden">
+            {preview.rowIssues.length} skipped
+          </span>}
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
             Cancel
           </Button>

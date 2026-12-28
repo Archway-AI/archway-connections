@@ -120,24 +120,23 @@ export function KlaviyoSubscriptions({ profileId, canWrite }: { profileId: strin
           </div>
           <CardDescription>Compare marketing consent with the local test receiver. Changes here leave saved consent and live Klaviyo subscriptions untouched.</CardDescription>
         </CardHeader>
-        <CardContent className="space-y-3 text-xs text-ds-muted">
+        <CardContent className="space-y-3 text-[13px] text-ds-muted">
           {busy && <p role="status">Checking test subscriptions…</p>}
           <ErrorAlert message={error} />
           <div aria-live="polite" className="grid gap-3 md:grid-cols-2">
             {channels.map(row => {
               const email = row.channel === "email";
-              const title = email ? "Email" : "SMS";
+              const title = email ? "Email" : "Text";
               const name = email ? "email" : "SMS";
               const subscribe = row.action === "subscribe";
               const ready = canWrite && row.state === "ready";
               return (
-                <div key={row.channel} role="group" aria-label={title}
-                  className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line p-3">
+                <div key={row.channel} role="group" aria-label={title} className="min-w-0 space-y-2">
                   <div className="flex items-center gap-2">
-                    <h3 className="font-semibold text-ds-foreground">{title}</h3>
                     <Badge tone={states[row.state].tone}>{states[row.state].label}</Badge>
+                    <h3 className="font-medium text-ds-foreground">{title}</h3>
                   </div>
-                  <dl className="grid grid-cols-2 gap-2">
+                  <dl className="grid gap-2 rounded-ds-sm border border-ds-line p-3 [&_div]:flex [&_div]:justify-between [&_dd]:text-right">
                     <div><dt>Saved consent</dt><dd className="text-ds-foreground">{statusLabels[row.consent]}</dd></div>
                     <div><dt>Test receiver</dt><dd className="text-ds-foreground">{statusLabels[row.provider]}</dd></div>
                   </dl>

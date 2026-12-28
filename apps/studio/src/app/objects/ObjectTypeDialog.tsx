@@ -177,7 +177,7 @@ export function ObjectTypeDialog({
               <span>{FIELD_TYPE_LABELS[row.type]}</span>
               <span>{row.required ? "Yes" : "No"}</span>
               <div className="flex flex-wrap justify-end gap-1">
-                <Button size="sm" variant="ghost" type="button" className="px-1! text-ds-foreground!" aria-label={`Edit ${row.name}`}
+                <Button size="sm" variant="ghost" type="button" className="px-1! text-ds-muted!" aria-label={`Edit ${row.name}`}
                   onClick={() => setEditingFields(new Set([...editingFields, row.key]))}>Edit</Button>
                 <Button size="sm" variant="ghost" type="button" className="px-1!" disabled={locked} aria-label={`Remove field ${index + 1}`}
                   onClick={() => setRows(prev => prev.filter(r => r.key !== row.key))}>{locked && <Lock className="size-3 shrink-0" aria-hidden="true" />}Remove</Button>

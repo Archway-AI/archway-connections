@@ -169,3 +169,49 @@ textarea:not([aria-invalid="true"]):not(:focus) {
     border-radius: var(--ds-radius-md);
   }
 }
+
+@media (width < 40rem) {
+  .event-catalog thead {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .event-catalog tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  .event-catalog tbody td {
+    height: auto;
+    padding: 4px 8px;
+  }
+}
+
+@media (width < 40rem) {
+  .aui-frame__main:has([data-source-settings]) .aui-frame__heading {
+    position: sticky;
+    top: var(--aui-frame-bar-now);
+    z-index: 2;
+    background: var(--ds-ground);
+  }
+
+  .activity-stream input[type='search']:not(:focus) {
+    font-size: 0.875rem;
+  }
+
+  .aui-table[aria-label='Group syncs'] td[data-phone='actions'] {
+    grid-area: auto / 1 / auto / -1;
+    margin: 0.25rem 0 0;
+  }
+}
+
+.source-placeholders .aui-table__skeleton:nth-of-type(3n + 2) span:nth-child(2) {
+  width: min(10rem, 60%);
+}
+
+.source-placeholders .aui-table__skeleton:nth-of-type(3n) span:nth-child(2) {
+  width: min(12rem, 70%);
+}

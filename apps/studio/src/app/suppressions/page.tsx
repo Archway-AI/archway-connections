@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { LoadingList } from "../../components/LoadingList.tsx";
 import { InventoryControls } from "../../components/InventoryControls.tsx";
 import { LockKeyhole } from "lucide-react";
 import { PageActions } from "@archwayai/ui/frame";
@@ -89,7 +90,10 @@ export default function SuppressionsPage() {
       const read = ++latestRead.current;
       setLoading(!after);
       setRequestingMore(Boolean(after));
-      if (!after) setCursor(null);
+      if (!after) {
+        setRows([]);
+        setCursor(null);
+      }
       setError(null);
       try {
         const params = filterQuery(applied);
@@ -145,13 +149,16 @@ export default function SuppressionsPage() {
     ? rows.filter((row) => [row.email, row.phone, row.profile_id].some((value) => value?.toLowerCase().includes(needle)))
     : rows;
 
+  const filtered = !!needle || filterQuery(applied).size > 0;
+  const empty = !loading && !error && !filtered && !rows.length && !cursor;
+  const addContacts = <WriteButton canWrite={access.canWrite} variant="primary" size="sm"
+    onClick={() => setBulkOpen(true)}>Add contacts</WriteButton>;
   return (
     <div className="grid min-w-0 gap-5">
       <PageActions>
         <WriteButton canWrite={access.canWrite} variant="secondary" size="sm" disabled={exporting || loading}
           onClick={() => void exportCsv()}>{exporting ? "Exporting…" : "Export CSV"}</WriteButton>
-        <WriteButton canWrite={access.canWrite} variant="primary" size="sm"
-          onClick={() => setBulkOpen(true)}>Add contacts</WriteButton>
+        {!empty && addContacts}
       </PageActions>
       <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
       <ErrorAlert message={access.error} />
@@ -161,7 +168,7 @@ export default function SuppressionsPage() {
         <Button variant="secondary" size="sm" onClick={() => void load(null)}>Try again</Button>
       </div>}
 
-      <InventoryControls filterTitle="Filter contacts" label="Search loaded contacts" placeholder="Search contacts" query={query} onSearch={setQuery}
+      <InventoryControls inlineFilters filterTitle="Filter contacts" label="Search loaded contacts" placeholder="Search contacts" query={query} onSearch={setQuery}
         filters={
           <form className="grid min-w-0 grid-cols-2 gap-3" onSubmit={(event) => {
             event.preventDefault();
@@ -177,7 +184,7 @@ export default function SuppressionsPage() {
               <div className="relative">
                 <Input id="sup-since" type="date" className="peer" value={draft.since} onChange={(event) => setDraftField({ since: event.target.value })} />
                 <span className="pointer-events-none absolute inset-px flex items-center rounded-ds-sm bg-ds-ground px-3 text-sm peer-focus:hidden">
-                  {draft.since ? new Date(draft.since + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}
+                  {draft.since ? new Date(draft.since + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : <span className="text-ds-dim">Choose date</span>}
                 </span>
               </div>
             </Field>
@@ -185,7 +192,7 @@ export default function SuppressionsPage() {
               <div className="relative">
                 <Input id="sup-until" type="date" className="peer" value={draft.until} onChange={(event) => setDraftField({ until: event.target.value })} />
                 <span className="pointer-events-none absolute inset-px flex items-center rounded-ds-sm bg-ds-ground px-3 text-sm peer-focus:hidden">
-                  {draft.until ? new Date(draft.until + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}
+                  {draft.until ? new Date(draft.until + "T12:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : <span className="text-ds-dim">Choose date</span>}
                 </span>
               </div>
             </Field>
@@ -199,7 +206,7 @@ export default function SuppressionsPage() {
           </form>
         }>
         <FilterChips label="Channel" options={[
-          { value: "", label: "All" },
+          { value: "", label: "All", ...(!loading && !error && !cursor && !filtered ? { count: rows.length, showZero: true } : {}) },
           ...SUPPRESSION_CHANNELS.map((channel) => ({ value: channel, label: channelLabel(channel) })),
         ]} value={applied.channel} onValueChange={(channel) => {
           setDraftField({ channel: channel === "any" ? "" : channel });
@@ -207,19 +214,38 @@ export default function SuppressionsPage() {
         }} />
       </InventoryControls>
 
-      <Card>
+      {loading ? <LoadingList label="Loading contacts" rows={4} /> : error && !rows.length ? (
+        <div className="space-y-2 text-sm">
+          <p className="text-[13px] text-ds-muted">Could not load contacts</p>
+          <ErrorAlert message={error} />
+          <Button variant="primary" size="sm" onClick={() => void load(null)}>Try again</Button>
+        </div>
+      ) : empty ? (
+        <div className="space-y-2 text-sm">
+          <h2 className="font-medium">No contacts blocked</h2>
+          <p className="text-[13px] text-ds-muted">Blocked addresses and phone numbers appear here.</p>
+          {addContacts}
+        </div>
+      ) : !visibleRows.length ? (
+        <div role="status" className="space-y-2 text-sm">
+          <h2 className="font-medium">No matching contacts</h2>
+          <p className="text-[13px] text-ds-muted">Clear the filters or change your search.</p>
+          <Button size="sm" variant="secondary" onClick={() => {
+            setDraft(EMPTY_FILTERS);
+            setApplied(EMPTY_FILTERS);
+            setQuery("");
+          }}>Clear filters</Button>
+          {cursor && <Button size="sm" variant="secondary" disabled={requestingMore} onClick={() => void load(cursor)}>Show more</Button>}
+        </div>
+      ) : <Card>
         <DataTable<SuppressionRecord>
           label="Contacts"
           rows={visibleRows}
           rowId={(row) => `${row.profile_id}:${row.channel}`}
           rowHref={(row) => `/profiles/${encodeURIComponent(row.profile_id)}`}
           rowLabel={(row) => contactLabel(row)}
-          state={loading ? "loading" : error && !rows.length ? "failed" : !visibleRows.length && query ? "nothing" : "ready"}
-          loadingRows={4}
           onShowMore={cursor ? () => void load(cursor) : undefined}
           loadingMore={requestingMore}
-          message={error ?? (query ? "No loaded contacts match your search." : "No contact blocks match these filters.")}
-          onRetry={() => { if (error) void load(null); else setQuery(""); }}
           columns={[
             { id: "contact", label: "Contact", width: "24%", phone: "primary", cell: (row) => <span className="block break-words">{contactLabel(row)}</span> },
             { id: "channel", label: "Channel", width: "14%", phone: "secondary", cell: (row) => channelLabel(row.channel) },
@@ -236,7 +262,7 @@ export default function SuppressionsPage() {
         {visibleRows.length > 0 && !loading && !cursor && <p role="status" className="aui-table__footer">
           {visibleRows.length} {visibleRows.length === 1 ? "contact" : "contacts"}
         </p>}
-      </Card>
+      </Card>}
       {query && <p className="text-sm text-ds-muted">Search covers the contacts already loaded.</p>}
 
       {bulkOpen ? (

@@ -440,7 +440,7 @@ function studio(ctx: ViewContext, graph: DataGraph, seed: { readonly ir: unknown
       el("h3", { class: "card-heading" }, `Check ${selected?.name ?? "membership"}`),
       el("div", { class: "stack" },
         saved.length === 1 ? null : field("Group", select<string>([["", "Choose"], ...saved.map((a) => [a.audience_id, a.name] as const)], explainAudience, (v) => { explainAudience = v; renderExplain(); })),
-        field("Person", profileInput),
+        field("Person (profile ID required)", profileInput),
         el("div", { class: "row dialog-actions" }, explainOut, button("Check membership", async () => {
           if (!explainAudience || !profileInput.value.trim()) return ctx.status("Choose an audience and a profile.", "warn");
           try {

@@ -162,9 +162,9 @@ export function ObjectRecordsPanel({
           { id: "record", label: "Record", width: "13%", phone: "primary", cell: (record) =>
             <span className="block truncate py-1" title={record.record_id} tabIndex={0}>{record.record_id}</span> },
           { id: "profile", label: "Person", width: "21%", phone: "secondary", cell: (record) => record.profile_id ?
-            <Link href={`/profiles/${encodeURIComponent(record.profile_id)}`} className="block truncate underline-offset-2 hover:underline" title={record.profile_id}>{record.profile_id}</Link> : "—" },
+            <Link href={`/profiles/${encodeURIComponent(record.profile_id)}`} className="block wrap-anywhere underline-offset-2 hover:underline" title={record.profile_id}>{record.profile_id}</Link> : "—" },
           ...Object.keys(type.fields).map((key) => ({
-            id: `field-${key}`, label: eventLabel(key),
+            id: `field-${key}`, label: eventLabel(key), phone: "extra" as const,
             ...(key === "status" ? { width: "14%" } : {}),
             cell: (record: ObjectRecord) => {
               const value = record.attributes[key];
@@ -174,7 +174,7 @@ export function ObjectRecordsPanel({
               return formatCalendarDate(value, false);
             }
             if (typeof value === "string" || typeof value === "number") {
-                return <span className="block truncate" title={String(value)} tabIndex={0}>{value}</span>;
+                return <span className="block wrap-anywhere" title={String(value)} tabIndex={0}>{value}</span>;
               }
               return value == null ? "—" : "See details";
             },

@@ -282,7 +282,7 @@ export function DestinationReplayDrawer({
           </div>
         ) : null}
 
-        <DialogFooter>
+        <DialogFooter className="max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:bg-ds-card">
           <Button type="button" variant="secondary" size="sm" disabled={submitting} onClick={() => onOpenChange(false)}>
             {receipt ? "Done" : "Cancel"}
           </Button>

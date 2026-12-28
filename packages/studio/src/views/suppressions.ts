@@ -125,7 +125,7 @@ export function suppressionsView(ctx: ViewContext): HTMLElement {
     const why = input({ value: allowReasons.get(key) ?? "", maxlength: MAX_REASON, autocomplete: "off", required: true });
     try {
       const ok = await confirmDialog(`Allow messages to ${contact(row)} again?`,
-        el("div", { class: "stack" },
+        el("div", { class: "stack allow-again" },
           el("p", undefined, `This removes the block on ${channelName(channel)}. Only allow messages again with the contact’s fresh consent.`),
           field("Reason", why), el("span", { class: "muted" }, `1 to ${MAX_REASON} characters`)),
         "Allow again", { tone: "accent", validate: () => why.value.trim().length > 0 || (why.focus(), false) });

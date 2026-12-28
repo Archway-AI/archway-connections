@@ -74,30 +74,33 @@ export function DeleteSync({ sync, onCancel, onDeleted }: {
 
   return (
     <section aria-label="Delete sync" aria-busy={state.phase === "loading" || deleting}
-      className="min-w-0 space-y-3 rounded-ds-md border border-ds-danger/40 bg-ds-card p-3">
+      className="min-w-0 space-y-3 rounded-ds-md border border-ds-danger/40 bg-ds-card p-3 text-[13px]">
       <h3 className="text-sm font-semibold text-ds-foreground">Delete <bdi className="break-all whitespace-pre-wrap">{sync.name}</bdi>?</h3>
       {state.phase === "loading" && <p role="status">Checking for unfinished work…</p>}
-      {state.phase === "error" && <p role="alert" className="text-ds-danger">{state.message}</p>}
+      {state.phase === "error" && <p role="alert" className="text-ds-danger">{state.message.startsWith("The sync changed.") ? <>
+        <span className="flex items-center gap-2"><span className="size-1.5 rounded-full bg-current" />The sync changed.</span>
+        <span className="block text-ds-muted">{state.message.slice("The sync changed.".length)}</span>
+      </> : state.message}</p>}
       {review && (
         <>
           <p>Deleting this test sync permanently removes its configuration and the records below.</p>
-          <dl aria-label="Records to remove" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <p>Deletion disables the source and keeps the test destination disabled. Existing events, consent decisions and Klaviyo profiles stay unchanged.</p>
+          <dl aria-label="Records to remove" className="grid grid-cols-2 gap-px overflow-hidden rounded-ds-sm border border-ds-line bg-ds-line sm:grid-cols-4 [&_div]:bg-ds-card [&_div]:p-3">
             {impactFields.map(field => (
               <div key={field}>
                 <dt>{impactLabels[field]}</dt>
-                <dd className="aui-num text-sm font-semibold text-ds-foreground">{formatCount(review.impact[field])}</dd>
+                <dd className="aui-num text-2xl font-semibold text-ds-foreground">{formatCount(review.impact[field])}</dd>
               </div>
             ))}
           </dl>
-          <p>Deletion disables the source and keeps the test destination disabled. Existing events, consent decisions and Klaviyo profiles stay unchanged.</p>
           {review.can_delete ? (
-            <label className="block space-y-1 font-medium text-ds-foreground">
+            <label className="grid gap-2 border-t border-ds-line pt-3 font-medium text-ds-foreground">
               <span>Type <bdi className="break-all whitespace-pre-wrap">{sync.name}</bdi> to confirm.</span>
               <Input aria-label="Sync name" value={name} onChange={event => setName(event.target.value)}
                 disabled={deleting || retry} autoComplete="off" autoCapitalize="off" spellCheck={false} />
             </label>
           ) : (
-            <div role="alert">
+            <div role="alert" className="border-t border-ds-line pt-3">
               <p className="font-semibold text-ds-foreground">Before you can delete this sync</p>
               <ul className="list-disc pl-4">
                 {review.blockers.map(reason => <li key={reason}>{blockerMessages[reason]}</li>)}

@@ -106,7 +106,7 @@ function SourcesCell({
   if (sourceIds === undefined) return <span className="text-ds-dim">-</span>;
   if (sourceIds === null) return <span className="text-ds-muted">All sources</span>;
   if (!sourceIds.some((id) => sourceNameById.has(id))) {
-    return <span className="text-ds-muted">{sourceIds.length} selected {sourceIds.length === 1 ? "source" : "sources"}</span>;
+    return <span className="text-ds-foreground">{sourceIds.length} selected {sourceIds.length === 1 ? "source" : "sources"}</span>;
   }
   return (
     <div className="flex flex-wrap items-center gap-1">
@@ -122,6 +122,14 @@ function SourcesCell({
       ) : null}
     </div>
   );
+}
+
+function DeliveryIssue({ reason, destinationId }: { reason: string | null | undefined; destinationId: string | undefined }) {
+  return <div className="grid gap-1 wrap-anywhere">
+    {reason || "—"}
+    {reason && destinationId && <Link className="text-[13px] underline underline-offset-2"
+      href={`/destinations/${encodeURIComponent(destinationId)}?tab=settings`}>Review connection</Link>}
+  </div>;
 }
 
 function DestinationsInner() {
@@ -487,7 +495,7 @@ function DestinationsInner() {
           />
         </InventoryControls>
         {destsError ? (
-          <EmptyState icon={<TriangleAlert />} title="Could not load destinations"
+          <EmptyState icon={<TriangleAlert className="text-ds-warning" />} title="Could not load destinations"
             description={["unavailable", "The request failed. Try again.", "Failed to load destinations."].includes(destsError) ? "Try loading the destinations list again." : destsError}
             role="alert" primaryLabel="Try again" onPrimary={() => void loadDestinations()} />
         ) : !destsLoading && !enrichedDestinations.length ? (
@@ -542,12 +550,14 @@ function DestinationsInner() {
             {
               id: "failed",
               label: "Failed",
+              phone: "extra",
               align: "right",
               cell: (d) => (measured(d) ? formatCount(d.failed_24h) : "—"),
             },
             {
               id: "waiting",
               label: "Waiting",
+              phone: "extra",
               align: "right",
               cell: (d) => (measured(d) ? formatCount(d.pending) : "—"),
             },
@@ -700,7 +710,7 @@ function DestinationsInner() {
               { value: "blocked_consent", label: "No consent" }, { value: "all", label: "All" },
             ]} />
           <div className="w-full sm:w-36">
-            <SelectField triggerClassName="h-8! border-ds-line! text-[13px]!" aria-label="Filter deliveries by destination" value={dlqDestFilter}
+            <SelectField triggerClassName="h-8! border-ds-line! text-[13px]! font-medium!" aria-label="Filter deliveries by destination" value={dlqDestFilter}
               onValueChange={setDlqDestFilter} options={destOptions} />
           </div>
         </div>
@@ -713,12 +723,12 @@ function DestinationsInner() {
           message={dlqError ?? "No deliveries match these filters."}
           onRetry={() => void loadDeliveries()}
           columns={[
-            { id: "event", label: "Event", phone: "primary", cell: (item) => item.event_name ? eventLabel(item.event_name) : "Event name unavailable" },
+            { id: "event", label: "Event", width: "28%", phone: "primary", cell: (item) => item.event_name ? eventLabel(item.event_name) : "Event name unavailable" },
             { id: "destination", label: "Destination", phone: "secondary", cell: (item) =>
               <span className="block truncate" title={item.destination_name} tabIndex={0}>{item.destination_name}</span> },
             { id: "status", label: "Status", phone: "state", cell: (item) => <StatusPill quiet status={item.status} label={deliveryResult(item.status)} /> },
-            { id: "tries", label: "Tries", align: "right", cell: (item) => formatCount(item.attempts) },
-            { id: "issue", label: "Last issue", cell: (item) => item.last_error ?? "—" },
+            { id: "tries", label: "Tries", phone: "extra", align: "right", cell: (item) => formatCount(item.attempts) },
+            { id: "issue", label: "Last issue", phone: "extra", cell: (item) => <DeliveryIssue reason={item.last_error} destinationId={item.destination_id} /> },
             { id: "updated", label: "Updated", phone: "value", cell: (item) => formatTimestamp(item.updated_at) },
           ]} />
         {deliveries.length > 0 && <Disclosure summary="For developers">
@@ -760,9 +770,9 @@ function DestinationsInner() {
               const name = destNameById.get(entry.destination_id ?? entry.destinationId ?? "") ?? "Unknown destination";
               return <span className="block truncate" title={name} tabIndex={0}>{name}</span>;
             } },
-            { id: "event", label: "Event", phone: "secondary", cell: () => "—" },
+            { id: "event", label: "Event", width: "28%", phone: "secondary", cell: () => "—" },
             { id: "result", label: "Result", phone: "state", cell: (entry) => <StatusPill quiet status={entry.outcome} label={deliveryResult(entry.outcome)} /> },
-            { id: "issue", label: "Issue", cell: (entry) => entry.error ?? "—" },
+            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={entry.destination_id ?? entry.destinationId} /> },
           ]} />
         {logEntries.length > 0 && <p className="aui-table__footer">Latest 100 attempts</p>}
         </Card>

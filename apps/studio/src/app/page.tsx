@@ -225,8 +225,8 @@ export default function StudioOverviewPage() {
           </CardHeader>
           {destinationsError ? (
             <div role="alert" className="m-4 flex flex-wrap items-center gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
-              <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
-              <span className="min-w-0 flex-1">Could not load destinations. {destinationsError === "The request failed. Try again." ? null : destinationsError}</span>
+              <TriangleAlert className="size-4 shrink-0 text-ds-warning" aria-hidden="true" />
+              <span className="min-w-0 flex-1">Could not load destinations{destinationsError === "The request failed. Try again." ? null : <span className="block text-[13px]">{destinationsError}</span>}</span>
               <Button variant="secondary" size="sm" disabled={retryingDestinations} onClick={() => {
                 setRetryingDestinations(true);
                 void loadDestinations();

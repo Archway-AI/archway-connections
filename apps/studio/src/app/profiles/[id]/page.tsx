@@ -281,6 +281,10 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
         {missingAmount && " Spent excludes orders without a valid amount."}
       </p>
       <ProfileTabs value={activeTab} onChange={setActiveTab} groupCount={groupIds.length}>
+      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
+        <KlaviyoSubscriptions key={`${activeWorkspaceId}:${detail.profile_id}`} profileId={detail.profile_id}
+          canWrite={!access.loading && access.canWrite} />
+      )}
       <ProfileControls
         detail={detail}
         canWrite={access.canWrite}
@@ -323,10 +327,6 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
         </>
       )}
 
-      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
-        <KlaviyoSubscriptions key={`${activeWorkspaceId}:${detail.profile_id}`} profileId={detail.profile_id}
-          canWrite={!access.loading && access.canWrite} />
-      )}
       {activeTab === "traits" && (
         <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_min(40%,380px)] md:[&_tbody_tr]:h-12">
           <DataTable
