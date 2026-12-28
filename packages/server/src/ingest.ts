@@ -1233,17 +1233,18 @@ async function storePreparedBatch(
             updated_at = excluded.updated_at,
             delivered_at = null,
             last_error_class = null
-          WHERE (
-            deliveries.trust < excluded.trust
-            AND (
-              deliveries.status IN ('skipped', 'blocked_consent')
-              OR (deliveries.status = 'pending' AND excluded.status IN ('pending', 'blocked_consent'))
-            )
-          ) OR (
-            deliveries.trust <= excluded.trust
-            AND deliveries.status = 'blocked_consent'
-            AND excluded.status = 'pending'
-          )
+          WHERE (deliveries.status <> 'blocked_consent' OR deliveries.send_started_at IS NULL)
+            AND ((
+              deliveries.trust < excluded.trust
+              AND (
+                deliveries.status IN ('skipped', 'blocked_consent')
+                OR (deliveries.status = 'pending' AND excluded.status IN ('pending', 'blocked_consent'))
+              )
+            ) OR (
+              deliveries.trust <= excluded.trust
+              AND deliveries.status = 'blocked_consent'
+              AND excluded.status = 'pending'
+            ))
           RETURNING id, workspace_id, destination_id, event_id, status, last_error, updated_at
         ),
         logged AS (

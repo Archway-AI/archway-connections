@@ -18,13 +18,13 @@ export type ReplayResult = { examined: number; requeued: number; blocked_consent
 
 type ReplayRow = EventRow & { version: string; pastRetention: boolean; withdrawalKeys: string[] };
 class ReplayPageChanged extends Error {
-  readonly ids: string[];
+  readonly eventIds: Map<string, string>;
   readonly busy: Set<string>;
   readonly changed: string[];
 
   constructor(page: EventRow[], busy: Set<string>, changed: string[]) {
     super("Events changed during replay");
-    this.ids = page.map(row => row.id);
+    this.eventIds = new Map(page.map(row => [row.id, row.eventId]));
     this.busy = busy;
     this.changed = changed;
   }
@@ -70,11 +70,14 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
   return runWithWorkspaceScope(dest.workspaceId, async () => {
     let committed: ReplayResult = { examined: 0, requeued: 0, blocked_consent: 0, skipped: 0, filtered: 0, left_alone: 0, past_retention: 0 };
     let after: string | null = null;
-    let retry: { ids: string[]; busy: Set<string> } | undefined;
+    // Cross-source copies can share a delivery even on different pages.
+    const deferredEventIds = new Set<string>();
+    let retry: { eventIds: Map<string, string>; retriedRows: Set<string> } | undefined;
     for (;;) {
       const result = { ...committed };
       const next = await inTransaction(deps, async (tx): Promise<string | null> => {
         const [current] = await tx.db.select().from(destinations).where(eq(destinations.id, dest.id)).for("share");
+        const retryIds = retry && [...retry.eventIds.keys()];
         // Prune updates this destination and any exceptions atomically. Read both after taking the lock.
         // Compare timestamps in PostgreSQL so a sub-millisecond gap still allows a genuine first backfill.
         const page = await tx.db.select({
@@ -89,13 +92,19 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           .where(and(
             eq(events.workspaceId, dest.workspaceId), gte(events.occurredAt, range.from), lte(events.occurredAt, range.to),
             after ? gt(events.id, after) : undefined,
-            retry ? sql`${events.id} = ANY(${sql.param(retry.ids)}::uuid[])` : undefined,
+            retryIds ? sql`${events.id} = ANY(${sql.param(retryIds)}::uuid[])` : undefined,
           ))
           .orderBy(asc(events.id)).limit(500);
         // Keep the original cursor and count even if rows disappeared between attempts.
-        const count = retry?.ids.length ?? page.length;
+        const count = retryIds?.length ?? page.length;
         if (count === 0) return null;
-        const last = retry?.ids.at(-1) ?? page.at(-1)!.id;
+        const last = retryIds?.at(-1) ?? page.at(-1)!.id;
+        if (retry && page.length < count) {
+          const present = new Set(page.map(row => row.id));
+          for (const [id, eventId] of retry.eventIds) {
+            if (!present.has(id)) deferredEventIds.add(eventId);
+          }
+        }
         if (!current || (!current.enabled && await requiresDrainBeforeResume(tx, current))) {
           result.examined += count;
           result.left_alone += count;
@@ -105,7 +114,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
         const cutoff = current.eventFilter.handoff?.at ?? current.eventFilter.segment_since;
         const cutoffMs = cutoff ? new Date(cutoff).getTime() : null;
         const eligible = page
-          .filter(row => !retry?.busy.has(row.id) && (cutoffMs === null || row.receivedAt.getTime() > cutoffMs))
+          .filter(row => !deferredEventIds.has(row.eventId) && (cutoffMs === null || row.receivedAt.getTime() > cutoffMs))
           .map(row => ({ ...row, withdrawalKeys: withdrawalKeysForEvent(row) }));
         result.examined += count - eligible.length;
         result.left_alone += count - eligible.length;
@@ -136,8 +145,8 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           const waveEventIds = currentWave.map((row) => row.eventId);
           // Lock existing deliveries in deterministic order so a concurrent worker or transaction
           // finishes before replay decides whether the row is eligible to re-queue.
-          const existingRows = await tx.db.execute<{ id: string; event_id: string; event_row_id: string; status: DeliveryStatus }>(sql`
-            SELECT id, event_id, event_row_id, status
+          const existingRows = await tx.db.execute<{ id: string; event_id: string; event_row_id: string; trust: number; status: DeliveryStatus }>(sql`
+            SELECT id, event_id, event_row_id, trust, status
             FROM deliveries
             WHERE workspace_id = ${dest.workspaceId}::uuid
               AND destination_id = ${current.id}::uuid
@@ -146,7 +155,6 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
             FOR UPDATE
           `);
           const existingByEventId = new Map(existingRows.rows.map((r) => [r.event_id, r]));
-          const replayIds: string[] = [];
           const selected: ReplayRow[] = [];
           for (const row of currentWave) {
             result.examined++;
@@ -162,7 +170,6 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
                 result.left_alone++;
                 continue;
               }
-              replayIds.push(existing.id);
             }
             selected.push(row);
           }
@@ -181,10 +188,11 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           const withdrawals = await loadWithdrawalSnapshot(tx, dest.workspaceId, keys);
           const toRoute = selected.map((row) => ({
             row,
+            prior: existingByEventId.get(row.eventId),
             withdrawn: withdrawals.forEvent(row.withdrawalKeys, row.occurredAt) ?? null,
             pairedShop: pairedShop && isCommerceObservation(row),
           }));
-          const decisions = await routeEventsToDestination(tx, current, toRoute, replayIds);
+          const decisions = await routeEventsToDestination(tx, current, toRoute, range.mode);
           for (const d of decisions) {
             if (d.kind === "pending") result.requeued++;
             else result[d.kind]++;
@@ -199,13 +207,13 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
         throw error;
       });
       if (next instanceof ReplayPageChanged) {
-        // Retry changed versions once with fresh consent. Freeze page membership
-        // so each later conflict excludes at least one of the original 500 rows.
-        if (!retry) {
-          retry = { ids: next.ids, busy: next.busy };
-        } else {
-          for (const id of next.busy) retry.busy.add(id);
-          for (const id of next.changed) retry.busy.add(id);
+        // Each original row gets one fresh version retry. Further changes or
+        // a lock defer every copy of that event for the rest of this replay.
+        retry ??= { eventIds: next.eventIds, retriedRows: new Set<string>() };
+        for (const id of next.busy) deferredEventIds.add(next.eventIds.get(id)!);
+        for (const id of next.changed) {
+          if (retry.retriedRows.has(id)) deferredEventIds.add(next.eventIds.get(id)!);
+          else retry.retriedRows.add(id);
         }
         continue;
       }

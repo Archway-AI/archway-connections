@@ -283,10 +283,13 @@ export function planBatchDeliveries(
 async function persistDeliveries(
   deps: Deps,
   values: DeliveryInsert[],
-  opts: RouteOptions | { replayIds: readonly string[] } = {},
+  opts: RouteOptions | { replayIds: readonly string[]; mode: "failed" | "all" } = {},
 ): Promise<Set<string>> {
   const applied = new Set<string>();
   if (values.length === 0) return applied;
+  // A withdrawal can stop a worker after dispatch. Only an explicit resend
+  // that actually passes consent may clear that evidence.
+  const resending = "replayIds" in opts && opts.mode === "all";
   // A lower-trust observation must never overwrite a verified server delivery. Enrichment updates and re-routes the verified row.
   // A concurrent insert was invisible to replay's locking read. Only reset rows that replay locked and selected.
   const resettable = "replayIds" in opts
@@ -354,7 +357,10 @@ async function persistDeliveries(
           updated_at = excluded.updated_at,
           delivered_at = NULL,
           last_error_class = NULL
-        WHERE ${resettable}
+        WHERE (${resettable})
+          AND ((deliveries.status NOT IN ('delivered', 'maybe_delivered')
+                AND (deliveries.status <> 'blocked_consent' OR deliveries.send_started_at IS NULL))
+            OR (${resending} AND excluded.status = 'pending'))
         RETURNING id, workspace_id, destination_id, event_id, status, last_error, updated_at
       ),
       logged AS (
@@ -389,14 +395,15 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
 }
 
 type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
+type ReplayEvent = EventToRoute & { prior: Pick<typeof deliveries.$inferSelect, "id" | "status" | "trust"> | undefined };
 type ReplayDecision = RouteDecision | { kind: "left_alone" };
 
-/** Return decisions in input order for a wave of distinct event IDs. A write rejected by the conflict rule returns `left_alone`. */
+/** Return decisions in input order for a wave of distinct event IDs. A consent refusal can preserve a previous receipt. */
 export async function routeEventsToDestination(
   deps: Deps,
   dest: DestinationRow,
-  eventsToRoute: readonly EventToRoute[],
-  replayIds: readonly string[],
+  eventsToRoute: readonly ReplayEvent[],
+  mode: "failed" | "all",
 ): Promise<ReplayDecision[]> {
   if (eventsToRoute.length === 0) return [];
   const run = async (): Promise<ReplayDecision[]> => {
@@ -409,9 +416,11 @@ export async function routeEventsToDestination(
     const category = stricter(adapter.category, dest.consentCategory);
     let parsedConfig: ParsedDestConfig | undefined;
     const decisions: RouteDecision[] = new Array<RouteDecision>(eventsToRoute.length);
+    const replayIds: string[] = [];
     const deliveriesToWrite: DeliveryInsert[] = [];
     for (let i = 0; i < eventsToRoute.length; i++) {
-      const { row, withdrawn, pairedShop } = eventsToRoute[i]!;
+      const { row, withdrawn, pairedShop, prior } = eventsToRoute[i]!;
+      if (prior) replayIds.push(prior.id);
       const event = storedEvent(row.payload);
       let rawDecision: RouteDecision;
       if (event.properties?.backfill === true) {
@@ -452,10 +461,15 @@ export async function routeEventsToDestination(
         });
       }
     }
-    const applied = await persistDeliveries(deps, deliveriesToWrite, { replayIds });
-    return decisions.map((decision, i) =>
-      decision.kind === "filtered" || applied.has(eventsToRoute[i]!.row.eventId) ? decision : { kind: "left_alone" },
-    );
+    const applied = await persistDeliveries(deps, deliveriesToWrite, { replayIds, mode });
+    return decisions.map((decision, i) => {
+      const { row, prior } = eventsToRoute[i]!;
+      if (decision.kind === "filtered" || applied.has(row.eventId)) return decision;
+      // Report why this resend was refused without rewriting the locked receipt.
+      if (decision.kind === "blocked_consent" && prior && prior.trust <= row.trust
+        && (prior.status === "delivered" || prior.status === "maybe_delivered")) return decision;
+      return { kind: "left_alone" };
+    });
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(dest.workspaceId, run);
 }

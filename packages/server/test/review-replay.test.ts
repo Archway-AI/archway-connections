@@ -93,6 +93,76 @@ describe("replay while another transaction changes a delivery", () => {
     assert.deepEqual(r.json, { examined: 1, requeued: 0, left_alone: 1, blocked_consent: 0, skipped: 0, filtered: 0, past_retention: 0 });
   });
 
+  it("defers both copies of a shared delivery key while the higher-trust event is busy", async () => {
+    await post("replay_shared", clock.toISOString());
+    await post("replay_other", clock.toISOString());
+    await t.pool.query("delete from deliveries where event_id = 'replay_shared'");
+    await t.pool.query("update deliveries set status = 'dead', attempts = 2");
+    // Give the server copy the earlier row ID so it normally claims the shared key first.
+    await t.pool.query(`insert into events (id, workspace_id, source_id, event_id, event_name, type,
+        occurred_at, received_at, trust, consent_scope, payload, person_keys)
+      select '00000000-0000-7000-8000-000000000001', workspace_id, $1, event_id, event_name, type,
+        occurred_at, received_at, 2, consent_scope, payload || '{"source":"server"}', person_keys
+      from events where event_id = 'replay_shared' and trust = 1`, [w.engineSourceId]);
+    const first = await t.db.transaction(async tx => {
+      const held = await tx.execute(sql`select id from events where event_id = 'replay_shared' and trust = 2 for update`);
+      assert.equal(held.rowCount, 1);
+      return replay("failed");
+    });
+    assert.equal(first.status, 200, first.text);
+    assert.deepEqual(first.json, { examined: 3, requeued: 1, left_alone: 2, blocked_consent: 0, skipped: 0, filtered: 0, past_retention: 0 });
+    assert.deepEqual((await t.pool.query("select event_id, status, attempts from deliveries")).rows,
+      [{ event_id: "replay_other", status: "pending", attempts: 0 }]);
+    assert.equal((await replay("failed")).json.requeued, 1);
+    assert.deepEqual((await t.pool.query("select status, trust from deliveries where event_id = 'replay_shared'")).rows,
+      [{ status: "pending", trust: 2 }]);
+  });
+
+  it("retains evidence of a started send until deliberate replay actually queues it", async () => {
+    await post("replay_started", clock.toISOString());
+    await post("replay_withdrawn", "2026-10-01T11:00:00Z", { instance_id: "started-withdrawn" });
+    await t.pool.query("update deliveries set status = 'blocked_consent', send_started_at = $1, attempts = 2", [clock]);
+    const dests = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    await inTransaction({ ...t.deps, db: t.db }, tx =>
+      recordWithdrawal(tx, w.workspaceId, ["iid:started-withdrawn"], "denied", clock, dests));
+    const state = async () => (await t.pool.query(
+      "select event_id, status, attempts, send_started_at from deliveries order by event_id")).rows;
+    const started = { status: "blocked_consent", attempts: 2, send_started_at: clock };
+    const withdrawn = { event_id: "replay_withdrawn", ...started };
+    const failed = await replay("failed");
+    assert.equal(failed.status, 200, failed.text);
+    assert.deepEqual([failed.json.requeued, failed.json.left_alone], [0, 2]);
+    assert.deepEqual(await state(), [{ event_id: "replay_started", ...started }, withdrawn]);
+    const all = await replay("all");
+    assert.equal(all.status, 200, all.text);
+    assert.equal(all.json.requeued, 1);
+    assert.deepEqual(await state(), [{ event_id: "replay_started", status: "pending", attempts: 0, send_started_at: null }, withdrawn]);
+  });
+
+  it("does not turn a delivered or uncertain receipt into a retryable failure when consent blocks a resend", async () => {
+    for (const id of ["already_delivered", "maybe_delivered"]) {
+      await post(id, "2026-10-01T11:00:00Z", { instance_id: "prior-send" });
+    }
+    await t.pool.query(`update deliveries set attempts = 1, send_started_at = $1,
+      status = case when event_id = 'already_delivered' then 'delivered' else 'maybe_delivered' end`, [clock]);
+    const dests = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    await inTransaction({ ...t.deps, db: t.db }, tx =>
+      recordWithdrawal(tx, w.workspaceId, ["iid:prior-send"], "denied", clock, dests));
+    const receipts = async () => (await t.pool.query(
+      "select event_id, status, attempts, send_started_at from deliveries order by event_id")).rows;
+    const original = await receipts();
+    assert.deepEqual(original.map(row => row.status), ["delivered", "maybe_delivered"]);
+    for (const mode of ["all", "failed"] as const) {
+      const result = await replay(mode);
+      assert.equal(result.status, 200, result.text);
+      assert.deepEqual(
+        [result.json.requeued, result.json.blocked_consent, result.json.left_alone],
+        mode === "all" ? [0, 2, 0] : [0, 0, 2],
+      );
+      assert.deepEqual(await receipts(), original);
+    }
+  });
+
   async function assertBlockedReplay(r: Awaited<ReturnType<typeof replay>>) {
     assert.equal(r.status, 200, r.text);
     const { rows } = await t.pool.query("select status from deliveries");
@@ -152,6 +222,35 @@ describe("replay while another transaction changes a delivery", () => {
       await waitForReplay(tx.db, request);
     });
     await assertBlockedReplay(await request);
+  });
+
+  it("rechecks a second event that changes for the first time during a page retry", async () => {
+    await post("replay_version_a", clock.toISOString(), { instance_id: "version-a" });
+    await post("replay_version_b", "2026-10-01T11:00:00Z", { instance_id: "version-b" });
+    await t.pool.query("update deliveries set status = 'dead'");
+    const dests = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    let request!: ReturnType<typeof replay>;
+    await inTransaction({ ...t.deps, db: t.db }, async second => {
+      await second.db.execute(sql`select id from deliveries where event_id = 'replay_version_b' for update`);
+      // The first attempt waits for the person lock before checking event versions.
+      await inTransaction({ ...t.deps, db: t.db }, async first => {
+        await acquireErasureLocks(first.db, erasureGuardsForKeys(w.workspaceId, ["iid:version-a"]).lockKeys);
+        request = replay("failed");
+        await waitForReplay(first.db);
+        await first.db.execute(sql`update events set person_keys = array_append(person_keys, 'uid:linked-a')
+          where event_id = 'replay_version_a'`);
+      });
+      // Only the retry reaches the delivery lock. Link B to a withdrawal before it continues.
+      await waitForReplay(second.db);
+      await second.db.execute(sql`update events set person_keys = array_append(person_keys, 'uid:linked-b')
+        where event_id = 'replay_version_b'`);
+      await recordWithdrawal(second, w.workspaceId, ["uid:linked-b"], "denied", clock, dests);
+    });
+    const result = await request;
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(result.json, { examined: 2, requeued: 1, left_alone: 0, blocked_consent: 1, skipped: 0, filtered: 0, past_retention: 0 });
+    assert.deepEqual((await t.pool.query("select status from deliveries order by event_id")).rows,
+      [{ status: "pending" }, { status: "blocked_consent" }]);
   });
 
   it("lets late enrichment lock the event while replay waits for its delivery", async () => {

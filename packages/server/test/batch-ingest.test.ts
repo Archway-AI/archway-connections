@@ -32,6 +32,32 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
   });
   after(async () => { await t?.drop(); });
 
+  it("keeps a started send blocked when another source submits a copy via track or batch", async () => {
+    const w = await workspace("started-send");
+    const source = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, {
+      admin: true, body: { kind: "http", name: "second", default_consent_scope: "marketing" },
+    });
+    assert.equal(source.status, 201, source.text);
+    const track = evt({ event_id: "started_track" });
+    const batch = evt({ event_id: "started_batch" });
+    await sendBatch(w.writeKey, [track, batch]);
+    const read = async () => (await t.pool.query(
+      "select event_row_id, status, attempts, send_started_at from deliveries where destination_id = $1 order by event_id",
+      [w.dests.ads],
+    )).rows;
+    await t.pool.query(
+      "update deliveries set status = 'blocked_consent', attempts = 2, send_started_at = $1 where destination_id = $2",
+      [now, w.dests.ads],
+    );
+    const original = await read();
+    assert.equal(original.length, 2);
+    const key = source.json.write_key;
+    const result = await t.call("POST", "/v1/track", { key, body: track });
+    assert.equal(result.status, 202, result.text);
+    await sendBatch(key, [batch]);
+    assert.deepEqual(await read(), original);
+  });
+
   it("reuses existing and newly created iid profiles, preserving first accepted duplicates and rejecting erased neighbors", async () => {
     const w = await workspace("batch-profile-dedupe");
     const event = (eventId: string, iid: string) => evt({ event_id: eventId, identity: { instance_id: iid } });
