@@ -1,15 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Boxes, Pencil, Plus, RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { Users } from "lucide-react";
+import { MoreActions } from "../../components/MoreActions.tsx";
+import { PageActions } from "@archwayai/ui/frame";
 import {
   Badge,
   Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
+  DataTable,
   EmptyState,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
@@ -21,18 +21,18 @@ import type {
 } from "../../lib/cdp-types.ts";
 import { errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { ErrorAlert, ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
-import { ObjectRecordsPanel } from "./ObjectRecordsPanel.tsx";
+import { LINK_BUTTON } from "../../components/AddDestinationModal.tsx";
 import { ObjectTypeDialog } from "./ObjectTypeDialog.tsx";
 
 export default function ObjectsPage() {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
+  const router = useRouter();
   const [types, setTypes] = useState<readonly ObjectTypeRecord[]>([]);
-  const [lockedSlugs, setLockedSlugs] = useState<ReadonlySet<string>>(new Set());
+  const [lockedSlugs, setLockedSlugs] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [cdpDisabled, setCdpDisabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [dialog, setDialog] = useState<{ readonly kind: "create" } | { readonly kind: "edit"; readonly type: ObjectTypeRecord } | null>(null);
 
   const load = useCallback(async () => {
@@ -42,20 +42,19 @@ export default function ObjectsPage() {
       const res = await fetchJson<ObjectTypesResponse>("/api/studio/objects");
       setCdpDisabled(res.cdpDisabled);
       setTypes(res.types);
-      setSelectedSlug((prev) => prev ?? res.types[0]?.slug ?? null);
       const probes = await Promise.all(
         res.types.map(async (t) => {
           try {
             const probe = await fetchJson<ObjectRecordsResponse>(
               `/api/studio/objects/${encodeURIComponent(t.slug)}/records?limit=1`,
             );
-            return probe.records.length > 0 ? t.slug : null;
+            return [t.slug, probe.records.length > 0] as const;
           } catch {
             return null;
           }
         }),
       );
-      setLockedSlugs(new Set(probes.filter((s): s is string => s !== null)));
+      setLockedSlugs(new Map(probes.filter((probe) => probe !== null)));
     } catch (err) {
       setError(errorText(err, "Failed to load object types."));
     } finally {
@@ -70,119 +69,57 @@ export default function ObjectsPage() {
   if (cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
-        icon={<Boxes className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Custom objects require Composable CDP"
-        description="CDP is currently disabled on this Connections backend. Enable CDP to define custom object types and records."
+        icon={<Users aria-hidden="true" />}
+        title="Record types are turned off"
+        description="Ask your workspace administrator to turn on people features to use record types and linked records."
       />
     );
   }
 
-  const selected = types.find((t) => t.slug === selectedSlug) ?? null;
-
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
-        <div className="ml-auto flex gap-2">
-          <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load()} className="gap-1.5">
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>Refresh</span>
-          </Button>
-          <WriteButton canWrite={access.canWrite} variant="primary" size="sm" className="gap-1.5" onClick={() => setDialog({ kind: "create" })}>
-            <Plus className="size-3.5" aria-hidden="true" />
-            <span>New object type</span>
-          </WriteButton>
-        </div>
-      </div>
-      <ErrorAlert message={error ?? access.error} />
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Object types</CardTitle>
-          <CardDescription>
-            Typed schemas for custom records linked to profiles. A type is locked once it has records.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {!loading && types.length === 0 ? (
-            <EmptyState title="No object types yet" description="Create a type to start storing custom records." />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[34rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line text-ds-muted">
-                    <th className="py-2 pr-3 font-medium">Type</th>
-                    <th className="py-2 pr-3 text-right font-medium">Fields</th>
-                    <th className="py-2 pr-3 font-medium">Schema</th>
-                    <th className="py-2 text-right font-medium">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft">
-                  {types.map((t) => {
-                    const locked = lockedSlugs.has(t.slug);
-                    const isSelected = t.slug === selectedSlug;
-                    return (
-                      <tr key={t.object_type_id} className={isSelected ? "bg-ds-accent-soft" : ""}>
-                        <td className="py-2.5 pr-3">
-                          <button
-                            type="button"
-                            className="text-left font-medium text-ds-foreground hover:underline"
-                            aria-pressed={isSelected}
-                            onClick={() => setSelectedSlug(t.slug)}
-                          >
-                            {t.name}
-                          </button>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">{t.slug}</div>
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(Object.keys(t.fields).length)}
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone={locked ? "warn" : "neutral"}>{locked ? "Schema locked" : "Typed schema"}</Badge>
-                        </td>
-                        <td className="py-2.5 text-right">
-                          <WriteButton
-                            canWrite={access.canWrite}
-                            variant="ghost"
-                            size="sm"
-                            aria-label={`Edit ${t.name}`}
-                            onClick={() => setDialog({ kind: "edit", type: t })}
-                          >
-                            <Pencil className="size-3.5" aria-hidden="true" />
-                          </WriteButton>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {selected ? (
-        <ObjectRecordsPanel
-          key={selected.slug}
-          type={selected}
-          canWrite={access.canWrite}
-          accessLoading={access.loading}
-          onRecordsChanged={() => void load()}
-        />
-      ) : null}
-
+      <PageActions>
+        <MoreActions onRefresh={() => void load()} refreshing={loading} />
+        <WriteButton canWrite={access.canWrite} variant="primary" size="sm" onClick={() => setDialog({ kind: "create" })}>
+          New record type
+        </WriteButton>
+      </PageActions>
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ErrorAlert message={access.error} />
+      {error && types.length > 0 && <div className="flex flex-wrap items-center gap-2">
+        <ErrorAlert message={error} />
+        <Button variant="secondary" size="sm" onClick={() => void load()}>Try again</Button>
+      </div>}
+      <DataTable<ObjectTypeRecord>
+        label="Record types" rows={types} rowId={(type) => type.slug}
+        state={loading ? "loading" : types.length ? "ready" : error ? "failed" : "empty"}
+        message={error ?? "Create a record type to start storing custom records."}
+        onRetry={() => void load()}
+        columns={[
+          { id: "type", label: "Record type", width: "46%", phone: "primary", cell: (type) => <span className="block wrap-anywhere py-1 font-medium">{type.name}<small className="block text-[13px] leading-[18px] font-normal text-ds-muted">{type.slug}</small></span> },
+          { id: "fields", label: "Fields", phone: "value", align: "right", cell: (type) => formatCount(Object.keys(type.fields).length) },
+          { id: "schema", label: "Can change fields", phone: "state", cell: (type) => {
+            const locked = lockedSlugs.get(type.slug);
+            return locked === undefined ? "Not known" : locked ? <Badge tone="idle">Locked, has records</Badge> : <Badge tone="ok">Yes</Badge>;
+          } },
+        ]}
+        rowActions={(type) => <div className="flex flex-wrap justify-end gap-2">
+          <WriteButton canWrite={access.canWrite} variant="secondary" className="border border-ds-line" size="sm" aria-label={`Edit ${type.name}`}
+            onClick={() => setDialog({ kind: "edit", type })}>Edit</WriteButton>
+          <Link className={`${LINK_BUTTON.secondary} border-ds-line!`} aria-label={`Open records for ${type.name}`}
+            href={`/objects/${encodeURIComponent(type.slug)}`}>Open records</Link>
+        </div>}
+      />
       {dialog ? (
         <ObjectTypeDialog
           existing={dialog.kind === "edit" ? dialog.type : undefined}
           takenSlugs={types.map((t) => t.slug)}
-          locked={dialog.kind === "edit" && lockedSlugs.has(dialog.type.slug)}
+          locked={dialog.kind === "edit" && lockedSlugs.get(dialog.type.slug) === true}
           workspaceId={activeWorkspaceId}
           onClose={() => setDialog(null)}
           onSaved={(slug) => {
             setDialog(null);
-            setSelectedSlug(slug);
-            void load();
+            router.push(`/objects/${encodeURIComponent(slug)}`);
           }}
         />
       ) : null}

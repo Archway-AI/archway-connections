@@ -7,6 +7,7 @@ import type { MetricsCatalog } from "../../../../packages/studio/src/model/metri
 export {
   COHORT_ADAPTERS,
   COHORT_ADAPTER_TYPES,
+  serviceName,
   cohortAdapter,
   cohortConfigBody,
   cohortCredentialsBody,

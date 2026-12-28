@@ -1,5 +1,8 @@
 import { getActiveOidcSession } from "./oidc-session.ts";
 
+import { requestFailure } from "../../../../packages/studio/src/model/request-failure.ts";
+
+export { requestFailure };
 export type StudioMutationMethod = "POST" | "PATCH" | "PUT" | "DELETE";
 
 export class StudioApiError extends Error {
@@ -15,7 +18,7 @@ export class StudioApiError extends Error {
     issues?: readonly unknown[],
     payload: Readonly<Record<string, unknown>> | null = null,
   ) {
-    super(message || code);
+    super(requestFailure(code, message, status));
     this.name = "StudioApiError";
     this.status = status;
     this.code = code;

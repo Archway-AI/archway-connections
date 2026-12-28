@@ -1,35 +1,33 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  Download,
-  FileCode2,
-  GitCompare,
-  ShieldCheck,
-} from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { useSearchParams } from "next/navigation";
+import { PageActions } from "@archwayai/ui/frame";
+import { TriangleAlert } from "lucide-react";
 import {
   Badge,
   Button,
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
   SelectField,
+  Disclosure,
+  Facts,
+  SettingRow,
+  Input,
+  Textarea,
   type BadgeTone,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatCount, formatTimestamp } from "../../lib/format.ts";
+import { eventLabel, formatCount, formatTimestamp } from "../../lib/format.ts";
+import { settingsSection } from "../../lib/settings-navigation.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type {
   ConfigDiffResponse,
   ConfigExportV1Response,
   DataGraphSnapshot,
+  IdrResponse,
   SyncsResponse,
 } from "../../lib/types.ts";
 
@@ -67,11 +65,7 @@ type DiffState =
     }
   | { readonly status: "error"; readonly message: string };
 
-const ACTION_TONE: Readonly<Record<string, BadgeTone>> = {
-  create: "ok",
-  update: "warn",
-  delete: "err",
-};
+
 
 const RISK_TONE: Readonly<Record<string, BadgeTone>> = {
   none: "neutral",
@@ -154,255 +148,209 @@ function isExportBlocked(err: StudioApiError): boolean {
 }
 
 const textareaClass =
-  "aui-mono min-h-[16rem] w-full rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] leading-relaxed text-ds-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-accent";
+  "min-h-[200px] aria-invalid:border-ds-edge! aria-invalid:text-ds-dim! w-full rounded-ds-sm border border-ds-line bg-ds-card p-3 text-sm leading-relaxed text-ds-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ds-accent";
+
+function SettingFact({ label, description, children }: {
+  readonly label: string;
+  readonly description?: string | undefined;
+  readonly children: ReactNode;
+}) {
+  return (
+    <dl className="flex flex-wrap items-center justify-between gap-2 border-t border-ds-line px-4 py-3.5 text-sm first-of-type:border-t-0">
+      <dt>
+        <span className="font-medium">{label}</span>
+        {description && <span className="block text-[13px] text-ds-muted">{description}</span>}
+      </dt>
+      <dd className="min-w-0 break-words font-medium">{children}</dd>
+    </dl>
+  );
+}
 
 export default function SettingsPage() {
-  const {
-    overview,
-    consoleSession,
-    activeWorkspaceId,
-    selectWorkspaceId,
-    fetchJson,
-    signOutConsole,
-  } = useStudio();
+  const section = settingsSection(useSearchParams().get("section")).id;
+  const { overview, consoleSession, activeWorkspaceId, selectWorkspaceId, fetchJson } = useStudio();
   const [dataGraph, setDataGraph] = useState<DataGraphSnapshot | null>(null);
+  const [graphFailed, setGraphFailed] = useState(false);
+  const [graphRevision, setGraphRevision] = useState(0);
   const [graphCdpDisabled, setGraphCdpDisabled] = useState(false);
+  const [policy, setPolicy] = useState<IdrResponse | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policyRevision, setPolicyRevision] = useState(0);
 
   useEffect(() => {
-    let active = true;
-    void fetchJson<SyncsResponse>("/api/studio/syncs")
-      .then((res) => {
-        if (!active) return;
-        setDataGraph(res.data_graph);
-        setGraphCdpDisabled(res.cdpDisabled === true);
-      })
-      .catch(() => {
-        // Non-blocking settings metadata.
-      });
-    return () => {
-      active = false;
-    };
-  }, [fetchJson]);
+    const controller = new AbortController();
+    setGraphFailed(false);
+    void fetchJson<SyncsResponse>("/api/studio/syncs", controller.signal).then((res) => {
+      if (controller.signal.aborted) return;
+      setDataGraph(res.data_graph);
+      setGraphCdpDisabled(res.cdpDisabled === true);
+    }).catch(() => {
+      if (!controller.signal.aborted) setGraphFailed(true);
+    });
+    return () => controller.abort();
+  }, [fetchJson, graphRevision]);
+
+  useEffect(() => {
+    if (section !== "matching") return;
+    const controller = new AbortController();
+    setPolicyError(null);
+    void fetchJson<IdrResponse>("/api/studio/idr", controller.signal).then((res) => {
+      if (!controller.signal.aborted) setPolicy(res);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setPolicy(null);
+        setPolicyError(error instanceof Error ? error.message : "Could not load matching policy.");
+      }
+    });
+    return () => controller.abort();
+  }, [section, fetchJson, policyRevision]);
 
   const ws = overview?.workspace;
-  const sessionCtx = overview?.session_context;
-  const allowedWorkspaces = sessionCtx?.allowed_workspace_ids ?? [];
-  const modelCount = dataGraph?.graph?.models ? Object.keys(dataGraph.graph.models).length : 0;
-  const relationCount = dataGraph?.graph?.relations?.length ?? 0;
+  const session = overview?.session_context;
+  const allowed = session?.allowed_workspace_ids ?? [];
+  const matching = policy?.policy;
 
+  if (section === "transfer") return <ConfigAsCodeCard />;
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      <div className="grid gap-6 lg:grid-cols-2">
-        {/* Workspace Information */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Workspace</CardTitle>
-            <CardDescription>
-              Active Connections workspace bound to your Archway Console session.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <dl className="space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                <dt className="text-ds-muted">Workspace name</dt>
-                <dd className="font-medium text-ds-foreground">{ws?.name ?? "-"}</dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                <dt className="text-ds-muted">Slug</dt>
-                <dd className="aui-mono text-ds-foreground">{ws?.slug ?? "-"}</dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                <dt className="text-ds-muted">Workspace ID</dt>
-                <dd className="aui-mono text-ds-foreground">{ws?.id ?? activeWorkspaceId ?? "-"}</dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <dt className="text-ds-muted">Shop domain</dt>
-                <dd className="aui-mono text-ds-foreground">{ws?.shop_domain ?? "-"}</dd>
-              </div>
-            </dl>
-
-            {allowedWorkspaces.length > 1 ? (
-              <div className="mt-4 space-y-1.5 border-t border-ds-line pt-4">
-                <label className="text-xs font-medium text-ds-foreground">
-                  Switch authorized workspace
-                </label>
-                <SelectField
-                  aria-label="Select workspace"
-                  value={activeWorkspaceId ?? allowedWorkspaces[0] ?? ""}
+    <div className="grid min-w-0 max-w-[760px] gap-5">
+      {section === "general" && (
+        <>
+          <Card>
+            <CardHeader><CardTitle>This workspace</CardTitle></CardHeader>
+            <SettingFact label="Name" description="Set in Console">{ws?.name ?? "Not known"}</SettingFact>
+            <SettingFact label="Shop" description={ws?.shop_domain ?? undefined}>
+              {ws?.shop_domain ? <Badge tone="ok">Connected</Badge> : <Badge tone="idle">Not known</Badge>}
+            </SettingFact>
+            {allowed.length > 1 && (
+              <SettingRow label="Authorized workspace" htmlFor="authorized-workspace">
+                <SelectField id="authorized-workspace"
+                  value={activeWorkspaceId ?? allowed[0] ?? ""}
                   onValueChange={selectWorkspaceId}
-                  options={allowedWorkspaces.map((id) => ({ value: id, label: id }))}
+                  options={allowed.map((id) => ({ value: id, label: id === ws?.id ? ws.name : id }))}
                 />
-              </div>
-            ) : null}
-          </CardContent>
-        </Card>
-
-        {/* Shadow / Dry-Run Fence Status */}
-        <Card>
-          <CardHeader className="flex flex-row items-start justify-between gap-2">
-            <div>
-              <CardTitle>Delivery safety fence</CardTitle>
-              <CardDescription>
-                Server-enforced outbound shadow dry-run and CDP availability status.
-              </CardDescription>
-            </div>
-            <ShieldCheck className="size-4 text-ds-muted" aria-hidden="true" />
-          </CardHeader>
-          <CardContent className="space-y-4 text-xs">
-            <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3.5">
-              <div className="space-y-0.5">
-                <div className="font-medium text-ds-foreground">Shadow / dry-run mode</div>
-                <p className="text-ds-muted">
-                  {overview?.dry_run_mode
-                    ? "Outbound third-party destination deliveries are currently fenced."
-                    : "Enabled destinations deliver live events according to consent rules."}
-                </p>
-              </div>
-              <Badge tone={overview?.dry_run_mode ? "warn" : "ok"}>
-                {overview?.dry_run_mode ? "Shadow" : "Live"}
-              </Badge>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3.5">
-              <div className="space-y-0.5">
-                <div className="font-medium text-ds-foreground">Composable CDP</div>
-                <p className="text-ds-muted">
-                  {overview?.cdp_enabled
-                    ? "Unified profiles, identity resolution, audiences, and journeys are active."
-                    : "Event routing mode only; CDP tables are disabled."}
-                </p>
-              </div>
-              <Badge tone={overview?.cdp_enabled ? "ok" : "neutral"}>
-                {overview?.cdp_enabled ? "Enabled" : "Disabled"}
-              </Badge>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Data Graph Summary */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Data Graph</CardTitle>
-            <CardDescription>
-              Schema governance controlling profile segmentation and column export access.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {graphCdpDisabled ? (
-              <p className="text-xs text-ds-muted">
-                Composable CDP is disabled on this workspace.
-              </p>
-            ) : dataGraph ? (
-              <dl className="space-y-3 text-xs">
-                <div className="flex items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                  <dt className="text-ds-muted">Graph mode</dt>
-                  <dd>
-                    <Badge tone={dataGraph.isDefault ? "neutral" : "ok"}>
-                      {dataGraph.isDefault ? "Default schema" : "Governed custom graph"}
-                    </Badge>
-                  </dd>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                  <dt className="text-ds-muted">Version</dt>
-                  <dd className="aui-num font-medium text-ds-foreground">v{dataGraph.version}</dd>
-                </div>
-                <div className="flex items-center justify-between gap-2 border-b border-ds-line-soft pb-2.5">
-                  <dt className="text-ds-muted">Parent model</dt>
-                  <dd className="aui-mono text-ds-foreground">
-                    {dataGraph.graph?.parentModel ?? "-"}
-                  </dd>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-ds-muted">Models / Relations</dt>
-                  <dd className="aui-num font-medium text-ds-foreground">
-                    {formatCount(modelCount)} / {formatCount(relationCount)}
-                  </dd>
-                </div>
-              </dl>
-            ) : (
-              <p className="text-xs text-ds-muted">Data graph metadata unavailable.</p>
+              </SettingRow>
             )}
-          </CardContent>
-        </Card>
-
-        {/* Console OIDC Session */}
-        <Card>
-          <CardHeader>
-            <CardTitle>Console OIDC session</CardTitle>
-            <CardDescription>
-              Verified operator identity and authorization scope for this browser session.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <dl className="space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2">
-                <dt className="text-ds-muted">Actor</dt>
-                <dd className="aui-mono text-ds-foreground">
-                  {sessionCtx?.actor ?? consoleSession?.claims.sub ?? "-"}
-                </dd>
+          </Card>
+          <Disclosure summary="For developers">
+            <Facts items={[
+              { label: "Workspace slug", value: ws?.slug ?? "—" },
+              { label: "Workspace ID", value: ws?.id ?? activeWorkspaceId ?? "—" },
+              { label: "Actor", value: session?.actor ?? consoleSession?.claims.sub ?? "—" },
+              { label: "Organization ID", value: session?.org_id ?? consoleSession?.claims.orgId ?? "—" },
+              { label: "Store binding", value: session?.store_id ?? consoleSession?.storeId ?? "Org-scoped" },
+              { label: "Local role", value: session?.local_role ?? "—" },
+              { label: "Session expires", value: consoleSession ? formatTimestamp(new Date(consoleSession.expiresAt).toISOString()) : "—" },
+            ]} />
+          </Disclosure>
+        </>
+      )}
+      {section === "safety" && (
+        <>
+          <Card>
+            <SettingFact label="Sending to destinations" description={
+              overview?.dry_run_mode === true ? "Events still arrive while outbound delivery is paused." :
+                overview?.dry_run_mode === false ? "Events go out when consent allows it" : undefined
+            }>
+              {overview?.dry_run_mode === true ? <Badge tone="warn">Paused</Badge> :
+                overview?.dry_run_mode === false ? <Badge tone="ok">Live</Badge> : <Badge tone="idle">Not known</Badge>}
+            </SettingFact>
+            <SettingFact label="People and groups" description="Profiles, groups and journeys">
+              {overview?.cdp_enabled === true ? <Badge tone="ok">On</Badge> :
+                overview?.cdp_enabled === false ? <Badge tone="idle">Off</Badge> : <Badge tone="idle">Not known</Badge>}
+            </SettingFact>
+          </Card>
+          <Card>
+            <CardHeader className="flex-row items-center justify-between">
+              <CardTitle>How data is shaped</CardTitle>
+              {dataGraph && <span className="text-[13px] text-ds-muted">Version {dataGraph.version}</span>}
+            </CardHeader>
+            <CardContent>
+              {graphFailed ? <div role="alert">Could not load the data graph.{" "}
+                <Button variant="secondary" size="sm" onClick={() => setGraphRevision((value) => value + 1)}>Try again</Button>
+              </div> : graphCdpDisabled ? <p>People features are off.</p> : dataGraph ? (
+                <Facts className="py-0 [&_dd]:text-[13px]!" items={[
+                  { label: "Way of working", value: dataGraph.isDefault ? "Default" : "Your own rules" },
+                  { label: "Main record", value: dataGraph.graph?.parentModel ?? "Not known" },
+                  { label: "Records and links", value: dataGraph.graph?.models && dataGraph.graph.relations
+                    ? `${formatCount(Object.keys(dataGraph.graph.models).length)} record types, ${formatCount(dataGraph.graph.relations.length)} links`
+                    : "Not known" },
+                ]} />
+              ) : <p>Data graph information is unavailable.</p>}
+            </CardContent>
+          </Card>
+          {dataGraph?.graph && <Disclosure summary="For developers">
+            <pre className="whitespace-pre-wrap break-all text-xs">{JSON.stringify(dataGraph.graph, null, 2)}</pre>
+          </Disclosure>}
+        </>
+      )}
+      {section === "matching" && (
+        <>
+          <Card>
+            <CardHeader><CardTitle>When two records become one person</CardTitle></CardHeader>
+            {policyError ? (
+              <div className="space-y-2 p-4" role="alert">
+                <p>{policyError}</p>
+                <Button variant="secondary" size="sm" onClick={() => setPolicyRevision((current) => current + 1)}>Try again</Button>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2">
-                <dt className="text-ds-muted">Organization ID</dt>
-                <dd className="aui-mono text-ds-foreground">
-                  {sessionCtx?.org_id ?? consoleSession?.claims.orgId ?? "-"}
-                </dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2">
-                <dt className="text-ds-muted">Store binding</dt>
-                <dd className="aui-mono text-ds-foreground">
-                  {sessionCtx?.store_id ?? consoleSession?.storeId ?? "Org-scoped"}
-                </dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ds-line-soft pb-2">
-                <dt className="text-ds-muted">Local role</dt>
-                <dd>
-                  <Badge tone="accent">{sessionCtx?.local_role ?? "-"}</Badge>
-                </dd>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <dt className="text-ds-muted">Session expires</dt>
-                <dd className="aui-num text-ds-muted">
-                  {consoleSession
-                    ? formatTimestamp(new Date(consoleSession.expiresAt).toISOString())
-                    : "-"}
-                </dd>
-              </div>
-            </dl>
-            <div className="pt-1">
-              <Button variant="secondary" size="sm" onClick={signOutConsole}>
-                Sign out
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
-      <ConfigAsCodeCard />
+            ) : matching ? (
+              <>
+                <SettingFact label="Only join signed-in accounts when they are the same" description="Keeps two accounts apart on a shared computer">
+                  <Badge tone={matching.strict_auth ? "ok" : "warn"}>{matching.strict_auth ? "On" : "Off"}</Badge>
+                </SettingFact>
+                <SettingFact label="Most devices on one person" description="More than this is refused">{formatCount(matching.max_instance_ids)}</SettingFact>
+                <SettingFact label="Most emails and phone numbers" description="More than this is refused">
+                  {formatCount(matching.max_email_hashes)} and {formatCount(matching.max_phone_hashes)}
+                </SettingFact>
+                <SettingFact label="Group people by company" description="For trade accounts">
+                  <Badge tone={matching.enable_account_graph ? "ok" : "idle"}>{matching.enable_account_graph ? "On" : "Off"}</Badge>
+                </SettingFact>
+                <SettingFact label="Group people by home">
+                  <Badge tone={matching.enable_household_graph ? "ok" : "idle"}>{matching.enable_household_graph ? "On" : "Off"}</Badge>
+                </SettingFact>
+                <SettingFact label="Addresses never used to join" description="Shared or test addresses">{formatCount(matching.denylist_values.length)}</SettingFact>
+              </>
+            ) : <p className="p-4" role="status">{policy ? "Matching policy is unavailable." : "Loading matching policy…"}</p>}
+          </Card>
+          {matching && <p className="text-[13px] text-ds-muted">These are set in the workspace file. See Import and export.</p>}
+        </>
+      )}
     </div>
   );
 }
 
 function ConfigAsCodeCard() {
-  const { fetchJson, mutateJson } = useStudio();
+  const { fetchJson, mutateJson, activeWorkspaceId } = useStudio();
+  const [lastExport, setLastExport] = useState<{
+    workspace: typeof activeWorkspaceId;
+    made: string;
+    version: string;
+    revision: string;
+  } | null>(null);
   const [exportState, setExportState] = useState<ExportState>({ status: "idle" });
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [diffText, setDiffText] = useState("");
   const [diffState, setDiffState] = useState<DiffState>({ status: "idle" });
 
-  const exported = exportState.status === "loaded" ? exportState.data : null;
+  const facts = lastExport?.workspace === activeWorkspaceId ? lastExport : null;
+  const exported = facts && exportState.status === "loaded" ? exportState.data : null;
   const exportedJson = exported ? JSON.stringify(exported.config, null, 2) : "";
 
   const runExport = async () => {
+    setCopied(false);
     setExportState({ status: "loading" });
+    setCopyFailed(false);
     try {
       const data = await fetchJson<ConfigExportV1Response>("/api/studio/config/export");
+      setLastExport({ workspace: activeWorkspaceId, made: new Date().toISOString(), version: data.schema_version, revision: data.revision });
       setExportState({ status: "loaded", data });
     } catch (err) {
       if (err instanceof StudioApiError && isExportBlocked(err)) {
         setExportState({
           status: "blocked",
-          message: err.message === err.code ? "A secret reference is not sealed." : err.message,
+          message: err.code === "export_blocked_raw_secret"
+            ? "The export contains an unprotected secret."
+            : err.message === err.code ? "A secret reference is not sealed." : err.message,
         });
         return;
       }
@@ -413,11 +361,17 @@ function ConfigAsCodeCard() {
     }
   };
 
-  const copyExport = () => {
+  const copyExport = async () => {
     if (!exportedJson) return;
-    void navigator.clipboard?.writeText(exportedJson);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(exportedJson);
+      setCopyFailed(false);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+      setCopyFailed(true);
+    }
   };
 
   const downloadExport = () => {
@@ -435,10 +389,10 @@ function ConfigAsCodeCard() {
     let parsed: unknown;
     try {
       parsed = JSON.parse(diffText);
-    } catch (err) {
+    } catch {
       setDiffState({
         status: "error",
-        message: `The config is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`,
+        message: diffText.trimStart().startsWith("{") && diffText.trimEnd().endsWith("[") ? "Close the list and object" : "Check the JSON. Close each list and object.",
       });
       return;
     }
@@ -476,175 +430,99 @@ function ConfigAsCodeCard() {
     }
   };
 
+  const result = diffState.status === "result" ? diffState.view : null;
   return (
-    <Card className="min-w-0">
-      <CardHeader className="flex flex-row items-start justify-between gap-2">
-        <div className="min-w-0">
-          <CardTitle>Config-as-Code</CardTitle>
-          <CardDescription>
-            Export this workspace as a versioned config document and preview how an edited copy
-            would differ. Nothing here applies changes. Applies run through reviewed CLI and CI
-            workflows.
-          </CardDescription>
-        </div>
-        <FileCode2 className="size-4 shrink-0 text-ds-muted" aria-hidden="true" />
-      </CardHeader>
-      <CardContent className="min-w-0 space-y-6">
-        <section className="min-w-0 space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={exportState.status === "loading"}
-              onClick={() => void runExport()}
-            >
-              {exportState.status === "loading" ? "Exporting…" : "Export current config"}
-            </Button>
-            {exported ? (
-              <>
-                <Button variant="secondary" size="sm" className="gap-1.5" onClick={copyExport}>
-                  {copied ? (
-                    <Check className="size-3.5 text-ds-success" aria-hidden="true" />
-                  ) : (
-                    <Copy className="size-3.5" aria-hidden="true" />
-                  )}
-                  <span>{copied ? "Copied" : "Copy JSON"}</span>
-                </Button>
-                <Button variant="secondary" size="sm" className="gap-1.5" onClick={downloadExport}>
-                  <Download className="size-3.5" aria-hidden="true" />
-                  <span>Download .json</span>
-                </Button>
-              </>
-            ) : null}
-          </div>
-
-          {exportState.status === "blocked" ? (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-            >
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-              <div className="min-w-0 space-y-0.5">
-                <div className="font-medium">Export blocked: a raw secret is still in the config.</div>
-                <p className="break-words">
-                  {exportState.message} Move the value into a sealed secret reference, then export
-                  again.
-                </p>
-              </div>
-            </div>
-          ) : null}
-          {exportState.status === "error" ? (
-            <p role="alert" className="text-xs text-ds-danger">
-              {exportState.message}
-            </p>
-          ) : null}
-
-          {exported ? (
-            <div className="min-w-0 space-y-3">
-              <dl className="grid min-w-0 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-3">
-                <div className="min-w-0">
-                  <dt className="text-ds-muted">Schema version</dt>
-                  <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-                    {exported.schema_version}
-                  </dd>
-                </div>
-                <div className="min-w-0">
-                  <dt className="text-ds-muted">Revision</dt>
-                  <dd className="aui-mono mt-0.5 break-all text-ds-foreground">{exported.revision}</dd>
-                </div>
-                <div className="min-w-0">
-                  <dt className="text-ds-muted">Content SHA-256</dt>
-                  <dd className="aui-mono mt-0.5 break-all text-ds-foreground">
-                    {exported.content_sha256}
-                  </dd>
-                </div>
-              </dl>
-              <button
-                type="button"
-                aria-expanded={previewOpen}
-                onClick={() => setPreviewOpen((o) => !o)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
-              >
-                {previewOpen ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-                {previewOpen ? "Hide JSON preview" : "Show JSON preview"}
-              </button>
-              {previewOpen ? (
-                <pre className="aui-mono max-h-[28rem] max-w-full overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-                  {exportedJson}
-                </pre>
-              ) : null}
-            </div>
-          ) : null}
-        </section>
-
-        <section className="min-w-0 space-y-3 border-t border-ds-line pt-5">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ds-foreground">
-                <GitCompare className="size-4 text-ds-muted" aria-hidden="true" />
-                Dry-run config diff
-              </h3>
-              <p className="text-xs text-ds-muted">
-                Paste or edit a config document, then preview what would change. This is a safe,
-                read-only preview available to every console role.
-              </p>
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!exported}
-              title={exported ? undefined : "Export the current config first"}
-              onClick={() => {
-                setDiffText(exportedJson);
-                setDiffState({ status: "idle" });
-              }}
-            >
-              Load exported config
-            </Button>
-          </div>
-          <textarea
-            aria-label="Desired config JSON"
-            value={diffText}
-            onChange={(e) => setDiffText(e.target.value)}
-            spellCheck={false}
-            placeholder='{ "schema": "…", "schema_version": "…", … }'
-            className={textareaClass}
-          />
+    <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+      <PageActions>
+        <Button variant="secondary" size="sm" disabled={!exported} onClick={downloadExport}>Download JSON</Button>
+        <Button variant="secondary" size="sm" disabled={exportState.status === "loading"} onClick={() => void runExport()}>
+          {exportState.status === "loading" ? "Exporting…" : "Export settings"}
+        </Button>
+      </PageActions>
+      <Card className="min-w-0">
+        <CardHeader className="flex-row flex-wrap items-center justify-between">
+          <CardTitle>Check a change</CardTitle>
+          <Button variant="secondary" size="sm" disabled={!exported} onClick={() => {
+            setDiffText(exportedJson);
+            setDiffState({ status: "idle" });
+          }}>Load last export</Button>
+        </CardHeader>
+        <CardContent className="grid min-w-0 gap-3">
+          <label className="text-[13px] font-medium" htmlFor="settings-candidate">Edited settings file</label>
+          <Textarea id="settings-candidate" className={textareaClass} value={diffText}
+            placeholder="Paste the file here" spellCheck={false}
+            aria-invalid={diffState.status === "invalid" || diffState.status === "error" || undefined}
+            onChange={(event) => setDiffText(event.target.value)} />
           <div>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!diffText.trim() || diffState.status === "loading"}
-              onClick={() => void runDiff()}
-            >
-              {diffState.status === "loading" ? "Comparing…" : "Preview diff"}
+            <Button variant="secondary" size="sm" disabled={!diffText.trim() || diffState.status === "loading"} onClick={() => void runDiff()}>
+              {diffState.status === "loading" ? "Comparing…" : "Show what changes"}
             </Button>
           </div>
+          <p className="text-[13px] text-ds-muted">This only shows the difference. It changes nothing.</p>
+          {diffState.status === "error" && <SettingsAlert>{diffState.message}</SettingsAlert>}
+          {diffState.status === "invalid" && <DiffIssues state={diffState} />}
+        </CardContent>
+      </Card>
+      <div className="grid min-w-0 gap-5">
+        <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>Last export</CardTitle>
+            <Button variant="secondary" size="sm" disabled={!exported} onClick={() => void copyExport()}>
+              {copied ? "Copied" : "Copy"}
+            </Button>
+          </CardHeader>
+          <CardContent className="grid gap-3 py-3!">
+            {(facts || exportState.status === "blocked") && <Facts className="py-0 [&_dd]:text-[13px]!" items={facts ? [
+              { label: "Made", value: formatTimestamp(facts.made) },
+              { label: "Version", value: facts.version },
+              { label: "Revision", value: <span className="break-all">{facts.revision}</span> },
+              { label: "Protected references", value: "Included when configured" },
+            ] : ["Made", "Version", "Revision", "Protected references"].map(label => ({ label, value: "Not known" }))} />}
+            {exportState.status === "blocked" && (
+              <SettingsAlert warning>
+                <p><span>Save credentials as protected references before exporting.</span>{" "}{exportState.message}</p>
+              </SettingsAlert>
+            )}
+            {exportState.status === "error" && <SettingsAlert>{exportState.message}</SettingsAlert>}
+            {exportState.status === "idle" && <p className="text-sm text-ds-muted">No export in this session.</p>}
+            {copyFailed && exported && (
+              <>
+                <label className="text-[13px] font-medium" htmlFor="settings-copy">Settings file</label>
+                <Input id="settings-copy" value={JSON.stringify(exported.config)} readOnly />
+                <SettingsAlert warning>Copy failed. Select the text to copy it.</SettingsAlert>
+              </>
+            )}
+          </CardContent>
+        </Card>
+        {result && <DiffResult view={result} />}
+        {(exported || result) && <Disclosure summary="For developers">
+          {exported && <>
+            <p className="break-all">Content SHA-256 {exported.content_sha256}</p>
+            <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap break-all text-xs">{exportedJson}</pre>
+          </>}
+          {result && <>
+            <p>{result.counts.map(([key, value]) => `${eventLabel(key)} ${formatCount(value)}`).join(", ")}</p>
+            <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify(result.raw, null, 2)}</pre>
+          </>}
+        </Disclosure>}
+      </div>
+    </div>
+  );
+}
 
-          {diffState.status === "error" ? (
-            <p role="alert" className="text-xs text-ds-danger">
-              {diffState.message}
-            </p>
-          ) : null}
-          {diffState.status === "invalid" ? <DiffIssues state={diffState} /> : null}
-          {diffState.status === "result" ? <DiffResult view={diffState.view} /> : null}
-        </section>
-      </CardContent>
-    </Card>
+function SettingsAlert({ children, warning }: { children: ReactNode; warning?: boolean }) {
+  return (
+    <div role="alert" className="flex items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-4 py-3 text-sm">
+      <TriangleAlert aria-hidden="true" className={`mt-0.5 size-4 shrink-0 ${warning ? "text-ds-warning" : "text-ds-danger"}`} />
+      <div className="min-w-0 space-y-1 break-words font-medium">{children}</div>
+    </div>
   );
 }
 
 function DiffIssues({ state }: { readonly state: Extract<DiffState, { status: "invalid" }> }) {
   return (
-    <div
-      role="alert"
-      className="min-w-0 space-y-2 rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-3 text-xs"
-    >
-      <div className="font-medium text-ds-danger">{state.message}</div>
+    <SettingsAlert>
+      {(!state.issues.length || state.message !== "Check the config. The supplied value is invalid.") && <div className="font-medium">{state.message}</div>}
       {state.issues.length > 0 ? (
         <ul className="space-y-1">
           {state.issues.map((issue, i) => {
@@ -671,39 +549,21 @@ function DiffIssues({ state }: { readonly state: Extract<DiffState, { status: "i
           })}
         </ul>
       ) : null}
-    </div>
+    </SettingsAlert>
   );
 }
 
 function DiffResult({ view }: { readonly view: DiffView }) {
-  const [showRaw, setShowRaw] = useState(false);
   const changed = view.changes.filter((c) => c.action !== "unchanged");
   return (
-    <div className="min-w-0 space-y-3">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge tone={view.hasChanges ? "warn" : "ok"}>
-          {view.hasChanges ? "Changes detected" : "No changes detected"}
-        </Badge>
-        {view.risk ? (
-          <Badge tone={RISK_TONE[view.risk.level] ?? "neutral"}>Risk: {view.risk.level}</Badge>
-        ) : null}
-      </div>
-
-      {view.counts.length > 0 ? (
-        <dl className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4">
-          {view.counts.map(([label, value]) => (
-            <div key={label} className="rounded-ds-sm border border-ds-line bg-ds-subtle p-3">
-              <dt className="text-[0.6875rem] capitalize text-ds-muted">{label}</dt>
-              <dd className="aui-num mt-0.5 text-lg font-semibold text-ds-foreground">
-                {formatCount(value)}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-
+    <Card className="min-w-0">
+      <CardHeader className="flex-row items-center justify-between">
+        <CardTitle>What would change</CardTitle>
+        {view.risk && <Badge tone={RISK_TONE[view.risk.level] ?? "neutral"}>Risk: {view.risk.level}</Badge>}
+      </CardHeader>
+      {!changed.length && <CardContent>{view.hasChanges ? "Changes detected" : "No changes detected"}</CardContent>}
       {view.risk && view.risk.reasons.length > 0 ? (
-        <ul className="list-disc space-y-0.5 pl-5 text-xs text-ds-muted">
+        <ul className="list-disc space-y-0.5 p-4 pl-8 text-xs text-ds-muted">
           {view.risk.reasons.map((reason) => (
             <li key={reason}>{reason}</li>
           ))}
@@ -712,21 +572,19 @@ function DiffResult({ view }: { readonly view: DiffView }) {
 
       {changed.length > 0 ? (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[28rem] text-left text-xs">
+          <table className="w-full text-left text-sm">
             <thead>
-              <tr className="border-b border-ds-line text-ds-muted">
-                <th className="py-2 pr-3 font-medium">Section</th>
-                <th className="py-2 pr-3 font-medium">Key</th>
-                <th className="py-2 font-medium">Action</th>
+              <tr className="border-b border-ds-line text-ds-dim">
+                <th className="w-[70%] px-4 py-2 text-xs font-normal">Part</th>
+                <th className="px-4 py-2 text-xs font-normal">Change</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-ds-line-soft">
+            <tbody className="divide-y divide-ds-line">
               {changed.map((c, i) => (
                 <tr key={`${c.section}-${c.key}-${i}`}>
-                  <td className="aui-mono py-2 pr-3 text-ds-muted">{c.section}</td>
-                  <td className="aui-mono py-2 pr-3 break-all text-ds-foreground">{c.key}</td>
-                  <td className="py-2">
-                    <Badge tone={ACTION_TONE[c.action] ?? "neutral"}>{c.action}</Badge>
+                  <td className="px-4 py-3.5 break-words">{eventLabel(c.section)}, {c.key}</td>
+                  <td className="px-4 py-3.5">
+                    {eventLabel(c.action)}
                   </td>
                 </tr>
               ))}
@@ -744,25 +602,6 @@ function DiffResult({ view }: { readonly view: DiffView }) {
           ))}
         </ul>
       ) : null}
-
-      <button
-        type="button"
-        aria-expanded={showRaw}
-        onClick={() => setShowRaw((o) => !o)}
-        className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
-      >
-        {showRaw ? (
-          <ChevronDown className="size-3.5" aria-hidden="true" />
-        ) : (
-          <ChevronRight className="size-3.5" aria-hidden="true" />
-        )}
-        {showRaw ? "Hide full diff JSON" : "Show full diff JSON"}
-      </button>
-      {showRaw ? (
-        <pre className="aui-mono max-h-[28rem] max-w-full overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-          {JSON.stringify(view.raw, null, 2)}
-        </pre>
-      ) : null}
-    </div>
+    </Card>
   );
 }

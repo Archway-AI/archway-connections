@@ -2,37 +2,14 @@
 
 import { useState, type ReactNode } from "react";
 import Link from "next/link";
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Copy,
-  FileCode2,
-  FlaskConical,
-  Receipt,
-} from "lucide-react";
-import {
-  Badge,
-  Button,
-  CardContent,
-  CardHeader,
-  CardTitle,
-  type BadgeTone,
-} from "@archwayai/ui/ui";
-import { ConsentPill, StatusPill } from "./StatusPill.tsx";
-import {
-  formatCount,
-  formatRelativeTime,
-  formatTimestamp,
-  humanizeDestinationType,
-} from "../lib/format.ts";
-import type {
-  DeliveryLogEntry,
-  EventRecord,
-  TrackingViolationRecord,
-} from "../lib/types.ts";
+import { TriangleAlert, Check, ChevronDown, ChevronRight, Copy, FileCode2, Receipt } from "lucide-react";
+import { Badge, Disclosure, SidePanel, Tabs, TabsList, TabsTrigger, Button } from "@archwayai/ui/ui";
+import { SignedOut, StatusPill } from "./StatusPill.tsx";
+import { ProviderMark } from "./ProviderMark.tsx";
+import { toMinor } from "../../../../packages/spec/src/money.ts";
+import { humanizeConsentScope, eventLabel, formatCount, formatCurrencyMinor, formatElapsed, formatTimestamp } from "../lib/format.ts";
+import { brokenRuleLabel, ruleOutcomeLabel } from "../../../../packages/studio/src/model/operator-labels.ts";
+import type { DeliveryLogEntry, EventRecord, TrackingViolationRecord } from "../lib/types.ts";
 
 export type EventKind = "track" | "page" | "identify" | "screen" | "group" | "order";
 
@@ -52,15 +29,6 @@ export const EVENT_KIND_UPPER: Readonly<Record<EventKind, string>> = {
   screen: "SCREEN",
   group: "GROUP",
   order: "ORDER",
-};
-
-const EVENT_KIND_TONE: Readonly<Record<EventKind, BadgeTone>> = {
-  track: "neutral",
-  page: "neutral",
-  identify: "accent",
-  screen: "neutral",
-  group: "neutral",
-  order: "ok",
 };
 
 const ORDER_EVENT_NAMES: ReadonlySet<string> = new Set([
@@ -107,10 +75,7 @@ export function formatDebuggerEventTitle(event: Pick<EventRecord, "event_name" |
       }
     }
     return (
-      nonEmptyString(props?.["path"]) ??
-      nonEmptyString(ctxPage?.["path"]) ??
-      urlPath ??
-      event.event_name
+      nonEmptyString(props?.["path"]) ?? nonEmptyString(ctxPage?.["path"]) ?? urlPath ?? event.event_name
     );
   }
   if (kind === "identify") {
@@ -123,29 +88,26 @@ export function formatDebuggerEventTitle(event: Pick<EventRecord, "event_name" |
     );
   }
   if (kind === "screen") {
-    return (
-      nonEmptyString(props?.["screen_name"]) ??
-      nonEmptyString(props?.["name"]) ??
-      event.event_name
-    );
+    return nonEmptyString(props?.["screen_name"]) ?? nonEmptyString(props?.["name"]) ?? event.event_name;
   }
   if (kind === "group") {
-    return (
-      nonEmptyString(props?.["group_id"]) ??
-      nonEmptyString(props?.["account_id"]) ??
-      event.event_name
-    );
+    return nonEmptyString(props?.["group_id"]) ?? nonEmptyString(props?.["account_id"]) ?? event.event_name;
   }
   return event.event_name;
 }
 
 export function formatDebuggerTimestamp(iso: string | null | undefined): string {
-  if (!iso) return "-";
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return "-";
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return formatTimestamp(iso);
+}
+
+export function eventTime(iso: string) {
+  const time = formatTimestamp(iso);
+  return /^\d+:\d+$/.test(time) ? `today at ${time}` : time;
+}
+
+export function customerName(payload: Record<string, unknown>) {
+  const traits = isPlainObject(payload["traits"]) ? payload["traits"] : {};
+  return nonEmptyString(traits["name"]) ?? [traits["first_name"], traits["last_name"]].map(nonEmptyString).filter(Boolean).join(" ");
 }
 
 export function extractOrderId(payload: Record<string, unknown>): string | null {
@@ -238,7 +200,9 @@ export interface EventPayloadInspectorProps {
   readonly event: EventRecord;
   readonly sourceName: string;
   readonly sourceKind?: string | undefined;
-  readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string }>;
+  readonly onClose?: (() => void) | undefined;
+  readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string; readonly needsReauth?: boolean }>;
+  readonly rulesState?: "loading" | "failed" | "limited" | "ready";
   readonly violations?: readonly TrackingViolationRecord[] | undefined;
   readonly onTraceOrder?: ((orderId: string) => void) | undefined;
   readonly onViewInSchema?: ((eventName: string) => void) | undefined;
@@ -249,20 +213,31 @@ export function EventPayloadInspector({
   event,
   sourceName,
   sourceKind,
+  onClose,
   destinationMap,
   violations,
+  rulesState,
   onTraceOrder,
   onViewInSchema,
   fetchEventLog,
 }: EventPayloadInspectorProps) {
-  const [view, setView] = useState<"pretty" | "raw" | "violations">("pretty");
+  const [view, setView] = useState<"pretty" | "raw">("pretty");
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [log, setLog] = useState<LogState>({ status: "idle" });
 
   const kind = inferEventKind(event);
   const displayTitle = formatDebuggerEventTitle(event);
   const orderId = extractOrderId(event.payload);
+  const subtitle = orderId ? `Order ${orderId}, ${eventTime(event.received_at)}` : eventTime(event.received_at);
+  const properties = isPlainObject(event.payload["properties"]) ? event.payload["properties"] : {};
+  const traits = isPlainObject(event.payload["traits"]) ? event.payload["traits"] : {};
+  const customer = customerName(event.payload) || nonEmptyString(traits["email"]) || "Not known";
+  const currency = nonEmptyString(properties["currency"]);
+  const rawMinor = properties["order_total_minor"] ?? properties["total_cents"] ?? properties["value_minor"];
+  const rawValue = properties["value"];
+  const minor = typeof rawMinor === "number" ? rawMinor : currency && typeof rawValue === "number" ? toMinor(rawValue, currency) : null;
   const matchingViolations = (violations ?? []).filter((v) => v.event_id === event.event_id);
   const rawJson = JSON.stringify(event.payload, null, 2);
   const sdkCall = buildPrettySdkCall(event);
@@ -277,14 +252,20 @@ export function EventPayloadInspector({
     { key: "other", title: "Other fields", value: otherFields as unknown },
   ].filter((s) => !isEmptyValue(s.value));
 
-  const handleCopy = () => {
-    void navigator.clipboard?.writeText(view === "pretty" ? sdkCall : rawJson);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyError(false);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
+      setCopyError(true);
+    }
   };
 
-  const toggleLog = () => {
-    const next = !logOpen;
+  const toggleLog = (retry = false) => {
+    const next = retry || !logOpen;
     setLogOpen(next);
     if (!next || !fetchEventLog) return;
     if (log.status === "loading") return;
@@ -299,342 +280,301 @@ export function EventPayloadInspector({
     );
   };
 
-  return (
-    <section aria-label="Event details" className="flex min-h-0 min-w-0 flex-col lg:h-full">
-      <CardHeader className="shrink-0 border-b border-ds-line py-3">
-        <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-          <div className="flex min-w-0 items-start gap-2.5">
-            {matchingViolations.length > 0 ? (
-              <AlertTriangle
-                className="mt-0.5 size-4 shrink-0 text-ds-danger"
-                aria-label="Tracking-plan violation"
-              />
-            ) : (
-              <CheckCircle2
-                className="mt-0.5 size-4 shrink-0 text-ds-accent"
-                aria-label="Received"
-              />
-            )}
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <CardTitle className="truncate text-sm">{displayTitle}</CardTitle>
-                <Badge tone={EVENT_KIND_TONE[kind]}>{EVENT_KIND_LABEL[kind]}</Badge>
-              </div>
-              <div className="flex min-w-0 flex-wrap items-center gap-2 text-[0.75rem]">
-                <span className={matchingViolations.length > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
-                  {matchingViolations.length > 0
-                    ? `${formatCount(matchingViolations.length)} ${matchingViolations.length === 1 ? "violation" : "violations"}`
-                    : "No recorded violations"}
-                </span>
-                <span className="text-ds-dim" aria-hidden="true">·</span>
-                <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{event.event_id}</span>
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {onViewInSchema ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => onViewInSchema(event.event_name)}
-                className="gap-1.5"
-              >
-                <FileCode2 className="size-3.5" aria-hidden="true" />
-                <span>View in Schema</span>
-              </Button>
-            ) : (
-              <Link
-                href={`/schemas?tab=catalog&event=${encodeURIComponent(event.event_name)}`}
-                className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
-              >
-                <FileCode2 className="size-3.5" aria-hidden="true" />
-                <span>View in Schema</span>
-              </Link>
-            )}
-            <CopyButton copied={copied} onCopy={handleCopy} label={view === "pretty" ? "Copy call" : "Copy JSON"} />
-          </div>
-        </div>
+  const failedDestination = event.deliveries.find(delivery => destinationMap.get(delivery.destination_id)?.needsReauth) ?? event.deliveries.find((delivery) =>
+    ["dead", "failed", "dropped"].includes(delivery.status) && destinationMap.has(delivery.destination_id));
+  const review = failedDestination && destinationMap.get(failedDestination.destination_id)?.needsReauth;
+  const actions = (
+    <div className="grid min-w-0 gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        {failedDestination && review && (
+          <Link className="inline-flex rounded-ds-sm bg-ds-brand px-3 py-1.5 text-sm text-ds-on-brand"
+            href={`/destinations/${encodeURIComponent(failedDestination.destination_id)}?tab=settings`} title={destinationMap.get(failedDestination.destination_id)?.name}>Review connection</Link>
+        )}
+        {review ? null : orderId && onTraceOrder ? (
+          <Button variant="secondary" size="sm" onClick={() => onTraceOrder(orderId)}>
+            <Receipt className="size-3.5" aria-hidden="true" />
+            Follow order
+          </Button>
+        ) : orderId ? (
+          <Link className="inline-flex rounded-ds-sm border border-ds-line px-3 py-1.5 text-sm hover:bg-ds-hover"
+            href={`/debugger?tab=trace&order=${encodeURIComponent(orderId)}`}>Follow order</Link>
+        ) : failedDestination ? (
+          <Link className="inline-flex rounded-ds-sm border border-ds-line bg-ds-card px-3 py-1.5 text-sm hover:bg-ds-hover"
+            href={`/destinations/${encodeURIComponent(failedDestination.destination_id)}?tab=delivery`}>Open destination</Link>
+        ) : null}
+        <Button variant="secondary" size="sm" onClick={() => void handleCopy(rawJson)}>
+          {copied ? "Copied" : "Copy event"}
+        </Button>
+      </div>
+      {copyError && <p role="alert" className="text-sm">Could not copy. Select the event under For developers.</p>}
+    </div>
+  );
+  const technicalDetails = (
+    <div className="grid min-w-0 gap-3 break-all">
+      <p>Event ID {event.event_id}</p>
+      <p>Source ID {event.source_id}</p>
+      <p>Consent stated in record {event.consent_stated === undefined ? "Not known" : event.consent_stated ? "Yes" : "No"}</p>
+      <p>Stored protocol {nonEmptyString(event.payload.protocol_version) ?? "Not known"}</p>
+      <p>Consent policy {isPlainObject(event.payload.consent) ? nonEmptyString(event.payload.consent.policy_revision) ?? "Not known" : "Not known"}</p>
+      <p>Producer build {nonEmptyString(event.payload.build) ?? "Not known"}</p>
+      <p>Message routing {isPlainObject(event.payload.integrations)
+        ? Object.entries(event.payload.integrations).map(([key, enabled]) => key + (enabled ? " on" : " off")).join(", ") || "Defaults"
+        : "Defaults"}</p>
+      {sourceKind && <p>Source kind {sourceKind}</p>}
+      <p>Received {formatDebuggerTimestamp(event.received_at)} · Occurred {formatDebuggerTimestamp(event.occurred_at)}</p>
+      {event.deliveries.map((delivery, index) => (
+        <p key={`${delivery.destination_id}-${index}`}>
+          {destinationMap.get(delivery.destination_id)?.name ?? "Unknown destination"} · {formatCount(delivery.attempts)} attempts
+          {" · "}<Link className="underline" href={`/destinations/${encodeURIComponent(delivery.destination_id)}?tab=tester&event=${encodeURIComponent(String(event.id))}`}>Send a test like this</Link>
+        </p>
+      ))}
+      {matchingViolations.length > 0 && <ul>
+        {matchingViolations.map((violation) => <li key={violation.id}>{violation.rule_code}{violation.sample_path ? ` · ${violation.sample_path}` : ""}</li>)}
+      </ul>}
+  {fetchEventLog ? (
+    <button
+      type="button"
+      onClick={() => toggleLog()}
+      aria-expanded={logOpen}
+      className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
+    >
+      {logOpen ? (
+        <ChevronDown className="size-3.5" aria-hidden="true" />
+      ) : (
+        <ChevronRight className="size-3.5" aria-hidden="true" />
+      )}
+      {logOpen ? "Hide attempt log" : "Load attempt log"}
+    </button>
+  ) : null}
 
-        {/* Segment-style Pretty | Raw | Violations underline tabs */}
-        <div
-          role="tablist"
-          aria-label="Payload view"
-          className="mt-3 -mb-3 flex items-center gap-5 border-t border-ds-line-soft pt-2"
-        >
-          {(
-            [
-              { id: "pretty", label: "Pretty" },
-              { id: "raw", label: "Raw" },
-              { id: "violations", label: "Violations", count: matchingViolations.length },
-            ] as const
-          ).map((tab) => {
-            const active = view === tab.id;
+  {logOpen && <AttemptLog state={log} destinationMap={destinationMap} />}
+
+      {event.deliveries
+        .filter((d) => !destinationMap.has(d.destination_id))
+        .map((d) => (
+          <p key={d.destination_id}>Destination ID {d.destination_id}</p>
+        ))}
+      <p>
+        {EVENT_KIND_LABEL[kind]} · {displayTitle}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {" "}
+        {onViewInSchema ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => onViewInSchema(event.event_name)}
+            className="gap-1.5"
+          >
+            <FileCode2 className="size-3.5" aria-hidden="true" />
+            <span>Event rules</span>
+          </Button>
+        ) : (
+          <Link
+            href={`/schemas?tab=catalog&event=${encodeURIComponent(event.event_name)}`}
+            className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
+          >
+            <FileCode2 className="size-3.5" aria-hidden="true" />
+            <span>Event rules</span>
+          </Link>
+        )}
+        <CopyButton
+          copied={copied}
+          onCopy={() => void handleCopy(view === "pretty" ? sdkCall : rawJson)}
+          label={view === "pretty" ? "Copy call" : "Copy JSON"}
+        />
+      </div>
+      <Tabs value={view} onValueChange={(v) => setView(v as typeof view)}>
+        <TabsList variant="page">
+          <TabsTrigger value="pretty">Formatted</TabsTrigger>
+          <TabsTrigger value="raw">Raw</TabsTrigger>
+        </TabsList>
+      </Tabs>
+      {view === "pretty" ? (
+        <div className="space-y-4">
+          <section className="min-w-0 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-ds-foreground">Pretty event call</h3>
+              <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
+            </div>
+            <NumberedCodeBlock code={sdkCall} />
+          </section>
+
+          {prettySections.length > 0 ? (
+            <div className="space-y-4">
+              {prettySections.map((section) => (
+                <section key={section.key} className="min-w-0 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-ds-foreground">{section.title}</h3>
+                    {"note" in section && section.note ? (
+                      <Badge tone="neutral">{section.note}</Badge>
+                    ) : null}
+                  </div>
+                  <KeyValueTable sectionKey={section.key} value={section.value} />
+                </section>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="min-w-0 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-ds-foreground">Raw JSON payload</h3>
+            <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
+          </div>
+          <NumberedCodeBlock code={rawJson} />
+        </div>
+      )}
+    </div>
+  );
+  const deliverySection = (
+    <section>
+      <h3 className="mb-4 flex justify-between text-sm font-semibold max-sm:font-normal max-sm:text-xs max-sm:text-ds-muted max-sm:rounded-t-ds-sm max-sm:border max-sm:border-ds-line max-sm:px-4 max-sm:py-2 max-sm:mb-0"><span>Where it went</span><span className="sm:hidden">Result</span></h3>
+      {event.deliveries.length === 0 ? (
+        <p className="text-xs text-ds-muted">
+          No destinations matched routing and filter criteria for this event.
+        </p>
+      ) : (
+        <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line max-sm:rounded-t-none max-sm:border-t-0">
+          {event.deliveries.map((del, idx) => {
+            const dest = destinationMap.get(del.destination_id);
             return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setView(tab.id)}
-                className={`inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 text-xs font-medium transition-colors ${
-                  active
-                    ? "border-ds-accent text-ds-accent"
-                    : "border-transparent text-ds-muted hover:text-ds-foreground"
-                }`}
-              >
-                <span>{tab.label}</span>
-                {"count" in tab && tab.count > 0 ? (
-                  <Badge tone="err" className="aui-num">
-                    {formatCount(tab.count)}
-                  </Badge>
-                ) : null}
-              </button>
+              <div key={`${del.destination_id}-${idx}`}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3">
+                <div className="min-w-0 flex-1">
+                  <Link href={`/destinations/${encodeURIComponent(del.destination_id)}`}
+                    className="flex min-w-0 items-center gap-2 font-medium hover:underline">
+                    {dest && <ProviderMark kind={dest.type} />}
+                    <span className="wrap-anywhere" title={dest?.name}>{dest?.name ?? "Unknown destination"}</span>
+                  </Link>
+                  {del.last_error && <p className="mt-1 wrap-break-word text-xs text-ds-muted sm:text-ds-danger">{del.last_error}</p>}
+                </div>
+                {del.status === "blocked_consent" ? <Badge tone="idle">No consent</Badge> :
+                  <StatusPill quiet status={del.status} label={deliveryLabel(del.status)} />}
+                {dest?.needsReauth && <span className="sm:[&_[data-slot=badge]]:text-ds-danger!"><SignedOut /></span>}
+              </div>
             );
           })}
         </div>
-      </CardHeader>
-
-      <CardContent className="min-h-0 min-w-0 flex-1 space-y-5 pt-4 lg:overflow-y-auto">
-        <dl className="grid min-w-0 grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Source</dt>
-            <dd className="mt-0.5 truncate font-medium">
-              <Link
-                href={`/sources/${encodeURIComponent(event.source_id)}`}
-                className="text-ds-accent hover:underline"
-                title={sourceKind}
-              >
-                {sourceName}
-              </Link>
-            </dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Consent scope</dt>
-            <dd className="mt-0.5">
-              <ConsentPill scope={event.consent_scope} />
-            </dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Received</dt>
-            <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-              {formatDebuggerTimestamp(event.received_at)}
-            </dd>
-            <dd className="aui-num text-[0.6875rem] text-ds-muted">
-              {formatRelativeTime(event.received_at)}
-            </dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Occurred</dt>
-            <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-              {formatDebuggerTimestamp(event.occurred_at)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-[0.6875rem] text-ds-muted">Consent stated in record</dt>
-            <dd>{event.consent_stated === undefined ? "Unknown" : event.consent_stated ? "Yes" : "No"}</dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Stored protocol</dt>
-            <dd className="aui-mono break-all">{nonEmptyString(event.payload.protocol_version) ?? "Unknown"}</dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Consent policy</dt>
-            <dd className="aui-mono break-all">{isPlainObject(event.payload.consent)
-              ? nonEmptyString(event.payload.consent.policy_revision) ?? "Unknown" : "Unknown"}</dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Producer build</dt>
-            <dd className="aui-mono break-all">{nonEmptyString(event.payload.build) ?? "Unknown"}</dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[0.6875rem] text-ds-muted">Message routing</dt>
-            <dd className="break-words">{isPlainObject(event.payload.integrations)
-              ? Object.entries(event.payload.integrations).map(([key, enabled]) => key + (enabled ? " on" : " off")).join(", ") || "Defaults"
-              : "Defaults"}</dd>
-          </div>
+      )}
+    </section>
+  );
+  const deliveryNotes = (
+    <>
+      {event.deliveries.some(d => d.status === "delivered") && <p className="text-[13px] text-ds-muted">
+        Accepted means the destination accepted the request. Confirm the stored result in the destination.
+      </p>}
+      {logOpen && log.status === "loaded" && log.entries.length > 30 &&
+        <p>Showing the 30 most recent attempts. Earlier attempts are outside this view.</p>}
+      {log.status === "error" && <div role="alert" className="grid gap-2">
+        <p>{log.message}</p>
+        <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => {
+          toggleLog(true);
+        }}>Try again</Button>
+      </div>}
+    </>
+  );
+  const content = (
+    <section aria-label="Event details" className="flex min-h-0 min-w-0 flex-col">
+      <div className="min-w-0 space-y-5 text-sm">
+        {!onClose && orderId && <p className="text-[13px] text-ds-muted">{subtitle}</p>}
+        <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-3 max-sm:px-4 max-sm:text-[13px] [&_dt]:text-[13px]">
+          <dt className="text-ds-muted">Customer</dt>
+          <dd className="break-all text-right">{customer}</dd>
+          <dt className="text-ds-muted">Total</dt>
+          <dd className="text-right">{currency && /^[A-Z]{3}$/i.test(currency) ? formatCurrencyMinor(minor, currency) : "—"}</dd>
+          <dt className="text-ds-muted">Came from</dt>
+          <dd className="min-w-0 text-right">
+            <Link href={`/sources/${encodeURIComponent(event.source_id)}`}
+              className="block wrap-anywhere hover:underline" title={sourceName}>{sourceName}</Link>
+          </dd>
+          <dt className="text-ds-muted">Consent</dt>
+          <dd className="text-right">{humanizeConsentScope(event.consent_scope)}</dd>
         </dl>
 
-        {orderId ? (
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {onTraceOrder ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                className="gap-1.5"
-                onClick={() => onTraceOrder(orderId)}
-              >
-                <Receipt className="size-3.5" aria-hidden="true" />
-                <span>Trace order</span>
-                <span className="aui-mono text-ds-muted">{orderId}</span>
-              </Button>
-            ) : (
-              <Link
-                href={`/debugger?tab=trace&order=${encodeURIComponent(orderId)}`}
-                className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line px-2.5 py-1 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
-              >
-                <Receipt className="size-3.5" aria-hidden="true" />
-                <span>Trace order</span>
-                <span className="aui-mono text-ds-muted">{orderId}</span>
-              </Link>
-            )}
-          </div>
-        ) : null}
-
-        {view === "pretty" ? (
-          <div className="space-y-4">
-            <section className="min-w-0 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-ds-foreground">Pretty event call</h3>
-                <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
-              </div>
-              <NumberedCodeBlock code={sdkCall} />
-            </section>
-
-            {prettySections.length > 0 ? (
-              <div className="space-y-4">
-                {prettySections.map((section) => (
-                  <section key={section.key} className="min-w-0 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-xs font-semibold text-ds-foreground">{section.title}</h3>
-                      {"note" in section && section.note ? (
-                        <Badge tone="neutral">{section.note}</Badge>
-                      ) : null}
-                    </div>
-                    <KeyValueTable sectionKey={section.key} value={section.value} />
-                  </section>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : view === "raw" ? (
-          <div className="min-w-0 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-ds-foreground">Raw JSON payload</h3>
-              <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
-            </div>
-            <NumberedCodeBlock code={rawJson} />
-          </div>
-        ) : (
+        {!onViewInSchema && deliverySection}
+        {(rulesState || matchingViolations.length > 0) && (
           <section className="min-w-0 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-ds-foreground">Tracking plan violations</h3>
-              <Link href="/schemas?tab=violations" className="text-xs font-medium text-ds-accent hover:underline">
-                All violations
+              <h3 className="text-sm font-medium">Broken rules</h3>
+              <Link
+                href="/schemas?tab=violations"
+                className="px-2 py-1.5 text-[13px] font-medium text-ds-muted hover:underline"
+              >
+                Open event rules
               </Link>
             </div>
             {matchingViolations.length === 0 ? (
-              <div className="flex items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3.5 py-3 text-xs text-ds-muted">
-                <CheckCircle2 className="size-4 shrink-0 text-ds-success" aria-hidden="true" />
-                <span>No tracking plan violations were recorded for this event.</span>
-              </div>
-            ) : (
-              <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
-                {matchingViolations.map((v) => (
-                  <div key={String(v.id)} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="aui-mono font-medium text-ds-danger">{v.rule_code}</span>
-                        <Badge tone={v.action_taken === "block" || v.action_taken === "drop" ? "err" : "warn"}>
-                          {v.action_taken}
-                        </Badge>
-                      </div>
-                      {v.sample_path ? (
-                        <div className="aui-mono text-[0.6875rem] text-ds-muted">path: {v.sample_path}</div>
-                      ) : null}
+              <p className="text-[13px] text-ds-muted">
+                {rulesState === "loading" ? "Checking rules…" : rulesState === "failed" ? "Rules unavailable" :
+                  rulesState === "limited" ? "No match in the latest 100 broken rules" : "No broken rules"}
+              </p>
+            ) : <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
+              {matchingViolations.map((v) => (
+                <div
+                  key={String(v.id)}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium">{brokenRuleLabel(v.rule_code)}</span>
+                      <Badge tone={v.action_taken === "block" || v.action_taken === "drop" ? "err" : "warn"}>
+                        {ruleOutcomeLabel(v.action_taken)}
+                      </Badge>
                     </div>
-                    <span className="aui-num text-[0.6875rem] text-ds-muted">
-                      {formatTimestamp(v.occurred_at)}
-                    </span>
                   </div>
-                ))}
-              </div>
-            )}
+                  <span className="aui-num text-[0.6875rem] text-ds-muted">
+                    {formatTimestamp(v.occurred_at)}
+                  </span>
+                </div>
+              ))}
+            </div>}
           </section>
         )}
-
-        <section className="min-w-0 space-y-2 border-t border-ds-line pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-ds-foreground">
-              Destination deliveries (
-              <span className="aui-num">{formatCount(event.deliveries.length)}</span>)
-            </h3>
-            {fetchEventLog ? (
-              <button
-                type="button"
-                onClick={toggleLog}
-                aria-expanded={logOpen}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
-              >
-                {logOpen ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-                {logOpen ? "Hide attempt log" : "Load attempt log"}
-              </button>
-            ) : null}
-          </div>
-          {event.deliveries.length === 0 ? (
-            <p className="text-xs text-ds-muted">
-              No destinations matched routing and filter criteria for this event.
-            </p>
-          ) : (
-            <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
-              {event.deliveries.map((del, idx) => {
-                const dest = destinationMap.get(del.destination_id);
-                return (
-                  <div
-                    key={`${del.destination_id}-${idx}`}
-                    className="flex min-w-0 flex-wrap items-start justify-between gap-2 px-3 py-2.5 text-xs"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <Link
-                        href={`/destinations/${encodeURIComponent(del.destination_id)}`}
-                        className="font-medium text-ds-accent hover:underline"
-                      >
-                        {dest?.name ?? <span className="aui-mono">{del.destination_id}</span>}
-                      </Link>
-                      {dest ? (
-                        <div className="text-[0.6875rem] text-ds-muted">
-                          {humanizeDestinationType(dest.type)}
-                        </div>
-                      ) : null}
-                      {del.last_error ? (
-                        <p className="break-words text-[0.75rem] text-ds-danger">{del.last_error}</p>
-                      ) : null}
-                      <Link
-                        href={`/destinations/${encodeURIComponent(del.destination_id)}?tab=tester&event=${encodeURIComponent(String(event.id))}`}
-                        className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-ds-accent hover:underline"
-                      >
-                        <FlaskConical className="size-3" aria-hidden="true" />
-                        Test in Event Tester
-                      </Link>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="aui-num text-[0.6875rem] text-ds-muted">
-                        {formatCount(del.attempts)} {del.attempts === 1 ? "attempt" : "attempts"}
-                      </span>
-                      <StatusPill status={del.status} label={
-                        del.status === "delivered" ? "Accepted" : del.status === "maybe_delivered" ? "Uncertain" : undefined
-                      } />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {event.deliveries.some((delivery) => delivery.status === "delivered") && (
-            <p className="text-xs text-ds-muted">Accepted means the destination accepted the request. Confirm the stored result in the destination.</p>
-          )}
-          {logOpen && log.status === "loaded" && log.entries.length > 30 && (
-            <p className="text-xs text-ds-muted">Showing the 30 most recent attempts. Earlier attempts are outside this view.</p>
-          )}
-          {logOpen ? <AttemptLog state={log} destinationMap={destinationMap} /> : null}
-        </section>
-      </CardContent>
+        {review && orderId && onTraceOrder && (
+          <Button variant="ghost" size="sm" onClick={() => onTraceOrder(orderId)}>Follow order</Button>
+        )}
+        {onViewInSchema && (
+          <Link href={`/debugger?source=${encodeURIComponent(event.source_id)}&event_id=${encodeURIComponent(event.event_id)}`}>
+            Open in Activity
+          </Link>
+        )}
+        {onViewInSchema ? technicalDetails : <Disclosure className="sm:[&_summary]:text-sm!" summary="For developers">{technicalDetails}</Disclosure>}
+        {!onViewInSchema && deliveryNotes}
+        {!onClose && actions}
+      </div>
     </section>
   );
+
+  if (onViewInSchema) return (
+    <aside className="grid min-w-0 gap-3 p-4 text-sm">
+      <h3 className="-mx-4 border-b border-ds-line px-4 pb-3 font-medium">{eventLabel(event.event_name)}</h3>
+      <dl className="grid grid-cols-[auto_1fr] gap-3 text-[13px]">
+        <dt className="text-ds-muted">Source</dt><dd className="text-right">{sourceName}</dd>
+        <dt className="text-ds-muted">Received</dt><dd className="text-right">{formatTimestamp(event.received_at)}</dd>
+        <dt className="text-ds-muted">Consent</dt><dd className="text-right">{humanizeConsentScope(event.consent_scope)}</dd>
+      </dl>
+      {event.deliveries.length > 0 && deliverySection}
+      {deliveryNotes}
+      {matchingViolations.map(issue => <p key={issue.id} className="flex items-center gap-2 font-medium rounded-ds-sm border border-ds-line bg-ds-subtle p-3"><TriangleAlert aria-hidden className="size-4 text-ds-warning" />{brokenRuleLabel(issue.rule_code).replace("A required field is missing", "A required value is missing")}</p>)}
+      <Link className="rounded-ds-sm border border-ds-line px-3 py-1.5 text-center text-[13px] font-medium" href={`/schemas?rule=${encodeURIComponent(event.event_name)}`}>Open event rules</Link>
+      <Disclosure summary="For developers">{content}</Disclosure>
+    </aside>
+  );
+  return onClose ? (
+    <SidePanel title={eventLabel(event.event_name)} subtitle={subtitle} recordKey={String(event.id)} onClose={onClose} footer={actions}>
+      {content}
+    </SidePanel>
+  ) : content;
+}
+
+function deliveryLabel(status: string): string | undefined {
+  if (status === "pending") return "Waiting";
+  if (status === "blocked_consent") return "No consent";
+  if (status === "delivered") return "Accepted";
+  if (status === "maybe_delivered") return "Uncertain";
+  if (status === "dead" || status === "failed" || status === "dropped") return "Failed";
+  return undefined;
 }
 
 function NumberedCodeBlock({ code }: { readonly code: string }) {
@@ -749,7 +689,7 @@ function AttemptLog({
   destinationMap,
 }: {
   readonly state: LogState;
-  readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string }>;
+  readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string; readonly needsReauth?: boolean }>;
 }) {
   if (state.status === "idle" || state.status === "loading") {
     return <p className="text-xs text-ds-muted">Loading attempt log…</p>;
@@ -786,11 +726,9 @@ function AttemptLog({
             return (
               <tr key={entry.id}>
                 <td className="px-3 py-2 align-top">
-                  {destId ? (
-                    destinationMap.get(destId)?.name ?? <span className="aui-mono">{destId}</span>
-                  ) : (
-                    "-"
-                  )}
+                  {destId
+                    ? (destinationMap.get(destId)?.name ?? <span className="aui-mono">{destId}</span>)
+                    : "-"}
                   {error ? (
                     <div className="mt-0.5 break-words text-[0.6875rem] text-ds-danger">{error}</div>
                   ) : null}
@@ -802,7 +740,7 @@ function AttemptLog({
                   {httpStatus ?? "-"}
                 </td>
                 <td className="aui-num px-3 py-2 text-right align-top text-ds-muted">
-                  {typeof duration === "number" ? `${formatCount(duration)} ms` : "-"}
+                  {formatElapsed(duration)}
                 </td>
                 <td className="aui-num px-3 py-2 text-right align-top text-ds-muted">
                   {formatTimestamp(createdAt)}

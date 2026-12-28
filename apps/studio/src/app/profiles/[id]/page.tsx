@@ -1,23 +1,39 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { LoadingList } from "../../../components/LoadingList.tsx";
 import Link from "next/link";
+import { MoreActions } from "../../../components/MoreActions.tsx";
+import { Activity, ChevronLeft, Lock, Mail, MessageSquare, Repeat, Search, ShoppingBag, Star, Store, AlertTriangle } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
 import {
   Badge,
   Button,
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
+  DataTable,
+  type DataTableColumn,
+  Disclosure,
   EmptyState,
+  MetricStrip,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from "@archwayai/ui/ui";
-import { StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
-import { formatCurrencyMinor, formatRelativeTime, formatTimestamp } from "../../../lib/format.ts";
-import type { ProfileDetailResponse } from "../../../lib/types.ts";
+import { StudioApiError } from "../../../lib/studio-client.ts";
+import {
+  eventLabel,
+  formatProfileDate,
+  formatCurrencyMinor,
+  formatRelativeTime,
+  formatTimestamp,
+} from "../../../lib/format.ts";
+import type { AudiencesResponse, ProfileDetailResponse } from "../../../lib/types.ts";
 import type {
   ObjectRecord,
   ObjectRecordsResponse,
@@ -27,339 +43,365 @@ import type {
 import { errorText, useStudioWriteAccess } from "../../../lib/cdp-write-client.ts";
 import { describeJson, ErrorAlert, ReadOnlyBanner } from "../../audiences/write-ui.tsx";
 import { KlaviyoSubscriptions } from "../KlaviyoSubscriptions.tsx";
-import { ProfileControls } from "../ProfileControls.tsx";
+import { IdentityDetails, ProfileControls, profileMergeReasonLabel } from "../ProfileControls.tsx";
 
 interface LinkedRecords {
   readonly type: ObjectTypeRecord;
   readonly records: readonly ObjectRecord[];
 }
 
-function KeyValueTable({ data, empty, computed }: {
-  readonly data: Readonly<Record<string, unknown>>;
-  readonly empty: string;
-  readonly computed?: Readonly<Record<string, string>>;
+const parent = { label: "Profiles", href: "/profiles" };
+const tabs = [
+  { value: "events", label: "Events" },
+  { value: "traits", label: "Traits" },
+  { value: "groups", label: "Groups" },
+  { value: "consent", label: "Consent" },
+  { value: "identities", label: "Known as" },
+] as const;
+
+function labelKey(key: string) {
+  const text = key.replaceAll("_", " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function ProfileEvent({ name }: { readonly name: string }) {
+  const Icon = /ticket/.test(name) ? MessageSquare : /order|purchase/.test(name) ? ShoppingBag :
+    /email/.test(name) ? Mail : /review/.test(name) ? Star : /view/.test(name) ? Store :
+    /subscription|box/.test(name) ? Repeat : Activity;
+  return <span className="flex items-center gap-3 font-medium">
+    <span className="grid size-7 shrink-0 place-items-center rounded-ds-sm bg-ds-subtle">
+      <Icon aria-hidden className="size-3.5" />
+    </span>
+    {labelKey(name)}
+  </span>;
+}
+
+const eventColumns: DataTableColumn<ProfileDetailResponse["recent_events"][number]>[] = [
+  { id: "event", label: "Event", phone: "primary", cell: (event) => <ProfileEvent name={event.event_name} /> },
+  { id: "detail", label: "Detail", phone: "secondary", cell: (event) => {
+    const order = event.properties?.["order_id"];
+    if (typeof order === "string" || typeof order === "number") return `Order ${order}`;
+    const title = event.properties?.["title"] ?? event.properties?.["product_name"];
+    return typeof title === "string" ? title : "—";
+  } },
+  { id: "when", label: "When", phone: "value", align: "right", cell: (event) => {
+    return formatProfileDate(event.effective_at);
+  } },
+];
+
+function ProfileTabs({ value, onChange, groupCount, children }: {
+  readonly value: string;
+  readonly onChange: (value: string) => void;
+  readonly groupCount?: number | undefined;
+  readonly children: ReactNode;
 }) {
-  const entries = Object.entries(data);
-  if (entries.length === 0) return <p className="text-xs text-ds-muted">{empty}</p>;
   return (
-    <dl className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-4 gap-y-2 text-xs">
-      {entries.map(([key, value]) => (
-        <div key={key} className="contents">
-          <dt className="aui-mono break-all text-ds-muted">{key}</dt>
-          <dd className="text-ds-foreground">
-            <span className="aui-mono break-all">{describeJson(value, 240)}</span>
-            {computed && (
-              <div className="mt-0.5 text-ds-muted">
-                {Object.hasOwn(computed, key) ? (
-                  <time dateTime={computed[key]} title={computed[key]}>Refreshed {formatTimestamp(computed[key])}</time>
-                ) : "Refresh time unavailable"}
-              </div>
-            )}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    <Tabs value={value} onValueChange={onChange}>
+      <TabsList variant="page" aria-label="Profile views">
+        {tabs.map((tab) => (
+          <TabsTrigger key={tab.value} value={tab.value} count={tab.value === "groups" ? groupCount : undefined}>
+            {tab.label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      <TabsContent value={value} className="grid min-w-0 gap-4 mt-4">{children}</TabsContent>
+    </Tabs>
   );
 }
 
-function consentRows(state: Readonly<Record<string, unknown>>): readonly { channel: string; status: string }[] {
-  const rows: { channel: string; status: string }[] = [];
-  for (const [channel, value] of Object.entries(state)) {
-    rows.push({ channel, status: typeof value === "string" ? value : describeJson(value, 120) });
-  }
-  return rows;
+function GroupMemberships({ ids, compact }: { readonly ids: readonly string[]; readonly compact?: boolean }) {
+  const { fetchJson } = useStudio();
+  const [names, setNames] = useState<ReadonlyMap<string, string> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  const hasGroups = ids.length > 0;
+  useEffect(() => {
+    if (!hasGroups) return;
+    const controller = new AbortController();
+    setError(null);
+    void fetchJson<AudiencesResponse>("/api/studio/audiences", controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setNames(new Map(data.audiences.map((group) => [group.audience_id, group.name]))); })
+      .catch(() => { if (!controller.signal.aborted) setError("Could not load group names."); });
+    return () => controller.abort();
+  }, [fetchJson, hasGroups, revision]);
+
+  return (
+    <Card>
+      <CardHeader><CardTitle>Groups</CardTitle></CardHeader>
+      <ul className="py-2 text-[13px] text-ds-muted">
+        {!hasGroups && <li className="p-4">This person is not in any groups.</li>}
+        {hasGroups && !names && !error && <li className="p-4" role="status">Loading groups…</li>}
+        {(names || error) && ids.map((id) => (
+          <li className="flex justify-between gap-3 px-4 py-1.5 leading-[18px]" key={id}>
+            <span className="break-words text-ds-muted">{names?.get(id) ?? "Unknown group"}</span>
+            <span className="text-ds-foreground">Member</span>
+          </li>
+        ))}
+      </ul>
+      {error && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+        {error}<Button size="sm" onClick={() => setRevision((value) => value + 1)}>Try again</Button>
+      </div>}
+      {hasGroups && !compact && <Disclosure summary="For developers"><ul className="break-all">
+        {ids.map((id) => <li key={id}>{id}</li>)}
+      </ul></Disclosure>}
+    </Card>
+  );
 }
 
-export default function ProfileDetailPage() {
-  const params = useParams<{ id: string }>();
-  let profileId = "";
-  if (typeof params.id === "string") {
-    try {
-      profileId = decodeURIComponent(params.id);
-    } catch {
-      profileId = params.id;
-    }
-  }
+function ProfileRecord({ profileId }: { readonly profileId: string }) {
   const router = useRouter();
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
   const [detail, setDetail] = useState<ProfileDetailResponse | null>(null);
+  const [showAll, setShowAll] = useState(false);
   const [linked, setLinked] = useState<readonly LinkedRecords[]>([]);
+  const [linkedError, setLinkedError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ kind: "missing" } | { kind: "failed"; message: string } | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [activeTab, setActiveTab] = useState("events");
+  const refresh = () => setRevision((current) => current + 1);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     if (!profileId) return;
     setLoading(true);
-    setError(null);
+    setFailure(null);
+    setLinkedError(null);
     try {
-      const data = await fetchJson<ProfileDetailResponse>(`/api/studio/profiles/${encodeURIComponent(profileId)}`);
-      setDetail(data);
+      const data = await fetchJson<ProfileDetailResponse>(`/api/studio/profiles/${encodeURIComponent(profileId)}`, signal);
+      if (signal.aborted) return;
+      const requested = data.profile_id?.toLowerCase() === profileId.toLowerCase();
+      setDetail(requested ? data : null);
+      if (!requested) {
+        setFailure({ kind: "failed", message: "Connections received a different profile." });
+        return;
+      }
       try {
-        const types = await fetchJson<ObjectTypesResponse>("/api/studio/objects");
-        const groups = await Promise.all(
-          types.types.map(async (type): Promise<LinkedRecords> => {
-            try {
-              const res = await fetchJson<ObjectRecordsResponse>(
-                `/api/studio/objects/${encodeURIComponent(type.slug)}/records?profile_id=${encodeURIComponent(profileId)}&limit=25`,
-              );
-              return { type, records: res.records };
-            } catch {
-              return { type, records: [] };
-            }
-          }),
-        );
-        setLinked(groups.filter((g) => g.records.length > 0));
+        const types = await fetchJson<ObjectTypesResponse>("/api/studio/objects", signal);
+        const groups = await Promise.allSettled(types.types.map(async (type): Promise<LinkedRecords> => {
+          const res = await fetchJson<ObjectRecordsResponse>(
+            `/api/studio/objects/${encodeURIComponent(type.slug)}/records?profile_id=${encodeURIComponent(profileId)}&limit=25`,
+            signal,
+          );
+          return { type, records: res.records };
+        }));
+        if (!signal.aborted) {
+          setLinked(groups.flatMap((group) =>
+            group.status === "fulfilled" && group.value.records.length ? [group.value] : []));
+          if (groups.some((group) => group.status === "rejected")) setLinkedError("Could not load some linked records.");
+        }
       } catch {
-        setLinked([]);
+        if (!signal.aborted) {
+          setLinked([]);
+          setLinkedError("Could not load linked records.");
+        }
       }
     } catch (err) {
-      setDetail(null);
-      setError(errorText(err, "Failed to load Profile 360."));
+      if (!signal.aborted) {
+        setDetail(null);
+        setLinked([]);
+        setFailure(err instanceof StudioApiError && err.status === 404
+          ? { kind: "missing" }
+          : { kind: "failed", message: errorText(err, "Could not load profile.") });
+      }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [fetchJson, profileId]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load, revision]);
 
-  const header = (
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <Link href="/profiles" className="inline-flex items-center gap-1 text-xs text-ds-muted hover:text-ds-foreground">
-        <ArrowLeft className="size-3.5" aria-hidden="true" />
-        <span>All profiles</span>
-      </Link>
-      <Button variant="secondary" size="sm" disabled={loading} onClick={() => void load()} className="gap-1.5">
-        <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-        <span>Refresh</span>
-      </Button>
-    </div>
-  );
-
+  const backLink = <Link href="/profiles" className="inline-flex items-center gap-1 text-[13px]! font-medium text-ds-muted! hover:underline">
+    <ChevronLeft aria-hidden className="size-3.5" />Back to Profiles
+  </Link>;
   if (!detail) {
     return (
-      <div className="flex min-w-0 flex-col gap-5">
-        {header}
-        {error ? <ErrorAlert message={error} /> : null}
-        {loading ? (
-          <p className="text-xs text-ds-muted">Loading Profile 360…</p>
-        ) : error ? null : (
-          <EmptyState title="Profile not found" description="This profile does not exist in the workspace." />
+      <div className="grid min-w-0 gap-4">
+        <PageActions title="Profile" back={parent}>
+          <Button variant="secondary" size="sm" disabled><Lock aria-hidden className="size-3" />Export data</Button>
+          <Button variant="secondary" size="sm" disabled><Lock aria-hidden className="size-3" />Erase person</Button>
+          {failure?.kind === "missing" && <MoreActions onRefresh={refresh} />}
+        </PageActions>
+        <ProfileTabs value={activeTab} onChange={setActiveTab}>
+        {loading ? <LoadingList label="Profile" rows={4} /> : failure?.kind === "failed" ? (
+          <EmptyState
+            icon={<AlertTriangle />} title="Could not load profile"
+            description={failure.message === "The request failed. Try again." ? "Try loading this profile again." : failure.message}
+            role="alert"
+          >
+            <div className="mt-2 flex items-center gap-4">
+              <Button variant="primary" size="sm" onClick={refresh}>Try again</Button>{backLink}
+            </div>
+          </EmptyState>
+        ) : (
+          <EmptyState icon={<Search />} title="Profile not found" description="The requested profile is unavailable.">
+            <div className="mt-4">{backLink}</div>
+          </EmptyState>
         )}
+        </ProfileTabs>
       </div>
     );
   }
 
+  const groupIds = Object.entries(detail.audiences).flatMap(([id, member]) => member === true ? [id] : []);
+  const orders = detail.orders.filter((order) => typeof order.order_id === "string");
+  const spent = new Map<string, number>();
+  let missingCurrency = false;
+  let missingAmount = false;
+  for (const order of orders) {
+    if (typeof order.currency !== "string" || !/^[a-z]{3}$/i.test(order.currency)) {
+      missingCurrency = true;
+    } else if (Number.isSafeInteger(order.total_minor)) {
+      spent.set(order.currency.toUpperCase(), (spent.get(order.currency.toUpperCase()) ?? 0) + order.total_minor);
+    } else {
+      missingAmount = true;
+    }
+  }
+  const traits = [...Object.entries(detail.attributes), ...Object.entries(detail.traits)];
+  const events = detail.recent_events.filter((event) => typeof event.event_id === "string" && typeof event.event_name === "string");
+
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      {header}
-      <ErrorAlert message={error ?? access.error} />
+    <div className={activeTab === "events" ? "profile-events grid min-w-0 gap-4" : "grid min-w-0 gap-5"}>
+      <ErrorAlert message={access.error} />
       <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      {detail.suppressed && <div><Badge tone="bad">All channels blocked</Badge></div>}
+      <MetricStrip className={activeTab === "events" ? "grid-cols-2 [&>div]:gap-0 [&>div]:py-3.5 [&_.aui-num]:text-[23px]" : "grid-cols-2 lg:grid-cols-4"} label="Recent order activity" items={[
+        { label: "Spent", value: [...spent].map(([code, amount]) => formatCurrencyMinor(amount, code)).join(", ") || null },
+        { label: "Orders", value: orders.length },
+        { label: "Last order", value: orders[0]?.created_at ? formatRelativeTime(orders[0].created_at) : null },
+        { label: "Likely to buy again", value: null },
+      ]} />
+      <p className="text-[13px] leading-[18px] text-ds-muted">
+        Figures cover up to 25 recent orders.
+        {missingCurrency && " Spent excludes orders without a currency."}
+        {missingAmount && " Spent excludes orders without a valid amount."}
+      </p>
+      <ProfileTabs value={activeTab} onChange={setActiveTab} groupCount={groupIds.length}>
+      <ProfileControls
+        detail={detail}
+        canWrite={access.canWrite}
+        workspaceId={activeWorkspaceId}
+        activeTab={activeTab}
+        loading={loading}
+        onRefresh={refresh}
+        onChanged={refresh}
+        onMerged={(id) => {
+          if (id === detail.profile_id) refresh();
+          else router.push(`/profiles/${encodeURIComponent(id)}`);
+        }}
+      />
 
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle>Profile 360</CardTitle>
-            <StatusPill
-              status={detail.suppressed ? "suppressed" : "active"}
-              label={detail.suppressed ? "Suppressed" : "Active"}
-            />
-          </div>
-          <CardDescription className="aui-mono break-all">{detail.profile_id}</CardDescription>
-          <p className="text-xs text-ds-muted">
-            Collection {detail.collection}. Created {formatTimestamp(detail.created_at)}, updated{" "}
-            {formatRelativeTime(detail.updated_at)}.
-          </p>
-        </CardHeader>
-        <CardContent>
-          <ProfileControls
-            detail={detail}
-            canWrite={access.canWrite}
-            workspaceId={activeWorkspaceId}
-            onChanged={() => void load()}
-            onMerged={(id) => {
-              if (id === detail.profile_id) void load();
-              else router.push(`/profiles/${encodeURIComponent(id)}`);
-            }}
+      {activeTab === "events" && (
+        <>
+          <DataTable
+            label="Recent events"
+            rows={events}
+            rowId={(event) => event.event_id}
+            columns={eventColumns}
           />
-        </CardContent>
-      </Card>
-
-      <div className="grid min-w-0 gap-5 lg:grid-cols-2">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Attributes</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <KeyValueTable data={detail.attributes} empty="No attributes." />
-          </CardContent>
-        </Card>
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Traits</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <KeyValueTable data={detail.traits} computed={detail.trait_computed_at ?? {}} empty="No computed traits." />
-          </CardContent>
-        </Card>
-      </div>
-
-      <div className="grid min-w-0 gap-5 lg:grid-cols-2">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Identities</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {detail.identities.length === 0 ? (
-              <p className="text-xs text-ds-muted">No identities.</p>
-            ) : (
-              <ul className="space-y-1.5 text-xs">
-                {detail.identities.map((i) => (
-                  <li key={`${i.id_type}:${i.id_value_norm}`} className="flex flex-wrap items-center gap-2">
-                    <Badge tone="neutral">{i.id_type}</Badge>
-                    <span className="aui-mono break-all text-ds-foreground">{i.id_value_norm}</span>
-                    <span className="text-ds-muted">seen {formatRelativeTime(i.last_seen_at)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Endpoints and consent</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {detail.endpoints.length === 0 ? (
-              <p className="text-xs text-ds-muted">No endpoints.</p>
-            ) : (
-              <ul className="space-y-1.5 text-xs">
-                {detail.endpoints.map((e) => (
-                  <li key={e.endpoint_id} className="flex flex-wrap items-center gap-2">
-                    <Badge tone="neutral">{e.channel}</Badge>
-                    <span className="aui-mono break-all text-ds-foreground">{e.address_or_token}</span>
-                    <span className="text-ds-muted">{e.status}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <ul className="space-y-1 text-xs">
-              {consentRows(detail.consent_state).map((c) => (
-                <li key={c.channel} className="flex gap-2">
-                  <span className="font-medium text-ds-foreground">{c.channel}</span>
-                  <span className="text-ds-muted">{c.status}</span>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      </div>
-
-      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
-        <KlaviyoSubscriptions
-          key={`${activeWorkspaceId}:${detail.profile_id}`}
-          profileId={detail.profile_id}
-          canWrite={!access.loading && access.canWrite}
-        />
+          <Disclosure summary="For developers">
+            <h3>Orders</h3>
+            <DataTable
+              label="Recent orders"
+              rows={orders}
+              rowId={(order) => order.order_id}
+              columns={[
+                { id: "order", label: "Order", phone: "primary", cell: (order) => order.order_id },
+                { id: "total", label: "Total", phone: "value", cell: (order) =>
+                  order.currency ? formatCurrencyMinor(order.total_minor, order.currency) : "—" },
+                { id: "status", label: "Status", phone: "state", cell: (order) => order.status ? eventLabel(order.status) : "—" },
+              ]}
+            />
+            <p>Profile ID {detail.profile_id}. Collection {detail.collection}.</p>
+            <p>Created {formatTimestamp(detail.created_at)}. Updated {formatTimestamp(detail.updated_at)}.</p>
+            <pre className="whitespace-pre-wrap break-all">{JSON.stringify(events, null, 2)}</pre>
+          </Disclosure>
+        </>
       )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Recent events</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {detail.recent_events.length === 0 ? (
-            <p className="text-xs text-ds-muted">No recent events.</p>
-          ) : (
-            <ul className="divide-y divide-ds-line-soft text-xs">
-              {detail.recent_events.map((ev) => (
-                <li key={ev.event_id} className="flex flex-wrap items-baseline justify-between gap-2 py-1.5">
-                  <span className="aui-mono font-medium text-ds-foreground">{ev.event_name}</span>
-                  <span className="aui-mono truncate text-ds-muted">{describeJson(ev.properties, 100)}</span>
-                  <span className="aui-num text-ds-muted">{formatRelativeTime(ev.effective_at)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
-
-      <div className="grid min-w-0 gap-5 lg:grid-cols-2">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Orders</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {detail.orders.length === 0 ? (
-              <p className="text-xs text-ds-muted">No orders.</p>
-            ) : (
-              <ul className="space-y-1 text-xs">
-                {detail.orders.map((o) => (
-                  <li key={o.order_id} className="flex justify-between gap-2">
-                    <span className="aui-mono text-ds-foreground">{o.order_id}</span>
-                    <span className="text-ds-muted">
-                      {formatCurrencyMinor(o.total_minor, o.currency)} · {o.status}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Merges</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {detail.merges.length === 0 ? (
-              <p className="text-xs text-ds-muted">No merges.</p>
-            ) : (
-              <ul className="space-y-1.5 text-xs">
-                {detail.merges.map((m) => (
-                  <li key={m.merge_id} className="space-y-0.5">
-                    <div className="aui-mono break-all text-ds-foreground">
-                      {m.from_profile_id} → {m.to_profile_id}
+      {!loading && detail.klaviyo_subscription_test === true && detail.profile_id === profileId.toLowerCase() && (
+        <KlaviyoSubscriptions key={`${activeWorkspaceId}:${detail.profile_id}`} profileId={detail.profile_id}
+          canWrite={!access.loading && access.canWrite} />
+      )}
+      {activeTab === "traits" && (
+        <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_min(40%,380px)] md:[&_tbody_tr]:h-12">
+          <DataTable
+            label="Traits and attributes"
+            rows={traits.map(([key, value], index) => ({ key, value, index }))}
+            rowId={(row) => String(row.index)}
+            columns={[
+              { id: "trait", label: "Trait", phone: "primary", cell: (row) => <>{labelKey(row.key)}
+                {row.index >= Object.keys(detail.attributes).length && <div className="text-[13px] text-ds-muted">
+                  {detail.trait_computed_at && Object.hasOwn(detail.trait_computed_at, row.key)
+                    ? "Refreshed " + formatTimestamp(detail.trait_computed_at[row.key]) : "Refresh time unavailable"}
+                </div>}</> },
+              { id: "value", label: "Value", phone: "secondary", align: "right", cell: (row) => <span className="break-words">{
+                typeof row.value === "string" && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(row.value) &&
+                  Number.isFinite(Date.parse(row.value)) ? formatProfileDate(row.value) : describeJson(row.value, 240)
+              }</span> },
+            ]}
+          />
+          <div className="grid min-w-0 gap-5">
+            <Card>
+              <CardHeader className="flex-row items-center justify-between">
+                <CardTitle>Linked records</CardTitle>
+                {linked.length > 0 && <button type="button" className="min-h-8 px-2 text-[13px] font-medium text-ds-muted hover:underline"
+                  aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? "Less" : "All"}</button>}
+              </CardHeader>
+              <CardContent className="grid gap-3 text-[13px] leading-[18px] text-ds-foreground">
+                <ErrorAlert message={linkedError} />
+                {linkedError && <Button variant="secondary" size="sm" onClick={refresh} disabled={loading}>Try again</Button>}
+                {loading ? <p role="status">Loading linked records…</p> :
+                  !linked.length && !linkedError ? <p>No linked records yet.</p> : null}
+                {linked.flatMap(({ type, records }) => records.map((record) => (
+                  <div key={type.slug + record.record_id} className="grid gap-2 break-words">
+                    <div className="flex justify-between gap-3">
+                      <span className="text-ds-muted">{type.name}</span>
+                      <span>{Object.entries(record.attributes).slice(0, 1).map(([key, value]) =>
+                        labelKey(key) + ": " + describeJson(value, 120))}</span>
                     </div>
-                    <div className="text-ds-muted">
-                      {m.reason} · {formatTimestamp(m.merged_at)}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
+                    {showAll && Object.entries(record.attributes).slice(1).map(([key, value]) => (
+                      <div className="flex justify-between gap-3" key={key}>
+                        <span className="text-ds-muted">{labelKey(key)}</span>
+                        <span>{typeof value === "boolean" ? value ? "Yes" : "No" : describeJson(value, 120)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )))}
+              </CardContent>
+            </Card>
+            <GroupMemberships ids={groupIds} compact />
+            {(linked.length > 0 || groupIds.length > 0) && <Disclosure summary="For developers">
+              <pre className="whitespace-pre-wrap break-all">{JSON.stringify({ linked, groupIds }, null, 2)}</pre>
+            </Disclosure>}
+          </div>
+        </div>
+      )}
+      {activeTab === "groups" && <GroupMemberships ids={groupIds} />}
+      {activeTab === "identities" && (
+        <>
+        <Card>
+          <CardHeader><CardTitle>Merges</CardTitle></CardHeader>
+          {detail.merges.length ? <ul className="divide-y divide-ds-line">
+            {detail.merges.map(merge => <li key={merge.merge_id} className="flex justify-between gap-4 px-4 py-3 text-[13px]">
+              <span className="text-ds-muted">Profile ending {merge.from_profile_id.slice(-4)} joined this person. {profileMergeReasonLabel(merge.reason)}</span>
+              <time className="text-ds-muted" dateTime={merge.merged_at}>{formatProfileDate(merge.merged_at)}</time>
+            </li>)}
+          </ul> : <p className="p-4 text-sm">No merges yet.</p>}
         </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Linked custom objects</CardTitle>
-          <CardDescription>Records of custom object types that reference this profile.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {linked.length === 0 ? (
-            <p className="text-xs text-ds-muted">No linked records.</p>
-          ) : (
-            linked.map((g) => (
-              <div key={g.type.slug} className="space-y-1.5">
-                <h4 className="text-xs font-medium text-ds-foreground">
-                  {g.type.name} <span className="aui-mono text-ds-muted">({g.type.slug})</span>
-                </h4>
-                <ul className="space-y-1 text-xs">
-                  {g.records.map((r) => (
-                    <li key={r.record_id} className="flex flex-wrap gap-2">
-                      <span className="aui-mono text-ds-foreground">{r.record_id}</span>
-                      <span className="aui-mono truncate text-ds-muted">{describeJson(r.attributes, 120)}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))
-          )}
-        </CardContent>
-      </Card>
+        <IdentityDetails detail={detail} />
+        </>
+      )}
+      </ProfileTabs>
     </div>
   );
+}
+
+export default function ProfileDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  return <ProfileRecord key={id} profileId={id} />;
 }

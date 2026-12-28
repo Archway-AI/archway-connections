@@ -4,4 +4,4 @@ packages:
 allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
-  - '@archwayai/ui@0.14.0'
+  - '@archwayai/ui@0.15.0'

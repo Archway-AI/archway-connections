@@ -1,32 +1,44 @@
 "use client";
+import { LoadingList } from "../../../components/LoadingList.tsx";
+import { Popover, PopoverContent, PopoverTrigger } from "@archwayai/ui/ui";
+import { DraftGuard } from "../../../components/DraftGuard.tsx";
+import { useDialogFocus } from "../../../components/useDialogFocus.ts";
+import { ProviderName } from "../../../components/ProviderMark.tsx";
 
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { PageActions } from "@archwayai/ui/frame";
+import { DestinationStatus } from "../../../components/StatusPill.tsx";
+import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
+import { useRef, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
-  ArrowRight,
+  ArrowUp,
+  ChevronLeft,
+  Lock,
   ArrowUpRight,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  KeyRound,
   RefreshCw,
   Search,
-  ShieldAlert,
 } from "lucide-react";
 import {
+  Chart,
+  DataTable,
+  Toast,
+  Disclosure,
+  MetricStrip,
+  SettingRow,
+  type UnsavedChangesHandle,
   Badge,
+  FilterChips,
   Button,
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   EmptyState,
@@ -44,6 +56,8 @@ import {
   MAX_RATE_LIMIT_PER_MINUTE,
   MIN_SIGNING_SECRET_LENGTH,
   OneTimeSecret,
+  SourceRateInput,
+  parseRate,
   SOURCE_CONSENT_OPTIONS,
   SOURCE_ENVIRONMENT_OPTIONS,
   buildIngestInstructions,
@@ -55,10 +69,8 @@ import {
 } from "../../../components/AddSourceModal.tsx";
 import {
   EVENT_KIND_LABEL,
-  EVENT_KIND_UPPER,
   EventPayloadInspector,
   formatDebuggerEventTitle,
-  formatDebuggerTimestamp,
   inferEventKind,
   type EventKind,
 } from "../../../components/EventPayloadInspector.tsx";
@@ -67,18 +79,17 @@ import {
   destinationRouting,
   routingIncludesSource as routingHas,
   type DestinationRouting,
-} from "../../../components/PipelineTopologyMap.tsx";
-import { MiniSparkline, SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
-import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
+} from "../../../lib/routing.ts";
 import { useStudio } from "../../../components/StudioProvider.tsx";
 import { useEventFeed } from "../../../lib/use-event-feed.ts";
 import { formatCsvCell } from "../../../lib/studio-ui-helpers.ts";
 import {
+  eventLabel,
+  formatTimestamp,
   formatCount,
   formatRate,
   formatRelativeTime,
   humanizeDestinationType,
-  humanizeSourceKind,
   humanizeSourceName,
 } from "../../../lib/format.ts";
 import type {
@@ -101,8 +112,8 @@ const TABS = ["overview", "debugger", "schema", "settings"] as const;
 type WorkspaceTab = (typeof TABS)[number];
 const TAB_LABELS: Readonly<Record<WorkspaceTab, string>> = {
   overview: "Overview",
-  debugger: "Debugger",
-  schema: "Schema",
+  debugger: "Events",
+  schema: "Event rules",
   settings: "Settings",
 };
 
@@ -134,21 +145,36 @@ export default function SourceWorkspacePage() {
   );
 }
 
-function WorkspaceSkeleton() {
+function SourceStateHeader({ name, tab = "overview" }: { readonly name?: string; readonly tab?: WorkspaceTab }) {
   return (
-    <div className="space-y-4" aria-label="Loading source">
-      <div className="h-6 w-56 rounded bg-ds-surface-strong" />
-      <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {[0, 1, 2, 3, 4].map((i) => (
-          <div key={i} className="h-16 rounded-ds-md border border-ds-line bg-ds-card" />
-        ))}
-      </div>
-      <div className="h-64 rounded-ds-md border border-ds-line bg-ds-card" />
+    <>
+      <PageActions title={name ?? "Source"} back={{ label: "Sources", href: "/sources" }}>
+        <Button variant="secondary" size="sm" disabled><Lock aria-hidden className="size-3" />Settings</Button>
+        <Button variant="secondary" size="sm" disabled title="Source tests are unavailable"><Lock aria-hidden className="size-3" />Send a test</Button>
+      </PageActions>
+      <Tabs value={tab}>
+        <div className="min-w-0 overflow-x-auto">
+          <TabsList variant="page">
+            {TABS.map((value) => <TabsTrigger key={value} value={value} className={value === "overview" ? "data-[state=active]:font-semibold!" : ""} disabled>{TAB_LABELS[value]}</TabsTrigger>)}
+          </TabsList>
+        </div>
+      </Tabs>
+    </>
+  );
+}
+
+function WorkspaceSkeleton({ name, tab }: { readonly name?: string; readonly tab?: WorkspaceTab } = {}) {
+  return (
+    <div className="grid min-w-0 gap-4" aria-label="Loading source">
+      <SourceStateHeader name={name} tab={tab} />
+
+      <LoadingList label="Connected destinations" rows={4} />
     </div>
   );
 }
 
 function SourceWorkspace() {
+  const guard = useRef<UnsavedChangesHandle>(null);
   const { id } = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -161,11 +187,12 @@ function SourceWorkspace() {
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [destinations, setDestinations] = useState<readonly DestinationRecord[] | null>(null);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
-  const [recentEvents, setRecentEvents] = useState<readonly EventRecord[] | null>(null);
   const [schemas, setSchemas] = useState<SchemasResponse | null>(null);
   const [schemaFocusEvent, setSchemaFocusEvent] = useState<string>(initialSchemaEvent);
+  const [recentOpen, setRecentOpen] = useState(false);
 
   const loadSources = useCallback(async () => {
+    setSourcesError(null);
     try {
       const data = await fetchJson<readonly SourceRecord[]>("/api/studio/sources");
       setSources(Array.isArray(data) ? data : []);
@@ -186,17 +213,12 @@ function SourceWorkspace() {
   }, [fetchJson]);
 
   const loadSourceTelemetry = useCallback(async () => {
-    const [evRes, schemaRes] = await Promise.allSettled([
-      fetchJson<readonly EventRecord[]>(`/api/studio/events?source_id=${encodeURIComponent(id)}&limit=150`),
-      fetchJson<SchemasResponse>("/api/studio/schemas"),
-    ]);
-    if (evRes.status === "fulfilled") {
-      setRecentEvents(Array.isArray(evRes.value) ? evRes.value : []);
+    try {
+      setSchemas(await fetchJson<SchemasResponse>("/api/studio/schemas"));
+    } catch {
+      setSchemas(null);
     }
-    if (schemaRes.status === "fulfilled") {
-      setSchemas(schemaRes.value);
-    }
-  }, [fetchJson, id]);
+  }, [fetchJson]);
 
   useEffect(() => {
     void loadSources();
@@ -242,80 +264,64 @@ function SourceWorkspace() {
     [pathname, router, searchParams],
   );
 
-  if (!sources && !sourcesError) return <WorkspaceSkeleton />;
+  const knownName = summary ? humanizeSourceName(summary.name, summary.kind) : undefined;
+  if (!sources && !sourcesError) return <WorkspaceSkeleton name={knownName} tab={tab} />;
 
   if (!source) {
     return (
-      <EmptyState
-        eyebrow="Sources"
-        title={sourcesError ? "Source unavailable" : "Source not found"}
-        description={
-          sourcesError ?? "This source does not exist in the selected workspace, or it was removed."
-        }
-        primaryLabel="Back to sources"
-        primaryHref="/sources"
-        {...(sourcesError ? { secondaryLabel: "Retry", onSecondary: () => void loadSources() } : {})}
-      />
+      <div className="grid min-w-0 gap-4">
+        <SourceStateHeader name={knownName} tab={tab} />
+        <EmptyState
+          title={sourcesError ? "Could not load source" : "Source not found"}
+          icon={sourcesError ? <AlertTriangle /> : <Search />}
+          description={sourcesError ? `Try loading ${knownName ?? "this source"} again.` :
+            `${knownName ?? "This source"} is unavailable in this workspace.`}
+        >
+          {sourcesError && !["unavailable", "The request failed. Try again.", "Failed to load sources."].includes(sourcesError) &&
+            <p role="alert" className="max-w-sm text-sm text-ds-danger">{sourcesError}</p>}
+          <div className="flex flex-wrap items-center justify-center gap-4 pt-3">
+            {sourcesError && <Button variant="primary" size="sm" onClick={() => void loadSources()}>Try again</Button>}
+            <Link className="inline-flex items-center gap-1 text-[13px] font-medium text-ds-muted hover:underline" href="/sources"><ChevronLeft aria-hidden className="size-3.5" />Back to Sources</Link>
+          </div>
+        </EmptyState>
+      </div>
     );
   }
 
   const displayName = humanizeSourceName(source.name, source.kind);
-  const system = isSystemSource(source);
 
+  function navigate(go: () => void) {
+    if (guard.current) guard.current.requestLeave(go);
+    else go();
+  }
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      {/* Segment-style breadcrumb with inline Source Switcher */}
-      <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-ds-muted">
-        <Link href="/sources" className="hover:text-ds-accent hover:underline">
-          Sources
-        </Link>
-        <ChevronRight className="size-3.5 shrink-0 text-ds-dim" aria-hidden="true" />
-        {sources && sources.length > 1 ? (
-          <SelectField
-            aria-label="Switch source"
-            value={source.id}
-            onValueChange={(nextId) => {
-              if (nextId !== source.id) {
-                router.push(`/sources/${encodeURIComponent(nextId)}?tab=${tab}`);
-              }
-            }}
-            options={sources.map((s) => ({
-              value: s.id,
-              label: humanizeSourceName(s.name, s.kind),
-            }))}
-            className="w-60"
-          />
-        ) : (
-          <span className="truncate font-medium text-ds-foreground">{displayName}</span>
-        )}
-      </nav>
-
-      {/* Source Title + Status + Environment */}
-      <div className="flex min-w-0 flex-col gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <h1 className="truncate text-xl font-semibold tracking-tight text-ds-foreground">{displayName}</h1>
-          {source.disabled ? (
-            <StatusPill status="disabled" label="Disabled" />
-          ) : summary && summary.events_24h === 0 ? (
-            <StatusPill status="warning" label="No Recent Data" />
-          ) : (
-            <StatusPill status="active" label="Enabled" />
-          )}
-          <Badge tone="neutral" className="uppercase">
-            ENV: {source.environment}
-          </Badge>
-          <Badge tone="neutral">{humanizeSourceKind(source.kind)}</Badge>
-          <ConsentPill scope={source.default_consent_scope} />
-          {system ? <Badge tone="agent">System source</Badge> : null}
+    <div className="grid min-w-0 gap-4">
+      {tab === "overview" && (
+        <PageActions
+          title={displayName}
+          back={{ label: "Sources", href: "/sources" }}
+          titleBadge={source.disabled ? <Badge tone="idle">Off</Badge> : undefined}
+        >
+          <Button variant="secondary" size="sm" onClick={() => setTab("settings")}>Settings</Button>
+          <Button variant="secondary" size="sm" disabled title="Source tests are unavailable">Send a test</Button>
+        </PageActions>
+      )}
+      {sourcesError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3">
+          {sourcesError}
+          <Button variant="secondary" size="sm" onClick={() => void loadSources()}>Try again</Button>
         </div>
-      </div>
-
-      {/* 4-Tab Segment Workspace Navigation */}
-      <Tabs value={tab} onValueChange={(next) => setTab(next)} className="flex min-w-0 flex-col gap-5">
+      )}
+      <Tabs
+        activationMode="manual"
+        value={tab}
+        onValueChange={(next) => navigate(() => setTab(next))}
+        className="flex min-w-0 flex-col gap-4"
+      >
         <div className="min-w-0 overflow-x-auto">
-          <TabsList>
+          <TabsList variant="page">
             {TABS.map((t) => (
-              <TabsTrigger key={t} value={t}>
+              <TabsTrigger key={t} value={t} className={t === "overview" ? "data-[state=active]:font-semibold!" : ""}>
                 {TAB_LABELS[t]}
               </TabsTrigger>
             ))}
@@ -330,8 +336,6 @@ function SourceWorkspace() {
             destinations={destinations}
             destSummaryById={destSummaryById}
             destinationsError={destinationsError}
-            recentEvents={recentEvents}
-            violationsCount={sourceViolations.length}
             connectedCount={connectedCount}
             canWrite={canWrite}
             reloadDestinations={loadDestinations}
@@ -339,29 +343,36 @@ function SourceWorkspace() {
         </TabsContent>
 
         <TabsContent value="debugger" className="m-0">
-          <DebuggerTab
-            source={source}
-            destinations={destinations ?? []}
-            violations={sourceViolations}
-            onViewInSchema={(eventName) => setTab("schema", eventName)}
-          />
+          <SchemaTab source={source} showDailyCounts onRecent={() => setRecentOpen(true)} sourceId={source.id} connectedDestinationsCount={connectedCount} initialEventFilter="" />
+          <Dialog open={recentOpen} onOpenChange={setRecentOpen}>
+            <DialogContent className="flex max-h-[90vh] w-[calc(100vw-1.5rem)] max-w-[50rem] has-[aside]:max-w-[67.5rem] flex-col overflow-y-auto">
+              <DialogHeader>
+                <DialogTitle>Recent events</DialogTitle>
+                <DialogDescription>{displayName}</DialogDescription>
+              </DialogHeader>
+              <DebuggerTab source={source} destinations={destinations ?? []} violations={sourceViolations} rulesAvailable={schemas !== null}
+                onClose={() => setRecentOpen(false)}
+                onViewInSchema={(eventName) => { setRecentOpen(false); setTab("schema", eventName); }} />
+            </DialogContent>
+          </Dialog>
         </TabsContent>
 
         <TabsContent value="schema" className="m-0">
-          <SchemaTab
+          <SchemaTab source={source}
             sourceId={source.id}
             connectedDestinationsCount={connectedCount}
             initialEventFilter={schemaFocusEvent}
           />
         </TabsContent>
 
-        <TabsContent value="settings" className="m-0 max-w-6xl">
+        <TabsContent value="settings" className="m-0 max-w-3xl">
           <SettingsTab
+            guard={guard}
             source={source}
             schemas={schemas}
             canWrite={canWrite}
             onSourceChanged={replaceSource}
-            onOpenSchema={() => setTab("schema")}
+            onOpenSchema={() => navigate(() => setTab("schema"))}
           />
         </TabsContent>
       </Tabs>
@@ -389,19 +400,23 @@ function planRoutingToggle(
     if (others.length === 0) {
       return {
         kind: "blocked",
-        reason: "This is the only source in the workspace. A destination needs at least one source, so disable the destination instead.",
+        reason:
+          "This is the only source in the workspace. A destination needs at least one source, so disable the destination instead.",
       };
     }
     return { kind: "patch", sourceIds: others };
   }
   if (connect) {
-    return routing.ids.includes(sourceId) ? { kind: "noop" } : { kind: "patch", sourceIds: [...routing.ids, sourceId] };
+    return routing.ids.includes(sourceId)
+      ? { kind: "noop" }
+      : { kind: "patch", sourceIds: [...routing.ids, sourceId] };
   }
   const remaining = routing.ids.filter((sid) => sid !== sourceId);
   if (remaining.length === 0) {
     return {
       kind: "blocked",
-      reason: "This destination only receives this source. Route another source to it first, or disable the destination.",
+      reason:
+        "This destination only receives this source. Route another source to it first, or disable the destination.",
     };
   }
   return { kind: "patch", sourceIds: remaining };
@@ -430,8 +445,6 @@ function OverviewTab({
   destinations,
   destSummaryById,
   destinationsError,
-  recentEvents,
-  violationsCount,
   connectedCount,
   canWrite,
   reloadDestinations,
@@ -442,17 +455,15 @@ function OverviewTab({
   readonly destinations: readonly DestinationRecord[] | null;
   readonly destSummaryById: ReadonlyMap<string, StudioDestinationSummary>;
   readonly destinationsError: string | null;
-  readonly recentEvents: readonly EventRecord[] | null;
-  readonly violationsCount: number;
   readonly connectedCount: number | null;
   readonly canWrite: boolean;
   readonly reloadDestinations: () => Promise<void>;
 }) {
   const { fetchJson, mutateJson } = useStudio();
-  const [setupOpen, setSetupOpen] = useState(false);
-  const [breakdownMode, setBreakdownMode] = useState<"type" | "name">("type");
+  const [breakdownMode, setBreakdownMode] = useState<"type" | "name">("name");
   const [metrics, setMetrics] = useState<SourceMetricsResponse | null>(null);
   const [metricsUnavailable, setMetricsUnavailable] = useState(false);
+  const [metricsRevision, setMetricsRevision] = useState(0);
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
   const workspaceSourceIds = useMemo(() => sources.map((s) => s.id), [sources]);
@@ -464,7 +475,9 @@ function OverviewTab({
       `/api/studio/sources/${encodeURIComponent(source.id)}/metrics?hours=24`,
       controller.signal,
     )
-      .then(setMetrics)
+      .then((result) => {
+        if (!controller.signal.aborted) setMetrics(result);
+      })
       .catch(() => {
         if (!controller.signal.aborted) {
           setMetrics(null);
@@ -472,66 +485,13 @@ function OverviewTab({
         }
       });
     return () => controller.abort();
-  }, [fetchJson, source.id]);
-
-  const hourlyPoints: readonly SparklinePoint[] | null = useMemo(
-    () =>
-      metrics
-        ? metrics.hourly_24h.map((bucket) => ({
-            label: bucket.hour,
-            value: bucket.received,
-          }))
-        : null,
-    [metrics],
-  );
-
-  const hourlyByKind = useMemo(() => {
-    if (!metrics) return new Map<string, readonly number[]>();
-    return new Map<string, readonly number[]>([
-      [EVENT_KIND_LABEL.track, metrics.hourly_24h.map((b) => b.track)],
-      [EVENT_KIND_LABEL.page, metrics.hourly_24h.map((b) => b.page)],
-      [EVENT_KIND_LABEL.identify, metrics.hourly_24h.map((b) => b.identify)],
-      [EVENT_KIND_LABEL.screen, metrics.hourly_24h.map((b) => b.screen)],
-      [EVENT_KIND_LABEL.order, metrics.hourly_24h.map((b) => b.order)],
-    ]);
-  }, [metrics]);
+  }, [fetchJson, source.id, metricsRevision]);
 
   const mode = sourceCredentialMode(source);
   const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
 
-  const eventTypeBreakdown = useMemo(() => {
-    const counts = new Map<EventKind, number>();
-    const list = recentEvents ?? [];
-    for (const ev of list) {
-      const k = inferEventKind(ev);
-      counts.set(k, (counts.get(k) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([kind, count]) => ({
-        label: EVENT_KIND_LABEL[kind],
-        count,
-        share: list.length > 0 ? count / list.length : null,
-      }));
-  }, [recentEvents]);
-
-  const eventNameBreakdown = useMemo(() => {
-    const counts = new Map<string, number>();
-    const list = recentEvents ?? [];
-    for (const ev of list) {
-      counts.set(ev.event_name, (counts.get(ev.event_name) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 8)
-      .map(([name, count]) => ({
-        label: name,
-        count,
-        share: list.length > 0 ? count / list.length : null,
-      }));
-  }, [recentEvents]);
-
-  const activeRows = breakdownMode === "type" ? eventTypeBreakdown : eventNameBreakdown;
+  const latest = summary?.last_event_at ? metrics?.by_name?.filter(row => row.last_received_at === summary.last_event_at) : undefined;
+  const activeRows = (breakdownMode === "type" ? metrics?.by_type : metrics?.by_name) ?? [];
 
   const connectedDestinations = useMemo(
     () => (destinations ?? []).filter((d) => routingHas(destinationRouting(d), source.id)),
@@ -567,341 +527,170 @@ function OverviewTab({
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
-      {/* Collapsible quick-install snippet */}
-      {instructions ? (
-        <div className="rounded-ds-md border border-ds-line bg-ds-card">
-          <button
-            type="button"
-            aria-expanded={setupOpen}
-            onClick={() => setSetupOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-ds-foreground hover:bg-ds-subtle/60"
-          >
-            <span className="flex items-center gap-1.5">
-              {setupOpen ? (
-                <ChevronDown className="size-3.5 text-ds-muted" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="size-3.5 text-ds-muted" aria-hidden="true" />
-              )}
-              <span>Add Connections to {humanizeSourceName(source.name, source.kind)}</span>
-            </span>
-            <span className="aui-mono hidden text-[0.6875rem] text-ds-muted sm:inline">
-              {instructions.endpoint}
-            </span>
-          </button>
-          {setupOpen ? (
-            <div className="space-y-3 border-t border-ds-line p-4">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <CopyRow label="Source ID" value={source.id} />
-                <CopyRow label="Endpoint" value={instructions.endpoint} />
-              </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[0.6875rem] font-medium text-ds-muted">Ingest snippet</span>
-                  <CopyButton value={instructions.snippet} label="Copy snippet" />
-                </div>
-                <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-                  {instructions.snippet}
-                </pre>
-                <p className="text-[0.6875rem] text-ds-muted">{instructions.note}</p>
-              </div>
-            </div>
-          ) : null}
+    <div className="flex min-w-0 flex-col gap-4">
+      {metricsUnavailable ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-sm">
+          <AlertTriangle className="size-4 shrink-0 text-ds-danger" aria-hidden="true" />
+          <span className="flex-1 font-medium">Could not load source figures</span>
+          <Button variant="secondary" size="sm" onClick={() => {
+            setMetricsUnavailable(false);
+            setMetricsRevision((revision) => revision + 1);
+          }}>Try again</Button>
         </div>
-      ) : null}
-
-      {/* Segment-style Ingest Funnel Flow Strip */}
-      <section aria-label="Source ingest flow" className="grid min-w-0 items-center gap-3 md:grid-cols-[1fr_auto_1fr_auto_1fr]">
-        <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-4">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <div className="text-xs font-medium text-ds-muted">Successfully received (24h)</div>
-              <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
-                {summary ? formatCount(summary.events_24h) : metrics ? formatCount(metrics.total_24h) : "-"}
-              </div>
-            </div>
-            {metrics ? (
-              <MiniSparkline
-                values={metrics.hourly_24h.map((b) => b.received)}
-                label="24-hour received events"
-                className="mt-1 h-6 w-20"
-              />
-            ) : null}
-          </div>
-          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
-            {summary ? `${formatCount(summary.events_total)} total · last ${formatRelativeTime(summary.last_event_at)}` : "-"}
-          </div>
+      ) : <MetricStrip
+        label="Source"
+        className="[&_dd>.aui-num]:text-[18px] [&_dd>.aui-num]:leading-6 [&>div]:gap-0.5 [&>div]:px-4"
+        items={[
+          {
+            label: "Received, 24 h",
+            value: summary?.events_24h ?? metrics?.total_24h,
+            caption: summary ? formatCount(summary.events_total) + " total" : undefined,
+          },
+          { label: "Did not match the rules", value: metrics?.did_not_match, caption: metrics?.did_not_match == null ? undefined : formatCount(metrics.did_not_match) + " reported rule misses in 24 h" },
+          {
+            label: "Last event",
+            caption: latest?.length === 1 && latest[0] ? eventLabel(latest[0].label) : undefined,
+            value: summary
+              ? summary.last_event_at
+                ? formatRelativeTime(summary.last_event_at)
+                : "Never"
+              : null,
+          },
+        ]}
+      />}
+      {destinationsError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2">
+          {destinationsError}
+          <Button variant="secondary" size="sm" onClick={() => void reloadDestinations()}>Try again</Button>
         </div>
-
-        <div className="hidden justify-center text-ds-dim md:flex" aria-hidden="true">
-          <ArrowRight className="size-4" />
+      ) : (
+        <>
+          <DataTable
+            label="Destinations"
+            rows={destinations ?? []}
+            rowId={(d) => d.id}
+            rowLabel={(d) => d.name}
+            rowHref={(d) => "/destinations/" + encodeURIComponent(d.id)}
+            state={!destinations ? "loading" : destinations.length ? "ready" : "empty"}
+            columns={[
+              {
+                id: "name",
+                phone: "primary",
+                label: "Sends to",
+                width: "48%",
+                cell: (d) => <ProviderName kind={d.type} name={d.name} description={humanizeDestinationType(d.type) + (destinationRouting(d).kind === "all" ? " · All sources" : "")} />,
+              },
+              {
+                id: "delivered",
+                phone: "value",
+                label: "Success¹",
+                align: "right",
+                cell: (d) => formatRate(destSummaryById.get(d.id)?.success_rate_24h),
+              },
+              {
+                id: "failed",
+                phone: "secondary",
+                label: "Failed¹",
+                align: "right",
+                cell: (d) =>
+                  destSummaryById.has(d.id) ? (
+                    <>
+                      {formatCount(destSummaryById.get(d.id)?.failed_24h)}
+                      <span className="lg:hidden"> failed</span>
+                    </>
+                  ) : (
+                    "—"
+                  ),
+              },
+              {
+                id: "status",
+                phone: "state",
+                label: "Status",
+                cell: (d) => <DestinationStatus destination={d} />,
+              },
+              {
+                id: "routing",
+                label: "From " + humanizeSourceName(source.name, source.kind),
+                phone: "extra",
+                align: "right",
+                width: "11rem",
+                cell: (d) => (
+                  <div className="grid justify-items-end gap-1">
+                    <Switch
+                      aria-label={"Sends from this source to " + d.name}
+                      checked={routingHas(destinationRouting(d), source.id)}
+                      disabled={!canWrite || pending.has(d.id)}
+                      title={canWrite ? undefined : READ_ONLY_HINT}
+                      onCheckedChange={(v) => void toggle(d, v)}
+                    />
+                    {rowErrors[d.id] && <span role="alert">{rowErrors[d.id]}</span>}
+                  </div>
+                ),
+              },
+            ]}
+            compactColumns={["name", "failed", "status", "routing"]}
+          />
+          <p className="text-[13px] text-ds-muted">
+            ¹ Destination success and failures cover all sources in the last 24 hours.
+          </p>
+        </>
+      )}
+      {metricsUnavailable ? (
+        <div className="flex justify-end gap-5 rounded-ds-sm border border-ds-line px-3 py-2 text-xs font-medium text-ds-muted [&>span:first-child]:mr-auto" aria-hidden="true">
+          <span>Event</span><span>Received, 24 h</span><span>Did not match</span><span>Last received</span>
         </div>
-
-        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-4">
-          <div className="text-xs font-medium text-ds-muted">Contract violations</div>
-          <div className={`aui-num mt-1 text-2xl font-semibold tracking-tight ${violationsCount > 0 ? "text-ds-danger" : "text-ds-foreground"}`}>
-            {formatCount(violationsCount)}
-          </div>
-          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
-            Rate limit: {formatCount(source.rate_limit_per_minute)}/min
-          </div>
-        </div>
-
-        <div className="hidden justify-center text-ds-dim md:flex" aria-hidden="true">
-          <ArrowRight className="size-4" />
-        </div>
-
-        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-4">
-          <div className="text-xs font-medium text-ds-muted">Eligible routes</div>
-          <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
-            {formatCount(connectedCount)}
-          </div>
-          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
-            {formatCount(enabledConnected)} enabled · {formatCount(disabledConnected)} disabled
-          </div>
-        </div>
-      </section>
-
-      {/* Event Breakdown Card (Event type | Event name) */}
-      <Card className="min-w-0">
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle>Events received from {humanizeSourceName(source.name, source.kind)}</CardTitle>
-            <CardDescription>
-              Distribution across the latest <span className="aui-num">{formatCount(recentEvents?.length ?? 0)}</span> events from this source.
-            </CardDescription>
-          </div>
-          <div role="tablist" aria-label="Breakdown dimension" className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5">
-            {(
-              [
-                { id: "type", label: "Event type" },
-                { id: "name", label: "Event name" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="tab"
-                aria-selected={breakdownMode === opt.id}
-                onClick={() => setBreakdownMode(opt.id)}
-                className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-                  breakdownMode === opt.id
-                    ? "bg-ds-card text-ds-foreground shadow-sm"
-                    : "text-ds-muted hover:text-ds-foreground"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          {!metricsUnavailable ? (
-            <div className="rounded-ds-sm border border-ds-line bg-ds-subtle/30 p-3.5">
-              <SparklineChart
-                data={hourlyPoints}
-                primaryLabel="Received events"
-                emptyText="No hourly ingest recorded for this source in the last 24 hours."
-              />
-            </div>
-          ) : null}
-          {recentEvents === null ? (
-            <p className="text-xs text-ds-muted">Loading recent event distribution…</p>
-          ) : activeRows.length === 0 ? (
-            <p className="text-xs text-ds-muted">No recent events recorded for this source yet.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[28rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line text-ds-muted">
-                    <th className="py-2 pr-3 font-medium">
-                      {breakdownMode === "type" ? "Event type" : "Event name"}
-                    </th>
-                    <th className="py-2 pr-3 font-medium">
-                      {breakdownMode === "type" ? "24h trend & share" : "Share of recent events"}
-                    </th>
-                    <th className="py-2 text-right font-medium">Event count</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft">
-                  {activeRows.map((row) => {
-                    const trendSeries = breakdownMode === "type" ? hourlyByKind.get(row.label) : undefined;
-                    return (
-                      <tr key={row.label}>
-                        <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.label}</td>
-                        <td className="py-2.5 pr-3">
-                          <div className="flex items-center gap-3">
-                            {trendSeries ? (
-                              <MiniSparkline
-                                values={trendSeries}
-                                label={`${row.label} 24-hour trend`}
-                                className="h-4 w-20"
-                              />
-                            ) : (
-                              <div className="h-1.5 w-32 overflow-hidden rounded-full bg-ds-subtle">
-                                <div
-                                  className="h-full rounded-full bg-ds-accent"
-                                  style={{ width: `${row.share !== null ? Math.max(4, Math.round(row.share * 100)) : 0}%` }}
-                                />
-                              </div>
-                            )}
-                            <span className="aui-num text-[0.6875rem] text-ds-muted">
-                              {formatRate(row.share)} of events
-                            </span>
-                          </div>
-                        </td>
-                        <td className="aui-num py-2.5 text-right font-medium text-ds-foreground">
-                          {formatCount(row.count)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+      ) : <>
+      {!destinations?.length && <Link className="text-sm hover:underline" href={canWrite ? "/destinations?add=1" : "/destinations"}>
+          {canWrite ? "Add destination" : "Destinations"}
+        </Link>}
+      <DataTable
+        label="Received events"
+        rows={activeRows}
+        rowId={(row) => row.label}
+        state={!metrics ? "loading" : activeRows.length ? "ready" : "empty"}
+        message={
+          !metrics?.by_name ? "Event counts by name are not available." : "No events received in this period."}
+        columns={[
+          { id: "event", width: "57%", phone: "primary", label: breakdownMode === "type" ? "Type" : "Event",
+            cell: (row) => <span className="block truncate font-medium" title={eventLabel(row.label)} tabIndex={0}>{eventLabel(row.label)}</span> },
+          { id: "count", phone: "value", label: "Received, 24 h", align: "right",
+            cell: (row) => formatCount(row.received) },
+          { id: "misses", phone: "state", label: "Did not match", align: "right",
+            cell: (row) => formatCount(row.did_not_match) },
+          { id: "last", phone: "secondary", label: "Last received",
+            cell: (row) => <span className="text-ds-muted">{formatRelativeTime(row.last_received_at)}</span> },
+        ]}
+      />
+      </>}
+      <Disclosure summary="For developers">
+        <div className="space-y-3">
+          <label className="grid gap-1">Group events
+            <SelectField value={breakdownMode} options={[
+              { value: "name", label: "By name" }, { value: "type", label: "By type" },
+            ]} onValueChange={(value) => setBreakdownMode(value === "type" ? "type" : "name")} />
+          </label>
+          {connectedCount !== null && <p>{formatCount(connectedCount)} connected destinations, {enabledConnected} on and {disabledConnected} off</p>}
+          <CopyRow label="Source ID" value={source.id} />
+          {instructions && (
+            <>
+              <CopyRow label="Endpoint" value={instructions.endpoint} />
+              <CopyButton value={instructions.snippet} label="Copy install code" />
+              <pre className="whitespace-pre-wrap break-all text-xs">{instructions.snippet}</pre>
+              <p>{instructions.note}</p>
+            </>
           )}
-        </CardContent>
-      </Card>
-
-      {/* Bottom Destinations Table with 24h Delivery Metrics + Connect/Disconnect Switch */}
-      <Card className="min-w-0">
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <CardTitle>Destinations</CardTitle>
-            <CardDescription className="aui-num">
-              {formatCount(enabledConnected)} Enabled, {formatCount(disabledConnected)} Disabled connected to this source
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
-            <Link
-              href="/destinations?add=1"
-              className="inline-flex items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
-            >
-              <span>Add Destination</span>
-            </Link>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {destinationsError ? (
-            <p role="alert" className="text-xs text-ds-danger">
-              {destinationsError}
-            </p>
+          {metrics?.hourly_24h.length ? (
+            <Chart
+              kind="bars"
+              label="Events by hour"
+              data={metrics.hourly_24h.map((b) => ({ label: b.hour, value: b.received }))}
+            />
           ) : null}
-          {destinations === null && !destinationsError ? (
-            <p className="text-xs text-ds-muted">Loading destinations…</p>
-          ) : destinations && destinations.length === 0 ? (
-            <p className="text-xs text-ds-muted">No destinations in this workspace yet.</p>
-          ) : destinations ? (
-            <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
-              <table className="w-full min-w-[44rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
-                    <th className="py-2.5 pl-4 pr-3">Name</th>
-                    <th className="py-2.5 pr-3">Delivery metrics (24h)</th>
-                    <th className="py-2.5 pr-3">Status</th>
-                    <th className="py-2.5 pr-4 text-right">Route this source</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft bg-ds-card">
-                  {destinations.map((dest) => {
-                    const routing = destinationRouting(dest);
-                    const connected = routingHas(routing, source.id);
-                    const destSum = destSummaryById.get(dest.id);
-                    const busy = pending.has(dest.id);
-                    const rowError = rowErrors[dest.id];
-                    return (
-                      <Fragment key={dest.id}>
-                        <tr className="hover:bg-ds-subtle/40">
-                          <td className="py-3 pl-4 pr-3">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Link
-                                href={`/destinations/${encodeURIComponent(dest.id)}`}
-                                className="font-medium text-ds-accent hover:underline"
-                              >
-                                {dest.name}
-                              </Link>
-                              {routing.kind === "all" ? <Badge tone="neutral">All sources</Badge> : null}
-                              {dest.test_mode ? <Badge tone="warn">Test mode</Badge> : null}
-                            </div>
-                            <div className="text-[0.6875rem] text-ds-muted">
-                              {humanizeDestinationType(dest.type)}
-                            </div>
-                          </td>
-                          <td className="py-3 pr-3">
-                            {!dest.enabled ? (
-                              <span className="text-ds-muted">Destination is disabled</span>
-                            ) : destSum ? (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge tone="ok" className="aui-num">
-                                  {formatCount(destSum.delivered_24h)} accepted
-                                  {destSum.uncertain_24h > 0 && ` · ${formatCount(destSum.uncertain_24h)} uncertain`}
-                                </Badge>
-                                <Badge tone={destSum.failed_24h > 0 ? "err" : "neutral"} className="aui-num">
-                                  {formatCount(destSum.failed_24h)} failed
-                                </Badge>
-                              </div>
-                            ) : (
-                              <span className="text-ds-muted">-</span>
-                            )}
-                          </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
-                            <StatusPill
-                              status={
-                                dest.needs_reauth
-                                  ? "reauth"
-                                  : dest.paused_reason
-                                    ? "paused"
-                                    : dest.enabled
-                                      ? "active"
-                                      : "disabled"
-                              }
-                              label={
-                                dest.needs_reauth
-                                  ? "Needs reauth"
-                                  : dest.paused_reason
-                                    ? "Paused"
-                                    : dest.enabled
-                                      ? "Enabled"
-                                      : "Disabled"
-                              }
-                            />
-                          </td>
-                          <td className="py-3 pr-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-2">
-                              <span className="text-[0.6875rem] text-ds-muted">
-                                {busy ? "Saving…" : connected ? "Connected" : "Off"}
-                              </span>
-                              <Switch
-                                checked={connected}
-                                disabled={!canWrite || busy}
-                                aria-label={`${connected ? "Disconnect" : "Connect"} ${dest.name}`}
-                                title={canWrite ? undefined : READ_ONLY_HINT}
-                                onCheckedChange={(next) => void toggle(dest, next)}
-                              />
-                            </div>
-                          </td>
-                        </tr>
-                        {rowError ? (
-                          <tr>
-                            <td colSpan={4} className="bg-ds-danger-soft px-4 py-1.5 text-[0.6875rem] text-ds-danger">
-                              {rowError}
-                            </td>
-                          </tr>
-                        ) : null}
-                      </Fragment>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-        </CardContent>
-      </Card>
+        </div>
+      </Disclosure>
     </div>
   );
 }
-
 function CopyRow({ label, value }: { readonly label: string; readonly value: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -924,23 +713,25 @@ function DebuggerTab({
   source,
   destinations,
   violations,
+  rulesAvailable,
+  onClose,
   onViewInSchema,
 }: {
   readonly source: SourceRecord;
   readonly destinations: readonly DestinationRecord[];
   readonly violations: readonly TrackingViolationRecord[];
+  readonly rulesAvailable: boolean;
+  readonly onClose: () => void;
   readonly onViewInSchema: (eventName: string) => void;
 }) {
   const [live, setLive] = useState(true);
-  const { events, loading, error, selected: selectedKey, select: setSelectedKey,
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const { events, loading, error,
     refresh: load, fetchEventLog, streamMode, notice } = useEventFeed({ sourceId: source.id, limit: 150, live });
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [search, setSearch] = useState("");
   const destinationMap = useMemo(
-    () =>
-      new Map(
-        destinations.map((d) => [d.id, { name: d.name, type: d.type }] as const),
-      ),
+    () => new Map(destinations.map((d) => [d.id, { name: d.name, type: d.type, needsReauth: d.needs_reauth }] as const)),
     [destinations],
   );
 
@@ -955,23 +746,6 @@ function DebuggerTab({
     return map;
   }, [violations, source.id]);
 
-  const kindCounts = useMemo(() => {
-    const counts: Record<"all" | EventKind, number> = {
-      all: 0,
-      track: 0,
-      page: 0,
-      identify: 0,
-      screen: 0,
-      group: 0,
-      order: 0,
-    };
-    for (const ev of events ?? []) {
-      counts.all += 1;
-      counts[inferEventKind(ev)] += 1;
-    }
-    return counts;
-  }, [events]);
-
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return (events ?? []).filter((ev) => {
@@ -984,29 +758,104 @@ function DebuggerTab({
   }, [events, kindFilter, search]);
 
   const selected = useMemo(
-    () => filtered.find((ev) => String(ev.id) === selectedKey) ?? filtered[0] ?? null,
+    () => filtered.find((ev) => String(ev.id) === selectedKey) ?? null,
     [filtered, selectedKey],
   );
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      {notice ? (
-        <p role="status" className="text-xs text-ds-muted">
-          {notice}
-        </p>
-      ) : null}
+    <>
+      {notice && <p role="status" className="text-[13px] text-ds-muted">{notice}</p>}
       {error ? (
-        <p role="alert" className="text-xs text-ds-danger">
-          {error}
-        </p>
+        <div role="alert" className="flex flex-wrap items-center gap-2">
+          <p className="text-xs text-ds-danger">{error}</p>
+          <Button size="sm" variant="secondary" onClick={() => void load()}>Try again</Button>
+        </div>
       ) : null}
 
-      <ListDetailSplit
-        label="Events"
-        toolbar={
-          <>
-            {/* Toolbar: Live | Pause + Search + Event Type chips + Full Debugger link */}
-            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+        <div role="group" aria-label="Filter by event type" className="flex flex-wrap gap-1">
+          {SOURCE_DEBUGGER_KINDS.slice(0, 4).map(k => (
+            <button key={k} type="button" aria-pressed={kindFilter === k} onClick={() => setKindFilter(k)}
+              className="cursor-pointer rounded-ds-sm px-2.5 py-1 text-[13px] text-ds-muted aria-pressed:bg-ds-subtle aria-pressed:font-medium aria-pressed:text-ds-foreground">
+              {k === "all" ? "All" : k === "track" ? "Actions" : k === "page" ? "Page views" : "People"}
+            </button>
+          ))}
+        </div>
+              <div className="relative min-w-0 w-70 max-w-full">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
+                  aria-hidden="true"
+                />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search recent events"
+                  aria-label="Search source events"
+                  className="border-ds-line! pl-8"
+                />
+              </div>
+
+      </div>
+            {search.trim() && events !== null ? (
+              <p role="status" className="text-xs text-ds-muted">
+                {formatCount(filtered.length)} {filtered.length === 1 ? "event matches" : "events match"}
+              </p>
+            ) : null}
+      <ListDetailSplit label="Events"
+        list={
+          <div className="grid overflow-hidden rounded-ds-md border border-ds-line [&>div]:rounded-none! [&>div]:border-0!">
+            <DataTable<EventRecord>
+              label="Recent events"
+              state={loading ? "loading" : !filtered.length ? "empty" : "ready"}
+              message={events?.length ? "No events match these filters." : "Waiting for events from this source."}
+              loadingRows={5}
+              rows={filtered}
+              rowId={(event) => String(event.id)}
+              rowLabel={(event) => eventLabel(event.event_name)}
+              currentId={selected ? String(selected.id) : undefined}
+              onOpen={(event) => setSelectedKey(String(event.id))}
+              columns={[
+                { id: "event", width: selected ? "26%" : "34%", label: "Event", phone: "primary", cell: (event) => <>
+                  {eventLabel(event.event_name)}
+                  {event.deliveries.some((d) => ["dead", "dropped", "failed"].includes(d.status)) &&
+                    <span className="ml-2 text-xs text-ds-muted">Delivery failed</span>}
+                </> },
+                { id: "type", width: selected ? "19%" : "17%", label: "Type", phone: "secondary", cell: (event) => { const kind = inferEventKind(event); return kind === "track" ? "Action" : kind === "page" ? "Page view" : kind === "identify" ? "Person" : EVENT_KIND_LABEL[kind]; } },
+                { id: "received", label: "Received", phone: "value", cell: (event) => formatTimestamp(event.received_at) },
+                { id: "rule", label: "Rule", phone: "state", cell: (event) => {
+                  if (!rulesAvailable) return <Badge tone="warn">Rules unavailable</Badge>;
+                  const issues = violationsByEventId.get(event.event_id) ?? [];
+                  if (issues.some((row) => row.action_taken === "quarantine" || row.action_taken === "quarantined")) return <Badge tone="warn">Held by a rule</Badge>;
+                  if (issues.some((row) => ["block", "blocked", "dropped"].includes(row.action_taken))) return <Badge tone="err">Blocked by a rule</Badge>;
+                  return issues.length ? <Badge tone="warn">Rule issue noted</Badge> : <Badge tone="ok">Received</Badge>;
+                } },
+              ]}
+            />
+            {!!events?.length && <p className="border-t border-ds-line px-4 py-3.5 text-[13px] text-ds-muted">
+              Up to 150 recent events from {humanizeSourceName(source.name, source.kind)}
+            </p>}
+          </div>
+        }
+        detail={
+          selected ? (
+            <EventPayloadInspector
+              key={String(selected.id)}
+              event={selected}
+              sourceName={humanizeSourceName(source.name, source.kind)}
+              sourceKind={source.kind}
+              destinationMap={destinationMap}
+              violations={violationsByEventId.get(selected.event_id)}
+              onViewInSchema={onViewInSchema}
+              fetchEventLog={fetchEventLog}
+            />
+          ) : null
+        }
+      />
+      <DialogFooter>
+        <Popover>
+          <PopoverTrigger asChild><Button size="sm" variant="ghost" className="mr-auto">{kindFilter === "order" || kindFilter === "screen" || kindFilter === "group" ? EVENT_KIND_LABEL[kindFilter] : live ? "More" : "Paused"}</Button></PopoverTrigger>
+          <PopoverContent className="grid gap-2 p-3">
+            {SOURCE_DEBUGGER_KINDS.slice(4).map(k => k !== "all" && <Button key={k} size="sm" variant="ghost" aria-pressed={kindFilter === k} onClick={() => setKindFilter(k)}>{EVENT_KIND_LABEL[k]}</Button>)}
               <div
                 role="group"
                 aria-label="Live stream toggle"
@@ -1026,7 +875,9 @@ function DebuggerTab({
                     {live ? (
                       <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
                     ) : null}
-                    <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
+                    <span
+                      className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`}
+                    />
                   </span>
                   <span>
                     {live
@@ -1052,21 +903,13 @@ function DebuggerTab({
                 </button>
               </div>
 
-              <div className="relative min-w-0 flex-1 basis-56">
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
-                  aria-hidden="true"
-                />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search events…"
-                  aria-label="Search source events"
-                  className="pl-8"
-                />
-              </div>
-
-              <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading} className="gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void load()}
+                disabled={loading}
+                className="gap-1.5"
+              >
                 <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
                 <span>Refresh</span>
               </Button>
@@ -1078,118 +921,17 @@ function DebuggerTab({
                 <span>Full Debugger</span>
                 <ArrowUpRight className="size-3.5" aria-hidden="true" />
               </Link>
-            </div>
-            {/* Event Type Chips: All | Track | Page | Identify | Screen | Group | Order */}
-            <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
-              {SOURCE_DEBUGGER_KINDS.map((k) => {
-                const active = kindFilter === k;
-                return (
-                  <button
-                    key={k}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setKindFilter(k)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
-                        : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-                    } ${kindCounts[k] === 0 && !active && k !== "all" ? "max-xl:hidden" : ""}`}
-                  >
-                    <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
-                    <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
-                  </button>
-                );
-              })}
-            </div>
-            {search.trim() && (!loading || events.length > 0) ? (
-              <p role="status" className="text-xs text-ds-muted">
-                {formatCount(filtered.length)} {filtered.length === 1 ? "event matches" : "events match"}
-              </p>
-            ) : null}
-          </>
-        }
-        list={
-          loading && !events.length ? (
-            <p className="px-3.5 py-8 text-xs text-ds-muted">Loading live events…</p>
-          ) : filtered.length === 0 ? (
-            <p className="px-3.5 py-10 text-center text-xs text-ds-muted">
-              {events.length === 0
-                ? "Waiting for events to flow through this source…"
-                : "No events match your search or type filter."}
-            </p>
-          ) : (
-            <ul className="divide-y divide-ds-line-soft">
-              {filtered.map((ev) => {
-                const key = String(ev.id);
-                const active = selected !== null && String(selected.id) === key;
-                const kind = inferEventKind(ev);
-                const vCount = violationsByEventId.get(ev.event_id)?.length ?? 0;
-                const failed = ev.deliveries.some(
-                  (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
-                );
-                return (
-                  <li key={key}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedKey(key)}
-                      aria-pressed={active}
-                      className={`flex w-full min-w-0 cursor-pointer items-center justify-between gap-2.5 px-3.5 py-2.5 text-left text-xs transition-colors ${
-                        active ? "bg-ds-accent-soft" : "hover:bg-ds-subtle"
-                      }`}
-                    >
-                      <span className="flex min-w-0 flex-1 items-center gap-2">
-                        {vCount > 0 || failed ? (
-                          <AlertTriangle
-                            className="size-3.5 shrink-0 text-ds-danger"
-                            aria-label={vCount > 0 ? "Violation" : "Delivery failed"}
-                          />
-                        ) : (
-                          <CheckCircle2
-                            className="size-3.5 shrink-0 text-ds-accent"
-                            aria-label="Received"
-                          />
-                        )}
-                        <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
-                          {EVENT_KIND_UPPER[kind]}
-                        </span>
-                        <span className="truncate font-medium text-ds-foreground">
-                          {formatDebuggerEventTitle(ev)}
-                        </span>
-                      </span>
-                      <span className="aui-num shrink-0 text-[0.6875rem] text-ds-muted">
-                        {formatDebuggerTimestamp(ev.received_at)}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )
-        }
-        detail={
-          selected ? (
-          <EventPayloadInspector
-            key={String(selected.id)}
-            event={selected}
-            sourceName={humanizeSourceName(source.name, source.kind)}
-            sourceKind={source.kind}
-            destinationMap={destinationMap}
-            violations={violationsByEventId.get(selected.event_id)}
-            onViewInSchema={onViewInSchema}
-            fetchEventLog={fetchEventLog}
-          />
-        ) : (
-          <p className="px-4 py-16 text-center text-xs text-ds-muted">
-            {filtered.length === 0 ? "No event selected." : "Select an event to see its payload, violations and deliveries."}
-            </p>
-        )
-        }
-      />
-    </div>
+          </PopoverContent>
+        </Popover>
+        <Button size="sm" variant="secondary" onClick={onClose}>Close</Button>
+        {selected && <Link className={LINK_BUTTON.primary}
+          href={`/debugger?source=${encodeURIComponent(source.id)}&event_id=${encodeURIComponent(selected.event_id)}`}>Open in Activity</Link>}
+      </DialogFooter>
+    </>
   );
 }
 
-/* ── Schema tab (Segment-style Track/Identify/Page/Screen/Group sub-tabs + expandable field-shape tree table + CSV) ── */
+/* Observed event and field samples */
 
 interface ObservedPropertyShape {
   readonly name: string;
@@ -1280,6 +1022,9 @@ function observeEventShapes(events: readonly EventRecord[]): readonly ObservedEv
 }
 
 function SchemaTab({
+  source,
+  showDailyCounts = false,
+  onRecent,
   sourceId,
   connectedDestinationsCount,
   initialEventFilter,
@@ -1287,27 +1032,44 @@ function SchemaTab({
   readonly sourceId: string;
   readonly connectedDestinationsCount: number | null;
   readonly initialEventFilter: string;
+  readonly source: SourceRecord;
+  readonly showDailyCounts?: boolean;
+  readonly onRecent?: () => void;
 }) {
   const { fetchJson } = useStudio();
   const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
   const [schemas, setSchemas] = useState<SchemasResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [schemasError, setSchemasError] = useState<string | null>(null);
+  const [daily, setDaily] = useState<SourceMetricsResponse | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [dailyFailed, setDailyFailed] = useState(false);
+  const retry = () => setRevision((current) => current + 1);
   const [kindTab, setKindTab] = useState<"all" | "track" | "identify" | "page" | "screen" | "group">("all");
   const [search, setSearch] = useState(initialEventFilter);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(
-    () => (initialEventFilter ? new Set([initialEventFilter]) : new Set()),
-  );
-
+  const [selection, setSelection] = useState(initialEventFilter);
   useEffect(() => {
-    if (initialEventFilter) {
-      setSearch(initialEventFilter);
-      setExpanded(new Set([initialEventFilter]));
-    }
+    setSearch(initialEventFilter);
+    setSelection(initialEventFilter);
   }, [initialEventFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
+    setError(null);
+    setSchemasError(null);
+    setDailyFailed(false);
+    if (showDailyCounts) {
+      void fetchJson<SourceMetricsResponse>(
+        `/api/studio/sources/${encodeURIComponent(sourceId)}/metrics?hours=24`, controller.signal,
+      ).then((result) => {
+        if (!controller.signal.aborted) setDaily(result);
+      }).catch(() => {
+        if (!controller.signal.aborted) {
+          setDaily(null);
+          setDailyFailed(true);
+        }
+      });
+    }
     fetchJson<readonly EventRecord[]>(
       `/api/studio/events?source_id=${encodeURIComponent(sourceId)}&limit=200`,
       controller.signal,
@@ -1322,8 +1084,10 @@ function SchemaTab({
         if (!controller.signal.aborted) setSchemasError(errorMessage(err, "Failed to load tracking plans."));
       });
     return () => controller.abort();
-  }, [fetchJson, sourceId]);
+  }, [fetchJson, sourceId, showDailyCounts, revision]);
 
+  const byName = new Map(daily?.source_id === sourceId && daily.window_hours === 24
+    ? daily.by_name?.map((entry) => [entry.label, entry]) : []);
   const observed = useMemo(() => observeEventShapes(events ?? []), [events]);
   const activePlans = useMemo(
     () => (schemas?.tracking_plans ?? []).filter((plan) => plan.status === "active"),
@@ -1338,6 +1102,7 @@ function SchemaTab({
     const map = new Map<string, number>();
     for (const v of schemas?.violations ?? []) {
       if (v.source_id && v.source_id !== sourceId) continue;
+      if (!["block", "blocked", "drop", "dropped"].includes(v.action_taken)) continue;
       map.set(v.event_name, (map.get(v.event_name) ?? 0) + 1);
     }
     return map;
@@ -1358,25 +1123,44 @@ function SchemaTab({
     });
   }, [observed, kindTab, search]);
 
-  const toggleExpand = (name: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
+  const selected = filtered.find((row) => row.name === selection) ?? filtered[0];
 
   const downloadCsv = () => {
     const rows = [
-      ["event_name", "type", "property_name", "observed_types", "allowed_count", "blocked_count", "last_seen"].join(","),
+      [
+        "event_name",
+        "type",
+        "property_name",
+        "observed_types",
+        "allowed_count",
+        "blocked_count",
+        "last_seen",
+      ].join(","),
     ];
     for (const ev of filtered) {
-      const blocked = violationsByName.get(ev.name) ?? 0;
-      rows.push([formatCsvCell(ev.name), formatCsvCell(ev.kind), formatCsvCell(""), formatCsvCell(""), ev.count, blocked, formatCsvCell(ev.lastSeen)].join(","));
+      const blocked = schemas ? violationsByName.get(ev.name) ?? 0 : "";
+      rows.push(
+        [
+          formatCsvCell(ev.name),
+          formatCsvCell(ev.kind),
+          formatCsvCell(""),
+          formatCsvCell(""),
+          ev.count,
+          blocked,
+          formatCsvCell(ev.lastSeen),
+        ].join(","),
+      );
       for (const prop of ev.properties) {
         rows.push(
-          [formatCsvCell(ev.name), formatCsvCell(ev.kind), formatCsvCell(prop.name), formatCsvCell(prop.types.join("|")), prop.count, 0, formatCsvCell(ev.lastSeen)].join(","),
+          [
+            formatCsvCell(ev.name),
+            formatCsvCell(ev.kind),
+            formatCsvCell(prop.name),
+            formatCsvCell(prop.types.join("|")),
+            prop.count,
+            "",
+            formatCsvCell(ev.lastSeen),
+          ].join(","),
         );
       }
     }
@@ -1389,241 +1173,83 @@ function SchemaTab({
     URL.revokeObjectURL(url);
   };
 
-  const coverageKnown = schemas !== null && activePlans.length > 0;
-  const totalAllowed = filtered.reduce((sum, r) => sum + r.count, 0);
-  const totalBlocked = filtered.reduce((sum, r) => sum + (violationsByName.get(r.name) ?? 0), 0);
-
   return (
-    <Card className="min-w-0">
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <CardTitle>Source Schema</CardTitle>
-          <CardDescription>
-            Observed events and property shapes from the latest <span className="aui-num">200</span> events.
-            Click any event row to inspect its field schema.
-          </CardDescription>
+    <div className="grid gap-5">
+      <PageActions
+        title={humanizeSourceName(source.name, source.kind)}
+        back={{ label: "Sources", href: "/sources" }}
+        titleBadge={source.disabled ? <Badge tone="idle">Off</Badge> : undefined}
+      >
+        {onRecent && <Button variant="secondary" size="sm" onClick={onRecent}>Recent events</Button>}
+        <Button variant="secondary" size="sm" disabled={!filtered.length} onClick={downloadCsv}>Download CSV</Button>
+      </PageActions>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <FilterChips label="Event category" value={kindTab} onValueChange={setKindTab}
+          options={([
+            { value: "all", label: "All" },
+            { value: "track", label: "Actions" },
+            { value: "page", label: "Page views" },
+            { value: "identify", label: "People" },
+            { value: "screen", label: "Screen" },
+            { value: "group", label: "Group" },
+          ] as const).filter(({ value }) => value !== "screen" && value !== "group" ||
+            value === kindTab || observed.some((row) => row.kind === value))} />
+        <div className="relative w-full sm:w-[300px]">
+          <Search aria-hidden className="absolute left-3 top-3 size-3.5 text-ds-muted" />
+          <Input className="w-full pl-9" type="search" value={search} onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search events and fields" aria-label="Search schema events" />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={filtered.length === 0}
-            onClick={downloadCsv}
-            className="gap-1.5"
-          >
-            <Download className="size-3.5" aria-hidden="true" />
-            <span>Download CSV</span>
-          </Button>
-          <Link
-            href="/schemas"
-            className="inline-flex items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
-          >
-            <span>Manage Tracking Plans</span>
-          </Link>
-        </div>
-      </CardHeader>
-
-      <CardContent className="space-y-4">
-        {/* Sub-tabs: All | Track | Identify | Page | Screen | Group + summary totals */}
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-ds-line pb-3">
-          <div role="tablist" aria-label="Schema event category" className="inline-flex flex-wrap gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5">
-            {(
-              [
-                { id: "all", label: "All" },
-                { id: "track", label: "Track" },
-                { id: "identify", label: "Identify" },
-                { id: "page", label: "Page" },
-                { id: "screen", label: "Screen" },
-                { id: "group", label: "Group" },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={kindTab === t.id}
-                onClick={() => setKindTab(t.id)}
-                className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-                  kindTab === t.id
-                    ? "bg-ds-card text-ds-foreground shadow-sm"
-                    : "text-ds-muted hover:text-ds-foreground"
-                }`}
-              >
-                {t.label}
-              </button>
+      </div>
+      {(schemasError || dailyFailed) && <div role="alert" className="flex flex-wrap items-center gap-2">
+        {schemasError} {dailyFailed && "Could not load daily counts."}
+        <Button size="sm" variant="secondary" onClick={retry}>Try again</Button>
+      </div>}
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_min(40%,420px)]">
+        <DataTable label="Observed events" onRetry={retry} rows={filtered} rowId={(row) => row.name}
+          state={error ? "failed" : !events ? "loading" : filtered.length ? "ready" : "empty"}
+          message={error ?? "No observed events match."} currentId={selected?.name} onOpen={(row) => setSelection(row.name)}
+          columns={[
+            { id: "event", label: "Event", width: "38%", phone: "primary", cell: (row) => eventLabel(row.name) },
+            { id: "count", align: "right", label: showDailyCounts ? "Count, 24 h" : "Count in sample", phone: "value", cell: (row) => {
+              const count = showDailyCounts ? byName.get(row.name)?.received : row.count;
+              return count == null ? "—" : formatCount(count);
+            } },
+            { id: "last", label: "Last seen", phone: "secondary", cell: (row) => formatRelativeTime(row.lastSeen) },
+            ...(!showDailyCounts ? [{ id: "blocked", label: "Blocked", phone: "secondary" as const, cell: (row: ObservedEventShape) =>
+              schemas ? formatCount(violationsByName.get(row.name) ?? 0) : "—" }] : []),
+            { id: "rule", label: "Rule", phone: "state", cell: (row) => !schemas ? "—" :
+              violationsByName.has(row.name) || (byName.get(row.name)?.did_not_match ?? 0) > 0 ?
+                <Badge tone="warn">Breaks rule</Badge> : plannedNames.has(row.name) ? <Badge tone="ok">Has a rule</Badge> : <Badge tone="idle">No rule</Badge> },
+          ]} />
+        {selected && <section className="grid min-w-0 gap-3">
+          <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>{eventLabel(selected.name)}</CardTitle>
+            {schemas && <Link href={`/schemas?rule=${encodeURIComponent(selected.name)}`} className={LINK_BUTTON.secondary}>
+              {violationsByName.has(selected.name) || (byName.get(selected.name)?.did_not_match ?? 0) > 0 || plannedNames.has(selected.name) ? "Edit rule" : "Add rule"}
+            </Link>}
+          </CardHeader>
+          <ul className="divide-y divide-ds-line text-sm">
+            {selected.properties.map((prop) => (
+              <li key={prop.name} className="grid grid-cols-[minmax(0,1fr)_5rem_5rem] gap-3 px-4 py-2.5">
+                <span className="break-words">{eventLabel(prop.name)}</span>
+                <span className="text-right text-[13px] text-ds-muted">{prop.types.map((type) => type === "string" ? "Text" : type === "array" ? "List" : eventLabel(type)).join(", ")}</span>
+                <span className="text-right text-[13px] text-ds-muted">{prop.count === selected.count ? "Always" : `${prop.count} of ${selected.count}`}</span>
+              </li>
             ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-4 text-xs">
-            <div>
-              <span className="text-ds-muted">Allowed </span>
-              <span className="aui-num font-semibold text-ds-foreground">{formatCount(totalAllowed)}</span>
-            </div>
-            <div>
-              <span className="text-ds-muted">Blocked </span>
-              <span className={`aui-num font-semibold ${totalBlocked > 0 ? "text-ds-danger" : "text-ds-foreground"}`}>
-                {formatCount(totalBlocked)}
-              </span>
-            </div>
-            <div>
-              <span className="text-ds-muted">Distinct events </span>
-              <span className="aui-num font-semibold text-ds-foreground">{formatCount(filtered.length)}</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="relative max-w-md">
-          <Search
-            className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
-            aria-hidden="true"
-          />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={`Search ${formatCount(observed.length)} event or property names…`}
-            aria-label="Search schema events"
-            className="pl-8"
-          />
-        </div>
-
-        {error ? (
-          <p role="alert" className="text-xs text-ds-danger">
-            {error}
-          </p>
-        ) : null}
-        {schemasError ? (
-          <p role="alert" className="text-xs text-ds-warning">
-            Tracking plans unavailable: {schemasError}
-          </p>
-        ) : null}
-
-        {events === null && !error ? (
-          <p className="text-xs text-ds-muted">Loading schema…</p>
-        ) : filtered.length === 0 ? (
-          <p className="text-xs text-ds-muted">
-            {observed.length === 0
-              ? "No events received from this source yet."
-              : "No observed events match the active filter."}
-          </p>
-        ) : (
-          <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
-            <table className="w-full min-w-[46rem] text-left text-xs">
-              <thead>
-                <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
-                  <th className="py-2.5 pl-4 pr-3">Event name / Field shape</th>
-                  <th className="py-2.5 pr-3">Type / Plan</th>
-                  <th className="py-2.5 pr-3 text-right">Last seen</th>
-                  <th className="py-2.5 pr-3 text-right">Allowed</th>
-                  <th className="py-2.5 pr-3 text-right">Blocked</th>
-                  <th className="py-2.5 pr-4 text-right">Integrations</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-ds-line-soft bg-ds-card">
-                {filtered.map((row) => {
-                  const isOpen = expanded.has(row.name);
-                  const blocked = violationsByName.get(row.name) ?? 0;
-                  return (
-                    <Fragment key={row.name}>
-                      <tr className="hover:bg-ds-subtle/50">
-                        <td className="py-2.5 pl-3 pr-3">
-                          <button
-                            type="button"
-                            aria-expanded={isOpen}
-                            onClick={() => toggleExpand(row.name)}
-                            className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-ds-foreground hover:text-ds-accent"
-                          >
-                            {isOpen ? (
-                              <ChevronDown className="size-3.5 text-ds-muted" aria-hidden="true" />
-                            ) : (
-                              <ChevronRight className="size-3.5 text-ds-muted" aria-hidden="true" />
-                            )}
-                            <span>{row.name}</span>
-                            <span className="aui-num text-[0.6875rem] font-normal text-ds-muted">
-                              ({formatCount(row.properties.length)} {row.properties.length === 1 ? "field" : "fields"})
-                            </span>
-                          </button>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge tone="neutral">{EVENT_KIND_LABEL[row.kind]}</Badge>
-                            {coverageKnown ? (
-                              plannedNames.has(row.name) ? (
-                                <Badge tone="ok">Covered</Badge>
-                              ) : (
-                                <Badge tone="warn">Unlisted</Badge>
-                              )
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted whitespace-nowrap">
-                          {formatRelativeTime(row.lastSeen)}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
-                          {formatCount(row.count)}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right">
-                          <span className={blocked > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
-                            {formatCount(blocked)}
-                          </span>
-                        </td>
-                        <td className="aui-num py-2.5 pr-4 text-right text-ds-muted whitespace-nowrap">
-                          {connectedDestinationsCount !== null && connectedDestinationsCount > 0
-                            ? `${formatCount(row.deliveredDestinations)} out of ${formatCount(connectedDestinationsCount)}`
-                            : formatCount(row.deliveredDestinations)}
-                        </td>
-                      </tr>
-                      {isOpen
-                        ? row.properties.length === 0
-                          ? (
-                            <tr className="bg-ds-subtle/30">
-                              <td colSpan={6} className="py-2 pl-10 pr-4 text-[0.75rem] text-ds-muted">
-                                No properties or traits observed on recent instances of this event.
-                              </td>
-                            </tr>
-                          )
-                          : row.properties.map((prop) => (
-                            <tr key={`${row.name}:${prop.name}`} className="bg-ds-subtle/30">
-                              <td className="aui-mono py-2 pl-10 pr-3 text-[0.75rem] text-ds-foreground">
-                                {prop.name}
-                              </td>
-                              <td className="py-2 pr-3">
-                                <div className="flex flex-wrap gap-1">
-                                  {prop.types.map((tp) => (
-                                    <span
-                                      key={tp}
-                                      className="aui-mono rounded border border-ds-line bg-ds-card px-1.5 py-0.5 text-[0.6875rem] text-ds-muted"
-                                    >
-                                      {tp}
-                                    </span>
-                                  ))}
-                                </div>
-                              </td>
-                              <td className="aui-num py-2 pr-3 text-right text-ds-dim">-</td>
-                              <td className="aui-num py-2 pr-3 text-right text-ds-muted">
-                                {formatCount(prop.count)}
-                              </td>
-                              <td className="aui-num py-2 pr-3 text-right text-ds-dim">0</td>
-                              <td className="aui-num py-2 pr-4 text-right text-ds-dim">
-                                {row.count > 0 ? formatRate(prop.count / row.count) : "-"}
-                              </td>
-                            </tr>
-                          ))
-                        : null}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </CardContent>
-    </Card>
+          </ul>
+          </Card>
+          <Disclosure summary="For developers">
+            <p>{selected.name} · {selected.deliveredDestinations} destinations {connectedDestinationsCount !== null ? `of ${connectedDestinationsCount}` : ""}</p>
+            <Link href="/schemas" className="underline">Manage rule sets</Link>
+            {selected.properties.map((prop) => <p key={prop.name}>{prop.name} · {prop.types.join(", ")} · {prop.count}</p>)}
+          </Disclosure>
+        </section>}
+      </div>
+      <p className="text-xs text-ds-muted">{showDailyCounts ? "Fields reflect up to 200 recent events from this source." : "Counts use the latest event and rule samples."}</p>
+    </div>
   );
 }
-
-/* ── Settings tab (Segment-style two-column left sub-nav: Basic, API Keys, Schema Configuration, Rate Limits) ── */
-
-type SettingsSection = "basic" | "api_keys" | "schema_config" | "rate_limits";
 
 interface SettingsForm {
   readonly active: boolean;
@@ -1635,13 +1261,15 @@ interface SettingsForm {
 function formFromSource(source: SourceRecord): SettingsForm {
   return {
     active: !source.disabled,
-    environment: SOURCE_ENVIRONMENT_OPTIONS.find((o) => o.value === source.environment)?.value ?? "production",
+    environment:
+      SOURCE_ENVIRONMENT_OPTIONS.find((o) => o.value === source.environment)?.value ?? "production",
     consent: SOURCE_CONSENT_OPTIONS.find((o) => o.value === source.default_consent_scope)?.value ?? "unknown",
-    rateLimit: String(source.rate_limit_per_minute),
+    rateLimit: source.rate_limit_per_minute.toLocaleString("en-US"),
   };
 }
 
 function SettingsTab({
+  guard,
   source,
   schemas,
   canWrite,
@@ -1652,41 +1280,49 @@ function SettingsTab({
   readonly schemas: SchemasResponse | null;
   readonly canWrite: boolean;
   readonly onSourceChanged: (next: Pick<SourceRecord, "id"> & Partial<SourceRecord>) => void;
+  readonly guard: React.RefObject<UnsavedChangesHandle | null>;
   readonly onOpenSchema: () => void;
 }) {
   const { mutateJson, refreshOverview } = useStudio();
-  const [section, setSection] = useState<SettingsSection>("api_keys");
   const system = isSystemSource(source);
   const editable = canWrite && !system;
   const [form, setForm] = useState<SettingsForm>(() => formFromSource(source));
   const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<{ readonly tone: "ok" | "err"; readonly text: string } | null>(null);
+  const [previousSettings, setPreviousSettings] = useState<SettingsForm | null>(null);
+  const [feedback, setFeedback] = useState<{ readonly tone: "ok" | "err"; readonly text: string } | null>(
+    null,
+  );
 
   useEffect(() => {
     setForm(formFromSource(source));
-  }, [source]);
+  }, [
+    source.id,
+    source.disabled,
+    source.default_consent_scope,
+    source.rate_limit_per_minute,
+    source.environment,
+  ]);
 
   const patch = useMemo<UpdateSourcePayload>(() => {
     const base = formFromSource(source);
-    const rate = Number(form.rateLimit);
+    const rate = parseRate(form.rateLimit);
     return {
       ...(form.active !== base.active ? { disabled: !form.active } : {}),
       ...(form.environment !== base.environment ? { environment: form.environment } : {}),
       ...(form.consent !== base.consent ? { default_consent_scope: form.consent } : {}),
-      ...(form.rateLimit !== base.rateLimit ? { rate_limit_per_minute: rate } : {}),
+      ...(rate !== source.rate_limit_per_minute ? { rate_limit_per_minute: rate } : {}),
     };
   }, [form, source]);
 
   const rateValid = (() => {
-    if (form.rateLimit === String(source.rate_limit_per_minute)) return true;
-    const rate = Number(form.rateLimit);
+    if (parseRate(form.rateLimit) === source.rate_limit_per_minute) return true;
+    const rate = parseRate(form.rateLimit);
     return Number.isInteger(rate) && rate >= 1 && rate <= MAX_RATE_LIMIT_PER_MINUTE;
   })();
   const dirty = Object.keys(patch).length > 0;
 
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!editable || !dirty || !rateValid) return;
+  const save = async () => {
+    if (saving || !editable || !dirty || !rateValid) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -1694,6 +1330,7 @@ function SettingsTab({
         method: "PATCH",
         body: patch,
       });
+      setPreviousSettings(formFromSource(source));
       onSourceChanged(updated);
       setFeedback({ tone: "ok", text: "Settings saved." });
       void refreshOverview();
@@ -1704,222 +1341,186 @@ function SettingsTab({
     }
   };
 
-  const navItems: ReadonlyArray<{ readonly id: SettingsSection; readonly label: string }> = [
-    { id: "basic", label: "Basic" },
-    { id: "api_keys", label: "API Keys" },
-    { id: "schema_config", label: "Schema Configuration" },
-    { id: "rate_limits", label: "Rate Limits & Consent" },
-  ];
-
+  const base = formFromSource(source);
+  const labels = {
+    active: "On",
+    environment: "Environment",
+    consent: "Default consent",
+    rateLimit: "Requests a minute",
+  };
+  const focus = useDialogFocus();
+  const [review, setReview] = useState(false);
+  const disabling = base.active && !form.active;
+  function display(settings: SettingsForm, key: keyof SettingsForm) {
+    switch (key) {
+      case "active":
+        return settings.active ? "On" : "Off";
+      case "consent":
+        return SOURCE_CONSENT_OPTIONS.find((o) => o.value === settings.consent)!.label;
+      case "environment":
+        return SOURCE_ENVIRONMENT_OPTIONS.find((o) => o.value === settings.environment)!.label;
+      case "rateLimit":
+        return formatCount(parseRate(settings.rateLimit));
+    }
+  }
+  const activeRules = schemas?.tracking_plans.filter((plan) => plan.status === "active").length;
+  const changes = (Object.keys(base) as (keyof SettingsForm)[])
+    .filter((key) => key === "rateLimit" ? parseRate(form.rateLimit) !== source.rate_limit_per_minute : form[key] !== base[key])
+    .map((key) => ({ label: labels[key], before: display(base, key), after: display(form, key) }));
   return (
-    <div className="grid min-w-0 gap-6 md:grid-cols-[12.5rem_minmax(0,1fr)]">
-      {/* Segment-style Settings left sub-nav */}
-      <nav aria-label="Source settings sections" className="flex flex-row gap-1 overflow-x-auto md:flex-col">
-        {navItems.map((item) => {
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setSection(item.id)}
-              className={`shrink-0 cursor-pointer rounded-ds-sm px-3 py-2 text-left text-xs font-medium transition-colors ${
-                active
-                  ? "bg-ds-accent-soft text-ds-accent"
-                  : "text-ds-muted hover:bg-ds-subtle hover:text-ds-foreground"
-              }`}
+    <div className="grid max-w-[760px] gap-4" onChange={() => setFeedback(null)}>
+      <PageActions
+        title={humanizeSourceName(source.name, source.kind)}
+        back={{ label: "Sources", href: "/sources" }}
+      >
+        {editable ? (
+          <>
+            {dirty && (
+              <Button variant="ghost" disabled={saving} onClick={() => setForm(base)}>
+                Discard
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!dirty || !rateValid || saving}
+              onClick={() => setReview(true)}
             >
-              {item.label}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Right Settings Content Pane */}
-      <div className="min-w-0">
-        {section === "api_keys" ? (
-          <ApiKeysCard source={source} canWrite={canWrite} onSourceChanged={onSourceChanged} />
-        ) : section === "schema_config" ? (
-          <Card className="min-w-0">
-            <CardHeader>
-              <CardTitle>Schema Configuration</CardTitle>
-              <CardDescription>
-                Active tracking plans governing events ingested through this source.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3.5 text-xs">
-                <div className="space-y-0.5">
-                  <div className="font-medium text-ds-foreground">Active tracking plans</div>
-                  <div className="aui-num text-ds-muted">
-                    {schemas
-                      ? `${formatCount(schemas.tracking_plans.filter((p) => p.status === "active").length)} active of ${formatCount(schemas.tracking_plans.length)} workspace plans`
-                      : "Loading tracking plan status…"}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button size="sm" variant="secondary" onClick={onOpenSchema}>
-                    View Source Schema
-                  </Button>
-                  <Link
-                    href="/schemas"
-                    className="inline-flex items-center rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
-                  >
-                    Edit Tracking Plans
-                  </Link>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
+              Save
+            </Button>
+          </>
         ) : (
-          <Card className="min-w-0">
-            <CardHeader>
-              <CardTitle>{section === "basic" ? "Basic Settings" : "Rate Limits & Consent"}</CardTitle>
-              <CardDescription>
-                {section === "basic"
-                  ? "Identify, label, and control whether this source accepts new events."
-                  : "Configure default consent enforcement and per-minute ingestion rate limits."}
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {system ? (
-                <div className="mb-4 flex items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3 py-2 text-xs text-ds-muted">
-                  <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                  <span>Archway manages this system source. Its settings are read-only here.</span>
-                </div>
-              ) : !canWrite ? (
-                <p className="mb-4 text-xs text-ds-muted">{READ_ONLY_HINT}</p>
-              ) : null}
-
-              <form onSubmit={(e) => void save(e)} className="flex min-w-0 max-w-xl flex-col gap-4">
-                {section === "basic" ? (
-                  <>
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      <Label htmlFor="source-display-name">Name</Label>
-                      <Input
-                        id="source-display-name"
-                        value={humanizeSourceName(source.name, source.kind)}
-                        disabled
-                      />
-                      <p className="text-[0.6875rem] text-ds-muted">
-                        Source names are set at creation or via config-as-code.
-                      </p>
-                    </div>
-
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      <Label htmlFor="source-env">Environment</Label>
-                      <SelectField
-                        id="source-env"
-                        aria-label="Environment"
-                        value={form.environment}
-                        disabled={!editable}
-                        onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })}
-                        options={SOURCE_ENVIRONMENT_OPTIONS}
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line px-3.5 py-3">
-                      <div className="min-w-0">
-                        <Label htmlFor="source-active">Enable source</Label>
-                        <p className="text-[0.6875rem] text-ds-muted">
-                          Enabling this source allows it to send data into Connections and any connected enabled destinations.
-                        </p>
-                      </div>
-                      <Switch
-                        id="source-active"
-                        checked={form.active}
-                        disabled={!editable}
-                        onCheckedChange={(checked) => setForm({ ...form, active: checked })}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      <Label htmlFor="source-consent">Default consent scope</Label>
-                      <SelectField
-                        id="source-consent"
-                        aria-label="Default consent scope"
-                        value={form.consent}
-                        disabled={!editable}
-                        onValueChange={(v) => setForm({ ...form, consent: v as SourceConsentScope })}
-                        options={SOURCE_CONSENT_OPTIONS}
-                      />
-                      <p className="text-[0.6875rem] text-ds-muted">
-                        Applied when an incoming event does not explicitly declare a consent scope.
-                      </p>
-                    </div>
-
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      <Label htmlFor="source-rate">Rate limit per minute</Label>
-                      <Input
-                        id="source-rate"
-                        className="aui-num"
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={MAX_RATE_LIMIT_PER_MINUTE}
-                        step={1}
-                        value={form.rateLimit}
-                        disabled={!editable}
-                        onChange={(e) => setForm({ ...form, rateLimit: e.target.value })}
-                      />
-                      {!rateValid ? (
-                        <p className="text-[0.6875rem] text-ds-danger">
-                          Enter a whole number from <span className="aui-num">1</span> to{" "}
-                          <span className="aui-num">{formatCount(MAX_RATE_LIMIT_PER_MINUTE)}</span>.
-                        </p>
-                      ) : null}
-                    </div>
-                  </>
-                )}
-
-                {feedback ? (
-                  <p
-                    role={feedback.tone === "err" ? "alert" : "status"}
-                    className={`text-xs ${feedback.tone === "ok" ? "text-ds-success" : "text-ds-danger"}`}
-                  >
-                    {feedback.text}
-                  </p>
-                ) : null}
-
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <Button type="submit" size="sm" disabled={!editable || !dirty || !rateValid || saving}>
-                    {saving ? "Saving…" : "Save Changes"}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={!dirty || saving}
-                    onClick={() => setForm(formFromSource(source))}
-                  >
-                    Reset
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
+          <Badge tone="idle">Read only</Badge>
         )}
-      </div>
+      </PageActions>
+      {system && <p>Archway manages this system source. Its settings are read only.</p>}
+      <DraftGuard guard={guard} dirty={dirty} discard={() => setForm(base)} />
+      <Dialog open={review} onOpenChange={setReview}>
+        <DialogContent {...focus} className={disabling ? undefined : "max-w-[620px]"}>
+          <DialogHeader>
+            <DialogTitle>{disabling ? `Turn off ${humanizeSourceName(source.name, source.kind)}?` : "Review source settings"}</DialogTitle>
+            <DialogDescription>
+              {disabling ? "Events from this source will be refused" : `Save the changes to ${humanizeSourceName(source.name, source.kind)}.`}
+            </DialogDescription>
+          </DialogHeader>
+          {(!disabling || changes.length > 1) && <DataTable label="Settings changes" rows={changes} rowId={(change) => change.label}
+            columns={[
+              { id: "field", label: "Field", width: "44%", phone: "primary", cell: (change) => change.label },
+              { id: "before", label: "Before", phone: "secondary", cell: (change) => change.before },
+              { id: "after", label: "After", phone: "value", cell: (change) => change.after },
+            ]} />}
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setReview(false)}>
+              {disabling ? "Keep on" : "Cancel"}
+            </Button>
+            <Button
+              variant={disabling ? "danger" : "primary"}
+              onClick={() => {
+                setReview(false);
+                void save();
+              }}
+            >
+              {disabling ? "Turn off" : "Save settings"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {feedback && <Toast tone={feedback.tone} title={feedback.text} onDismiss={() => setFeedback(null)} />}
+      {previousSettings && !dirty && editable && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-ds-muted">
+          <Button variant="secondary" size="sm" disabled={saving} onClick={() => {
+            setForm(previousSettings);
+            setReview(true);
+            setFeedback(null);
+          }}>Restore previous settings</Button>
+          <span>Review before saving. Events refused while the source was off cannot be recovered here.</span>
+        </div>
+      )}
+      <Card>
+        <CardHeader>
+          <CardTitle>General</CardTitle>
+        </CardHeader>
+        <div className="flex items-center justify-between gap-3 border-b border-ds-line px-4 py-3.5 text-sm">
+          <div>
+            <span className="font-medium">Name</span>
+            <p className="text-[13px] text-ds-muted">Set when the source was added</p>
+          </div>
+          <span>{humanizeSourceName(source.name, source.kind)}</span>
+        </div>
+        <SettingRow label="On" htmlFor="source-active" description="Turn off to stop taking events">
+          <Switch
+            id="source-active"
+            checked={form.active}
+            disabled={!editable || saving}
+            onCheckedChange={(active) => setForm({ ...form, active })}
+          />
+        </SettingRow>
+      </Card>
+      <ApiKeysCard source={source} canWrite={canWrite} onSourceChanged={onSourceChanged} />
+      <Card>
+        <CardHeader>
+          <CardTitle>Limits and consent</CardTitle>
+        </CardHeader>
+        <SettingRow
+          label="Consent when an event says nothing"
+          htmlFor="source-consent"
+          description="Events keep their own consent when they have one"
+        >
+          <SelectField
+            id="source-consent"
+            triggerClassName="text-[13px]! font-medium!"
+            value={form.consent}
+            disabled={!editable || saving}
+            onValueChange={(v) => setForm({ ...form, consent: v as SourceConsentScope })}
+            options={SOURCE_CONSENT_OPTIONS}
+          />
+        </SettingRow>
+        <SettingRow
+          label="Most requests a minute"
+          htmlFor="source-rate"
+          description="1 to 100,000. A batch counts as one request. Requests over this limit are refused."
+        >
+          <div className="w-[120px]">
+            <SourceRateInput id="source-rate" value={form.rateLimit} disabled={!editable || saving}
+              onChange={(rateLimit) => setForm({ ...form, rateLimit })} />
+          </div>
+        </SettingRow>
+        {!rateValid && (
+          <p role="alert">Enter a whole number from 1 to {formatCount(MAX_RATE_LIMIT_PER_MINUTE)}.</p>
+        )}
+      </Card>
+      <Card>
+        <details className="group">
+          <summary className="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium group-open:border-b group-open:border-ds-line">
+            For developers
+            <ArrowUp aria-hidden="true" className="size-4 rotate-180 group-open:rotate-0" />
+          </summary>
+          <CardContent className="grid gap-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="source-env">Environment</Label>
+              <SelectField id="source-env" value={form.environment} disabled={!editable || saving}
+                options={SOURCE_ENVIRONMENT_OPTIONS}
+                onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })} />
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              {activeRules !== undefined && `${formatCount(activeRules)} active rule ${activeRules === 1 ? "set" : "sets"}`}
+              <Button size="sm" variant="secondary" onClick={onOpenSchema}>View events</Button>
+              <Link className={LINK_BUTTON.secondary} href="/schemas">Edit event rules</Link>
+            </div>
+            <SourceConnectionFacts source={source} />
+          </CardContent>
+        </details>
+      </Card>
     </div>
   );
 }
 
-function ApiKeysCard({
-  source,
-  canWrite,
-  onSourceChanged,
-}: {
-  readonly source: SourceRecord;
-  readonly canWrite: boolean;
-  readonly onSourceChanged: (next: Pick<SourceRecord, "id"> & Partial<SourceRecord>) => void;
-}) {
+function SourceConnectionFacts({ source }: { readonly source: SourceRecord }) {
   const { fetchJson } = useStudio();
   const mode = sourceCredentialMode(source);
   const provider = connectorProviderOf(source.kind);
   const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
   const [connectorScheme, setConnectorScheme] = useState<string | null>(null);
-  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     if (!provider) return;
@@ -1943,68 +1544,45 @@ function ApiKeysCard({
           : "Provider webhook signature";
 
   return (
+    <div className="grid gap-2 text-sm">
+      <CopyRow label="Source ID" value={source.id} />
+      {source.key_prefix && <p>Key prefix {source.key_prefix.slice(0, 6)}••••</p>}
+      {scheme && <p>{scheme}</p>}
+      {instructions && <CopyRow label="Endpoint" value={instructions.endpoint} />}
+    </div>
+  );
+}
+
+function ApiKeysCard({
+  source,
+  canWrite,
+  onSourceChanged,
+}: {
+  readonly source: SourceRecord;
+  readonly canWrite: boolean;
+  readonly onSourceChanged: (next: Pick<SourceRecord, "id"> & Partial<SourceRecord>) => void;
+}) {
+  const mode = sourceCredentialMode(source);
+  const [open, setOpen] = useState(false);
+  return (
     <Card className="min-w-0">
       <CardHeader>
-        <CardTitle>API Keys</CardTitle>
-        <CardDescription>
-          Use Source ID and your Write Key or signing secret to authenticate incoming events.
-        </CardDescription>
+        <CardTitle>Keys</CardTitle>
       </CardHeader>
-      <CardContent className="max-w-xl space-y-5">
-        <div className="space-y-1">
-          <CopyRow label="Source ID" value={source.id} />
-          <p className="text-[0.6875rem] text-ds-muted">
-            For webhooks, connectors, and warehouse integrations, differentiate sources by Source ID.
-          </p>
-        </div>
-
-        {mode === "system" ? (
-          <p className="text-xs text-ds-muted">System sources have no rotatable API keys.</p>
-        ) : (
-          <>
-            {mode === "write_key" ? (
-              <div className="space-y-1.5">
-                <span className="text-[0.6875rem] font-medium text-ds-muted">Write Key</span>
-                <div className="flex min-w-0 items-center gap-2">
-                  <code className="aui-mono min-w-0 flex-1 rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
-                    {source.key_prefix ? `${source.key_prefix}••••••••••••••••` : "Not issued"}
-                  </code>
-                </div>
-                <p className="text-[0.6875rem] text-ds-muted">
-                  Use this write key to send data to this source from SDKs, pixels, or the HTTP API. Full keys are hashed at rest and shown once when generated.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <span className="text-[0.6875rem] font-medium text-ds-muted">Signing Secret Scheme</span>
-                <code className="aui-mono block break-all rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
-                  {scheme}
-                </code>
-                <p className="text-[0.6875rem] text-ds-muted">
-                  Signing secrets are stored sealed with workspace AAD and never displayed in plaintext after saving.
-                </p>
-              </div>
-            )}
-
-            {instructions ? <CopyRow label="Ingest Endpoint" value={instructions.endpoint} /> : null}
-
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={!canWrite}
-                onClick={() => setOpen(true)}
-                className="gap-1.5"
-              >
-                <KeyRound className="size-3.5" aria-hidden="true" />
-                <span>{mode === "write_key" ? "Generate New Key" : "Rotate Signing Secret"}</span>
+      <CardContent>
+        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+          {mode === "system" ? (
+            "System sources have no keys to rotate."
+          ) : (
+            <>
+              <span className="font-medium">{mode === "write_key" ? "Key" : "Verification key"}</span>
+              <Button variant="secondary" size="sm" disabled={!canWrite} onClick={() => setOpen(true)}>
+                {mode === "write_key" ? "Make a new key" : "Replace key"}
               </Button>
-              {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
-            </div>
-          </>
-        )}
+            </>
+          )}
+        </div>
       </CardContent>
-
       <RotateDialog
         open={open}
         onOpenChange={setOpen}
@@ -2026,16 +1604,20 @@ function RotateDialog({
   readonly source: SourceRecord;
   readonly onRotated: (res: RotateSourceCredentialsResponse) => void;
 }) {
+  const focus = useDialogFocus();
   const { mutateJson, canWrite } = useStudio();
   const mode = sourceCredentialMode(source);
   const [secret, setSecret] = useState("");
+  const [confirmation, setConfirmation] = useState("");
   const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<RotateSourceCredentialsResponse | null>(null);
 
   useEffect(() => {
     if (!open) {
       setSecret("");
+      setConfirmation("");
       setError(null);
       setResult(null);
       setBusy(false);
@@ -2043,8 +1625,10 @@ function RotateDialog({
   }, [open]);
 
   const handleOpenChange = (next: boolean) => {
+    if (!next && pending.current) return;
     if (!next) {
       setSecret("");
+      setConfirmation("");
       setError(null);
       setResult(null);
       setBusy(false);
@@ -2053,19 +1637,22 @@ function RotateDialog({
   };
 
   const trimmed = secret.trim();
+  const sourceName = humanizeSourceName(source.name, source.kind);
   const invalid =
     mode === "signing_secret"
       ? trimmed.length < MIN_SIGNING_SECRET_LENGTH
       : mode === "engine"
         ? trimmed.length > 0 && trimmed.length < MIN_SIGNING_SECRET_LENGTH
-        : false;
+        : confirmation.trim() !== sourceName;
 
   const rotate = async (event: FormEvent) => {
     event.preventDefault();
-    if (invalid || !canWrite) return;
+    if (invalid || !canWrite || pending.current) return;
+    pending.current = true;
     setBusy(true);
     setError(null);
-    const body: RotateSourceCredentialsPayload = mode !== "write_key" && trimmed ? { hmac_secret: trimmed } : {};
+    const body: RotateSourceCredentialsPayload =
+      mode !== "write_key" && trimmed ? { hmac_secret: trimmed } : {};
     try {
       const res = await mutateJson<RotateSourceCredentialsResponse>(
         `/api/studio/sources/${encodeURIComponent(source.id)}/credentials`,
@@ -2077,61 +1664,78 @@ function RotateDialog({
     } catch (err) {
       setError(errorMessage(err, "Could not rotate credentials."));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   };
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[90vh] w-[calc(100vw-2rem)] overflow-y-auto">
+      <DialogContent {...focus} className="max-h-[90vh] max-w-[560px] overflow-y-auto">
         {result ? (
-          <div className="flex min-w-0 flex-col gap-4">
-            <DialogHeader>
-              <DialogTitle>Credentials rotated</DialogTitle>
-              <DialogDescription>The previous credential no longer authenticates.</DialogDescription>
-            </DialogHeader>
-            {result.write_key ? <OneTimeSecret label="Write key" value={result.write_key} /> : null}
-            {result.hmac_secret ? <OneTimeSecret label="HMAC secret" value={result.hmac_secret} /> : null}
-            {!result.write_key && !result.hmac_secret ? (
-              <p className="text-xs text-ds-muted">
-                The new signing secret is stored sealed. Connections never shows it again.
-              </p>
-            ) : null}
-            <div className="flex justify-end">
+          <>
+            <div className="flex min-w-0 flex-col gap-4">
+              <DialogHeader>
+                <DialogTitle>Credentials rotated</DialogTitle>
+                <DialogDescription>The previous credential no longer authenticates.</DialogDescription>
+              </DialogHeader>
+              {result.write_key ? <OneTimeSecret label="Write key" value={result.write_key} /> : null}
+              {result.hmac_secret ? <OneTimeSecret label="Verification key" value={result.hmac_secret} /> : null}
+              {!result.write_key && !result.hmac_secret ? (
+                <p className="text-xs text-ds-muted">
+                  The new signing secret is stored sealed. Connections never shows it again.
+                </p>
+              ) : null}
+            </div>
+            <DialogFooter>
               <Button size="sm" onClick={() => handleOpenChange(false)}>
                 Done
               </Button>
-            </div>
-          </div>
+            </DialogFooter>
+          </>
         ) : (
-          <form onSubmit={(e) => void rotate(e)} className="flex min-w-0 flex-col gap-4">
-            <DialogHeader>
-              <DialogTitle>{mode === "write_key" ? "Generate new Write Key?" : "Rotate signing secret?"}</DialogTitle>
+          <form onSubmit={(e) => void rotate(e)} className="grid min-w-0 gap-3">
+            {mode !== "write_key" && (
+              <div className="mx-[calc(-1*var(--aui-dialog-pad))] mt-[calc(-1*var(--aui-dialog-pad))] mb-3 border-b border-ds-line bg-ds-subtle px-[var(--aui-dialog-pad)] py-2.5 text-[13px] text-ds-muted">
+                {mode === "engine" ? "Generate or supply a key" : "Key required"}
+              </div>
+            )}
+            <DialogHeader className="pb-0">
+              <DialogTitle>{mode === "write_key" ? "Make a new key?" : `Replace the ${eventLabel(connectorProviderOf(source.kind) ?? (mode === "engine" ? "Shopify" : sourceName))} key?`}</DialogTitle>
               <DialogDescription>
                 {mode === "write_key"
-                  ? "Connections generates a new write key. Senders using the old key stop authenticating immediately."
-                  : mode === "engine"
-                    ? "Enter a new HMAC secret, or leave it blank to generate one. The old secret stops verifying right away."
-                    : "Enter the new signing secret from the provider. The old secret stops verifying right away."}
+                  ? source.kind === "pixel"
+                    ? "The old key stops working at once. Your website sends nothing until you add the new one."
+                    : "The old key stops working at once. Senders cannot authenticate until you add the new one."
+                  : "Senders using the old key will stop working immediately."}
               </DialogDescription>
             </DialogHeader>
+            {mode === "write_key" && (
+              <div className="grid gap-1.5">
+                <Label htmlFor="rotate-confirmation">Type {sourceName} to confirm</Label>
+                <Input id="rotate-confirmation" value={confirmation} disabled={busy}
+                  autoComplete="off" onChange={(event) => setConfirmation(event.target.value)} />
+              </div>
+            )}
             {mode === "engine" || mode === "signing_secret" ? (
               <div className="flex min-w-0 flex-col gap-1.5">
                 <Label htmlFor="rotate-secret">
-                  {mode === "engine" ? "New HMAC secret (optional)" : "New signing secret"}
+                  New verification key
                 </Label>
                 <Input
                   id="rotate-secret"
+                  placeholder={mode === "engine" ? "Leave blank to generate" : "Paste the key"}
                   type="password"
                   autoComplete="off"
-                  className="aui-mono"
                   value={secret}
+                  disabled={busy}
                   onChange={(e) => setSecret(e.target.value)}
                   required={mode === "signing_secret"}
                   maxLength={4096}
                 />
-                <p className="text-[0.6875rem] text-ds-muted">
-                  At least <span className="aui-num">{MIN_SIGNING_SECRET_LENGTH}</span> characters.
+                <p className="text-[13px] text-ds-muted">
+                  {mode === "engine" ? "Or paste a key of at least" : "At least"}{" "}
+                  <span className="aui-num">{MIN_SIGNING_SECRET_LENGTH}</span> characters. Saved keys cannot be shown again.
                 </p>
               </div>
             ) : null}
@@ -2140,14 +1744,14 @@ function RotateDialog({
                 {error}
               </p>
             ) : null}
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button type="button" variant="ghost" size="sm" onClick={() => handleOpenChange(false)}>
+            <DialogFooter>
+              <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => handleOpenChange(false)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="danger" size="sm" disabled={busy || invalid || !canWrite}>
-                {busy ? "Generating…" : mode === "write_key" ? "Generate New Key" : "Rotate secret"}
+              <Button type="submit" variant="danger" size="sm" className={invalid && canWrite && !busy ? "disabled:opacity-100!" : undefined} disabled={busy || invalid || !canWrite}>
+                {busy ? "Replacing…" : mode === "write_key" ? "Make new key" : "Replace key"}
               </Button>
-            </div>
+            </DialogFooter>
           </form>
         )}
       </DialogContent>

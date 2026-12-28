@@ -1,5 +1,6 @@
 // Server side: renders the Studio as one self-contained document with a fresh CSP nonce per response.
 
+import { instrumentSans } from "@archwayai/connections-links";
 import { randomBytes } from "node:crypto";
 import { CLIENT_BUNDLE } from "./client-bundle.generated.ts";
 import { isStudioTab } from "./tabs.ts";
@@ -52,6 +53,7 @@ export function studioHeaders(nonce: string, frameAncestors: readonly string[] =
       "form-action 'none'",
       `script-src 'nonce-${nonce}'`,
       `style-src 'nonce-${nonce}'`,
+      "font-src data:",
     ].join("; "),
     "X-Content-Type-Options": "nosniff",
     // X-Frame-Options cannot name an allowlist; when a Console origin may frame the page, CSP frame-ancestors decides alone.
@@ -81,7 +83,7 @@ export function renderStudioHtml(opts: StudioRenderOptions = {}): RenderedStudio
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Connections Studio</title>
-<style nonce="${nonce}">${STUDIO_CSS}</style>
+<style nonce="${nonce}">${instrumentSans}${STUDIO_CSS}</style>
 </head>
 <body${embed ? ` class="embed"` : ""}>
 <div id="studio-root"><noscript><p class="wrap">Connections Studio needs JavaScript.</p></noscript></div>

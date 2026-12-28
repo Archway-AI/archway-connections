@@ -2,8 +2,9 @@
 
 import type { JsonRecord, ObjectFieldDef, ObjectFieldType, ObjectRecord, ObjectRecordInput, ObjectType } from "../api-client.ts";
 import { isCdpDisabled, OBJECT_FIELD_TYPES, StudioApiError } from "../api-client.ts";
-import { actionButton, badge, button, el, empty, field, input, json, metrics, replace, select, table, when } from "../dom.ts";
+import { actionButton, badge, button, el, empty, field, input, json, metrics, replace, select, table, tableLoading, when } from "../dom.ts";
 import { OBJECT_TYPE_SLUG } from "../model/audience-builder.ts";
+import { eventLabel } from "../model/operator-labels.ts";
 import type { ViewContext } from "./context.ts";
 import { cdpDisabledState, section } from "./context.ts";
 
@@ -12,11 +13,6 @@ const PAGE = 25;
 const MAX_BATCH = 500;
 
 interface FieldDraft { name: string; type: ObjectFieldType; required: boolean }
-
-const compact = (value: unknown, max = 160): string => {
-  const text = JSON.stringify(value) ?? "";
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-};
 
 function parseJson(text: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
   try {
@@ -29,7 +25,8 @@ function parseJson(text: string): { readonly ok: true; readonly value: unknown }
 const isRecord = (value: unknown): value is JsonRecord => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
 export function objectsView(ctx: ViewContext): HTMLElement {
-  const root = el("div", { class: "stack" }, el("p", { class: "muted" }, "Loading custom objects…"));
+  const typeColumns = ["Record type", "Fields", "Schema", "Updated", ""];
+  const root = el("div", { class: "stack" }, tableLoading(typeColumns));
   const typesBox = el("div", { class: "stack" });
   const formBox = el("div", { class: "stack" });
   const recordsBox = el("div", { class: "stack" });
@@ -42,7 +39,7 @@ export function objectsView(ctx: ViewContext): HTMLElement {
       types = (await ctx.api.listObjectTypes()).types;
     } catch (err) {
       if (isCdpDisabled(err)) return replace(root, cdpDisabledState());
-      replace(root);
+      replace(root, el("p", { role: "alert" }, "Could not load record types."), button("Try again", loadTypes, { class: "ghost" }));
       return ctx.fail(err, "load custom objects");
     }
     const checks = await Promise.allSettled(types.map((t) => ctx.api.listObjectRecords(t.slug, { limit: 1 })));
@@ -50,7 +47,7 @@ export function objectsView(ctx: ViewContext): HTMLElement {
       const check = checks[i];
       if (check?.status === "fulfilled") locked.set(t.slug, check.value.records.length > 0);
     });
-    replace(root, section("Custom object types", typesBox, formBox), recordsBox);
+    replace(root, section("Record types", typesBox, formBox), recordsBox);
     renderTypes();
     if (selected) {
       const current = types.find((t) => t.slug === selected?.slug) ?? null;
@@ -60,18 +57,18 @@ export function objectsView(ctx: ViewContext): HTMLElement {
   };
 
   const renderTypes = () => replace(typesBox,
-    el("div", { class: "row" }, button("New object type", () => openForm())),
-    types.length ? table(["Name", "Slug", "Fields", "Schema", "Updated", "Actions"], types.map((t) => ({
+    el("div", { class: "row inventory-actions" }, button("New record type", () => openForm(), { class: "primary" })),
+    types.length ? table(typeColumns, types.map((t) => ({
       selected: selected?.slug === t.slug,
       onSelect: () => {
         selected = t;
         renderTypes();
         renderRecords();
       },
-      cells: [t.name, el("span", { class: "mono" }, t.slug), Object.keys(t.fields).length,
+      cells: [el("span", { class: "table-name", title: t.name, tabindex: 0 }, t.name), Object.keys(t.fields).length,
         locked.get(t.slug) ? badge("schema locked", "warn") : locked.has(t.slug) ? badge("empty", "neutral") : "—", when(t.updated_at),
         actionButton("Edit", () => openForm(t), `Edit ${t.name}`)],
-    }))) : empty("No custom object types yet. Create one to store subscriptions, loyalty cards or anything else a profile owns."));
+    }))) : empty("No record types yet. Create one to store subscriptions, loyalty cards or other records a profile owns."));
 
   const openForm = (existing?: ObjectType) => {
     const draft = {
@@ -141,48 +138,72 @@ export function objectsView(ctx: ViewContext): HTMLElement {
   let cursors: (string | undefined)[] = [undefined];
   let nextCursor: string | null = null;
   let rows: readonly ObjectRecord[] = [];
-  const profileInput = input({ class: "mono", placeholder: "Profile UUID", autocomplete: "off", spellcheck: "false" }, (v) => { profileFilter = v.trim(); });
+  const profileInput = input({ class: "record-filter", placeholder: "Filter by profile ID", "aria-label": "Filter by profile ID", autocomplete: "off", spellcheck: "false" }, (v) => { profileFilter = v.trim(); });
   const pageBox = el("div", { class: "stack" });
-  const upsertBox = el("div", { class: "stack" });
+  let recordRequest = 0;
 
   const loadRecords = async () => {
     const type = selected;
     if (!type) return;
+    const request = ++recordRequest;
+    const columns = ["Record", "Profile", ...Object.keys(type.fields).map(eventLabel), "Updated"];
+    replace(pageBox, tableLoading(columns));
     try {
       const page = await ctx.api.listObjectRecords(type.slug, { limit: PAGE, ...(cursors.at(-1) ? { cursor: cursors.at(-1)! } : {}), ...(profileFilter ? { profile_id: profileFilter } : {}) });
+      if (request !== recordRequest) return;
       rows = page.records;
       nextCursor = page.next_cursor;
       locked.set(type.slug, locked.get(type.slug) === true || page.records.length > 0);
       renderPage();
     } catch (err) {
+      if (request !== recordRequest) return;
+      replace(pageBox, el("p", { role: "alert" }, "Could not load the records."), button("Try again", loadRecords, { class: "ghost" }));
       ctx.fail(err, "load records");
     }
   };
-  const renderPage = () => replace(pageBox,
-    rows.length ? table(["Record", "Profile", "Attributes", "Updated"], rows.map((r) => ({
-      cells: [el("span", { class: "mono" }, r.record_id), r.profile_id ? el("span", { class: "mono" }, r.profile_id) : "—", el("code", undefined, compact(r.attributes)), when(r.updated_at)],
-    }))) : empty("No records."),
-    el("div", { class: "row" },
-      button("Previous page", () => { cursors.pop(); void loadRecords(); }, { class: "ghost", disabled: cursors.length <= 1 }),
-      button("Next page", () => { if (nextCursor) { cursors.push(nextCursor); void loadRecords(); } }, { class: "ghost", disabled: !nextCursor }),
-      el("span", { class: "muted" }, `Page ${cursors.length}`)));
+  const renderPage = () => {
+    if (!selected) return;
+    const attributes = Object.keys(selected.fields);
+    replace(pageBox,
+      rows.length ? table(["Record", "Profile", ...attributes.map(eventLabel), "Updated"], rows.map((r) => ({
+        cells: [r.record_id, r.profile_id ?? "—", ...attributes.map((key) => {
+          const value = r.attributes[key];
+          if (typeof value === "boolean") return value ? "Yes" : "No";
+          if (typeof value === "number" || typeof value === "string") {
+            return el("span", { class: "table-name", title: String(value), tabindex: 0 }, value);
+          }
+          return value == null ? "—" : "See details";
+        }), when(r.updated_at)],
+      }))) : empty("No records."),
+      el("div", { class: "row dialog-actions" },
+        button("Previous", () => { cursors.pop(); void loadRecords(); }, { class: "ghost", disabled: cursors.length <= 1 }),
+        button("Next", () => { if (nextCursor) { cursors.push(nextCursor); void loadRecords(); } }, { class: "ghost", disabled: !nextCursor })),
+      rows.length ? el("details", undefined, el("summary", undefined, "For developers"),
+        rows.map((record) => el("details", undefined, el("summary", undefined, record.record_id), json(record.attributes)))) : null);
+  };
 
   const renderRecords = () => {
     const type = selected;
+    recordRequest++;
+    if (typesBox.parentElement) typesBox.parentElement.hidden = !!type;
     if (!type) return replace(recordsBox);
     cursors = [undefined];
     nextCursor = null;
     rows = [];
-    replace(recordsBox, section(`Records of ${type.name}`,
-      el("div", { class: "row" },
-        field("Filter by profile", profileInput),
-        button("Apply filter", () => { cursors = [undefined]; void loadRecords(); }),
+    replace(recordsBox, el("section", { class: "stack" },
+      el("div", { class: "record-heading" },
+        button("Record types", () => {
+          selected = null;
+          typesBox.hidden = false;
+          renderTypes();
+          renderRecords();
+        }, { class: "ghost" }), "/", el("h2", undefined, type.name),
+        button("Add records", () => renderUpsert(type), { class: "ghost" })),
+      el("div", { class: "row" }, profileInput,
+        button("Apply", () => { cursors = [undefined]; void loadRecords(); }, { class: "ghost" }),
         button("Clear", () => { profileInput.value = ""; profileFilter = ""; cursors = [undefined]; void loadRecords(); }, { class: "ghost" })),
-      pageBox,
-      el("h3", undefined, "Add or update records"),
-      upsertBox));
-    renderPage();
-    renderUpsert(type);
+      pageBox));
+    typesBox.hidden = true;
     void loadRecords();
   };
 
@@ -192,14 +213,22 @@ export function objectsView(ctx: ViewContext): HTMLElement {
     const profileId = input({ class: "mono", autocomplete: "off", spellcheck: "false", placeholder: "optional" });
     const attributes = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Attributes JSON" });
     attributes.value = "{}";
-    const batch = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Batch JSON", placeholder: '[{"record_id": "sub_1", "profile_id": "…", "attributes": {"plan": "pro"}}]' });
-    const outcome = el("div", { class: "stack" });
+    const batch = el("textarea", { class: "record-batch", spellcheck: "false", "aria-label": "Records", placeholder: '[{"record_id": "sub_1", "profile_id": "…", "attributes": {"plan": "pro"}}]' });
+    const outcome = el("div", { class: "stack", role: "status" });
     const singleBox = el("div", { class: "stack" }, el("div", { class: "row" }, field("Record id", recordId), field("Profile id", profileId)), field("Attributes (JSON object)", attributes));
-    const batchBox = el("div", { class: "stack" }, field(`Records (JSON array, 1 to ${MAX_BATCH})`, batch));
+    const batchBox = el("div", { class: "stack" },
+      el("details", { class: "record-details" }, el("summary", undefined, "For developers"),
+        el("p", { class: "muted" }, "Use a JSON array with a record ID and attributes for each row.")),
+      field("Records", batch),
+      el("p", { class: "muted" }, "If a row cannot be saved, the result identifies that row."));
     batchBox.hidden = true;
-    const bad = (message: string) => ctx.status(message, "warn");
+    const bad = (message: string) => replace(outcome, el("p", { class: "status error", role: "alert" }, message));
 
     const submit = async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      cancel.disabled = true;
+      replace(outcome);
       try {
         let result;
         if (mode === "single") {
@@ -240,18 +269,35 @@ export function objectsView(ctx: ViewContext): HTMLElement {
           });
           return replace(outcome, el("ul", { class: "status error", role: "alert" }, items.map((line) => el("li", undefined, line))));
         }
+        bad("Could not save records. Check the record list before retrying.");
         ctx.fail(err, "save records");
+      } finally {
+        save.disabled = false;
+        cancel.disabled = false;
       }
     };
-    replace(upsertBox,
-      field("Mode", select<"single" | "batch">([["single", "One record"], ["batch", "Batch (JSON array)"]], mode, (v) => {
-        mode = v;
-        singleBox.hidden = v !== "single";
-        batchBox.hidden = v !== "batch";
-      })),
+    const save = button("Save records", () => void submit(), { class: "primary" });
+    const cancel = button("Cancel", () => dialog.close(), { class: "ghost" });
+    const chooseMode = (value: typeof mode) => {
+      mode = value;
+      singleBox.hidden = value !== "single";
+      batchBox.hidden = value !== "batch";
+      singleMode.setAttribute("aria-pressed", String(value === "single"));
+      batchMode.setAttribute("aria-pressed", String(value === "batch"));
+    };
+    const singleMode = button("One record", () => chooseMode("single"), { "aria-pressed": "true" });
+    const batchMode = button("Up to 500 at once", () => chooseMode("batch"), { "aria-pressed": "false" });
+    const dialog = el("dialog", { class: "editor-dialog confirm-dialog", "aria-labelledby": "record-editor-title" },
+      el("h2", { id: "record-editor-title" }, "Add or change records"),
+      el("p", { class: "muted" }, "Existing records with matching IDs may be overwritten."),
+      el("div", { class: "inventory-chips", role: "group", "aria-label": "Number of records" }, singleMode, batchMode),
       singleBox, batchBox,
-      el("div", { class: "row" }, button("Save records", () => void submit())),
-      outcome);
+      outcome,
+      el("div", { class: "row dialog-actions" }, cancel, save));
+    dialog.addEventListener("cancel", (event) => { if (save.disabled) event.preventDefault(); });
+    dialog.addEventListener("close", () => dialog.remove());
+    root.append(dialog);
+    dialog.showModal();
   };
 
   void loadTypes();

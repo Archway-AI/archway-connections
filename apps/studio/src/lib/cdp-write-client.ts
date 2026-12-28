@@ -9,6 +9,7 @@ import {
   STUDIO_IDEMPOTENCY_HEADER,
   type StudioCsrfResponse,
 } from "./cdp-types.ts";
+import { requestFailure } from "./studio-client.ts";
 import { getActiveOidcSession } from "./oidc-session.ts";
 
 export const READ_ONLY_NOTE = "Your role is read-only (owner or admin required).";
@@ -20,7 +21,7 @@ export class StudioWriteError extends Error {
   readonly body: Readonly<Record<string, unknown>> | null;
 
   constructor(status: number, code: string, message: string, body: Readonly<Record<string, unknown>> | null) {
-    super(message);
+    super(requestFailure(code, message, status));
     this.name = "StudioWriteError";
     this.status = status;
     this.code = code;

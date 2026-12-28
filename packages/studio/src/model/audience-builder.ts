@@ -439,3 +439,20 @@ export function postgresOnlyReasons(root: BuilderNode): readonly { readonly node
   visit(root);
   return out;
 }
+
+export function groupSummary(input: unknown): string {
+  try {
+    let { root } = fromAudienceIr(input);
+    while (root.kind === "group" && !root.negated && root.children.length === 1) root = root.children[0]!;
+    if (root.kind === "event" && root.aggregate === "count" && root.quantifierOp === ">=" && !root.filters.length) {
+      const count = root.quantifierValue;
+      const event = root.eventName === "purchase" && count !== 1 ? "purchases" : root.eventName.replaceAll("_", " ");
+      const period = root.window.kind === "last_days" ? ` in ${root.window.days} days` : "";
+      return `${count} ${event} or more${period}`;
+    }
+    if (root.kind === "property" && root.op === "eq") return `${root.property} is ${root.valueText}`;
+    return describeCondition(root);
+  } catch {
+    return "—";
+  }
+}

@@ -40,7 +40,7 @@ const token = (label: string): CohortField => ({ key: "token", label, required: 
 /** CRM syncs send this parent-model column (string or uuid, allowed for external sync) as the record key. */
 const externalIdField: CohortField = {
   key: "external_id_field", label: "External ID column", required: true, pattern: "[a-z_][a-z0-9_]*",
-  hint: "A string or uuid column on the parent model that the Data Graph allows for external sync, such as email or customer_id.",
+  hint: "Use an allowed parent text or UUID column.",
 };
 
 export const IDENTIFIER_NOTES: Readonly<Record<CohortAdapterSpec["identifiers"], string>> = {
@@ -79,7 +79,7 @@ export const COHORT_ADAPTERS: Readonly<Record<CohortAdapterType, CohortAdapterSp
     type: "linkedin_matched_audience", label: "LinkedIn Matched Audience", group: "Ads", identifiers: "email_only",
     config: [
       id("segment_id", "DMP segment ID"),
-      { key: "linkedin_version", label: "API version", required: false, pattern: "20\\d{2}(?:0[1-9]|1[0-2])", hint: "YYYYMM. Defaults to 202601." },
+      { key: "linkedin_version", label: "Version", required: false, pattern: "20\\d{2}(?:0[1-9]|1[0-2])", hint: "Defaults to 202601." },
     ],
     credentials: [token("Access token")],
   },
@@ -92,7 +92,7 @@ export const COHORT_ADAPTERS: Readonly<Record<CohortAdapterType, CohortAdapterSp
     type: "salesforce_campaign", label: "Salesforce Campaign", group: "CRM", identifiers: "external_id",
     config: [
       { key: "campaign_id", label: "Campaign ID", required: true, pattern: "[a-zA-Z0-9]{15}|[a-zA-Z0-9]{18}", hint: "15 or 18 characters." },
-      { key: "instance_url", label: "Instance URL", required: true, pattern: "https://[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.my\\.salesforce\\.com/?", hint: "https://yourorg.my.salesforce.com" },
+      { key: "instance_url", label: "HTTPS instance", required: true, pattern: "https://[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.my\\.salesforce\\.com/?", hint: "Use your my.salesforce.com address." },
       externalIdField,
     ],
     credentials: [token("Access token")],
@@ -104,8 +104,8 @@ export const COHORT_ADAPTERS: Readonly<Record<CohortAdapterType, CohortAdapterSp
   },
   signed_webhook: {
     type: "signed_webhook", label: "Signed webhook", group: "Webhook", identifiers: "email_and_phone",
-    config: [{ key: "url", label: "Endpoint URL", required: true, pattern: "https://[^\\s?#]+", hint: "HTTPS, no query string. Payloads are signed with HMAC-SHA256." }],
-    credentials: [{ key: "secret", label: "Signing secret", required: true }],
+    config: [{ key: "url", label: "Endpoint URL", required: true, pattern: "https://[^\\s?#]+", hint: "HTTPS without a query or fragment. Each request is signed." }],
+    credentials: [{ key: "secret", label: "Verification key", required: true }],
   },
 };
 
@@ -194,4 +194,17 @@ export function cohortCredentialsBody(type: CohortAdapterType, values: Readonly<
     if (v) out[f.key] = v;
   }
   return out;
+}
+
+const SERVICE_NAMES: Readonly<Record<CohortAdapterType, string>> = {
+  meta_custom_audience: "Meta", google_customer_match: "Google Ads",
+  tiktok_custom_audience: "TikTok", pinterest_audience: "Pinterest",
+  snapchat_audience: "Snapchat", linkedin_matched_audience: "LinkedIn",
+  hubspot_list: "HubSpot", salesforce_campaign: "Salesforce",
+  klaviyo_list: "Klaviyo", signed_webhook: "Signed webhook",
+};
+
+export function serviceName(type: string): string {
+  if (type === "meta_custom_audiences") return SERVICE_NAMES.meta_custom_audience;
+  return isCohortAdapterType(type) ? SERVICE_NAMES[type] : "Unknown service";
 }

@@ -1,29 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { InventoryControls } from "../../components/InventoryControls.tsx";
 import Link from "next/link";
-import { Inbox, Plus, RefreshCw, Search } from "lucide-react";
-import {
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  EmptyState,
-  Input,
-  SelectField,
-} from "@archwayai/ui/ui";
+import { useSearchParams } from "next/navigation";
+import { Check, Lock, Search, TriangleAlert } from "lucide-react";
+import { AppIcon, PageActions } from "@archwayai/ui/frame";
+import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DataTable, EmptyState, FilterChips, SelectField } from "@archwayai/ui/ui";
 import { AddSourceModal } from "../../components/AddSourceModal.tsx";
-import { destinationRoutesSource } from "../../components/PipelineTopologyMap.tsx";
+import { MoreActions } from "../../components/MoreActions.tsx";
+import { ProviderMark } from "../../components/ProviderMark.tsx";
+import { destinationRoutesSource } from "../../lib/routing.ts";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import {
-  formatCount,
-  formatRelativeTime,
-  humanizeSourceKind,
-  humanizeSourceName,
-} from "../../lib/format.ts";
+import { formatCount, formatRelativeTime, humanizeSourceKind, humanizeSourceName } from "../../lib/format.ts";
 import type { DestinationRecord, SourceRecord, StudioSourceSummary } from "../../lib/types.ts";
 
 const MAX_DESTINATION_PILLS = 3;
@@ -80,51 +69,32 @@ function sourceCategoryLabel(kind: string): string {
   }
 }
 
-function SourceStatusDot({
-  disabled,
-  events24h,
-  hasTelemetry,
-}: {
-  readonly disabled: boolean;
-  readonly events24h: number;
-  readonly hasTelemetry: boolean;
-}) {
-  if (disabled) {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs text-ds-muted">
-        <span aria-hidden="true" className="size-2 rounded-full bg-ds-dim" />
-        <span>Disabled</span>
-      </span>
-    );
-  }
-  if (hasTelemetry && events24h === 0) {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs text-ds-danger">
-        <span aria-hidden="true" className="size-2 rounded-full bg-ds-danger" />
-        <span>No Recent Data</span>
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-ds-foreground">
-      <span aria-hidden="true" className="size-2 rounded-full bg-ds-success" />
-      <span>Enabled</span>
-    </span>
-  );
-}
-
-export default function SourcesPage() {
-  const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
+function SourcesInventory() {
+  const addRequested = useSearchParams().get("add") === "1";
+  const { overview, fetchJson, refreshOverview, canWrite, mutateJson } = useStudio();
   const [sources, setSources] = useState<readonly SourceRecord[] | null>(null);
   const [destinations, setDestinations] = useState<readonly DestinationRecord[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
   const [connectionTab, setConnectionTab] = useState<ConnectionTypeTab>("all");
+  const [showFilters, setShowFilters] = useState(false);
   const [search, setSearch] = useState("");
   const [envFilter, setEnvFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [review, setReview] = useState<{ source: StudioSourceSummary; restoring: boolean } | null>(null);
+  const [previous, setPrevious] = useState<StudioSourceSummary | null>(null);
+  const [changing, setChanging] = useState(false);
+  const [changeError, setChangeError] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (addRequested && canWrite) {
+      setAddOpen(true);
+      url.searchParams.delete("add");
+      window.history.replaceState(window.history.state, "", url);
+    }
+  }, [addRequested, canWrite]);
 
   const loadSources = useCallback(async () => {
     setLoading(true);
@@ -155,9 +125,7 @@ export default function SourcesPage() {
   }, [loadSources]);
 
   const enrichedSources: readonly StudioSourceSummary[] = useMemo(() => {
-    const summaryById = new Map(
-      (overview?.sources_summary ?? []).map((item) => [item.id, item] as const),
-    );
+    const summaryById = new Map((overview?.sources_summary ?? []).map((item) => [item.id, item] as const));
     const list = sources ?? overview?.sources_summary ?? [];
     return list.map((src) => {
       const summary = summaryById.get(src.id);
@@ -205,7 +173,8 @@ export default function SourcesPage() {
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return enrichedSources.filter((src) => {
-      if (connectionTab !== "all" && classifySourceConnectionType(src.kind) !== connectionTab) {
+      if (connectionTab === "event_streams" && classifySourceConnectionType(src.kind) === "reverse_etl") return false;
+      if (connectionTab === "reverse_etl" && classifySourceConnectionType(src.kind) !== "reverse_etl") {
         return false;
       }
       if (envFilter !== "all" && src.environment !== envFilter) return false;
@@ -229,269 +198,316 @@ export default function SourcesPage() {
     });
   }, [enrichedSources, connectionTab, envFilter, statusFilter, search]);
 
-  const hasTelemetry = overview !== null;
-
+  const known = (row: StudioSourceSummary) => overview?.sources_summary.some((item) => item.id === row.id);
+  const name = (row: StudioSourceSummary) => humanizeSourceName(row.name, row.kind);
+  const reload = () => {
+    void loadSources();
+    void refreshOverview();
+  };
+  if (error && !sources && !loading) {
+    return <EmptyState icon={<TriangleAlert aria-hidden="true" />}
+      title="Could not load sources" description={["unavailable", "The request failed. Try again.", "Failed to load sources."].includes(error) ? "The sources list could not be retrieved." : error} role="alert"
+      primaryLabel="Try again" onPrimary={reload} secondaryLabel="See status" secondaryHref="/" />;
+  }
+  const saveStatus = async () => {
+    if (!review || changing || !canWrite) return;
+    setChanging(true);
+    setChangeError(false);
+    const { source, restoring } = review;
+    try {
+      const updated = await mutateJson<SourceRecord>(`/api/studio/sources/${encodeURIComponent(source.id)}`, {
+        method: "PATCH", body: { disabled: !restoring },
+      });
+      setSources((list) => list?.map((item) => item.id === source.id ? updated : item) ?? null);
+      setPrevious(restoring ? null : source);
+      setReview(null);
+      void refreshOverview();
+    } catch {
+      setChangeError(true);
+    } finally {
+      setChanging(false);
+    }
+  };
+  const dismissReceipt = previous && canWrite
+    ? [{ label: "Dismiss saved settings", disabled: false, onSelect: () => setPrevious(null) }]
+    : [];
+  const emptyList = !loading && !error && !enrichedSources.length;
+  const resetFilters = () => {
+    setSearch("");
+    setStatusFilter("all");
+    setEnvFilter("all");
+    setConnectionTab("all");
+  };
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <CardTitle>My sources</CardTitle>
-            <CardDescription>
-              Event streams, cloud connectors, and warehouse sources sending data into Connections.
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!canWrite ? <span className="text-xs text-ds-muted">Read-only console role</span> : null}
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={loading}
-              onClick={() => {
-                void loadSources();
-                void refreshOverview();
-              }}
-              className="gap-1.5"
-            >
-              <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-              <span>Refresh</span>
+    <div className="grid min-w-0 gap-4">
+      {previous && canWrite && (
+        <div role="status" className="fixed bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-3 rounded-ds-md bg-ds-foreground px-4 py-3 text-xs text-ds-background shadow-lg">
+          <Check className="size-4 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 break-words">Source settings saved. {name(previous)} is off.</span>
+          <button type="button" className="shrink-0 cursor-pointer text-[13px] font-medium" onClick={() => { setChangeError(false); setReview({ source: previous, restoring: true }); }}>Restore settings</button>
+        </div>
+      )}
+      {review && <Dialog open onOpenChange={(open) => { if (!open && !changing) setReview(null); }}>
+        <DialogContent className="max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle>{review.restoring ? "Restore settings for" : "Turn off"} {name(review.source)}?</DialogTitle>
+            <DialogDescription>{review.restoring
+              ? "Turn this source back on. Events refused while it was off cannot be recovered here."
+              : "Connections stops taking its events. Events sent while it is off are refused."}</DialogDescription>
+          </DialogHeader>
+          {changeError && <p role="alert">Could not confirm the change. Refresh Sources to check the current status.</p>}
+          <DialogFooter>
+            <Button variant="secondary" size="sm" disabled={changing} onClick={() => setReview(null)}>{review.restoring ? "Cancel" : "Keep on"}</Button>
+            <Button variant="primary" size="sm" disabled={changing || !canWrite} onClick={() => void saveStatus()}>
+              {review.restoring ? "Save settings" : "Turn off"}
             </Button>
-            <Button
-              size="sm"
-              disabled={!canWrite}
-              title={canWrite ? undefined : "Read-only console role"}
-              onClick={() => setAddOpen(true)}
-              className="gap-1.5"
-            >
-              <Plus className="size-3.5" aria-hidden="true" />
-              <span>Add source</span>
-            </Button>
-          </div>
-        </CardHeader>
-
-        <CardContent className="space-y-4">
-          {/* Segment-style connection-type filter tabs + search bar */}
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-            <div
-              role="tablist"
-              aria-label="Filter sources by connection type"
-              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
-            >
-              {(
-                [
-                  { id: "all", label: "All" },
-                  { id: "event_streams", label: "Event streams" },
-                  { id: "connectors", label: "Connectors" },
-                  { id: "reverse_etl", label: "Reverse ETL" },
-                ] as const
-              ).map((tab) => {
-                const active = connectionTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setConnectionTab(tab.id)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? "bg-ds-card text-ds-foreground shadow-sm"
-                        : "text-ds-muted hover:text-ds-foreground"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span className="aui-num text-[0.6875rem] text-ds-dim">
-                      {formatCount(tabCounts[tab.id])}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-              <div className="relative min-w-0 flex-1 basis-52 max-w-sm">
-                <Search
-                  className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
-                  aria-hidden="true"
-                />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search for sources by name…"
-                  aria-label="Search sources"
-                  className="pl-8"
-                />
-              </div>
-              <SelectField
-                aria-label="Filter by status"
-                value={statusFilter}
-                onValueChange={setStatusFilter}
-                options={[
-                  { value: "all", label: "All statuses" },
-                  { value: "enabled", label: "Enabled (active)" },
-                  { value: "no_recent_data", label: "No recent data" },
-                  { value: "disabled", label: "Disabled" },
-                ]}
-                className="w-full sm:w-40"
-              />
-              <SelectField
-                aria-label="Filter by environment"
-                value={envFilter}
-                onValueChange={setEnvFilter}
-                options={[
-                  { value: "all", label: "All environments" },
-                  { value: "production", label: "Production" },
-                  { value: "preview", label: "Preview" },
-                  { value: "test", label: "Test" },
-                ]}
-                className="w-full sm:w-40"
-              />
-            </div>
-          </div>
-
-          {error ? (
-            <div
-              role="alert"
-              className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-            >
-              {error}
-            </div>
-          ) : null}
-          {destinationsError ? (
-            <p role="alert" className="text-xs text-ds-warning">
-              Connected destinations unavailable: {destinationsError}
-            </p>
-          ) : null}
-
-          {!loading && filtered.length === 0 ? (
-            <EmptyState
-              icon={<Inbox className="size-5 text-ds-muted" aria-hidden="true" />}
-              title={enrichedSources.length === 0 ? "No sources connected yet" : "No matching sources"}
-              description={
-                enrichedSources.length === 0
-                  ? "Add a Shopify Engine, Web Pixel, HTTP API, connector, or webhook source to start receiving events."
-                  : "Adjust your connection type, search, or status filters to inspect other sources."
-              }
-              {...(enrichedSources.length === 0 && canWrite
-                ? { primaryLabel: "Add source", onPrimary: () => setAddOpen(true) }
-                : {})}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>}
+      {overview && !canWrite && <p role="status" className="flex items-center gap-3 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-sm">
+        <TriangleAlert aria-hidden className="size-4 shrink-0 text-ds-warning" />
+        <strong className="shrink-0 font-medium">Read only</strong>
+        <span className="text-[13px] text-ds-muted">Only a workspace owner or admin can change sources.</span>
+      </p>}
+      {!emptyList && <PageActions>
+        <div className="hidden min-[460px]:block"><MoreActions onRefresh={reload} refreshing={loading} actions={dismissReceipt} /></div>
+        <Button variant={canWrite ? "primary" : "secondary"} size="sm" disabled={!canWrite} onClick={() => setAddOpen(true)}>
+          {!canWrite && <Lock aria-hidden className="size-3.5" />}Add source
+        </Button>
+      </PageActions>}
+      {!emptyList && !(loading && sources === null) && <div className={showFilters ? "" : "hidden min-[460px]:block"}>
+        <InventoryControls compact
+        filterTitle="Filter sources"
+        onClearFilters={() => { setStatusFilter("all"); setEnvFilter("all"); }}
+        label="Search sources"
+        placeholder="Search sources"
+        query={search}
+        onSearch={setSearch}
+        filters={
+          <div className="grid gap-3">
+            <label className="grid gap-1 text-[13px] font-medium">Status
+            <SelectField
+              aria-label="Filter by status"
+              value={statusFilter}
+              onValueChange={setStatusFilter}
+              options={[
+                { value: "all", label: "All statuses" },
+                { value: "enabled", label: "Active" },
+                { value: "no_recent_data", label: "No recent data" },
+                { value: "disabled", label: "Disabled" },
+              ]}
+              className="w-full"
             />
-          ) : (
-            <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
-              <table className="w-full min-w-[54rem] text-left text-xs">
-                <thead>
-                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
-                    <th className="py-2.5 pl-4 pr-3">Name</th>
-                    <th className="py-2.5 pr-3">Status</th>
-                    <th className="py-2.5 pr-3">Connection type</th>
-                    <th className="py-2.5 pr-3">Category</th>
-                    <th className="py-2.5 pr-3">Destinations</th>
-                    <th className="py-2.5 pr-3 text-right">24h Events</th>
-                    <th className="py-2.5 pr-3 text-right">Last seen</th>
-                    <th className="py-2.5 pr-4 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ds-line-soft bg-ds-card">
-                  {filtered.map((src) => {
-                    const displayName = humanizeSourceName(src.name, src.kind);
-                    const connected = connectedBySource.get(src.id);
-                    return (
-                      <tr key={src.id} className="transition-colors hover:bg-ds-subtle/50">
-                        <td className="py-3 pl-4 pr-3">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <Link
-                              href={`/sources/${encodeURIComponent(src.id)}`}
-                              className="truncate font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                            >
-                              {displayName}
-                            </Link>
-                            <Badge tone="neutral" className="capitalize">
-                              {src.environment}
-                            </Badge>
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[0.6875rem] text-ds-muted">
-                            <span>{humanizeSourceKind(src.kind)}</span>
-                            {src.key_prefix ? (
-                              <span className="aui-mono">key:{src.key_prefix}…</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="py-3 pr-3 whitespace-nowrap">
-                          <SourceStatusDot
-                            disabled={src.disabled}
-                            events24h={src.events_24h}
-                            hasTelemetry={hasTelemetry}
-                          />
-                        </td>
-                        <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
-                          {connectionTypeLabel(src.kind)}
-                        </td>
-                        <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
-                          {sourceCategoryLabel(src.kind)}
-                        </td>
-                        <td className="py-3 pr-3">
-                          {connected === undefined ? (
-                            <span className="text-ds-muted">-</span>
-                          ) : connected.length === 0 ? (
-                            <span className="text-ds-dim">No destinations</span>
-                          ) : (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {connected.slice(0, MAX_DESTINATION_PILLS).map((dest) => (
-                                <Link
-                                  key={dest.id}
-                                  href={`/destinations/${encodeURIComponent(dest.id)}`}
-                                  className="max-w-[8.5rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
-                                >
-                                  {dest.name}
-                                </Link>
-                              ))}
-                              {connected.length > MAX_DESTINATION_PILLS ? (
-                                <Link
-                                  href={`/sources/${encodeURIComponent(src.id)}`}
-                                  className="aui-num rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] font-medium text-ds-muted hover:border-ds-accent hover:text-ds-accent"
-                                >
-                                  +{connected.length - MAX_DESTINATION_PILLS}
-                                </Link>
-                              ) : null}
-                            </div>
-                          )}
-                        </td>
-                        <td className="aui-num py-3 pr-3 text-right font-medium text-ds-foreground">
-                          {hasTelemetry ? formatCount(src.events_24h) : "-"}
-                        </td>
-                        <td className="aui-num py-3 pr-3 text-right text-ds-muted whitespace-nowrap">
-                          {formatRelativeTime(src.last_event_at)}
-                        </td>
-                        <td className="py-3 pr-4 text-right whitespace-nowrap">
-                          <div className="flex items-center justify-end gap-3">
-                            <Link
-                              href={`/sources/${encodeURIComponent(src.id)}?tab=debugger`}
-                              className="font-medium text-ds-accent hover:underline"
-                            >
-                              Debugger
-                            </Link>
-                            <Link
-                              href={`/sources/${encodeURIComponent(src.id)}?tab=settings`}
-                              className="font-medium text-ds-muted hover:text-ds-accent hover:underline"
-                            >
-                              Settings
-                            </Link>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-      <AddSourceModal
-        open={addOpen}
-        onOpenChange={setAddOpen}
-        onCreated={() => void loadSources()}
+            <span className="text-[13px] font-normal text-ds-dim">Active, No recent data or Disabled</span>
+            </label>
+            <label className="grid gap-1 text-[13px] font-medium">Environment
+            <SelectField
+              aria-label="Filter by environment"
+              value={envFilter}
+              onValueChange={setEnvFilter}
+              options={[
+                { value: "all", label: "All environments" },
+                { value: "production", label: "Production" },
+                { value: "preview", label: "Preview" },
+                { value: "test", label: "Test" },
+              ]}
+              className="w-full"
+            />
+            <span className="text-[13px] font-normal text-ds-dim">Production, Preview or Test</span>
+            </label>
+          </div>
+        }
+        appliedFilters={[
+          ...(statusFilter !== "all"
+            ? [
+                {
+                  id: "status",
+                  label: statusFilter === "enabled" ? "Active" :
+                    statusFilter === "disabled" ? "Disabled" : "No recent data",
+                  onRemove: () => setStatusFilter("all"),
+                },
+              ]
+            : []),
+          ...(envFilter !== "all"
+            ? [{ id: "environment", label: envFilter, onRemove: () => setEnvFilter("all") }]
+            : []),
+        ]}
+      >
+        <FilterChips<ConnectionTypeTab>
+          label="Source type"
+          options={(["all", "event_streams", "reverse_etl"] as const).map((value) => ({
+            value,
+            count: value === "event_streams" ? tabCounts.event_streams + tabCounts.connectors : tabCounts[value],
+            label: { all: "All", event_streams: "Real time", reverse_etl: "On a schedule" }[
+              value
+            ],
+          }))}
+          value={connectionTab}
+          onValueChange={setConnectionTab}
+        />
+      </InventoryControls></div>}
+      {destinationsError && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          {destinationsError}
+          <Button variant="secondary" size="sm" onClick={reload}>Try again</Button>
+        </div>
+      )}
+      {emptyList ? (
+        <EmptyState
+          icon={<AppIcon slug="connections" size="sm" />}
+          title="No sources yet"
+          description={<>Connect your store or website. <Link href="/debugger" className="hover:underline focus-visible:underline">Open Activity</Link> to check that events arrive.</>}
+          {...(canWrite ? { primaryLabel: "Add source", onPrimary: () => setAddOpen(true) } : {})}
+        />
+      ) : !loading && !error && !filtered.length ? (
+        <EmptyState icon={<Search />} title="No sources match this search"
+          description="Try a shorter name."
+          secondaryLabel={search.trim() ? "Clear search" : "Clear filters"}
+          onSecondary={search.trim() ? () => setSearch("") : resetFilters} />
+      ) : <>
+      {!loading && !error && <ul aria-label="Sources" className="-mx-4 divide-y divide-ds-line border-b border-ds-line min-[460px]:hidden" style={{marginTop: showFilters || !canWrite || previous ? 0 : -16}}>
+        {filtered.map((row) => (
+          <li key={row.id}>
+            <Link href={"/sources/" + encodeURIComponent(row.id)} aria-label={"Open " + name(row)}
+              className="flex justify-between gap-3 px-4 py-3 text-sm hover:bg-ds-hover">
+              <span className="min-w-0 break-words">
+                <span className="block font-medium">{name(row)}</span>
+                <span className="text-[13px] text-ds-muted">{known(row) && row.kind !== "reverse_etl"
+                  ? formatCount(row.events_24h) + " events in 24 h" : humanizeSourceKind(row.kind)}</span>
+              </span>
+              <span className="grid shrink-0 justify-items-end text-[13px]">
+                {known(row) ? row.last_event_at ? formatRelativeTime(row.last_event_at) : "Never" : "—"}
+                {row.disabled ? <Badge tone="idle">Off</Badge> : known(row) && !row.events_24h ?
+                  <Badge tone="warn">No recent events</Badge> : <Badge tone="ok">On</Badge>}
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>}
+      <div className={loading || error ? "" : "hidden min-[460px]:block"}>
+      <DataTable
+        label="Sources"
+        rows={filtered}
+        keyboardNavigation
+        rowId={(r) => r.id}
+        rowLabel={name}
+        rowHref={(r) => "/sources/" + encodeURIComponent(r.id)}
+        state={
+          error
+            ? "failed"
+            : loading
+              ? "loading"
+              : !enrichedSources.length
+                ? "empty"
+                : !filtered.length
+                  ? "nothing"
+                  : "ready"
+        }
+        message={
+          error ?? (!enrichedSources.length && !loading ? "Connect a source to receive events." : undefined)
+        }
+        onRetry={() => {
+          if (error) reload();
+          else resetFilters();
+        }}
+        {...(canWrite ? { rowActions: (row: StudioSourceSummary) => !row.disabled && sources?.some((s) => s.id === row.id) ?
+          <Button variant="ghost" size="sm" aria-label={`Turn off ${name(row)}`}
+            onClick={() => { setChangeError(false); setReview({ source: row, restoring: false }); }}>Turn off</Button> : null } : {})}
+        columns={[
+          {
+            id: "name",
+            label: "Source",
+            width: canWrite ? "29%" : "38%",
+            phone: "primary",
+            cell: (r) => (
+              <span className="flex min-w-0 items-center gap-3">
+                <span className="hidden shrink-0 min-[460px]:inline-flex"><ProviderMark kind={r.kind} /></span>
+                <span className="min-w-0">
+                  <span className="block truncate" title={name(r)}>{name(r)}</span>
+                  <span className="hidden truncate text-[13px] font-normal text-ds-muted min-[460px]:block">{humanizeSourceKind(r.kind)}</span>
+                </span>
+              </span>
+            ),
+            detail: (r) => (
+              <span className="min-[460px]:hidden">
+                {known(r) ? `${formatCount(r.events_24h)} events in 24 h` : humanizeSourceKind(r.kind)}
+              </span>
+            ),
+          },
+          {
+            id: "routes",
+            label: "Sends to",
+            width: "22%",
+            cell: (r) => {
+              const routes = connectedBySource.get(r.id);
+              return !routes ? (
+                "—"
+              ) : !routes.length ? (
+                "Nothing yet"
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {routes.slice(0, MAX_DESTINATION_PILLS).map((d) => (
+                    <Link
+                      key={d.id}
+                      aria-label={d.name}
+                      title={d.name}
+                      href={"/destinations/" + encodeURIComponent(d.id)}
+                    >
+                      <ProviderMark kind={d.type} />
+                    </Link>
+                  ))}
+                  {routes.length > MAX_DESTINATION_PILLS && <span className="whitespace-nowrap text-[13px] text-ds-muted">
+                    and {routes.length - MAX_DESTINATION_PILLS} more
+                  </span>}
+                </div>
+              );
+            },
+          },
+          {
+            id: "events",
+            label: "Events, 24 h",
+            align: "right",
+            cell: (r) => (known(r) ? formatCount(r.events_24h) : "—"),
+          },
+          {
+            id: "last",
+            label: "Last event",
+            phone: "value",
+            cell: (r) => <span className="text-ds-muted">{!known(r) ? "—" : r.last_event_at ? formatRelativeTime(r.last_event_at) : "Never"}</span>,
+          },
+          {
+            id: "status",
+            label: "Status",
+            phone: "state",
+            cell: (r) =>
+              r.disabled ? (
+                <Badge tone="idle">Off</Badge>
+              ) : known(r) && !r.events_24h ? (
+                <Badge tone="warn">No recent events</Badge>
+              ) : (
+                <span className="text-sm font-normal text-ds-foreground">On</span>
+              ),
+          },
+        ]}
       />
+      </div>
+      </>}
+      {!emptyList && sources && <div className="justify-self-start min-[460px]:hidden">
+        <MoreActions onRefresh={reload} refreshing={loading} actions={[
+          ...dismissReceipt,
+          { label: showFilters ? "Hide filters" : search || connectionTab !== "all" || envFilter !== "all" || statusFilter !== "all" ? "Filtered" : "Search and filter",
+            disabled: false, onSelect: () => setShowFilters(!showFilters) },
+          ...(canWrite ? filtered.filter((row) => !row.disabled && sources.some((s) => s.id === row.id)).map((row) => ({
+            id: row.id, label: "Turn off " + name(row), disabled: changing,
+            onSelect: () => { setChangeError(false); setReview({ source: row, restoring: false }); },
+          })) : []),
+        ]} />
+      </div>}
+      <AddSourceModal open={addOpen} onOpenChange={setAddOpen} onCreated={() => void loadSources()} />
     </div>
   );
+}
+
+export default function SourcesPage() {
+  return <Suspense fallback={<p role="status">Loading sources…</p>}><SourcesInventory /></Suspense>;
 }

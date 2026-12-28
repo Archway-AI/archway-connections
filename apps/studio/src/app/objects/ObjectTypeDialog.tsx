@@ -1,8 +1,8 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
-import { Button, Checkbox, Input } from "@archwayai/ui/ui";
+import { Lock, TriangleAlert, X } from "lucide-react";
+import { DialogFooter, Button, Checkbox, Input } from "@archwayai/ui/ui";
 import {
   OBJECT_FIELD_NAME_RE,
   OBJECT_FIELD_TYPES,
@@ -14,6 +14,15 @@ import {
 } from "../../lib/cdp-types.ts";
 import { cdpWrite, newIdempotencyKey, StudioWriteError } from "../../lib/cdp-write-client.ts";
 import { ErrorAlert, Field, isPlainRecord, Modal, NativeSelect, useAction } from "../audiences/write-ui.tsx";
+
+const FIELD_TYPE_LABELS: Readonly<Record<ObjectFieldType, string>> = {
+  string: "Text",
+  number: "Number",
+  integer: "Whole number",
+  boolean: "Yes or no",
+  date: "Date",
+  datetime: "Date and time",
+};
 
 interface FieldRow {
   readonly key: number;
@@ -72,6 +81,7 @@ export function ObjectTypeDialog({
   const nextKey = useRef(100);
   const [slug, setSlug] = useState(existing?.slug ?? "");
   const [name, setName] = useState(existing?.name ?? "");
+  const [editingFields, setEditingFields] = useState<ReadonlySet<number>>(new Set());
   const [rows, setRows] = useState<FieldRow[]>(() => rowsFrom(existing));
   const [errors, setErrors] = useState<readonly string[]>([]);
   const [changes, setChanges] = useState<readonly string[]>([]);
@@ -124,47 +134,61 @@ export function ObjectTypeDialog({
 
   return (
     <Modal
+      width="max-w-[560px]"
       open
       onClose={onClose}
-      wide
-      title={edit ? `Edit ${existing.name}` : "New object type"}
-      description="A typed schema for custom records, such as orders, tickets or subscriptions."
+      title={edit ? "Edit record type" : "New record type"}
+      description={edit ? "The saved short name is fixed." : "A record type describes your own records, such as bookings or repairs."}
     >
       <form
-        className="space-y-4"
+        className={edit ? "space-y-4" : "space-y-2.5"}
         onSubmit={(e) => {
           e.preventDefault();
           void submit();
         }}
       >
-        {locked ? (
-          <p role="note" className="rounded-ds-sm border border-ds-warn/40 bg-ds-warn-soft px-3 py-2 text-xs text-ds-foreground">
-            This type has records, so its schema is locked. Changes that would make existing records invalid are refused. Adding optional fields is allowed.
-          </p>
-        ) : null}
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Slug" htmlFor="object-slug" hint="Lowercase, used in the API path. Cannot change after creation.">
-            <Input
-              id="object-slug"
-              value={slug}
-              readOnly={edit}
-              maxLength={63}
-              onChange={(e) => setSlug(e.target.value)}
-            />
-          </Field>
+        <div className={edit ? "grid gap-3" : "grid gap-3 sm:grid-cols-2"}>
           <Field label="Name" htmlFor="object-name">
             <Input id="object-name" value={name} maxLength={128} onChange={(e) => setName(e.target.value)} />
           </Field>
+          {edit ? (
+            <div className="flex items-center justify-between gap-2 text-sm">
+              <span className="pl-4 text-[13px] text-ds-muted">Short name</span><span className="break-all">{slug}</span>
+            </div>
+          ) : <Field label="Short name" htmlFor="object-slug" hint="Cannot change later">
+            <Input
+              id="object-slug"
+              value={slug}
+              maxLength={63}
+              onChange={(e) => setSlug(e.target.value)}
+            />
+          </Field>}
         </div>
 
-        <fieldset className="space-y-2 rounded-ds-sm border border-ds-line p-3">
-          <legend className="px-1 text-xs font-medium text-ds-foreground">Fields</legend>
-          {rows.map((row, index) => (
-            <div key={row.key} className="grid grid-cols-[1fr_8rem_auto_auto] items-center gap-2">
+        <fieldset className="min-w-0 space-y-2.5">
+          <legend className="sr-only">Fields</legend>
+          <div className={edit ? "rounded-ds-md border border-ds-line px-3 py-2" : "space-y-2.5"}>
+          {edit && <div className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_8rem] gap-2 pb-2 text-xs text-ds-dim">
+            <span>Field</span><span>Type</span><span>Required</span><span className="invisible">Edit</span>
+          </div>}
+          {rows.map((row, index) => edit && row.key < Object.keys(existing.fields).length && !editingFields.has(row.key) ? (
+            <div key={row.key} className="grid grid-cols-[minmax(0,1.4fr)_1fr_4rem_5rem] sm:grid-cols-[1.5fr_1fr_1fr_8rem] items-center gap-2 border-t border-ds-line py-2 text-sm">
+              <span className="break-words first-letter:uppercase">{row.name.replaceAll("_", " ")}</span>
+              <span>{FIELD_TYPE_LABELS[row.type]}</span>
+              <span>{row.required ? "Yes" : "No"}</span>
+              <div className="flex flex-wrap justify-end gap-1">
+                <Button size="sm" variant="ghost" type="button" className="px-1! text-ds-foreground!" aria-label={`Edit ${row.name}`}
+                  onClick={() => setEditingFields(new Set([...editingFields, row.key]))}>Edit</Button>
+                <Button size="sm" variant="ghost" type="button" className="px-1!" disabled={locked} aria-label={`Remove field ${index + 1}`}
+                  onClick={() => setRows(prev => prev.filter(r => r.key !== row.key))}>{locked && <Lock className="size-3 shrink-0" aria-hidden="true" />}Remove</Button>
+              </div>
+            </div>
+          ) : (
+            <div key={row.key} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_8.125rem_auto_auto]">
               <Input
                 aria-label={`Field ${index + 1} name`}
                 value={row.name}
-                placeholder="field_name"
+                placeholder="Field name"
                 maxLength={63}
                 onChange={(e) => patchRow(row.key, { name: e.target.value })}
               />
@@ -178,7 +202,7 @@ export function ObjectTypeDialog({
               >
                 {OBJECT_FIELD_TYPES.map((t) => (
                   <option key={t} value={t}>
-                    {t}
+                    {FIELD_TYPE_LABELS[t]}
                   </option>
                 ))}
               </NativeSelect>
@@ -188,7 +212,7 @@ export function ObjectTypeDialog({
                   checked={row.required}
                   onCheckedChange={(v) => patchRow(row.key, { required: v === true })}
                 />
-                <label htmlFor={`field-required-${row.key}`} className="text-xs text-ds-muted">
+                <label htmlFor={`field-required-${row.key}`} className="text-[13px] text-ds-muted">
                   Required
                 </label>
               </div>
@@ -196,13 +220,16 @@ export function ObjectTypeDialog({
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="justify-self-end sm:px-0"
+                disabled={locked && edit && row.key < Object.keys(existing.fields).length}
                 aria-label={`Remove field ${index + 1}`}
                 onClick={() => setRows((prev) => prev.filter((r) => r.key !== row.key))}
               >
-                <Trash2 className="size-3.5" aria-hidden="true" />
+                <X className="size-3.5" aria-hidden="true" />
               </Button>
             </div>
           ))}
+          </div>
           <Button
             type="button"
             variant="secondary"
@@ -214,11 +241,15 @@ export function ObjectTypeDialog({
               setRows((prev) => [...prev, { key, name: "", type: "string", required: false }]);
             }}
           >
-            <Plus className="size-3.5" aria-hidden="true" />
             <span>Add field</span>
           </Button>
         </fieldset>
 
+        {locked ? (
+          <p role="note" className="flex items-center gap-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-sm font-medium">
+            <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-warning" /> Existing records limit field changes.
+          </p>
+        ) : null}
         {errors.length > 0 ? (
           <ul role="alert" className="list-disc space-y-0.5 pl-5 text-xs text-ds-danger">
             {errors.map((e) => (
@@ -238,16 +269,16 @@ export function ObjectTypeDialog({
             </ul>
           </div>
         ) : null}
-        <ErrorAlert message={changes.length > 0 ? null : action.error} />
+        <ErrorAlert code={action.code} message={changes.length > 0 ? null : action.error} />
 
-        <div className="flex justify-end gap-2">
+        <DialogFooter>
           <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
-            Cancel
+            {edit ? "Discard" : "Cancel"}
           </Button>
           <Button type="submit" variant="primary" size="sm" disabled={action.pending}>
-            {action.pending ? "Saving…" : edit ? "Save type" : "Create type"}
+            {action.pending ? "Saving…" : edit ? "Save" : "Create record type"}
           </Button>
-        </div>
+        </DialogFooter>
       </form>
     </Modal>
   );

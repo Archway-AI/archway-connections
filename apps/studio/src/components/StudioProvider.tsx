@@ -248,7 +248,7 @@ export function StudioProvider({
       setConsoleSession(null);
       setOverview(null);
       setAuthReason("auth_error");
-      setAuthError("Your Archway Console session expired. Sign in again to continue.");
+      setAuthError("Your session expired. Sign in again to continue.");
       setAuthStatus("sign_in_required");
     }
   }, []);
