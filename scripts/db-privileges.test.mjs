@@ -5,6 +5,7 @@ import core from '../packages/server/db/privileges-core.json' with { type: 'json
 import cdp from '../packages/server/db/privileges-cdp.json' with { type: 'json' };
 import { promisify } from 'node:util';
 import { createDb } from '../packages/server/src/db/client.ts';
+import { checkServices, composeServices } from '../packages/server/test/privilege-smoke.ts';
 import { capture, differences, serializePrivilegeManifest } from './db-privileges.mjs';
 import { readPrivilegeManifest } from './db-privilege-reader.mjs';
 import { assertPrivilegeContract, expectedPrivilegeContract } from './privilege-contract.mjs';
@@ -16,6 +17,24 @@ const fileHashes = async () => (await promisify(execFile)('git', [
   'hash-object', 'packages/server/db/privileges-core.json', 'packages/server/db/privileges-cdp.json',
 ])).stdout;
 const runtime = logins[0];
+
+test('Compose accepts null defaults and rejects command and entrypoint overrides', () => {
+  const services = composeServices({
+    PATH: process.env.PATH, HOME: process.env.HOME, CI: process.env.CI,
+    CONNECTIONS_SECRET_KEY: 'fixture', CONNECTIONS_ADMIN_KEY: 'fixture',
+  });
+  const { connections, worker } = services;
+  connections.command = null;
+  connections.entrypoint = null;
+  worker.entrypoint = null;
+  checkServices(services);
+
+  assert.throws(() => checkServices({ ...services, connections: { ...connections, command: [] } }), assert.AssertionError);
+  for (const name of ['connections', 'worker']) {
+    const service = { ...services[name], entrypoint: ['sh'] };
+    assert.throws(() => checkServices({ ...services, [name]: service }), assert.AssertionError);
+  }
+});
 
 test('smoke entry point reports an unreachable database on early Node 24', async () => {
   // Import with the script in argv[1] and no main-module flag. Keep the probe off live services.

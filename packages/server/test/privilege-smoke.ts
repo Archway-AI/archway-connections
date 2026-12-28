@@ -11,8 +11,8 @@ const logins = ["connections_runtime", "connections_worker"] as const;
 type Service = {
   environment: Record<string, string>;
   depends_on: Record<string, { condition: string }>;
-  command?: string[];
-  entrypoint?: string[];
+  command?: string[] | null;
+  entrypoint?: string[] | null;
 };
 
 export function composeServices(env = process.env) {
@@ -44,10 +44,10 @@ export function checkServices(services: Record<string, Service>) {
   assert.deepEqual(init.command, ["node", "scripts/quickstart-db-init.mjs"]);
   assert.equal(init.depends_on.postgres?.condition, "service_healthy");
   assert.equal(api.environment.RUN_WORKER, "0");
-  assert.equal(api.command, undefined);
+  assert.equal(api.command ?? undefined, undefined);
   assert.deepEqual(worker.command, ["node", "packages/server/src/worker-main.ts"]);
   for (const service of [api, worker]) {
-    assert.equal(service.entrypoint, undefined);
+    assert.equal(service.entrypoint ?? undefined, undefined);
     assert.equal(service.depends_on["db-init"]?.condition, "service_completed_successfully");
     assert.equal(service.environment.CONNECTIONS_MIGRATE, "0");
   }
