@@ -24,9 +24,9 @@ const result = await readWarehouseHistory(warehousePool, workspaceId, capture.ob
 
 The host owns scheduling and retries. A failed target transaction leaves its prior snapshot intact. Retry with the same selection. A retry at the same instant replaces that observation atomically. A later run captures the current state. The writer rejects an older clock to prevent labeling current data as an earlier observation. The reader returns the latest committed observation at or before the requested instant, or null before the first capture. An empty observation is authoritative.
 
-## Upgrade existing warehouses before switching writers
+## Upgrade existing warehouses after retiring legacy writers
 
-Inventory each host's warehouse pools, scheduled jobs and restore targets. The primary database migrations cover only the source. For each existing v1 destination, pause captures and run `await warehousePool.query(WAREHOUSE_HISTORY_V1_SQL)` from the updated module above as the original warehouse owner. The host runs this SQL directly. Send the entire string as one query so PostgreSQL commits the policy changes together. Retry the same call after a failure. It preserves observations and erasure markers.
+Inventory each host's warehouse pools, scheduled jobs and restore targets. Confirm all writers and readers use `app.workspace_id` before installing the C6 helper. The primary database migrations cover only the source. For each existing v1 destination, pause captures and run `await warehousePool.query(WAREHOUSE_HISTORY_V1_SQL)` from the updated module above as the original warehouse owner. The host runs this SQL directly. Send the entire string as one query so PostgreSQL commits the policy changes together. Retry the same call after a failure. It preserves observations and erasure markers.
 
 The helper grants execution to callers with schema access. Keep schema creation rights with the owner. A separate runtime role needs schema usage and its existing table and view privileges. Verify with a non-superuser runtime login without BYPASSRLS.
 
@@ -38,9 +38,11 @@ WHERE schemaname = 'connections_history_v1'
 ORDER BY tablename;
 ```
 
-Require six active `workspace` policies. Both expressions must compare `workspace_id` with a subquery calling `connections_history_v1.current_workspace_id()`. Confirm a known observation through each workspace key alone before resuming captures. Record the host, target and verification result before switching writers. Repeat after restoring a legacy backup.
+Require six active `workspace` policies. Both expressions must compare `workspace_id` with a subquery calling `connections_history_v1.current_workspace_id()`. Confirm a known observation with `app.workspace_id` alone. Verify that setting only `archway.workspace_id` hides all rows, including the traits view, and rejects writes. Record the host, target and verification result before resuming captures. Repeat after restoring an older backup.
 
-Set `app.workspace_id`, `archway.workspace_id`, or both to the same UUID within the transaction. The helper trims whitespace and ignores blank settings. Missing scope hides all rows and rejects writes. Conflicting UUIDs raise `22023`. Either malformed setting raises `22P02`. The warehouse ignores both system scope flags.
+Set `app.workspace_id` to the workspace UUID within the transaction. The helper trims whitespace. Missing or blank scope hides all rows and rejects writes. A malformed canonical UUID raises `22P02`. The warehouse ignores `archway.workspace_id`, even when malformed or conflicting, and both system scope flags.
+
+Before rolling back writers, deploy a forward migration restoring dual readers on the primary database and reinstall the dual workspace helper on every warehouse. Verify each key independently on both targets.
 
 ## Consumer contract
 

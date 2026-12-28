@@ -2,8 +2,8 @@
 //   - P1 #1: Nested savepoint isolation & unconditional GUC restoration (including empty strings ''),
 //            same-scope reuse, unsafe cross-workspace / escalation rejection, single-backend pooling,
 //            and dollar-quote-safe SQL statement splitting.
-//   - P1 #2: Conflict-rejecting dual-GUC helpers `archway_workspace_id()` & `archway_is_system_scope()`,
-//            strict truth-table enforcement (22023 on conflict, 22P02 on malformed UUID),
+//   - P1 #2: Canonical-only helpers `archway_workspace_id()` & `archway_is_system_scope()`,
+//            strict truth-table enforcement (22023 on invalid system flag, 22P02 on malformed UUID),
 //            wrong-role escalation denial for `connections_runtime` vs `connections_worker`,
 //            and zero GUC leakage from `SECURITY DEFINER` pre-auth lookup functions.
 //   - P1 #3: Least-privilege `setup-app-role.sql` & `compose.quickstart.yml` role posture +
@@ -428,13 +428,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
           }), err => sqlState(err) === "42501");
           await assertScope(tx, wsA, "0");
 
-          for (const [key, value] of [["archway.workspace_id", wsA], ["archway.system_scope", "0"]] as const) {
-            await assert.rejects(tx.transaction(async sp => {
-              await sp.execute(sql`SELECT set_config(${key}, ${value}, true)`);
-              await sp.execute(sql`SELECT * FROM public.${hit}`);
-            }), err => sqlState(err) === "22023");
-            await assertScope(tx, wsA, "0");
-          }
+          await tx.execute(sql`SAVEPOINT legacy_noise`);
+          await tx.execute(sql`SET LOCAL archway.workspace_id = 'not-a-uuid'`);
+          await tx.execute(sql`SET LOCAL archway.system_scope = 'bogus'`);
+          assert.equal((await tx.execute(sql`SELECT * FROM public.${hit}`)).rowCount, 1);
+          await tx.execute(sql`ROLLBACK TO SAVEPOINT legacy_noise`);
+          await tx.execute(sql`RELEASE SAVEPOINT legacy_noise`);
+          await assertScope(tx, wsA, "0");
 
           const found = await tx.execute(sql`SELECT * FROM public.${hit}`);
           assert.equal(found.rowCount, 1);
@@ -451,99 +451,64 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       });
     });
 
-    it("enforces conflict-rejecting dual-GUC truth tables for archway_workspace_id() and archway_is_system_scope()", async () => {
-      const client = await runtimeConn.pool.connect();
-      try {
-        // 1. Both empty -> NULL (fail-closed)
-        await client.query("BEGIN");
-        const emptyRes = await client.query<{ ws: string | null; n: number }>(
-          "SELECT public.archway_workspace_id() AS ws, (SELECT count(*)::int FROM sources) AS n",
-        );
-        assert.deepEqual(emptyRes.rows[0], { ws: null, n: 0 });
-        await client.query("ROLLBACK");
-
-        // 2. Canonical-only -> wsA
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('app.workspace_id', $1, true)", [wsA]);
-        const appOnly = await client.query<{ id: string }>("SELECT id FROM sources");
-        assert.deepEqual(appOnly.rows.map((r) => r.id), [srcA]);
-        await client.query("ROLLBACK");
-
-        // 3. Legacy-only -> wsA
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('archway.workspace_id', $1, true)", [wsA]);
-        const legacyOnly = await client.query<{ id: string }>("SELECT id FROM sources");
-        assert.deepEqual(legacyOnly.rows.map((r) => r.id), [srcA]);
-        await client.query("ROLLBACK");
-
-        // 4. Both populated and equal (case-insensitive UUID match) -> wsA
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('app.workspace_id', $1, true), set_config('archway.workspace_id', $2, true)", [
-          wsA.toLowerCase(),
-          wsA.toUpperCase(),
-        ]);
-        const bothEqual = await client.query<{ id: string }>("SELECT id FROM sources");
-        assert.deepEqual(bothEqual.rows.map((r) => r.id), [srcA]);
-        await client.query("ROLLBACK");
-
-        // 5. Conflicting canonical vs legacy workspace GUCs -> REJECT with 22023 (NO silent COALESCE!)
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('app.workspace_id', $1, true), set_config('archway.workspace_id', $2, true)", [
-          wsA,
-          wsB,
-        ]);
-        await assert.rejects(
-          client.query("SELECT id FROM sources"),
-          (err) => sqlState(err) === "22023",
-          "conflicting workspace GUCs must raise SQLSTATE 22023",
-        );
-        await client.query("ROLLBACK");
-
-        // 6. Malformed canonical with valid legacy -> REJECT with 22P02
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('app.workspace_id', 'not-a-uuid', true), set_config('archway.workspace_id', $1, true)", [
-          wsA,
-        ]);
-        await assert.rejects(
-          client.query("SELECT id FROM sources"),
-          (err) => sqlState(err) === "22P02",
-          "malformed app.workspace_id must raise SQLSTATE 22P02",
-        );
-        await client.query("ROLLBACK");
-
-        // 7. Valid canonical with malformed legacy -> REJECT with 22P02 (COALESCE must never mask invalid legacy)
-        await client.query("BEGIN");
-        await client.query("SELECT set_config('app.workspace_id', $1, true), set_config('archway.workspace_id', 'not-a-uuid', true)", [
-          wsA,
-        ]);
-        await assert.rejects(
-          client.query("SELECT id FROM sources"),
-          (err) => sqlState(err) === "22P02",
-          "malformed archway.workspace_id must raise SQLSTATE 22P02",
-        );
-        await client.query("ROLLBACK");
-
-        // 8. Conflicting system scope GUCs ('1' vs '0' and '0' vs '1') -> REJECT with 22023
-        for (const [appSys, legacySys] of [
-          ["1", "0"],
-          ["0", "1"],
-          ["true", ""],
-          ["", "true"],
-        ] as const) {
+    it("reads only canonical settings for runtime, authorized worker and FORCE RLS owner", async () => {
+      for (const [pool, authorized] of [
+        [runtimeConn.pool, false],
+        [workerConn.pool, true],
+        [t.runtimePool, true],
+      ] as const) {
+        const client = await pool.connect();
+        try {
           await client.query("BEGIN");
-          await client.query("SELECT set_config('app.system_scope', $1, true), set_config('archway.system_scope', $2, true)", [
-            appSys,
-            legacySys,
-          ]);
-          await assert.rejects(
-            client.query("SELECT public.archway_is_system_scope()"),
-            (err) => sqlState(err) === "22023",
-            `invalid/conflicting system scope (${appSys}, ${legacySys}) must raise SQLSTATE 22023`,
-          );
+          const check = async (workspace: string | null, system: boolean, ids: string[]) => {
+            const result = await client.query(`
+              SELECT public.archway_workspace_id() AS workspace, public.archway_is_system_scope() AS system,
+                     ARRAY(SELECT id FROM public.sources ORDER BY name) AS ids
+            `);
+            assert.deepEqual(result.rows, [{ workspace, system, ids }]);
+          };
+          const bind = async (appWs: string, oldWs: string, appSys: string, oldSys: string) => {
+            await client.query(`
+              SELECT set_config('app.workspace_id', $1, true), set_config('archway.workspace_id', $2, true),
+                     set_config('app.system_scope', $3, true), set_config('archway.system_scope', $4, true)
+            `, [appWs, oldWs, appSys, oldSys]);
+          };
+          await check(null, false, []);
+          for (const [appWs, oldWs, appSys, oldSys] of [
+            ["", "", "", ""], [" ", wsB, " ", ""], ["", "", "", "1"],
+            ["", "not-a-uuid", "", ""], ["", "", "", "bogus"], ["", "", "0", "1"],
+          ] as const) {
+            await bind(appWs, oldWs, appSys, oldSys);
+            await check(null, false, []);
+          }
+          for (const legacy of ["", wsA.toUpperCase(), wsB, "not-a-uuid"]) {
+            await bind(` ${wsA} `, legacy, "", "");
+            await check(wsA, false, [srcA]);
+            await client.query("SAVEPOINT denied");
+            await assert.rejects(
+              client.query("INSERT INTO public.sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'denied')",
+                [randomUUID(), wsB]),
+              err => sqlState(err) === "42501",
+            );
+            await client.query("ROLLBACK TO SAVEPOINT denied");
+            await client.query("RELEASE SAVEPOINT denied");
+          }
+          for (const legacy of ["", "0", "bogus"]) {
+            await bind("", "", " 1 ", legacy);
+            await check(null, authorized, authorized ? [srcA, srcB] : []);
+          }
+          for (const [workspace, system, code] of [["not-a-uuid", "", "22P02"], ["", "yes", "22023"]] as const) {
+            await bind(workspace, wsB, system, "1");
+            await client.query("SAVEPOINT malformed");
+            await assert.rejects(client.query("SELECT public.archway_workspace_id(), public.archway_is_system_scope()"),
+              err => sqlState(err) === code);
+            await client.query("ROLLBACK TO SAVEPOINT malformed");
+            await client.query("RELEASE SAVEPOINT malformed");
+          }
+        } finally {
           await client.query("ROLLBACK");
+          client.release();
         }
-      } finally {
-        client.release();
       }
     });
 
@@ -594,7 +559,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         await wkClient.query("BEGIN");
         await wkClient.query("SET LOCAL archway.system_scope = '1'");
         const legacyOnly = await wkClient.query("SELECT count(*)::int AS n FROM public.sources");
-        assert.deepEqual(legacyOnly.rows, [{ n: 2 }]);
+        assert.deepEqual(legacyOnly.rows, [{ n: 0 }]);
         await wkClient.query("ROLLBACK");
       } finally {
         wkClient.release();

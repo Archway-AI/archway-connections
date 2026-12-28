@@ -11,19 +11,10 @@ export const WAREHOUSE_HISTORY_V1_SQL = `
   CREATE SCHEMA IF NOT EXISTS connections_history_v1;
   CREATE OR REPLACE FUNCTION connections_history_v1.current_workspace_id()
   RETURNS uuid
-  LANGUAGE plpgsql STABLE SECURITY INVOKER PARALLEL RESTRICTED
+  LANGUAGE sql STABLE SECURITY INVOKER PARALLEL RESTRICTED
   SET search_path = pg_catalog, pg_temp
   AS $$
-  DECLARE
-    whitespace constant text := E' \\t\\n\\r\\f\\013';
-    canonical uuid := nullif(btrim(current_setting('app.workspace_id', true), whitespace), '')::uuid;
-    legacy uuid := nullif(btrim(current_setting('archway.workspace_id', true), whitespace), '')::uuid;
-  BEGIN
-    IF canonical <> legacy THEN
-      RAISE EXCEPTION 'Conflicting warehouse workspace settings' USING ERRCODE = '22023';
-    END IF;
-    RETURN coalesce(canonical, legacy);
-  END;
+    SELECT nullif(btrim(current_setting('app.workspace_id', true), E' \\t\\n\\r\\f\\013'), '')::uuid;
   $$;
   GRANT EXECUTE ON FUNCTION connections_history_v1.current_workspace_id() TO PUBLIC;
 

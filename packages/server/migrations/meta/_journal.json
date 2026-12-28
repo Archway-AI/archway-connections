@@ -302,6 +302,13 @@
       "when": 1799985600000,
       "tag": "0048_canonical_scope_writers",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1800072000000,
+      "tag": "0049_retire_legacy_scope_readers",
+      "breakpoints": true
     }
   ]
 }

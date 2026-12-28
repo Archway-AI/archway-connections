@@ -11,6 +11,7 @@ import {
   withSystemScope, withWorkspaceScope,
 } from "../src/db/client.ts";
 import { createTestDb } from "./helpers.ts";
+import { assertNoLegacy } from "./scope-catalog.ts";
 
 type Fixture = Awaited<ReturnType<typeof createTestDb>>;
 const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8")) as {
@@ -20,6 +21,7 @@ const migrations = readMigrationFiles({ migrationsFolder: MIGRATIONS_DIR });
 const writers = "0048_canonical_scope_writers.sql";
 const priorSql = readFileSync(new URL("../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url), "utf8");
 const forwardSql = readFileSync(new URL("../migrations/0048_canonical_scope_writers.sql", import.meta.url), "utf8");
+const retirementSql = readFileSync(new URL("../migrations/0049_retire_legacy_scope_readers.sql", import.meta.url), "utf8");
 const snapshot = readFileSync(new URL("../db/schema.sql", import.meta.url), "utf8");
 
 const sqlState = (expected: string) => (error: unknown) =>
@@ -35,8 +37,10 @@ function through(t: TestContext, version: string) {
 }
 
 async function catalog(db: Fixture) {
-  const { rows } = await db.runtimePool.query<{ proname: string; prosrc: string; prosecdef: boolean }>(`
+  const { rows } = await db.runtimePool.query<{ proname: string; prosrc: string; prosecdef: boolean; owned: boolean; proconfig: string[]; provolatile: string; proparallel: string }>(`
     SELECT proname, prosrc, prosecdef, proowner, proacl, proconfig, provolatile, proparallel, proisstrict, proleakproof,
+           proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS owned,
+           obj_description(oid, 'pg_proc') AS description,
            pg_get_function_arguments(oid) AS arguments, pg_get_function_result(oid) AS result
     FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND
       (proname IN ('archway_workspace_id','archway_is_system_scope','archway_list_workspaces','archway_create_workspace')
@@ -44,10 +48,17 @@ async function catalog(db: Fixture) {
     ORDER BY proname`);
   assert.equal(rows.length, 11);
   assert.equal(rows.filter(r => r.prosecdef).length, 9);
+  for (const row of rows) {
+    assert.equal(row.owned, true);
+    assert.deepEqual(row.proconfig, ["search_path=pg_catalog"]);
+    assert.equal(row.provolatile, row.prosecdef ? "v" : "s");
+    assert.equal(row.proparallel, row.prosecdef ? "u" : "r");
+  }
   return rows;
 }
 
 async function verifyLatest(db: Fixture) {
+  await assertNoLegacy(db.runtimePool);
   const rows = await catalog(db);
   for (const { proname, prosrc, prosecdef } of rows) {
     const start = snapshot.indexOf(`CREATE FUNCTION public.${proname}(`);
@@ -57,10 +68,10 @@ async function verifyLatest(db: Fixture) {
     assert.ok(body, proname);
     assert.equal(prosrc, body[2], proname);
     if (prosecdef) {
-      assert.match(prosrc, /22023/);
+      assert.match(prosrc, /set_config\('app\.system_scope'/);
       assert.doesNotMatch(prosrc, /set_config\('archway\./);
     } else {
-      assert.match(prosrc, /current_setting\('archway\./);
+      assert.match(prosrc, /current_setting\('app\./);
     }
   }
   const history = await db.runtimePool.query("SELECT created_at, hash FROM drizzle.__drizzle_migrations ORDER BY id");
@@ -71,7 +82,7 @@ async function verifyLatest(db: Fixture) {
   return rows;
 }
 
-it("C5 preserves all eleven routines through immediate, deferred and repeated CDP replay", async t => {
+it("C6 preserves all eleven routines through immediate, deferred and repeated CDP replay", async t => {
   for (const cdpEnabled of [false, true]) {
     const db = await createTestDb({ cdpEnabled });
     t.after(() => db.drop());
@@ -87,12 +98,12 @@ it("C5 preserves all eleven routines through immediate, deferred and repeated CD
     await runStartupMigrations(db.runtimeDb, true);
     assert.deepEqual((await claims()).rows, before.rows);
     assert.deepEqual(await verifyLatest(db), initial);
-    await db.runtimePool.query(forwardSql);
+    await db.runtimePool.query(retirementSql);
     assert.deepEqual(await verifyLatest(db), initial);
   }
 });
 
-it("C5 rolls back a failed populated 0047 upgrade, retries and preserves installed definitions on delayed CDP", async t => {
+it("C6 upgrades populated 0047 through 0048 and preserves definitions on retry and delayed CDP", async t => {
   const db = await createTestDb({ migrationsFolder: through(t, "0047") });
   t.after(() => db.drop());
   const owner = db.runtimePool;
@@ -165,13 +176,28 @@ it("C5 rolls back a failed populated 0047 upgrade, retries and preserves install
   await assert.rejects(runMigrations(db.runtimeDb, broken), sqlState("22012"));
   assert.deepEqual(await catalog(db), initial);
   await verifyPreserved();
-  assert.equal((await owner.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows[0].n, journal.entries.length - 1);
+  assert.equal((await owner.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows[0].n, journal.entries.length - 2);
+  await runMigrations(db.runtimeDb, through(t, "0048"));
+  const c5 = await catalog(db);
+  assert.deepEqual(c5.filter(r => !r.prosecdef), initial.filter(r => !r.prosecdef));
+  for (const { proname, prosrc } of c5.filter(r => r.prosecdef)) {
+    const ddl = forwardSql.split(`CREATE OR REPLACE FUNCTION public.${proname}(`)[1]!;
+    assert.equal(prosrc, ddl.split("AS $$")[1]!.split("$$;")[0], proname);
+  }
+  await verifyPreserved();
   await runMigrations(db.runtimeDb);
   const upgraded = await verifyLatest(db);
-  assert.deepEqual(upgraded.filter(r => !r.prosecdef), initial.filter(r => !r.prosecdef));
+  const guardStart = forwardSql.indexOf("  IF pg_catalog.btrim");
+  const guardEnd = forwardSql.indexOf("  END IF;\n", guardStart);
+  assert.ok(guardStart >= 0 && guardEnd > guardStart);
+  const guard = forwardSql.slice(guardStart, guardEnd + "  END IF;\n".length);
+  for (const writer of c5.filter(r => r.prosecdef)) {
+    const body = writer.prosrc.replace(guard, "");
+    assert.equal(upgraded.find(r => r.proname === writer.proname)?.prosrc, body, writer.proname);
+  }
   assert.deepEqual(upgraded.map(({ prosrc: _, ...metadata }) => metadata), initial.map(({ prosrc: _, ...metadata }) => metadata));
   await verifyPreserved();
-  await owner.query(forwardSql);
+  await owner.query(retirementSql);
   assert.deepEqual(await verifyLatest(db), upgraded);
   await verifyPreserved();
   await owner.query("CREATE TABLE cdp_klaviyo_test_jobs (bad_shape int)");
@@ -261,8 +287,6 @@ it("C5 binds only app settings, rejects a legacy outer 0, and restores the calle
   await db.runtimeDb.transaction(async tx => {
     await tx.execute(sql`SET LOCAL archway.system_scope = '0'`);
     await assert.rejects(withSystemScope(tx, async () => assert.fail("legacy scope accepted")), sqlState("22023"));
-    await assert.rejects(tx.transaction(async sp => {
-      await sp.execute(sql`SELECT * FROM public.archway_lookup_workspace(NULL)`);
-    }), sqlState("22023"));
+    assert.deepEqual((await tx.execute(sql`SELECT * FROM public.archway_lookup_workspace(NULL)`)).rows, []);
   });
 });
