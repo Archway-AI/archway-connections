@@ -4,8 +4,8 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { InventoryControls } from "../../components/InventoryControls.tsx";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Check, Lock, Route, Search, TriangleAlert } from "lucide-react";
-import { PageActions } from "@archwayai/ui/frame";
+import { Check, Lock, Search, TriangleAlert } from "lucide-react";
+import { AppIcon, PageActions } from "@archwayai/ui/frame";
 import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DataTable, EmptyState, FilterChips, SelectField } from "@archwayai/ui/ui";
 import { AddSourceModal } from "../../components/AddSourceModal.tsx";
 import { MoreActions } from "../../components/MoreActions.tsx";
@@ -354,7 +354,7 @@ function SourcesInventory() {
       )}
       {emptyList ? (
         <EmptyState
-          icon={<Route />}
+          icon={<AppIcon slug="connections" size="sm" />}
           title="No sources yet"
           description={<>Connect your store or website. <Link href="/debugger" className="hover:underline focus-visible:underline">Open Activity</Link> to check that events arrive.</>}
           {...(canWrite ? { primaryLabel: "Add source", onPrimary: () => setAddOpen(true) } : {})}

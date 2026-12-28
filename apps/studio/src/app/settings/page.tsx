@@ -472,12 +472,12 @@ function ConfigAsCodeCard() {
             </Button>
           </CardHeader>
           <CardContent className="grid gap-3 py-3!">
-            {facts && <Facts className="py-0 [&_dd]:text-[13px]!" items={[
+            {(facts || exportState.status === "blocked") && <Facts className="py-0 [&_dd]:text-[13px]!" items={facts ? [
               { label: "Made", value: formatTimestamp(facts.made) },
               { label: "Version", value: facts.version },
               { label: "Revision", value: <span className="break-all">{facts.revision}</span> },
               { label: "Protected references", value: "Included when configured" },
-            ]} />}
+            ] : ["Made", "Version", "Revision", "Protected references"].map(label => ({ label, value: "Not known" }))} />}
             {exportState.status === "blocked" && (
               <SettingsAlert warning>
                 <p><span>Save credentials as protected references before exporting.</span>{" "}{exportState.message}</p>

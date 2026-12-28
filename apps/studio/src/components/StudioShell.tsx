@@ -395,7 +395,8 @@ function StudioWorkspaceFrame({
       mode={colorMode}
     >
       {/* Lists, tables and split views use the full page. Settings are forms, so their lines stay short. */}
-      <div className={`flex w-full min-w-0 flex-col gap-6 ${current.id === "settings" ? "max-w-6xl" : ""}`}>
+      <div data-split-page={["debugger", "destinations", "profiles"].includes(current.id) || undefined}
+        className={`flex w-full min-w-0 flex-col gap-6 ${current.id === "settings" ? "max-w-6xl" : ""}`}>
         {authStatus === "authenticated" && (shadowBadge || overviewError) && <div className={shadowBadge && overviewError && current.id !== "overview" ? "grid items-center gap-4 lg:grid-cols-2" : "grid gap-3"}>
         {authStatus === "authenticated" && shadowBadge ? (
           <div

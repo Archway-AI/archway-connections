@@ -127,3 +127,45 @@ textarea:not([aria-invalid="true"]):not(:focus) {
 .overview-volume .aui-chart__axis {
   display: none;
 }
+
+/* Share the title track with the desktop panel, even when the actions wrap. */
+@media (min-width: 48rem) {
+  .aui-frame:has([data-split-page]):has(> dialog.aui-side-panel[open]) {
+    --panel-width: min(23.75rem, 38vw);
+    grid-template-columns: var(--aui-frame-column) minmax(0, 1fr) var(--panel-width);
+    grid-template-rows: auto auto auto auto auto 1fr;
+
+    > .aui-frame__column {
+      grid-row: 2 / -1;
+    }
+
+    > .aui-frame__main {
+      grid-row: 2 / -1;
+      grid-template-rows: subgrid;
+    }
+
+    > .aui-frame__main::before {
+      height: var(--aui-frame-gap);
+    }
+
+    .aui-frame__heading {
+      width: calc(100% + var(--panel-width));
+    }
+
+    > dialog.aui-side-panel {
+      grid-row: 3 / -1;
+      height: calc(100dvh - var(--aui-frame-bar-h) - 3.5rem - var(--test-inset, 0px));
+    }
+  }
+}
+
+@media (min-width: 68rem) {
+  .aui-frame:has([data-split-page]) > dialog.aui-side-panel:has(.test-setup),
+  .aui-frame:has([data-mapping-feedback]) > dialog.aui-side-panel {
+    --test-inset: 5rem;
+    margin: var(--test-inset) 1.75rem 0 0;
+    width: calc(100% - 1.75rem);
+    border: 1px solid var(--ds-line);
+    border-radius: var(--ds-radius-md);
+  }
+}

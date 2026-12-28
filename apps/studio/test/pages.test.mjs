@@ -1028,8 +1028,19 @@ test("Destination replay validates the range and sends it once after confirmatio
     await p.getByLabel("To time").fill("11:00");
     await p.getByRole("radio", { name: /All events/ }).check();
     assert.equal(await button(p, "Replay all events").isDisabled(), true);
-    await p.getByLabel(/REPLAY ALL/).fill("REPLAY ALL");
-    await button(p, "Replay all events").click();
+    const typed = p.getByLabel(/REPLAY ALL/);
+    await typed.fill("REPLAY ALL");
+    await p.getByRole("radio", { name: /Failed only/ }).check();
+    await p.getByRole("radio", { name: /All events/ }).check();
+    assert.equal(await typed.inputValue(), "");
+    const send = button(p, "Replay all events");
+    assert.ok(await send.isDisabled());
+    await p.getByLabel("From time").fill("");
+    await typed.fill("REPLAY ALL");
+    assert.ok(await send.isDisabled());
+    await p.getByLabel("From time").fill("10:00");
+    await typed.fill("REPLAY ALL");
+    await send.click();
     await visible(p, "Replay result");
     assert.deepEqual(await p.getByRole("dialog").locator("dt").allTextContents(), ["Examined", "Requeued", "Skipped", "Blocked by consent"]);
     assert.ok(await p.getByLabel("From time").isDisabled());
@@ -1852,49 +1863,50 @@ test("Saving an invalid order total focuses the threshold without writing", asyn
   assert.deepEqual(writes, []);
 });
 
-test("Embedded replay rechecks edited dates and clears confirmation on mode changes", async t => {
+test("Host-bound destinations stay read only without a role header", async (t) => {
   const { renderStudioHtml } = await import("../../../packages/studio/src/render.ts");
-  const studio = renderStudioHtml({ embed: true, initialTab: "destinations", frameAncestors: ["https://host.invalid"] });
   const p = await browser.newPage();
   t.after(() => p.close());
-  p.setDefaultTimeout(3000);
+  p.setDefaultTimeout(5000);
+  const host = "https://host.example.invalid";
+  const origin = "https://connections.example.invalid";
+  const studio = renderStudioHtml({ embed: true, initialTab: "destinations", frameAncestors: [host] });
   const writes = [];
   await p.route("**/*", route => {
-    const url = new URL(route.request().url());
-    if (url.origin === "https://host.invalid") return route.fulfill({ contentType: "text/html", body: `
-      <script>addEventListener("message", e => {
-        if (e.origin === "https://studio.invalid" && e.data.type === "ready")
-          e.source.postMessage({ schema: "archway.console-frame.v1", type: "session",
-            workspace: "demo", token: "offline-fixture" }, e.origin);
-      })</script><iframe src="https://studio.invalid/studio" width="900" height="740"></iframe>` });
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() !== "GET") writes.push(request.method());
+    if (url.origin === host) return route.fulfill({ contentType: "text/html", body: `
+      <script>addEventListener("message", event => {
+        if (event.origin === "${origin}" && event.data?.type === "ready") {
+          event.source.postMessage({ schema: event.data.schema, type: "session", workspace: "demo", token: "offline-fixture" }, event.origin);
+        }
+      })</script><iframe src="${origin}/studio"></iframe>` });
+    if (url.origin !== origin) return route.abort();
     if (url.pathname === "/studio") return route.fulfill({ headers: studio.headers, body: studio.html });
-    if (url.pathname.endsWith("/replay")) writes.push(route.request().postDataJSON());
-    const json = { destinations: [dest], sources: [src], "destination-money": { destinations: [] },
-      replay: { examined: 1, requeued: 1 } }[url.pathname.split("/").at(-1)] ?? {};
-    return route.fulfill({ json });
+    if (url.pathname.endsWith("/destinations")) return route.fulfill({ json: [{ ...dest, event_filter: { source_ids: ["missing"] } }] });
+    if (url.pathname.endsWith("/sources")) return route.fulfill({ json: [] });
+    if (url.pathname.endsWith("/analytics/overview")) return route.fulfill({ json: { destinations: [], consent: [] } });
+    if (url.pathname.endsWith("/health")) return route.fulfill({ json: {
+      ...dest, counts: { delivered: 1 }, queue: { pending: 2, in_flight: 0 }, window_hours: 24,
+      match_inputs: { events: 0, present: {} }, success_rate: 1, last_error: null,
+    } });
+    return route.fulfill({ status: 404, json: {} });
   });
-  await p.goto("https://host.invalid");
+  await p.goto(host);
   const frame = p.frameLocator("iframe");
-  await frame.locator("summary").filter({ hasText: /^More$/ }).first().click();
-  await button(frame, "Replay deliveries").click();
-  await frame.getByRole("radio", { name: "All events" }).check();
-  await button(frame, "Review replay…").click();
-  const dialog = frame.getByRole("dialog");
-  const typed = dialog.getByLabel("Type REPLAY ALL to confirm");
-  await typed.fill("REPLAY ALL");
-  await dialog.getByRole("radio", { name: "Failed only" }).check();
-  await dialog.getByRole("radio", { name: "All events" }).check();
-  const send = button(dialog, "Replay all events");
-  assert.equal(await typed.inputValue(), "");
-  assert.ok(await send.isDisabled());
-  await dialog.getByLabel("From time").fill("");
-  await typed.fill("REPLAY ALL");
-  assert.ok(await send.isDisabled());
-  await button(dialog, "1 h").click();
-  await typed.fill("REPLAY ALL");
-  await Promise.all([p.waitForResponse(r => r.url().endsWith("/replay")), send.click()]);
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].mode, "all");
+  await frame.getByText("Read only", { exact: true }).waitFor();
+  await frame.getByRole("button", { name: "Health" }).waitFor();
+  for (const name of ["Add destination", "Send test event", "Replay deliveries", "Review amounts"]) {
+    const action = frame.getByRole("button", { name, exact: true });
+    assert.ok(await action.isDisabled());
+    assert.match(await action.evaluate(node => node.ariaDescribedByElements[0].textContent), /owner or admin/);
+  }
+  assert.equal(await frame.getByText("Unknown source").count(), 0);
+  await frame.getByRole("tab", { name: "Queue" }).click();
+  await frame.getByRole("button", { name: "Health" }).click();
+  await frame.getByText("Delivery, last 24 hours").waitFor();
+  assert.deepEqual(writes, []);
 });
 
 test("A standalone group accepts custom events and keeps its threshold when comparing", async t => {
@@ -2187,3 +2199,29 @@ for (const [status, expected] of [[200, "No broken rules"], [503, "Rules unavail
     assert.equal(await panel.getByRole("link", { name: "Open event rules" }).count(), 1);
   });
 }
+
+test("A blocked first export keeps the fact labels without inventing export details", async (t) => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  await p.route("**/api/studio/config/export", route =>
+    route.fulfill({ status: 409, json: { error: "export_blocked_raw_secret" } }));
+  await go(p, "/settings?section=transfer");
+  await button(p, "Export settings").click();
+  await visible(p, "Save credentials as protected references before exporting.");
+  for (const label of ["Made", "Version", "Revision", "Protected references"]) {
+    assert.equal(await p.getByText(label, { exact: true }).count(), 1);
+  }
+  assert.equal(await p.locator("dd").filter({ hasText: "Not known" }).count(), 4);
+  assert(await button(p, "Copy").isDisabled());
+});
+
+test("The Activity title spans the event panel on desktop", async (t) => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  await p.setViewportSize({ width: 1440, height: 900 });
+  await go(p, "/debugger");
+  await button(p, "Open Purchase").click();
+  const panel = await p.getByRole("dialog").boundingBox();
+  const heading = await p.getByRole("heading", { name: "Activity", exact: true }).boundingBox();
+  assert.ok(panel.y >= heading.y + heading.height);
+});

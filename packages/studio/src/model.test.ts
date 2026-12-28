@@ -330,6 +330,16 @@ describe("journey canvas layout", () => {
     assert.ok(layout.boxes.filter((b) => b.effect).map((b) => b.type).includes("webhook"));
   });
 
+  it("distinguishes an unsupported end step from an unreachable one", () => {
+    for (const next of ["end", null]) {
+      const layout = layoutJourney({ entryNodeId: "start", nodes: [
+        { id: "start", type: "entry", next }, { id: "end", type: "end" },
+      ] });
+      assert.equal(layout.boxes.find(box => box.id === "end")?.reachable, next !== null);
+      assert.deepEqual(layout.issues, ["End step is not supported."]);
+    }
+  });
+
   it("marks loop edges, unreachable tiles and dangling targets without hanging", () => {
     const graph: GraphShape = {
       entryNodeId: "a",

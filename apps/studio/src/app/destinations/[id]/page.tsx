@@ -421,7 +421,7 @@ function DestinationSettings({ destination, catalogItem, sources, moneyItem, can
             }}>Change</Button>
           </SettingRow>
           <SettingRow label="Consent it needs" htmlFor="settings-consent" description="The stricter of this and the usual rule applies.">
-            <SelectField id="settings-consent" className="w-auto max-w-full" value={general.consent} disabled={disabled}
+            <SelectField id="settings-consent" className="w-auto max-w-full" triggerClassName="text-[13px] font-medium" value={general.consent} disabled={disabled}
               onValueChange={(value) => setGeneral({ ...general, consent: consentOverrideOf(value) })}
               options={CONSENT_OVERRIDE_OPTIONS.map((option) => option.value === "default" ? { ...option, label: "Usual rule" } : option)} />
           </SettingRow>
@@ -449,9 +449,9 @@ function DestinationSettings({ destination, catalogItem, sources, moneyItem, can
                   </span>
                 </label>
               ))}
-              {scope.mode === "selected" && <Button type="button" variant="secondary" size="sm"
-                className="justify-self-start text-ds-muted!" disabled={disabled}
-                onClick={() => { setScope({ mode: "all" }); setSourceError(false); }}>Use all sources</Button>}
+              {scope.mode === "selected" && <button type="button"
+                className="justify-self-start text-[13px] font-medium text-ds-muted hover:underline disabled:opacity-50" disabled={disabled}
+                onClick={() => { setScope({ mode: "all" }); setSourceError(false); }}>Use all sources</button>}
               {sourceError && <p role="alert" className="text-sm text-ds-danger">Select at least one source or choose all sources.</p>}
             </CardContent>
           </Card>
@@ -1166,7 +1166,7 @@ function MappingEditor({
         {sources.map(source => <p key={source.id} className="break-all">{source.name} · {source.id}</p>)}
         <p className="text-xs text-ds-muted">The filter accepts an expression or JSON. The server validates it on save.</p>
         {transform ? <pre className="aui-mono max-h-60 overflow-auto">{JSON.stringify(transform, null, 2)}</pre> : null}
-        <div ref={testDetails} />
+        <div ref={testDetails} data-mapping-feedback={!!(error || invalid || saved) || undefined} />
       </DestinationFieldMapper>
     </>
   );
@@ -1361,20 +1361,12 @@ function DeliveryTab({
       </Card>
       {!!funnel?.dryRun && <p>{formatCount(funnel.dryRun)} dry run</p>}
       {health && (funnel?.maybeDelivered || count("blocked_consent") > 0 || count("skipped") > 0 || health.last_error) ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-ds-muted">
-          {funnel?.maybeDelivered ? <p role="status" ><AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
-            Unconfirmed, may have been sent twice · {formatCount(funnel.maybeDelivered)}
-          </p> : null}
-          {(count("blocked_consent") > 0 || count("skipped") > 0) && (
-            <dl className="flex flex-wrap gap-x-3 gap-y-1 text-[13px] text-ds-muted">
-              {count("blocked_consent") > 0 && <div className="flex gap-1.5"><dt>No consent</dt><dd>{formatCount(count("blocked_consent"))}</dd></div>}
-              {count("skipped") > 0 && <div className="flex gap-1.5"><dt>Skipped</dt><dd>{formatCount(count("skipped"))}</dd></div>}
-            </dl>
-          )}
-          {health.last_error && <p role="alert" ><AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
-            {health.last_error.message ?? "Delivery error recorded"}
-          </p>}
-        </div>
+        <p className="break-words text-[13px] leading-[18px] text-ds-muted">
+          {funnel?.maybeDelivered ? <span role="status">Unconfirmed, may have been sent twice · {formatCount(funnel.maybeDelivered)}</span> : null}{" "}
+          {count("blocked_consent") > 0 && <>No consent · {formatCount(count("blocked_consent"))} </>}
+          {count("skipped") > 0 && <><span>Skipped</span> · {formatCount(count("skipped"))} </>}
+          {health.last_error && <span role="alert">{health.last_error.message ?? "Delivery error recorded"}</span>}
+        </p>
       ) : null}
 
       <Disclosure summary="For developers">

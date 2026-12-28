@@ -749,7 +749,7 @@ function CredentialReceipt({
         </p>
       ) : null}
       {instructions && !created.write_key && !created.hmac_secret && <div><CopyButton value={instructions.snippet} label="Copy install code" /></div>}
-      <Disclosure summary={instructions && (failed || created.hmac_secret) ? "Install code" : "For developers"}>
+      <Disclosure summary={instructions && failed && !created.hmac_secret ? "Install code" : "For developers"}>
         <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-[0.6875rem] font-medium text-ds-muted">Source ID</span>
           <div className="flex min-w-0 items-center gap-2">

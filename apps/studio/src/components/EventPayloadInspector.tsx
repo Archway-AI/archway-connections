@@ -447,10 +447,10 @@ export function EventPayloadInspector({
                     {dest && <ProviderMark kind={dest.type} />}
                     <span className="wrap-anywhere" title={dest?.name}>{dest?.name ?? "Unknown destination"}</span>
                   </Link>
-                  {del.last_error && <p className="mt-1 wrap-break-word text-xs text-ds-danger">{del.last_error}</p>}
+                  {del.last_error && <p className="mt-1 wrap-break-word text-xs text-ds-muted sm:text-ds-danger">{del.last_error}</p>}
                 </div>
                 {del.status === "blocked_consent" ? <Badge tone="idle">No consent</Badge> :
-                  <StatusPill status={del.status} label={deliveryLabel(del.status)} />}
+                  <StatusPill quiet status={del.status} label={deliveryLabel(del.status)} />}
                 {dest?.needsReauth && <span className="sm:[&_[data-slot=badge]]:text-ds-danger!"><SignedOut /></span>}
               </div>
             );

@@ -11,10 +11,32 @@ import type { ViewContext } from "./context.ts";
 const PURCHASE: readonly (readonly [PurchaseMoney, string])[] = [["legacy", "Legacy default"], ["revenue", "Revenue (after discounts, before shipping and tax)"], ["order_total", "Order total (with shipping and tax)"]];
 const REFUND: readonly (readonly [RefundMoney, string])[] = [["legacy", "Legacy default"], ["refund", "Individual refund amount"]];
 
+async function loadDeliverySummary(ctx: ViewContext, attention: HTMLElement, reconBox: HTMLElement) {
+  try {
+    const overview = await ctx.api.analyticsOverview({ days: 7 });
+    if (ctx.hosted && !overview.destinations.length && !overview.consent.length) {
+      replace(reconBox, empty("No delivery or consent data for the last 7 days."));
+      return;
+    }
+    const r = reconcile(overview);
+    replace(reconBox,
+      metrics([["Accepted", r.delivered], ["Failed", r.failed], ["Blocked by consent", r.blockedConsent], ["Pending", r.pending], ["Delivery rate", r.deliveryRate], ["Marketing consent", r.marketingConsentShare]]),
+      el("p", { class: "muted" }, "Last 7 days. Blocked by consent is a correct outcome and does not count as a failure."),
+      r.attention.length ? null : el("p", { class: "status ok" }, "Every destination is within its delivery target."));
+    replace(attention, r.attention.length ? table(["Needs attention, last 7 days", "Why"],
+      r.attention.map((a) => ({ cells: [a.destination, a.reason] }))) : null);
+  } catch (err) {
+    replace(attention, el("p", { role: "alert" }, "Could not check delivery targets. Refresh to try again."));
+    replace(reconBox);
+    ctx.fail(err, "load the reconciliation summary");
+  }
+}
+
 function readerDestinations(ctx: ViewContext): HTMLElement {
   const content = el("div", { class: "stack" });
   const tabs = el("nav", { class: "tabs", role: "tablist", "aria-label": "Destination views" });
-  const locked = (label: string) => el("button", { type: "button", class: "ghost locked", disabled: true }, label);
+  const reason = ctx.hosted ? "Open Connections as a workspace owner or admin to make changes." : "A workspace owner or admin can make changes.";
+  const locked = (label: string) => el("button", { type: "button", class: "ghost locked", disabled: true, "aria-describedby": "destination-access" }, label);
   let current = "All destinations";
   let generation = 0;
   const load = async () => {
@@ -35,6 +57,11 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
       const sources = await ctx.api.listSources();
       if (request !== generation) return;
       const frame = el("div", { class: "inventory-frame" });
+      const attention = ctx.hosted ? el("div") : null;
+      const summary = ctx.hosted ? el("div") : null;
+      if (attention && summary && current === "All destinations") {
+        void loadDeliverySummary(ctx, attention, summary);
+      }
       const detail = el("div", { class: "stack" });
       const chips = el("div", { class: "inventory-chips" });
       let filter = current === "Queue" ? "Waiting to send" : "All";
@@ -42,7 +69,9 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
       let source = "";
       const rows = destinations.map(d => {
         const ids = d.event_filter.source_ids;
-        const scope = Array.isArray(ids) ? ids.map(id => sources.find(s => s.id === id)?.name ?? "Not known").join(", ") || "No sources" : "All sources";
+        const names = Array.isArray(ids) ? ids.map(id => sources.find(s => s.id === id)?.name) : null;
+        const scope = !names ? "All sources" : !names.length ? "No sources" :
+          names.some(Boolean) ? names.map(name => name ?? "—").join(", ") : "—";
         const result = { d, scope, response: undefined as DestinationHealth | undefined, health: undefined as ReturnType<typeof healthCard> | undefined, error: false };
         void ctx.api.destinationHealth(d.id, 24).then(h => {
           result.health = healthCard(h);
@@ -74,8 +103,9 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
         replace(frame, shown.length ? table(["Destination", "Gets data from", "Success, 24 h", "Failed", "Waiting", "Status", ""],
           shown.map(({d, scope, response, health: h, error}) => ({
             cells: [providerLabel(d.type, d.name, true), scope, h?.successRate ?? "—", h?.failed ?? "—", h?.queued ?? "—",
-              h ? [d.test_mode && h.state === "healthy" ? badge("Test mode") : badge({ healthy: "On", disabled: "Off", degraded: "Needs attention", paused: "Paused", needs_reauth: "Signed out", idle: "Idle" }[h.state], h.tone), h.pausedReason, h.state === "degraded" ? el("p", undefined, "Success " + h.successRate + " is below the 95% target.") : null] : error ? "Unavailable" : "Loading…",
+              h ? [d.test_mode && h.state === "healthy" ? badge("Test mode") : badge({ healthy: "On", disabled: "Off", degraded: "Needs attention", paused: "Paused", needs_reauth: "Signed out", idle: "Idle" }[h.state], h.tone), h.pausedReason, h.circuitOpen ? badge("Delivery stopped", "danger") : null, h.state === "degraded" ? el("p", undefined, "Success " + h.successRate + " is below the 95% target.") : null] : error ? "Unavailable" : "Loading…",
               h && response ? button("Health", () => replace(detail, section(d.name,
+                el("p", { class: "muted" }, "Delivery, last " + response.window_hours + " hours"),
                 kv([["Test mode", d.test_mode ? "On" : "Off"], ["Accepted", h.delivered], ["Blocked by consent", h.blockedConsent], ["Failed for good", h.deadLetter], ["Waiting", h.queued],
                   ["Circuit", h.circuitOpen ? "Open" : "Closed"], ["Success", h.successRate]]),
                 response.last_error ? el("p", { role: "alert" }, when(response.last_error.at), " ", response.last_error.outcome, " ", response.last_error.http_status, " ", response.last_error.message) : null,
@@ -88,7 +118,7 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
         input({type:"search", placeholder:"Search destinations", "aria-label":"Search destinations"}, value => { query = value.trim().toLowerCase(); render(); }),
         el("details", {class:"inventory-filter"}, el("summary", undefined, "Filter"), el("form", {class:"card"}, field("Source",
           select<string>([["", "All sources"], ...sources.map(s => [s.id, s.name] as const)], "", value => { source = value; render(); })))))),
-        frame, el("div", {class:"row"}, locked("Send test event"), locked("Replay deliveries"), locked("Review amounts")), detail);
+        frame, el("div", {class:"row"}, locked("Send test event"), locked("Replay deliveries"), locked("Review amounts")), detail, attention, summary);
       render();
     } catch (error) {
       if (generation !== request) return;
@@ -101,9 +131,9 @@ function readerDestinations(ctx: ViewContext): HTMLElement {
   return el("div", { class: "reader-list stack" },
     el("div", { class:"row" }, el("h2", undefined, "Destinations"),
       el("details", {class:"inventory-filter inventory-actions"}, el("summary", undefined, "More"), el("div", {class:"card activity-menu"}, button("Refresh", () => void load(), {class:"ghost"}))), locked("Add destination")),
-    el("p", {class:"read-notice"}, el("strong", undefined,
+    el("p", {class:"read-notice", id:"destination-access"}, el("strong", undefined,
       svg("svg", { width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.7, "aria-hidden": true },
-        svg("path", { d: "M12 3L2 20h20z M12 9v5 M12 16v1" })), "Read only"), "A workspace owner or admin can make changes."), tabs, content);
+        svg("path", { d: "M12 3L2 20h20z M12 9v5 M12 16v1" })), "Read only"), reason), tabs, content);
 }
 
 type ReplayMode = "failed" | "all";
@@ -196,7 +226,7 @@ function localTime(time: Date) {
 }
 
 export function destinationsView(ctx: ViewContext): HTMLElement {
-  if (ctx.api.readOnly) return readerDestinations(ctx);
+  if (ctx.hosted || ctx.api.readOnly) return readerDestinations(ctx);
   const headings = ["Destination", "Gets data from", "Success, 24 h", "Failed, 24 h", "Status", ""];
   const inventory = el("div", { class: "inventory-frame" }, tableLoading(headings));
   const attention = el("div");
@@ -218,19 +248,7 @@ export function destinationsView(ctx: ViewContext): HTMLElement {
       replace(inventory, empty("Could not load destinations."));
       ctx.fail(err, "load destinations");
     }
-    try {
-      const r = reconcile(await ctx.api.analyticsOverview({ days: 7 }));
-      replace(reconBox,
-        metrics([["Accepted", r.delivered], ["Failed", r.failed], ["Blocked by consent", r.blockedConsent], ["Pending", r.pending], ["Delivery rate", r.deliveryRate], ["Marketing consent", r.marketingConsentShare]]),
-        el("p", { class: "muted" }, "Last 7 days. Blocked by consent is a correct outcome and does not count as a failure."),
-        r.attention.length ? null : el("p", { class: "status ok" }, "Every destination is within its delivery target."));
-      replace(attention, r.attention.length ? table(["Needs attention, last 7 days", "Why"],
-        r.attention.map((a) => ({ cells: [a.destination, a.reason] }))) : null);
-    } catch (err) {
-      replace(attention, el("p", { role: "alert" }, "Could not check delivery targets. Refresh to try again."));
-      replace(reconBox);
-      ctx.fail(err, "load the reconciliation summary");
-    }
+    await loadDeliverySummary(ctx, attention, reconBox);
   };
 
   const destinationRow = (d: Destination) => {

@@ -158,7 +158,8 @@ export function layoutJourney(graph: GraphShape): Layout {
       const total = (node.arms ?? []).reduce((sum, a) => sum + a.weightPct, 0);
       if (Math.abs(total - 100) > 0.001) issues.push(`Random split "${node.id}" arms total ${total}%, not 100%.`);
     }
-    if (!(node.type in TILE_TYPES)) issues.push(`Node "${node.id}" has unknown type "${node.type}".`);
+    if (node.type === "end") issues.push("End step is not supported.");
+    else if (!(node.type in TILE_TYPES)) issues.push(`Node "${node.id}" has unknown type "${node.type}".`);
   }
   if (back.size) issues.push(`The graph has ${back.size} loop edge${back.size === 1 ? "" : "s"}; check that each loop has a delay or exit.`);
 

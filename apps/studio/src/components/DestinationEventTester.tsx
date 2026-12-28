@@ -711,7 +711,7 @@ export function DestinationEventTester({
   );
   return onClose ? <SidePanel title="Test" subtitle={result?.kind === "response" ? result.event : undefined} recordKey={destination.id} onClose={onClose}
     footer={result && <Button variant="secondary" onClick={() => setResult(null)}>Test again</Button>}>
-    {!result && <p className="mb-3 text-sm text-ds-muted">Tests use saved fields and filters.</p>}
+    {!result && <p className="test-setup mb-3 text-sm text-ds-muted">Tests use saved fields and filters.</p>}
     {content}
   </SidePanel> : content;
 }
