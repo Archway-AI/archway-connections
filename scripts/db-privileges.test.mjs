@@ -1,140 +1,244 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import core from '../packages/server/db/privileges-core.json' with { type: 'json' };
+import cdp from '../packages/server/db/privileges-cdp.json' with { type: 'json' };
 import { promisify } from 'node:util';
-import { createDb, withWorkspaceScope } from '../packages/server/src/db/client.ts';
-import { assertPrivilegeContract, readPrivilegeManifest, serializePrivilegeManifest } from './db-privileges.mjs';
+import { createDb } from '../packages/server/src/db/client.ts';
+import { capture, differences, serializePrivilegeManifest } from './db-privileges.mjs';
+import { readPrivilegeManifest } from './db-privilege-reader.mjs';
+import { assertPrivilegeContract } from './privilege-contract.mjs';
+import { bootstrap, cleanup, disposable, installs, logins, require18, setupSql } from './privilege-fixture.mjs';
+import { composeLogins, smoke } from './privilege-smoke.mjs';
 
-const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? 'postgresql://postgres:dev@127.0.0.1:54418/postgres';
-const setup = readFileSync(new URL('../deploy/single-host/setup-app-role.sql', import.meta.url), 'utf8');
-const { sql } = createRequire(new URL('../packages/server/package.json', import.meta.url))('drizzle-orm');
+const baseline = profile => serializePrivilegeManifest(profile === 'core' ? core : cdp);
+const fileHashes = async () => (await promisify(execFile)('git', [
+  'hash-object', 'packages/server/db/privileges-core.json', 'packages/server/db/privileges-cdp.json',
+])).stdout;
+const runtime = logins[0];
 
-test('privilege reader rejects catalog drift in a rolled-back transaction', async () => {
-  const admin = createDb(adminUrl, { max: 1 });
-  const name = `connections_drift_${randomBytes(6).toString('hex')}`;
-  const extra = `connections_extra_${randomBytes(6).toString('hex')}`;
-  let db, client, created = false, rolesAbsent = false, extraCreated = false;
-  try {
-    const info = await admin.pool.query("SELECT current_user AS owner, current_setting('server_version_num')::int AS version");
-    const { owner, version } = info.rows[0];
-    assert.ok(version >= 180000 && version < 190000);
-    const existing = await admin.pool.query("SELECT rolname FROM pg_roles WHERE rolname IN ('connections_runtime', 'connections_worker')");
-    assert.equal(existing.rowCount, 0, 'requires an isolated cluster without canonical roles');
-    rolesAbsent = true;
-    await admin.pool.query(`CREATE DATABASE ${name}`); created = true;
-    const url = new URL(adminUrl); url.pathname = `/${name}`;
-    db = createDb(url.toString(), { max: 1 });
-    const passwords = [randomBytes(24).toString('hex'), randomBytes(24).toString('hex')];
-    const env = { ...process.env, DATABASE_URL: url.toString(), CONNECTIONS_RUNTIME_PASSWORD: passwords[0], CONNECTIONS_WORKER_PASSWORD: passwords[1] };
-    for (const cdp of [false, false, true, true]) {
-      env.CONNECTIONS_CDP_ENABLED = cdp ? '1' : '0';
-      const { stdout } = await promisify(execFile)(process.execPath, ['scripts/quickstart-db-init.mjs'], { env });
-      assert.equal(JSON.parse(stdout).cdp_enabled, cdp);
-      for (const [index, role] of ['connections_runtime', 'connections_worker'].entries()) {
-        const loginUrl = new URL(url); loginUrl.username = role; loginUrl.password = passwords[index];
-        const login = createDb(loginUrl.toString(), { max: 1 });
-        try {
-          const { rows: [identity] } = await login.pool.query("SELECT session_user, current_user, row_security_active('public.sources') AS rls");
-          assert.deepEqual(identity, { session_user: role, current_user: role, rls: true });
-          await assert.rejects(login.pool.query('CREATE TEMP TABLE denied_temp (id int)'), error => error.code === '42501');
-          if (role === 'connections_runtime') {
-            const a = randomUUID(), b = randomUUID(), sourceA = randomUUID(), sourceB = randomUUID();
-            await db.pool.query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'A'), ($3, $4, 'B')", [a, a, b, b]);
-            await withWorkspaceScope(login.db, a, tx => tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceA}, ${a}, 'http', 'A')`));
-            await withWorkspaceScope(login.db, b, async tx => {
-              await tx.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${sourceB}, ${b}, 'http', 'B')`);
-              const visible = await tx.execute(sql`SELECT id FROM sources WHERE id IN (${sourceA}, ${sourceB})`);
-              assert.deepEqual(visible.rows, [{ id: sourceB }]);
-              const changed = await tx.execute(sql`UPDATE sources SET name = 'wrong' WHERE id = ${sourceA} RETURNING id`);
-              assert.equal(changed.rows.length, 0);
-            });
-            await assert.rejects(withWorkspaceScope(login.db, b, tx => tx.execute(sql`INSERT INTO sources (workspace_id, kind, name) VALUES (${a}, 'http', 'wrong')`)), error => (error.cause?.code ?? error.code) === '42501');
-            assert.equal((await login.db.execute(sql`SELECT id FROM sources WHERE id = ${sourceA}`)).rows.length, 0);
-            await assert.rejects(login.db.execute(sql`INSERT INTO sources (workspace_id, kind, name) VALUES (${a}, 'http', 'unscoped')`), error => (error.cause?.code ?? error.code) === '42501');
-            await withWorkspaceScope(login.db, a, async tx => {
-              assert.deepEqual((await tx.execute(sql`SELECT name FROM sources WHERE id = ${sourceA}`)).rows, [{ name: 'A' }]);
-            });
-          }
-        } finally { await login.pool.end(); }
+for (const profile of ['core','cdp']) {
+  test(`${profile} rejects malformed, missing and substituted records`, () => {
+    const valid = JSON.parse(baseline(profile));
+    assertPrivilegeContract(valid, profile);
+    for (const invalid of [[], {}, { ...valid, version: 0 }]) {
+      assert.throws(() => assertPrivilegeContract(invalid, profile));
+    }
+    for (const [key, rows] of Object.entries(valid)) {
+      if (!Array.isArray(rows)) continue;
+      for (const replacement of [[], {}, rows.slice(1), [...rows, rows[0]]]) {
+        if (!rows.length && Array.isArray(replacement)) continue;
+        assert.throws(() => assertPrivilegeContract({ ...valid, [key]: replacement }, profile), key);
       }
     }
-    await admin.pool.query(`CREATE ROLE ${extra} NOLOGIN`); extraCreated = true;
-    client = await db.pool.connect();
-    const read = () => readPrivilegeManifest(client, owner);
-    const baseline = await read();
-    assertPrivilegeContract(baseline);
-    const serialized = serializePrivilegeManifest(baseline);
+    for (const mutate of [
+      m => m.policies[0].using = 'true',
+      m => m.policies[0].command = 'r',
+      m => m.policies[0].check = null,
+      m => m.policies[0].roles = '{PUBLIC}',
+      m => m.policies.push({ ...m.policies[0], name: 'extra' }),
+      m => m.relations[0].name = 'substitute',
+      m => m.columns[0].effective[runtime] = {},
+      m => m.columns[0].effective[runtime].references = true,
+      m => m.schemas[0].acl.push({ ...m.schemas[0].acl[0], privilege: 'CREATE', grantee: 'other' }),
+      m => m.routines.find(r => r.definer).acl.find(a => a.grantee === runtime).grantable = true,
+      m => m.routines.find(r => r.name === 'archway_workspace_id').acl.shift(),
+      m => m.relations.find(r => r.kind === 'S' && r.acl_null).acl = [],
+    ]) {
+      const candidate = structuredClone(valid);
+      mutate(candidate);
+      assert.throws(() => assertPrivilegeContract(candidate, profile));
+    }
+  });
+}
+
+async function drift({ pool, name, owner, setup }) {
+  const client = await pool.connect();
+  try {
+    const read = () => readPrivilegeManifest(client, owner, setup);
+    const snapshot = async () => {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      try { return await read(); } finally { await client.query('ROLLBACK'); }
+    };
+    const original = await snapshot();
+    const bytes = serializePrivilegeManifest(original);
+    const acl = (identity, privilege, role = runtime) => ({ identity, field: 'acl', role, privilege });
+    const table = 'relations.public.sources';
+    const fn = 'routines.public.archway_lookup_engine_source_by_shop.p_shop_domain text';
     const mutations = [
-      ['owner', `ALTER TABLE public.sources OWNER TO ${extra}`],
-      ['membership', `GRANT ${extra} TO connections_runtime`],
-      ['TEMP', `GRANT TEMP ON DATABASE ${name} TO connections_runtime`],
-      ['view grant', 'GRANT UPDATE ON public.cdp_effective_consent TO connections_runtime'],
-      ['table grant', 'GRANT TRUNCATE ON public.sources TO connections_runtime'],
-      ['column grant', 'GRANT REFERENCES (id) ON public.sources TO connections_runtime'],
-      ['missing grant', 'REVOKE INSERT ON public.sources FROM connections_runtime'],
-      ['default ACL', 'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT TRUNCATE ON TABLES TO connections_runtime'],
-      ['FORCE RLS', 'ALTER TABLE public.sources NO FORCE ROW LEVEL SECURITY'],
-      ['definer path', "ALTER FUNCTION public.archway_lookup_workspace(text) SET search_path = public"],
-      ['PUBLIC execute', 'GRANT EXECUTE ON FUNCTION public.archway_lookup_workspace(text) TO PUBLIC'],
+      ['ALTER TABLE public.sources OWNER TO id', { identity: table, field: 'owner', observed: '<unknown>' }],
+      ['GRANT id TO connections_runtime', { identity: 'memberships.connections_runtime.<unknown>.<owner>', field: 'role', observed: '<unknown>' }],
+      [`GRANT TEMP ON DATABASE ${name} TO connections_runtime`, acl('database','TEMPORARY')],
+      ['GRANT UPDATE ON public.cdp_effective_consent TO connections_runtime', acl('relations.public.cdp_effective_consent','UPDATE')],
+      ['GRANT TRUNCATE ON public.sources TO connections_runtime', acl(table,'TRUNCATE')],
+      ['GRANT REFERENCES (id) ON public.sources TO connections_runtime', acl('columns.public.sources.id','REFERENCES')],
+      ['REVOKE INSERT ON public.sources FROM connections_runtime', { ...acl(table,'INSERT'), observed: null }],
+      ['ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT TRUNCATE ON TABLES TO connections_runtime', acl('defaults.<owner>.public.r','TRUNCATE')],
+      ['ALTER TABLE public.sources NO FORCE ROW LEVEL SECURITY', { identity: table, field: 'force_rls', observed: false }],
+      ['ALTER FUNCTION public.archway_lookup_engine_source_by_shop(text) SET search_path = public', { identity: fn, field: 'config', observed: ['search_path=public'] }],
+      ['GRANT EXECUTE ON FUNCTION public.archway_lookup_engine_source_by_shop(text) TO PUBLIC', acl(fn,'EXECUTE','PUBLIC')],
     ];
-    for (const [label, sql] of mutations) {
+    for (const [sql, cause] of mutations) {
       await client.query('BEGIN');
       try {
         await client.query(sql);
         const changed = await read();
-        assert.notEqual(serializePrivilegeManifest(changed), serialized, `${label} must change the manifest`);
-        assert.throws(() => assertPrivilegeContract(changed), /Privilege contract/, `${label} must violate the contract`);
-      } finally {
-        await client.query('ROLLBACK');
-      }
-      assert.equal(serializePrivilegeManifest(await read()), serialized, `${label} rollback must restore the manifest`);
+        const diff = differences(original, changed);
+        const match = diff.find(d => d.identity === cause.identity && d.field === cause.field && d.role === (cause.role ?? null) && d.privilege === (cause.privilege ?? null));
+        assert.ok(match, sql + JSON.stringify(diff).slice(0,800));
+        if ('observed' in cause) assert.deepEqual(match.observed, cause.observed);
+        else {
+          assert.equal(match.expected, null);
+          assert.equal(match.observed.grantable, false);
+        }
+        assert.throws(() => assertPrivilegeContract(changed,'cdp'), new RegExp('unexpected ' + cause.identity.split('.')[0]));
+      } finally { await client.query('ROLLBACK'); }
+      assert.ok(serializePrivilegeManifest(await snapshot()) === bytes, sql);
     }
+  } finally { client.release(); }
+}
 
-    // The setup invoker and database owner can be different creators on single-host installs.
+async function future({ pool, setup, owner }, profile) {
+  const client = await pool.connect();
+  try {
     await client.query('BEGIN');
-    try {
-      await client.query(`ALTER ROLE ${extra} SUPERUSER`);
-      await client.query(`SET ROLE ${extra}`);
-      await client.query(setup);
-      await client.query('CREATE TABLE public.future_invoker (id int)');
-      await client.query('CREATE SEQUENCE public.future_invoker_seq');
-      await client.query('CREATE VIEW public.future_invoker_view AS SELECT id FROM public.future_invoker');
-      await client.query('RESET ROLE');
-      await client.query('CREATE TABLE public.future_owner (id int)');
-      await client.query('CREATE SEQUENCE public.future_owner_seq');
-      await client.query('CREATE VIEW public.future_owner_view AS SELECT id FROM public.future_owner');
-      for (const creator of ['owner', 'invoker']) {
-        for (const role of ['connections_runtime', 'connections_worker']) {
-          const { rows: [access] } = await client.query(`SELECT
-            has_table_privilege($1, $2, 'INSERT') AS table_insert,
-            has_sequence_privilege($1, $3, 'USAGE') AS sequence_usage,
-            has_sequence_privilege($1, $3, 'SELECT') AS sequence_select,
-            has_table_privilege($1, $4, 'INSERT') AS view_insert`,
-          [role, `public.future_${creator}`, `public.future_${creator}_seq`, `public.future_${creator}_view`]);
-          assert.deepEqual(access, { table_insert: true, sequence_usage: true, sequence_select: true, view_insert: true });
-        }
-      }
-      await client.query(setup);
-      for (const creator of ['owner', 'invoker']) {
-        for (const role of ['connections_runtime', 'connections_worker']) {
-          const { rows: [access] } = await client.query("SELECT has_table_privilege($1, $2, 'SELECT') AS can_select, has_table_privilege($1, $2, 'INSERT') AS can_insert", [role, `public.future_${creator}_view`]);
-          assert.deepEqual(access, { can_select: true, can_insert: false });
-        }
-      }
-    } finally {
-      await client.query('RESET ROLE');
-      await client.query('ROLLBACK');
+    // Setup configures creator defaults independently of permission to create in this schema.
+    if (profile === 'cdp' && owner !== setup) {
+      await client.query(`GRANT USAGE, CREATE ON SCHEMA cdp_related TO "${owner.replaceAll('"','""')}"`);
     }
-    assert.equal(serializePrivilegeManifest(await read()), serialized, 'future-object probes must leave no drift');
+    const schemas = profile === 'core' ? ['public'] : ['public','cdp_related'];
+    const tables = ['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','TRIGGER','REFERENCES','MAINTAIN'];
+    const sequence = ['USAGE','SELECT','UPDATE'];
+    const crud = tables.slice(0,4);
+    const probes = [];
+    for (const [index, creator] of [...new Set([owner, setup])].entries()) {
+      await client.query(`SET LOCAL ROLE "${creator.replaceAll('"','""')}"`);
+      for (const schema of schemas) {
+        const prefix = `${schema}.future_${index}`;
+        await client.query(`CREATE TABLE ${prefix} (id int);
+          CREATE VIEW ${prefix}_view AS SELECT id FROM ${prefix};
+          CREATE SEQUENCE ${prefix}_seq`);
+        probes.push({ prefix, related: schema !== 'public' });
+      }
+    }
+    await client.query('RESET ROLE');
+    for (const reconciled of [false,true]) {
+      if (reconciled) await client.query(setupSql);
+      for (const { prefix, related } of probes) {
+        for (const role of logins) {
+          for (const suffix of ['', '_view', '_seq']) {
+            const seq = suffix === '_seq';
+            const rights = seq ? sequence : tables;
+            const permitted = seq ? (related ? [] : ['USAGE','SELECT'])
+              : related || (suffix && reconciled) ? ['SELECT'] : crud;
+            const { rows } = await client.query(`SELECT right_name FROM unnest($3::text[]) right_name
+              WHERE has_${seq ? 'sequence' : 'table'}_privilege($1::name,$2::text,right_name)`,
+            [role, prefix + suffix, rights]);
+            assert.deepEqual(rows.map(row => row.right_name), permitted, role + ' ' + prefix + suffix);
+          }
+        }
+      }
+    }
   } finally {
-    client?.release();
-    await db?.pool.end();
-    if (created) await admin.pool.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-    if (rolesAbsent) await admin.pool.query('DROP ROLE IF EXISTS connections_runtime, connections_worker');
-    if (extraCreated) await admin.pool.query(`DROP ROLE ${extra}`);
-    await admin.pool.end();
+    try { await client.query('ROLLBACK'); } finally { client.release(); }
   }
+}
+
+async function cli(target, profile, failure = false) {
+  const args = ['db:privileges:check','--profile',profile,'--owner',target.owner,'--setup',target.setup];
+  const env = { ...process.env, PRIVILEGE_TARGET_URL: target.url.href };
+  const check = promisify(execFile)('pnpm', args, { env, timeout: 30000 });
+  if (failure) {
+    await assert.rejects(check, error => error.code === 1 && /relations.public.sources.*TRUNCATE/.test(error.stderr));
+  } else {
+    const { stdout } = await check;
+    assert.match(stdout, /Privilege manifest OK/);
+  }
+}
+
+test('disposable installs, replay, deferred upgrade and target CLI', { timeout: 540000 }, async () => {
+  const files = await fileHashes();
+  await disposable(async fixture => {
+    await fixture.createRole('id');
+    const checked = new Set();
+    await installs(fixture, async ({ pool, owner, setup }, profile) => {
+      const bytes = await capture(pool, owner, setup, profile);
+      if (owner === setup) assert.ok(bytes === baseline(profile), profile + ' bytes differ');
+      return bytes;
+    }, async (target, profile, passwords) => {
+      const { pool, owner, setup, url } = target;
+      const key = profile + (owner === setup);
+      if (!checked.has(key)) {
+        checked.add(key);
+        await cli(target, profile);
+        await pool.query('GRANT TRUNCATE ON public.sources TO connections_runtime');
+        await cli(target, profile, true);
+        assert.equal((await pool.query("SELECT has_table_privilege('connections_runtime','public.sources','TRUNCATE') AS drift")).rows[0].drift, true);
+        await pool.query('REVOKE TRUNCATE ON public.sources FROM connections_runtime');
+        await future(target, profile);
+        if (profile === 'cdp' && owner === setup) await drift(target);
+        await capture(pool, owner, setup, profile, owner === setup ? baseline(profile) : undefined);
+      }
+      await smoke(pool, ...composeLogins(url, ...passwords));
+    });
+  });
+  assert.equal(await fileHashes(), files);
+});
+
+test('cleanup attempts all actions and preserves original failure', async () => {
+  const errors = [];
+  await assert.rejects(cleanup([() => { throw Error('drop failed'); }, () => errors.push('closed')]), AggregateError);
+  assert.deepEqual(errors, ['closed']);
+  const cause = Error('bootstrap');
+  try {
+    try { throw cause; }
+    finally { await cleanup([() => { throw Error('teardown'); }, () => errors.push('released')], cause); }
+  } catch (error) { assert.equal(error, cause); }
+  assert.deepEqual(errors, ['closed', 'released']);
+});
+
+test('provisioning preserves resources created outside its run', async () => {
+  assert.equal(process.env.PRIVILEGE_DISPOSABLE, '1');
+  assert.ok(process.env.TEST_DATABASE_ADMIN_URL);
+  const admin = createDb(process.env.TEST_DATABASE_ADMIN_URL, { max: 1 }).pool;
+  let created = false;
+  try {
+
+    await require18(admin);
+    await admin.query('CREATE ROLE connections_worker NOLOGIN');
+    created = true;
+    await assert.rejects(disposable(() => assert.fail('preexisting worker')), { code: '42710' });
+    const { rows } = await admin.query("SELECT rolname FROM pg_roles WHERE rolname = ANY($1::text[])", [logins]);
+    assert.deepEqual(rows, [{ rolname: 'connections_worker' }]);
+  } finally {
+    try {
+      if (created) await admin.query('DROP ROLE connections_worker');
+    } finally { await admin.end(); }
+  }
+  const original = Error('after creation');
+  let name;
+  await assert.rejects(disposable(async ({ database, setup }) => {
+    name = (await database(setup)).name;
+    throw original;
+  }), error => error === original);
+  await disposable(async ({ database, setup, createRole }) => {
+    const { pool } = await database(setup);
+    assert.equal((await pool.query('SELECT 1 FROM pg_database WHERE datname=$1', [name])).rowCount, 0);
+    await createRole('<owner>');
+    await createRole('id');
+    for (const owner of ['<owner>', 'id']) {
+      const target = await database(owner);
+      await bootstrap(target,'core');
+      await capture(target.pool, owner, setup, 'core');
+    }
+  });
+});
+
+test('CLI rejects conflicting modes and implicit developer connections', async () => {
+  const run = (...args) => promisify(execFile)(process.execPath, ['scripts/db-privileges.mjs', '--check', ...args], {
+    env: { ...process.env, PRIVILEGE_TARGET_URL: '', DATABASE_URL: 'invalid' }, timeout: 30000,
+  });
+  await assert.rejects(run('--write'), /exactly one mode/);
+  await assert.rejects(run('--profile', 'core', '--profile', 'cdp'), /supply each option once/);
+  await assert.rejects(run('--profile', 'core', '--owner', 'id'), /Check requires/);
 });

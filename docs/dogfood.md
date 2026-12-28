@@ -28,6 +28,20 @@ CONNECTIONS_CDP_ENABLED=1 \
 docker compose -f compose.quickstart.yml --profile clickhouse up -d
 ```
 
+### Bounded Compose role smoke
+
+Use an isolated Quickstart project on a Docker host with Node 24+, GNU `timeout`, and the workspace dependencies installed. Run these commands from the repository root with the same exported settings used for startup. Repeat with `CONNECTIONS_CDP_ENABLED=1` for Core+CDP.
+
+```sh
+set -e
+timeout 300s docker compose -f compose.quickstart.yml up --build -d --wait --wait-timeout 180
+timeout 90s node scripts/privilege-smoke.mjs
+```
+
+The smoke resolves the API and worker database URLs from Compose and connects through the published PostgreSQL port. It checks each login and active row security before creating two workspaces and committing one API source in each. It verifies scoped reads, cross-workspace isolation, rollback of denied inserts and TEMP denial. Both services see zero probe rows without scope. Only the worker sees both rows with system scope. Each run leaves its two workspaces and sources in this disposable database.
+
+For warm runs, stop the services, keep the images and volumes, and repeat the same commands. Time from the first build or pull through smoke success. Cold and warm Docker timings remain open.
+
 ## 2. Automated Dogfood Smoke Check
 
 Against a running Connections server:

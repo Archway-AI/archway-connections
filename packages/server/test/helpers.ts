@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { cleanup } from "../../../scripts/privilege-fixture.mjs";
 import { EnvCredentialSource, classifyByStatus, httpError, request } from "@archwayai/connections-sdk";
 import type { CredentialSource, DestinationAdapter, MappedItem } from "@archwayai/connections-sdk";
 import type { ConsentCategory } from "@archwayai/connections-spec";
@@ -48,33 +49,38 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   await ensureTestOwnerRole();
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
-  await admin.connect();
-  await admin.query(`create database ${name} owner ${TEST_OWNER_ROLE}`);
-  // CI's postgres:18 image runs in UTC. A native server takes the host's zone, which changes how timestamptz renders as text.
-  await admin.query(`alter database ${name} set timezone to 'UTC'`);
-  const parsedUrl = new URL(ADMIN_URL);
-  parsedUrl.pathname = `/${name}`;
-  const url = parsedUrl.toString();
-  const runtimeParsed = new URL(url);
-  runtimeParsed.username = TEST_OWNER_ROLE;
-  runtimeParsed.password = TEST_OWNER_PASSWORD;
-  const runtimeUrl = runtimeParsed.toString();
+  const actions: Array<() => Promise<unknown>> = [() => admin.end()];
+  try {
+    await admin.connect();
+    await admin.query(`create database ${name} owner ${TEST_OWNER_ROLE}`);
+    actions.unshift(() => admin.query(`drop database ${name} with (force)`));
+    // CI's postgres:18 image runs in UTC. A native server takes the host's zone, which changes how timestamptz renders as text.
+    await admin.query(`alter database ${name} set timezone to 'UTC'`);
+    const parsedUrl = new URL(ADMIN_URL);
+    parsedUrl.pathname = `/${name}`;
+    const url = parsedUrl.toString();
+    const runtimeParsed = new URL(url);
+    runtimeParsed.username = TEST_OWNER_ROLE;
+    runtimeParsed.password = TEST_OWNER_PASSWORD;
+    const runtimeUrl = runtimeParsed.toString();
 
-  // Superuser pool (`db` / `pool`) is for test setup & assertions; non-superuser NOBYPASSRLS table-owner
-  // pool (`runtimeDb` / `runtimePool`) runs migrations and ALL runtime code under PG18 FORCE RLS.
-  const { db, pool } = createDb(url, { max: 12 });
-  const { db: runtimeDb, pool: runtimePool } = createDb(runtimeUrl, { max: 12 });
-  await runMigrations(runtimeDb);
-  if (opts.cdpEnabled) await runCdpMigrations(runtimeDb);
-  return {
-    db, pool, url,
-    runtimeDb, runtimePool, runtimeUrl,
-    async drop() {
-      await Promise.all([pool.end(), runtimePool.end()]);
-      await admin.query(`drop database ${name} with (force)`);
-      await admin.end();
-    },
-  };
+    // Superuser pool (`db` / `pool`) is for test setup & assertions; non-superuser NOBYPASSRLS table-owner
+    // pool (`runtimeDb` / `runtimePool`) runs migrations and ALL runtime code under PG18 FORCE RLS.
+    const { db, pool } = createDb(url, { max: 12 });
+    actions.unshift(() => pool.end());
+    const { db: runtimeDb, pool: runtimePool } = createDb(runtimeUrl, { max: 12 });
+    actions.unshift(() => runtimePool.end());
+    await runMigrations(runtimeDb);
+    if (opts.cdpEnabled) await runCdpMigrations(runtimeDb);
+    return {
+      db, pool, url,
+      runtimeDb, runtimePool, runtimeUrl,
+      drop: () => cleanup(actions),
+    };
+  } catch (error) {
+    await cleanup(actions, error);
+    throw error;
+  }
 }
 
 export type VendorRequest = { url: string; headers: Record<string, string>; body: string };

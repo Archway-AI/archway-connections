@@ -65,7 +65,24 @@ Role setup revokes database `TEMP` from `PUBLIC`, `connections_runtime`, and `co
 
 After enabling CDP on a Core database, run `deploy/single-host/setup-app-role.sql` again. Default table grants also apply to views created later; setup removes their write grants and restores `SELECT` access. The default grants for future tables remain in place.
 
-The catalog manifests `packages/server/db/privileges-core.json` and `packages/server/db/privileges-cdp.json` describe the Core and Core+CDP installations separately. Generate them with `pnpm db:privileges:write` and compare them without writing with `pnpm db:privileges:check`. Use an isolated PostgreSQL 18 cluster with neither canonical Connections login present. The check provisions disposable databases and roles and compares fresh, replayed, and deferred CDP states.
+Check a provisioned PostgreSQL 18 database after migrations and role setup. Supply its URL through `PRIVILEGE_TARGET_URL` or `--url`. Set the expected database owner independently. Add `--setup "$MIGRATOR"` when a separate migration and setup role owns the application objects.
+
+```sh
+PRIVILEGE_TARGET_URL="$CORE_URL" pnpm db:privileges:check --profile core --owner "$DB_OWNER"
+PRIVILEGE_TARGET_URL="$CDP_URL" pnpm db:privileges:check --profile cdp --owner "$DB_OWNER"
+```
+
+The check uses one repeatable-read, read-only snapshot and compares it with `packages/server/db/privileges-core.json` or `packages/server/db/privileges-cdp.json`. The separate-creator check also requires the setup role's grants and both creators' defaults. The reader needs catalog visibility for both logins. A missing role, empty database, contract violation or byte mismatch fails the command.
+
+For regeneration and CI use a disposable PostgreSQL 18 cluster with neither Connections login present. Set `TEST_DATABASE_ADMIN_URL` to its superuser connection and export `PRIVILEGE_DISPOSABLE=1`. Run `pnpm db:privileges:write` for intentional regeneration and review both JSON diffs. Run `node --test scripts/db-privileges.test.mjs` for fresh installs, replay, deferred activation, target checks, drift and service smoke. Each initializer has a 60-second limit.
+
+On a Docker host follow the [bounded Compose role smoke](dogfood.md#bounded-compose-role-smoke).
+
+```sh
+timeout 300s docker compose -f compose.quickstart.yml up --build -d --wait --wait-timeout 180
+timeout 90s node scripts/privilege-smoke.mjs
+```
+
 
 Full-stack Docker Compose cold and warm startup measurements remain open on a Docker host. They must include readiness and a scoped runtime tenant proof; database-only timings do not establish full-stack startup time. See [the quickstart](dogfood.md) for the launch procedure.
 
