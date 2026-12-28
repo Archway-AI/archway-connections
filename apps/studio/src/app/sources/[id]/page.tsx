@@ -1368,7 +1368,7 @@ function SettingsTab({
     .filter((key) => key === "rateLimit" ? parseRate(form.rateLimit) !== source.rate_limit_per_minute : form[key] !== base[key])
     .map((key) => ({ label: labels[key], before: display(base, key), after: display(form, key) }));
   return (
-    <div className="grid max-w-[760px] gap-4" onChange={() => setFeedback(null)}>
+    <div data-source-settings className="grid max-w-[760px] gap-4" onChange={() => setFeedback(null)}>
       <PageActions
         title={humanizeSourceName(source.name, source.kind)}
         back={{ label: "Sources", href: "/sources" }}
@@ -1671,7 +1671,7 @@ function RotateDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent {...focus} className="max-h-[90vh] max-w-[560px] overflow-y-auto">
+      <DialogContent {...focus} className="max-h-[90vh] max-w-[480px]! overflow-y-auto">
         {result ? (
           <>
             <div className="flex min-w-0 flex-col gap-4">

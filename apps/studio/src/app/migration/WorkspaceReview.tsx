@@ -91,16 +91,19 @@ export function WorkspaceReview() {
   const [platform, setPlatform] = useState<Platform>("Segment");
   const [baseline, setBaseline] = useState<Baseline | null>(null);
   const [result, setResult] = useState<FileReview | "reading" | null>(null);
+  const [filesLabel, setFilesLabel] = useState("");
   const version = useRef(0);
 
   function clear() {
     version.current++;
+    setFilesLabel("");
     setResult(null);
     setBaseline(null);
   }
 
   async function read(files: File[]) {
     const request = ++version.current;
+    setFilesLabel(files.length === 1 ? files[0]!.name : `${files.length} files`);
     if (files.length > 100 || files.reduce((total, file) => total + file.size, 0) > MAX_IMPORT_BYTES) {
       setResult({ ok: false, error: "Choose up to 100 JSON files with a combined size of 256 KiB or less." });
       return;
@@ -119,7 +122,7 @@ export function WorkspaceReview() {
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle>Workspace inventory</CardTitle>
           <Badge tone="neutral">Read only</Badge>
         </div>
@@ -131,20 +134,23 @@ export function WorkspaceReview() {
         </Button>
         {open && (
           <>
+            <p className="text-sm text-ds-muted">{help[platform]} Remove credentials first. Select up to 100 JSON files, 256 KiB in total.</p>
+            <div className="grid items-center gap-3 sm:grid-cols-[12rem_1fr]">
             <SelectField aria-label="Export platform" value={platform} options={platforms.map(value => ({ value, label: value }))} className="w-full"
               onValueChange={value => { clear(); setPlatform(value as Platform); }} />
-            <p className="text-sm text-ds-muted">{help[platform]} Remove credentials first. Select up to 100 JSON files, 256 KiB in total.</p>
             <input type="file" multiple aria-label="Workspace JSON" accept=".json,application/json" className="block w-full min-w-0 text-sm file:mr-3 file:cursor-pointer file:rounded-ds-sm file:border file:border-ds-line file:px-3 file:py-2"
               onChange={event => {
                 const files = Array.from(event.target.files ?? []);
                 event.target.value = "";
                 if (files.length) void read(files);
               }} />
+            </div>
+            {result && result !== "reading" && result.ok && <p className="wrap-anywhere text-sm">Reviewed locally · <bdi>{filesLabel}</bdi></p>}
             {result === "reading" ? <p role="status">Reading export…</p> : result && (
               result.ok ? (
                 <>
-                  <Comparison baseline={baseline} current={result.comparison} onSave={setBaseline} />
                   <Findings result={result} />
+                  <Comparison baseline={baseline} current={result.comparison} onSave={setBaseline} />
                 </>
               ) : <p role="alert" className="text-sm text-ds-danger">{result.error}</p>
             )}

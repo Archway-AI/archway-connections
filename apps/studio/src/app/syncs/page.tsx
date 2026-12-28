@@ -248,12 +248,7 @@ function WorkspaceSyncs() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <PageActions>
-        <MoreActions onRefresh={() => void loadSyncs()} refreshing={loading || paging}
-          actions={activeTab === "retl" ? [
-            ...(canWrite ? [{ label: "New Klaviyo sync", disabled: setupOpen, onSelect: () => setSetupOpen(true) }] : []),
-            { label: draftScope === "workspace" ? "Close sync drafts" : "Sync drafts", disabled: false,
-              onSelect: () => setDraftScope(draftScope === "workspace" ? null : "workspace") },
-          ] : []} />
+        <MoreActions onRefresh={() => void loadSyncs()} refreshing={loading || paging} />
       </PageActions>
       <TabsList variant="page">
         <TabsTrigger value="retl">Syncs</TabsTrigger>
@@ -276,8 +271,19 @@ function WorkspaceSyncs() {
             Deleted <bdi className="break-all">{deletedName}</bdi>. Klaviyo profiles are unchanged.
           </p>
         )}
-        {canWrite && <KlaviyoSetup refresh={loadSyncs} open={setupOpen} onClose={() => setSetupOpen(false)} />}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium">Warehouse syncs</h2>
+          <div className="flex flex-wrap gap-2">
+            {canWrite && !setupOpen && <Button size="sm" variant="secondary" onClick={() => setSetupOpen(true)}>New Klaviyo sync</Button>}
+            <Button size="sm" variant="secondary" aria-expanded={draftScope === "workspace"}
+              onClick={() => setDraftScope(draftScope === "workspace" ? null : "workspace")}>
+              {draftScope === "workspace" ? "Close sync drafts" : "Sync drafts"}
+            </Button>
+          </div>
+        </div>
         {draftScope === "workspace" && <SyncDrafts syncs={syncs} refresh={loadSyncs} />}
+        {canWrite && <KlaviyoSetup refresh={loadSyncs} open={setupOpen} onClose={() => setSetupOpen(false)} />}
+
         {!loading && !error && !syncs.length && (
           <EmptyState icon={<Database aria-hidden="true" />} title="No warehouse syncs configured"
             description="Warehouse models and their latest results appear here after setup." />
@@ -368,7 +374,7 @@ function WorkspaceSyncs() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-ds-foreground">
+                    <span className="text-sm font-medium text-ds-foreground">
                       {sync.name}
                     </span>
                     <StatusPill
@@ -428,10 +434,6 @@ function WorkspaceSyncs() {
                 <CustomRun key={sync.klaviyo_test_revision} sync={sync} />
               )}
 
-              {draftScope === sync.id && sync.klaviyo_test_revision && (
-                <SyncDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
-              )}
-
               <KlaviyoSyncControls
                 key={`${canWrite}:${sync.enabled}:${sync.schedule_minutes}`}
                 sync={sync}
@@ -478,6 +480,10 @@ function WorkspaceSyncs() {
               ) : null}
 
               {summary && <RunComparison latest={summary} />}
+
+              {draftScope === sync.id && sync.klaviyo_test_revision && (
+                <SyncDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
+              )}
 
               {sqlOpen ? (
                 <pre className="aui-mono mt-3 overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] text-ds-foreground">

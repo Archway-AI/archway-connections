@@ -2,7 +2,7 @@
 
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LockKeyhole, Users } from "lucide-react";
+import { AlertTriangle, LockKeyhole, Users } from "lucide-react";
 import { PageActions } from "@archwayai/ui/frame";
 import { MoreActions } from "../../components/MoreActions.tsx";
 import {
@@ -156,7 +156,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
 
   const noGroups = data !== null && data.audiences.length === 0;
   return (
-    <div className="grid min-w-0 gap-4">
+    <div className={`grid min-w-0 gap-4 ${Object.values(rowErrors).some(Boolean) ? "md:[--aui-table-actions-width:22%]" : ""}`}>
       <PageActions>
         {!noGroups && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={() => void load()} refreshing={loading} />}
         <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={loading || !data?.audiences.length}
@@ -201,13 +201,12 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
                     </>}
                   </PopoverContent>
                 </Popover>
-                {rowErrors[sync.sync_id] && <p role="alert" className="mt-1 text-sm before:content-['⚠_']">{rowErrors[sync.sync_id]}</p>}
               </>
             );
           } },
             { id: "group", label: "Group", width: "16%", phone: "secondary", cell: (sync) => <span className="block max-w-[12rem] truncate" title={audienceName(sync.audience_id)} tabIndex={0}>{audienceName(sync.audience_id)}</span> },
             { id: "destination", label: "Sends to", cell: (sync) => serviceName(sync.destination_type) },
-            { id: "schedule", label: "How often", cell: (sync) => syncInterval(sync.schedule_minutes) },
+            { id: "schedule", label: "How often", phone: "extra", cell: (sync) => syncInterval(sync.schedule_minutes) },
             { id: "last", label: "Last sync", phone: "value", cell: (sync) => formatRelativeTime(sync.last_synced_at) },
             { id: "status", label: "Status", phone: "state", cell: (sync) =>
               <Badge tone={sync.enabled ? "ok" : "idle"}>{sync.enabled ? "On" : "Paused"}</Badge> },
@@ -215,8 +214,12 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           rowActions={(sync) => {
             const pending = busyIds.has(sync.sync_id);
             return (
-              <div className="flex items-center justify-end gap-1 whitespace-nowrap">
-                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap" size="sm" disabled={pending}
+              <div className="grid w-full gap-2 sm:justify-items-end">
+                {rowErrors[sync.sync_id] && <p role="alert" className="rounded-ds-sm border border-ds-line p-2 text-left text-sm whitespace-normal">
+                  <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
+                  {rowErrors[sync.sync_id]}
+                </p>}
+                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending}
                   onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
                   {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
                 </Button>}

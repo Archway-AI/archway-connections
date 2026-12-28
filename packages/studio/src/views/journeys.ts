@@ -432,7 +432,7 @@ function liftSection(ctx: ViewContext, selected: () => JourneySummary | null): H
         : el("p", { class: "muted" }, "CUPED is off. Set a lookback to reduce variance with pre-period revenue."),
       el("h3", undefined, "Always-valid sequential test (mSPRT)"),
       kv([["Always-valid p", s.sequential.alwaysValidP], ["e-value (1/p)", s.sequential.eValue], ["Confidence sequence", s.sequential.confidenceSequence], ["Basis", s.sequential.basis]]),
-      el("p", { class: "muted" }, "The mSPRT result stays valid however often you look, so you may stop as soon as it is significant."),
+      el("p", { class: "muted" }, srmVoided ? "The group sizes do not match the assignment. Do not use this result to stop the test." : "The mSPRT result stays valid however often you look, so you may stop as soon as it is significant."),
       s.notes.map((n) => el("p", { class: "muted" }, n)));
   };
 

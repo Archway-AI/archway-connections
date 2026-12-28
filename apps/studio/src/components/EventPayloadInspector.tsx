@@ -429,7 +429,7 @@ export function EventPayloadInspector({
   );
   const deliverySection = (
     <section>
-      <h3 className="mb-4 flex justify-between text-sm font-semibold max-sm:font-normal max-sm:text-xs max-sm:text-ds-muted max-sm:rounded-t-ds-sm max-sm:border max-sm:border-ds-line max-sm:px-4 max-sm:py-2 max-sm:mb-0"><span>Where it went</span><span className="sm:hidden">Result</span></h3>
+      <h3 className="mb-4 flex justify-between text-sm font-semibold max-sm:font-normal max-sm:text-xs max-sm:text-ds-dim max-sm:rounded-t-ds-sm max-sm:border max-sm:border-ds-line max-sm:px-4 max-sm:py-2 max-sm:mb-0"><span>Where it went</span><span className="sm:hidden">Result</span></h3>
       {event.deliveries.length === 0 ? (
         <p className="text-xs text-ds-muted">
           No destinations matched routing and filter criteria for this event.
@@ -447,7 +447,7 @@ export function EventPayloadInspector({
                     {dest && <ProviderMark kind={dest.type} />}
                     <span className="wrap-anywhere" title={dest?.name}>{dest?.name ?? "Unknown destination"}</span>
                   </Link>
-                  {del.last_error && <p className="mt-1 wrap-break-word text-xs text-ds-muted sm:text-ds-danger">{del.last_error}</p>}
+                  {del.last_error && <p className="mt-1 wrap-break-word text-xs text-ds-danger">{del.last_error}</p>}
                 </div>
                 {del.status === "blocked_consent" ? <Badge tone="idle">No consent</Badge> :
                   <StatusPill quiet status={del.status} label={deliveryLabel(del.status)} />}

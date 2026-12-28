@@ -1,4 +1,6 @@
 import { currencyExponent, toMajor } from "../../../../packages/spec/src/money.ts";
+import type { DataGraphSnapshot } from "./types.ts";
+
 const INTEGER_FMT = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const PERCENT_FMT = new Intl.NumberFormat("en-US", {
   style: "percent",
@@ -27,6 +29,30 @@ export function formatCalendarDate(iso: string | null | undefined, includeYear =
     ...(includeYear ? { year: "numeric" as const } : {}),
     ...(iso?.length === 10 ? { timeZone: "UTC" } : {}),
   }).format(date).replaceAll(" ", "\u00a0");
+}
+
+export function formatSensitiveFields(graph: DataGraphSnapshot["graph"] | undefined): string {
+  const groups = Object.values(graph?.models ?? {}).map(model => model?.columns);
+  groups.push(graph?.traits, graph?.eventProperties);
+  let sensitive = 0;
+  let known = 0;
+  let unknown = 0;
+  for (const fields of groups) {
+    for (const field of Object.values(fields ?? {})) {
+      const classification = field?.sensitivity;
+      if (classification === "pii" || classification === "secret") {
+        sensitive++;
+        known++;
+      } else if (classification === "public" || classification === "internal") {
+        known++;
+      } else {
+        unknown++;
+      }
+    }
+  }
+  if (!known) return "Not known";
+  const summary = `${formatCount(sensitive)} of ${formatCount(known)} ${sensitive === 1 ? "is" : "are"} personal or secret`;
+  return unknown ? `${formatCount(unknown)} unknown · ${summary}` : summary;
 }
 
 export function formatCount(value: number | null | undefined): string {
@@ -58,6 +84,19 @@ export function formatCurrencyMinor(
     style: "currency", currency: code,
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   }).format(toMajor(minor, code));
+}
+
+export function formatCurrencyEstimate(minor: number, currency: string): string {
+  if (!Number.isFinite(minor) || !/^[A-Z]{3}$/i.test(currency)) return "-";
+  const code = currency.toUpperCase();
+  const digits = currencyExponent(code);
+  if (minor !== 0 && Math.abs(minor) < 0.001) {
+    return `${minor < 0 ? "Negative" : "Positive"}, less than ${formatCurrencyMinor(1, code)}`;
+  }
+  return new Intl.NumberFormat("en-US", {
+    style: "currency", currency: code,
+    minimumFractionDigits: digits, maximumFractionDigits: digits + 3,
+  }).format(minor / 10 ** digits);
 }
 
 export function formatProfileDate(iso: string | null | undefined, now = new Date()): string {
