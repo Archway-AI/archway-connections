@@ -109,6 +109,8 @@ PostgreSQL 18 Row Level Security is enabled and forced across all workspace-scop
 - **Workspace scope:** Transactions dual-write `app.workspace_id` and `archway.workspace_id` (`runWithWorkspaceScope` / `withWorkspaceScope` in TypeScript) so reads and writes are isolated strictly to that workspace, rejecting conflicting canonical vs legacy GUCs with SQLSTATE `22023`.
 - **System scope:** Cross-workspace background workers (`connections_worker`), migrations, and owner-role backup jobs opt into transaction-local system scope (`app.system_scope = '1'` / `archway.system_scope = '1'`). `connections_runtime` is denied system scope even if it sets `app.system_scope = '1'`.
 - **Role separation:** Keep schema ownership and migrations on the `connections` owner role, run HTTP API traffic as `connections_runtime`, and run background workers as `connections_worker` (both provisioned by `deploy/single-host/setup-app-role.sql` with DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+- **Database TEMP:** Role setup revokes `TEMP` on the database from `PUBLIC` and both Connections logins. The `PUBLIC` revocation affects every role using a shared database; other applications that need temporary tables require explicit grants to their own roles.
+- **Deferred CDP:** Run role setup again after applying CDP migrations to reconcile new views to `SELECT` only. PostgreSQL applies the future-table defaults to newly created views too, so the rerun removes their inherited write grants while retaining defaults for future tables.
 
 ## Backup and restore
 
