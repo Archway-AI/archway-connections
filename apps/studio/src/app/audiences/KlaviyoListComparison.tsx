@@ -75,7 +75,7 @@ function MembershipSummary({ result }: { result: KlaviyoMembership }) {
       </p>
       <div className="space-y-2 rounded-ds-sm border border-ds-line p-3">
         <h3 className="font-semibold">Delivery queue</h3>
-        <dl className="flex flex-wrap gap-x-6 gap-y-1">
+        <dl className="grid gap-1 [&_div]:justify-between">
           <div className="flex gap-2">
             <dt>Pending</dt>
             <dd className="aui-num font-semibold">{formatCount(result.pending)}</dd>
@@ -127,7 +127,7 @@ export function KlaviyoListComparison({ sync, disabled }: { sync: CohortSyncReco
   return (
     <Dialog open={comparison !== null} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
-        <Button className="mt-1" size="sm" variant="secondary" disabled={disabled}>Compare list</Button>
+        <Button size="sm" variant="ghost" disabled={disabled}>Compare list</Button>
       </DialogTrigger>
       {comparison && (
         <DialogContent className="max-h-[88vh] overflow-y-auto">
@@ -146,7 +146,7 @@ export function KlaviyoListComparison({ sync, disabled }: { sync: CohortSyncReco
             {comparison.kind === "failed" && <ErrorAlert message={comparison.message} />}
             <p className="text-ds-muted">List membership does not grant marketing consent.</p>
           </section>
-          <div className="mt-4 flex flex-wrap justify-end gap-2">
+          <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-ds-line pt-3">
             <DialogClose asChild>
               <Button size="sm" variant="secondary">Done</Button>
             </DialogClose>

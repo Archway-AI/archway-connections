@@ -1,11 +1,13 @@
 "use client";
 
+import { ChevronDown, TriangleAlert, LockKeyhole } from "lucide-react";
 import { useCallback, useState, type ComponentProps, type ReactNode } from "react";
 import {
   Button,
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   Input,
@@ -14,20 +16,22 @@ import {
 import { MAX_AUDIT_REASON_CHARS } from "../../lib/cdp-types.ts";
 import {
   errorText,
+  StudioWriteError,
   READ_ONLY_NOTE,
   validateAuditReason,
 } from "../../lib/cdp-write-client.ts";
 
 /** Shared form pieces for the Studio write pages. */
 
-export function ErrorAlert({ message }: { readonly message: string | null }) {
+export function ErrorAlert({ message, code }: { readonly message: string | null; readonly code?: string | null }) {
   if (!message) return null;
   return (
     <div
       role="alert"
-      className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3 py-2 text-xs text-ds-danger"
+      className="text-sm text-ds-foreground py-2 before:content-['⚠_']"
     >
       {message}
+      {code && <details><summary>For developers</summary><code>{code}</code></details>}
     </div>
   );
 }
@@ -47,11 +51,11 @@ export function Field({
 }) {
   return (
     <div className="space-y-1">
-      <Label htmlFor={htmlFor} className="text-xs font-medium text-ds-foreground">
+      <Label htmlFor={htmlFor} className="block text-[13px] font-medium text-ds-foreground">
         {label}
       </Label>
       {children}
-      {hint ? <p className="text-[0.6875rem] text-ds-muted">{hint}</p> : null}
+      {hint ? <p className="pt-1 text-[13px]! leading-[18px] text-ds-dim!">{hint}</p> : null}
       {error ? (
         <p role="alert" className="text-[0.6875rem] text-ds-danger">
           {error}
@@ -61,21 +65,24 @@ export function Field({
   );
 }
 
-export function TextArea({ className, ...props }: ComponentProps<"textarea">) {
+export function TextArea({ className, plain, ...props }: ComponentProps<"textarea"> & { readonly plain?: boolean }) {
   return (
     <textarea
       {...props}
-      className={`aui-mono w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-xs text-ds-foreground outline-none focus-visible:ring-2 focus-visible:ring-ds-accent ${className ?? ""}`}
+      className={`${plain ? "text-sm" : "aui-mono text-xs"} w-full resize-none rounded-ds-sm border border-ds-line-strong bg-ds-card px-3 py-2 text-ds-foreground outline-none focus-visible:ring-2 focus-visible:ring-ds-accent ${className ?? ""}`}
     />
   );
 }
 
 export function NativeSelect({ className, ...props }: ComponentProps<"select">) {
   return (
-    <select
-      {...props}
-      className={`h-9 w-full rounded-ds-sm border border-ds-line bg-ds-card px-2 text-xs text-ds-foreground outline-none focus-visible:ring-2 focus-visible:ring-ds-accent ${className ?? ""}`}
-    />
+    <span className="relative block min-w-0">
+      <select
+        {...props}
+        className={`h-9 w-full appearance-none rounded-ds-sm border border-ds-line-strong bg-ds-card pl-2 pr-7 text-sm text-ds-foreground outline-none focus-visible:ring-2 focus-visible:ring-ds-accent ${className ?? ""}`}
+      />
+      <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-ds-muted" />
+    </span>
   );
 }
 
@@ -108,11 +115,13 @@ export function WriteButton({
 }
 
 export function ReasonField({
+  label = "Reason",
   id,
   value,
   onChange,
   disabled,
 }: {
+  readonly label?: string;
   readonly id: string;
   readonly value: string;
   readonly onChange: (next: string) => void;
@@ -120,12 +129,13 @@ export function ReasonField({
 }) {
   return (
     <Field
-      label="Audit reason (required)"
+      label={label}
       htmlFor={id}
       hint={`Recorded in the audit log. 1 to ${MAX_AUDIT_REASON_CHARS} characters.`}
     >
       <Input
         id={id}
+        className="focus-visible:outline-none! focus-visible:ring-1! focus-visible:ring-offset-0!"
         value={value}
         maxLength={MAX_AUDIT_REASON_CHARS}
         disabled={disabled}
@@ -137,6 +147,7 @@ export function ReasonField({
 }
 
 export interface ActionState {
+  readonly code: string | null;
   readonly pending: boolean;
   readonly error: string | null;
   readonly run: <T>(fn: () => Promise<T>) => Promise<T | undefined>;
@@ -145,14 +156,17 @@ export interface ActionState {
 
 /** Runs one async action at a time, with pending and error state. */
 export function useAction(): ActionState {
+  const [code, setCode] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = useCallback(async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
     setPending(true);
+    setCode(null);
     setError(null);
     try {
       return await fn();
     } catch (err) {
+      setCode(err instanceof StudioWriteError ? err.code : null);
       setError(errorText(err));
       return undefined;
     } finally {
@@ -160,7 +174,7 @@ export function useAction(): ActionState {
     }
   }, []);
   const clear = useCallback(() => setError(null), []);
-  return { pending, error, run, clear };
+  return { pending, error, code, run, clear };
 }
 
 export function Modal({
@@ -169,20 +183,29 @@ export function Modal({
   title,
   description,
   wide,
+  width,
+  banner,
   children,
 }: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly title: string;
   readonly description?: string | undefined;
+  readonly width?: string;
+  readonly banner?: string | undefined;
   readonly wide?: boolean | undefined;
   readonly children: ReactNode;
 }) {
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
-      <DialogContent className={`max-h-[88vh] overflow-y-auto ${wide ? "max-w-3xl" : "max-w-lg"}`}>
+      <DialogContent className={`max-h-[88vh] overflow-y-auto ${width ?? (wide ? "max-w-3xl" : "max-w-lg")}`}>
+        {banner && (
+          <div className="mx-[calc(-1*var(--aui-dialog-pad))] mt-[calc(-1*var(--aui-dialog-pad))] mb-3 border-b border-ds-line bg-ds-subtle px-[var(--aui-dialog-pad)] py-2.5 text-[13px] text-ds-muted">
+            {banner}
+          </div>
+        )}
         <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle className="pr-8 break-words">{title}</DialogTitle>
           <DialogDescription>{description ?? title}</DialogDescription>
         </DialogHeader>
         {children}
@@ -198,8 +221,13 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  cancelLabel = "Cancel",
   destructive,
   requireReason,
+  reasonLabel = "Reason",
+  blocked = false,
+  blockedLabel,
+  width,
   onConfirm,
   children,
 }: {
@@ -208,8 +236,13 @@ export function ConfirmDialog({
   readonly title: string;
   readonly description: string;
   readonly confirmLabel: string;
+  readonly cancelLabel?: string;
   readonly destructive?: boolean;
   readonly requireReason?: boolean;
+  readonly reasonLabel?: string;
+  readonly blocked?: boolean;
+  readonly blockedLabel?: string;
+  readonly width?: string;
   readonly onConfirm: (reason: string) => Promise<void>;
   readonly children?: ReactNode;
 }) {
@@ -225,6 +258,7 @@ export function ConfirmDialog({
   };
 
   const submit = async () => {
+    if (blocked || action.pending) return;
     if (requireReason) {
       const problem = validateAuditReason(reason);
       if (problem) {
@@ -241,13 +275,19 @@ export function ConfirmDialog({
   };
 
   return (
-    <Modal open={open} onClose={close} title={title} description={description}>
+    <Modal
+      width={width ?? (blocked ? "max-w-[568px]" : destructive || (requireReason && !children) ? "max-w-[480px]" : "max-w-[560px]")}
+      banner={blocked ? blockedLabel : undefined}
+      open={open}
+      onClose={close}
+      title={title}
+      description={description}
+    >
       <div className="space-y-3">
-        <p className="text-xs text-ds-muted">{description}</p>
         {children}
         {requireReason ? (
           <>
-            <ReasonField id="confirm-reason" value={reason} onChange={setReason} disabled={action.pending} />
+            <ReasonField label={reasonLabel} id="confirm-reason" value={reason} onChange={setReason} disabled={action.pending} />
             {reasonError ? (
               <p role="alert" className="text-[0.6875rem] text-ds-danger">
                 {reasonError}
@@ -255,21 +295,25 @@ export function ConfirmDialog({
             ) : null}
           </>
         ) : null}
-        <ErrorAlert message={action.error} />
-        <div className="flex justify-end gap-2">
+        {blocked && action.error ? (
+          <p role="alert" className="flex items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-4 py-3 text-sm font-medium">
+            <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-ds-warning" />{action.error}
+          </p>
+        ) : <ErrorAlert code={action.code} message={action.error} />}
+        <DialogFooter>
           <Button variant="secondary" size="sm" type="button" onClick={close} disabled={action.pending}>
-            Cancel
+            {cancelLabel}
           </Button>
           <Button
             variant={destructive ? "danger" : "primary"}
             size="sm"
             type="button"
             onClick={() => void submit()}
-            disabled={action.pending}
+            disabled={action.pending || blocked}
           >
-            {action.pending ? "Working…" : confirmLabel}
+            {blocked && <LockKeyhole aria-hidden="true" className="size-3.5" />}{action.pending ? "Working…" : confirmLabel}
           </Button>
-        </div>
+        </DialogFooter>
       </div>
     </Modal>
   );

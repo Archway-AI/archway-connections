@@ -1,3 +1,4 @@
+import { visitorStyle } from "./visitor-style.ts";
 // Signed unified click + Universal Link tokens, base62 short codes, safe redirect validation,
 // and App-Store-compliant deterministic deferred deep linking (zero covert IP/UA fingerprinting).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -163,7 +164,7 @@ export function buildAppStoreFallbackHtml(params: {
       ? ` nonce="${escapeHtml(params.scriptNonce)}"`
       : "";
   const copyScript = nonceAttr
-    ? `\n  <script${nonceAttr}>(function(){var b=document.getElementById("copy-btn"),i=document.getElementById("handoff-code"),s=document.getElementById("copy-status");if(!b||!i)return;b.addEventListener("click",function(){i.select();if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value).then(function(){if(s)s.textContent="Copied. Now install the app and tap Paste when prompted.";}).catch(function(){if(s)s.textContent="Select and copy the code above before installing.";});}else{if(s)s.textContent="Select and copy the code above before installing.";}});})();</script>`
+    ? `\n  <script${nonceAttr}>(function(){var b=document.getElementById("copy-btn"),i=document.getElementById("handoff-code"),s=document.getElementById("copy-status");if(!b||!i||!s)return;b.addEventListener("click",async function(){try{await navigator.clipboard.writeText(i.value);s.textContent="Code copied";s.dataset.state="copied";}catch{i.focus();i.select();s.textContent="Could not copy. Select the code to copy it.";s.dataset.state="failed";}});})();</script>`
     : "";
 
   return `<!doctype html>
@@ -174,32 +175,31 @@ export function buildAppStoreFallbackHtml(params: {
   <meta name="referrer" content="no-referrer" />
   <title>Open ${brand}</title>
   <style>
-    body{font-family:system-ui,-apple-system,sans-serif;background:#f8f7f5;color:#1c1917;margin:0;padding:24px;display:flex;min-height:100vh;align-items:center;justify-content:center}
-    main{max-width:420px;width:100%;background:#fff;border:1px solid #e7e5e4;border-radius:12px;padding:24px}
-    h1{font-size:1.25rem;margin:0 0 8px}
-    p{font-size:.875rem;color:#57534e;line-height:1.5;margin:0 0 12px}
-    ol{font-size:.8125rem;color:#44403c;line-height:1.5;padding-left:18px;margin:0 0 14px}
-    input.code{display:block;width:100%;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,monospace;background:#f5f5f4;border:1px solid #d6d3d1;padding:10px;border-radius:6px;font-size:.75rem;margin-bottom:10px;color:#1c1917}
-    a.btn,button.btn{display:block;width:100%;box-sizing:border-box;text-align:center;padding:12px 16px;border-radius:8px;font-weight:600;font-size:.875rem;text-decoration:none;cursor:pointer;margin-bottom:10px}
-    a.primary{background:#1c1917;color:#fff;border:none}
-    button.secondary{background:#f5f5f4;color:#1c1917;border:1px solid #d6d3d1}
-    a.link{color:#57534e;font-size:.8125rem;display:inline-block;margin-top:4px}
-    .status{font-size:.75rem;color:#0f766e;min-height:1.1em;margin:0 0 10px}
+    ${visitorStyle}
+    main{max-width:440px}
+    label{font-weight:500;display:grid;gap:6px;width:100%;min-width:0}
+    input.code{width:100%;min-width:0;font:400 15px "Instrument Sans",sans-serif;color:inherit;background:var(--paper);border:1px solid light-dark(#918a85,#858588);padding:8px 12px;border-radius:6px}
+    .btn{text-align:center;padding:6px 12px;min-height:32px;border-radius:6px;font:inherit;font-size:13px;font-weight:500;text-decoration:none;cursor:pointer;border:1px solid var(--line);background:var(--paper);color:var(--ink)}
+    .primary{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+    .status[data-state="copied"]::before{content:"";display:inline-block;width:6px;height:6px;margin-right:7px;vertical-align:middle;border-radius:50%;background:light-dark(#116837,#59c889)}
+    .status:empty{display:none}
+    .status[data-state="failed"]{color:light-dark(#b91c1c,#f87171)}
+    input.code:focus-visible{outline:1px solid var(--ink);outline-offset:0}
+    :focus-visible{outline:2px solid CanvasText;outline-offset:2px}
   </style>
 </head>
 <body>
+  <header>${brand}</header>
   <main>
     <h1>Continue in ${brand}</h1>
-    <p>No covert device fingerprinting is used. To preserve your exact destination through installation:</p>
-    <ol>
-      <li>Tap <strong>Copy handoff code</strong> below (or select and copy the code manually).</li>
-      <li>Install <strong>${brand}</strong> from the App Store, then open the app and allow paste.</li>
-    </ol>
-    <input id="handoff-code" class="code" type="text" readonly value="${handoffValue}" data-archway-deferred-token="${tok}" aria-label="Deferred deep-link handoff code" />
-    <button id="copy-btn" class="btn secondary" type="button">Copy handoff code</button>
+    <p>Copy the handoff code before opening the App Store. After installing, allow paste to continue where you left off.</p>
+    <label for="handoff-code">Handoff code
+      <input id="handoff-code" class="code" type="text" readonly value="${handoffValue}" data-archway-deferred-token="${tok}" />
+    </label>
     <p id="copy-status" class="status" role="status"></p>
+    ${nonceAttr ? '<button id="copy-btn" class="btn secondary" type="button">Copy handoff code</button>' : ""}
     <a class="btn primary" href="${appHref}" rel="noopener noreferrer">Get the App on the App Store</a>
-    <a class="link" href="${webHref}" rel="noopener noreferrer">Continue in mobile web browser →</a>
+    <a class="btn link" href="${webHref}" rel="noopener noreferrer">Continue in mobile web browser</a>
   </main>${copyScript}
 </body>
 </html>`;

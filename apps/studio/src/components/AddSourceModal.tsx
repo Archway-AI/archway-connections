@@ -1,10 +1,13 @@
 "use client";
+import { useDialogFocus } from "./useDialogFocus.ts";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { AlertTriangle, ArrowLeft, Check, Copy, Search } from "lucide-react";
+import { Check, ChevronDown, Contact, Copy, DollarSign, Grid2X2, Link2, Mail, MessageSquare, RefreshCw, Search, TriangleAlert, type LucideIcon } from "lucide-react";
 import {
-  Badge,
+  Disclosure,
+  DialogFooter,
+  FilterChips,
   Button,
   Dialog,
   DialogContent,
@@ -16,6 +19,7 @@ import {
   SelectField,
 } from "@archwayai/ui/ui";
 import { useStudio } from "./StudioProvider.tsx";
+import { ProviderMark } from "./ProviderMark.tsx";
 import { humanizeSourceKind } from "../lib/format.ts";
 import type {
   CreateSourcePayload,
@@ -59,6 +63,10 @@ export const MIN_SIGNING_SECRET_LENGTH = 16;
 export const MAX_RATE_LIMIT_PER_MINUTE = 100_000;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 6000;
 
+export function parseRate(value: string) {
+  return /^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$/.test(value) ? Number(value.replaceAll(",", "")) : NaN;
+}
+
 export function isSystemSource(source: { readonly kind: string; readonly name: string }): boolean {
   return (
     source.kind === "reverse_etl" ||
@@ -71,7 +79,26 @@ export function connectorProviderOf(kind: string): string | null {
   return kind.startsWith("connector_") ? kind.slice("connector_".length) : null;
 }
 
-export function sourceCredentialMode(source: { readonly kind: string; readonly name: string }): SourceCredentialMode {
+export function SourceRateInput({ id, value, disabled, onChange }: {
+  readonly id: string;
+  readonly value: string;
+  readonly disabled?: boolean;
+  readonly onChange: (value: string) => void;
+}) {
+  return (
+    <Input id={id} className="aui-num" inputMode="numeric" value={value} disabled={disabled}
+      onChange={(event) => onChange(event.target.value)}
+      onBlur={() => {
+        const rate = parseRate(value);
+        if (Number.isSafeInteger(rate)) onChange(rate.toLocaleString("en-US"));
+      }} />
+  );
+}
+
+export function sourceCredentialMode(source: {
+  readonly kind: string;
+  readonly name: string;
+}): SourceCredentialMode {
   if (isSystemSource(source)) return "system";
   if (source.kind === "http" || source.kind === "pixel") return "write_key";
   if (source.kind === "engine") return "engine";
@@ -161,6 +188,7 @@ export function CopyButton({
       size="sm"
       className={`shrink-0 gap-1.5 ${className ?? ""}`}
       onClick={() => {
+        if (!navigator.clipboard) return setState("failed");
         void navigator.clipboard
           .writeText(value)
           .then(() => setState("copied"))
@@ -169,7 +197,7 @@ export function CopyButton({
     >
       {state === "copied" ? (
         <Check className="size-3.5 text-ds-success" aria-hidden="true" />
-      ) : (
+      ) : label === "Copy" && (
         <Copy className="size-3.5" aria-hidden="true" />
       )}
       <span>{state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : label}</span>
@@ -178,19 +206,45 @@ export function CopyButton({
 }
 
 /** One-time secret display with copy and a warning that it will not be shown again. */
-export function OneTimeSecret({ label, value }: { readonly label: string; readonly value: string }) {
+export function OneTimeSecret({ label, value, snippet, onCopyFailure }: {
+  readonly label: string;
+  readonly value: string;
+  readonly snippet?: string | undefined;
+  readonly onCopyFailure?: (failed: boolean) => void;
+}) {
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setState("copied");
+      onCopyFailure?.(false);
+    } catch {
+      setState("failed");
+      onCopyFailure?.(true);
+      input.current?.focus();
+      input.current?.select();
+    }
+  };
   return (
-    <div className="space-y-2 rounded-ds-sm border border-ds-warning/50 bg-ds-subtle p-3">
-      <div className="flex items-start gap-2 text-xs text-ds-warning">
-        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <span>Copy this {label.toLowerCase()} now. It will not be shown again.</span>
+    <div className="grid min-w-0 justify-items-start gap-2 text-sm">
+      <Label htmlFor={id}>{label}</Label>
+      <Input id={id} ref={input} value={value} readOnly aria-describedby={id + "-help"} />
+      <p id={id + "-help"} className={!onCopyFailure || (snippet && state !== "failed") ? "text-[13px] text-ds-dim" : "sr-only"}>
+        {!onCopyFailure && "Copy the key now. It is shown only once. "}You can select the key and copy it by hand.
+      </p>
+      <div className={state === "failed" || !snippet ? "grid w-full gap-2" : "flex flex-wrap items-center gap-2"}>
+        <Button type="button" variant="secondary" size="sm" onClick={() => void copy()}>Copy key</Button>
+        {snippet && state !== "failed" && <CopyButton value={snippet} label="Copy install code" />}
       </div>
-      <div className="flex min-w-0 items-center gap-2">
-        <code className="aui-mono min-w-0 flex-1 break-all rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
-          {value}
-        </code>
-        <CopyButton value={value} />
-      </div>
+      {state === "copied" && <p role="status">Key copied.</p>}
+      {state === "failed" && (
+        <p role="alert" className="flex w-full items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-4 py-3 font-medium">
+          <TriangleAlert className="size-4 text-ds-warning" aria-hidden="true" />
+          Copy failed. Select the key to copy it.
+        </p>
+      )}
     </div>
   );
 }
@@ -206,38 +260,50 @@ interface CatalogEntry {
   readonly eventCount: number | null;
 }
 
+const featured: Readonly<Record<string, { description: string; icon?: LucideIcon }>> = {
+  engine: { description: "Orders, checked as they arrive" },
+  pixel: { description: "What visitors do in the browser", icon: Grid2X2 },
+  http: { description: "Events you send with a key", icon: Link2 },
+  connector_stripe: { description: "Payments", icon: DollarSign },
+  connector_hubspot: { description: "Contacts and deals", icon: Contact },
+  connector_recharge: { description: "Subscriptions", icon: RefreshCw },
+  connector_klaviyo: { description: "Email activity", icon: Mail },
+  connector_gorgias: { description: "Support tickets", icon: MessageSquare },
+  zendesk: { description: "Support tickets", icon: MessageSquare },
+};
+
 const CORE_ENTRIES: readonly CatalogEntry[] = [
   {
-    kind: "http",
-    label: "HTTP API",
+    kind: "engine",
+    label: "Shopify store",
     category: "core",
-    description: "Server-side track, identify, and batch calls authenticated with a write key.",
-    signatureScheme: null,
+    description: "Verified commerce webhooks from the commerce engine outbox, signed with HMAC.",
+    signatureScheme: "HMAC-SHA256",
     eventCount: null,
   },
   {
     kind: "pixel",
-    label: "Web Pixel",
+    label: "Website",
     category: "core",
     description: "Browser storefront events from the web pixel, authenticated with a write key.",
     signatureScheme: null,
     eventCount: null,
   },
   {
-    kind: "engine",
-    label: "Shopify Engine",
+    kind: "http",
+    label: "Your server",
     category: "core",
-    description: "Verified commerce webhooks from the commerce engine outbox, signed with HMAC.",
-    signatureScheme: "HMAC-SHA256",
+    description: "Server-side track, identify, and batch calls authenticated with a write key.",
+    signatureScheme: null,
     eventCount: null,
   },
 ];
 
 const WEBHOOK_ENTRIES: readonly CatalogEntry[] = WEBHOOK_SOURCE_KINDS.map((kind) => ({
   kind,
-  label: humanizeSourceKind(kind).replace("Webhook · ", ""),
+  label: humanizeSourceKind(kind).replace("Webhook · ", "") + " webhook",
   category: "webhook",
-  description: "Legacy signed provider webhook mapped into canonical events.",
+  description: "Connect a signed source.",
   signatureScheme: "Provider signature",
   eventCount: null,
 }));
@@ -265,8 +331,8 @@ function connectorEntries(specs: readonly SourceConnectorSpecSummary[] | null): 
 
 const CATEGORY_TABS: ReadonlyArray<{ readonly value: "all" | SourceCategory; readonly label: string }> = [
   { value: "all", label: "All" },
-  { value: "core", label: "Core SDKs" },
-  { value: "connector", label: "Declarative Connectors" },
+  { value: "core", label: "Your store and site" },
+  { value: "connector", label: "Apps" },
   { value: "webhook", label: "Webhooks" },
 ];
 
@@ -280,7 +346,7 @@ const CONSENT_OPTIONS = [
   { value: "unknown", label: "Unknown" },
   { value: "marketing", label: "Marketing" },
   { value: "analytics", label: "Analytics" },
-  { value: "denied", label: "Denied" },
+  { value: "denied", label: "Refused" },
 ] as const;
 
 export type SourceEnvironment = (typeof ENVIRONMENT_OPTIONS)[number]["value"];
@@ -307,7 +373,7 @@ const EMPTY_FORM: FormState = {
   name: "",
   environment: "production",
   consent: "unknown",
-  rateLimit: String(DEFAULT_RATE_LIMIT_PER_MINUTE),
+  rateLimit: DEFAULT_RATE_LIMIT_PER_MINUTE.toLocaleString("en-US"),
   secret: "",
 };
 
@@ -324,11 +390,14 @@ export interface AddSourceModalProps {
 }
 
 export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModalProps) {
+  const focus = useDialogFocus();
   const { fetchJson, mutateJson, canWrite, refreshOverview } = useStudio();
   const [state, setState] = useState<WizardState>({ step: "pick" });
   const [connectors, setConnectors] = useState<readonly SourceConnectorSpecSummary[] | null>(null);
   const [connectorsError, setConnectorsError] = useState<string | null>(null);
   const [category, setCategory] = useState<"all" | SourceCategory>("all");
+  const [expanded, setExpanded] = useState(false);
+  const [choice, setChoice] = useState("");
   const [query, setQuery] = useState("");
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [submitting, setSubmitting] = useState(false);
@@ -350,7 +419,9 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
   const reset = useCallback(() => {
     setState({ step: "pick" });
     setCategory("all");
+    setExpanded(false);
     setQuery("");
+    setChoice("");
     setForm(EMPTY_FORM);
     setSubmitError(null);
     setSubmitting(false);
@@ -370,15 +441,18 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
     [connectors],
   );
 
+  const featuredOnly = category === "all" && !query.trim() && !expanded;
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return catalog.filter((entry) => {
+      if (featuredOnly) return Boolean(featured[entry.kind]);
       if (category !== "all" && entry.category !== category) return false;
       if (!needle) return true;
-      return `${entry.label} ${entry.kind} ${entry.description}`.toLowerCase().includes(needle);
+      return `${entry.label} ${entry.kind} ${entry.description} ${featured[entry.kind]?.description ?? ""}`.toLowerCase().includes(needle);
     });
-  }, [catalog, category, query]);
+  }, [catalog, category, query, featuredOnly]);
 
+  const selected = visible.find((entry) => entry.kind === choice) ?? visible[0];
   const pick = (entry: CatalogEntry) => {
     setForm({ ...EMPTY_FORM, name: entry.label });
     setSubmitError(null);
@@ -388,23 +462,24 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
   const configureEntry = state.step === "configure" ? state.entry : null;
   const mode = configureEntry ? sourceCredentialMode({ kind: configureEntry.kind, name: "" }) : null;
 
+  const rate = parseRate(form.rateLimit);
+  const validRate = Number.isInteger(rate) && rate >= 1 && rate <= MAX_RATE_LIMIT_PER_MINUTE;
   const validation = useMemo(() => {
     if (!configureEntry) return null;
     const name = form.name.trim();
     if (!name) return "Enter a source name.";
-    const rate = Number(form.rateLimit);
-    if (!Number.isInteger(rate) || rate < 1 || rate > MAX_RATE_LIMIT_PER_MINUTE) {
+    if (!validRate) {
       return `Rate limit must be a whole number from 1 to ${MAX_RATE_LIMIT_PER_MINUTE.toLocaleString("en-US")}.`;
     }
     const secret = form.secret.trim();
     if (mode === "signing_secret" && secret.length < MIN_SIGNING_SECRET_LENGTH) {
-      return `Signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters.`;
+      return `The verification key must be at least ${MIN_SIGNING_SECRET_LENGTH} characters.`;
     }
     if (mode === "engine" && secret.length > 0 && secret.length < MIN_SIGNING_SECRET_LENGTH) {
       return `HMAC secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters, or leave it blank to generate one.`;
     }
     return null;
-  }, [configureEntry, form, mode]);
+  }, [configureEntry, form, mode, validRate]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -417,7 +492,7 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
       name: form.name.trim(),
       environment: form.environment,
       default_consent_scope: form.consent,
-      rate_limit_per_minute: Number(form.rateLimit),
+      rate_limit_per_minute: parseRate(form.rateLimit),
       ...(mode !== "write_key" && secret ? { hmac_secret: secret } : {}),
     };
     try {
@@ -439,34 +514,14 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[90vh] w-[calc(100vw-2rem)] max-w-2xl overflow-y-auto">
+      <DialogContent {...focus} className={`max-h-[90vh] gap-3 overflow-y-auto ${state.step === "pick" ? "max-w-[640px]" : mode === "signing_secret" ? "max-w-[580px]" : "max-w-[560px]"}`}>
         {state.step === "pick" ? (
           <>
             <DialogHeader>
               <DialogTitle>Add source</DialogTitle>
-              <DialogDescription>
-                Choose how events reach Connections. You configure the source in the next step.
-              </DialogDescription>
+              <DialogDescription>Choose where events come from.</DialogDescription>
             </DialogHeader>
             <div className="flex min-w-0 flex-col gap-3">
-              <div className="flex min-w-0 flex-wrap gap-1.5" role="tablist" aria-label="Source category">
-                {CATEGORY_TABS.map((tab) => (
-                  <button
-                    key={tab.value}
-                    type="button"
-                    role="tab"
-                    aria-selected={category === tab.value}
-                    onClick={() => setCategory(tab.value)}
-                    className={`rounded-ds-sm border px-2.5 py-1 text-xs font-medium ${
-                      category === tab.value
-                        ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
-                        : "border-ds-line text-ds-muted hover:text-ds-foreground"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
               <div className="relative min-w-0">
                 <Search
                   className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
@@ -475,11 +530,17 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                 <Input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search sources…"
+                  placeholder="Search sources"
                   aria-label="Search source catalog"
                   className="pl-8"
                 />
               </div>
+              <FilterChips
+                label="Source category"
+                value={category}
+                onValueChange={setCategory}
+                options={CATEGORY_TABS}
+              />
               {connectorsError ? (
                 <p className="text-[0.6875rem] text-ds-warning">
                   Connector specs unavailable: {connectorsError}
@@ -488,66 +549,60 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
               {visible.length === 0 ? (
                 <p className="py-6 text-center text-xs text-ds-muted">No sources match your search.</p>
               ) : (
-                <ul className="grid min-w-0 gap-2 sm:grid-cols-2">
-                  {visible.map((entry) => (
-                    <li key={entry.kind} className="min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => pick(entry)}
-                        className="flex h-full w-full min-w-0 flex-col gap-1.5 rounded-ds-md border border-ds-line bg-ds-card p-3 text-left hover:border-ds-accent"
-                      >
-                        <span className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="truncate text-xs font-semibold text-ds-foreground">
-                            {entry.label}
+                <ul className="grid max-h-[44vh] gap-2.5 overflow-auto sm:grid-cols-3">
+                  {visible.map((entry) => {
+                    const item = featured[entry.kind];
+                    const Icon = item?.icon;
+                    return (
+                      <li key={entry.kind}>
+                        <button
+                          type="button"
+                          aria-pressed={entry === selected}
+                          className="h-full w-full cursor-pointer rounded-ds-md border border-ds-line p-3 text-left text-sm hover:bg-ds-hover aria-pressed:border-ds-foreground"
+                          onClick={() => setChoice(entry.kind)}
+                        >
+                          <span className={`flex items-center gap-2 ${entry.kind === "engine" || entry.kind === "pixel" ? "font-semibold" : "font-medium"}`}>
+                            {Icon ? <Icon aria-hidden="true" className="size-4" /> :
+                              <span className="[&>svg]:size-4! [&>span]:size-4!"><ProviderMark kind={entry.kind} /></span>}
+                            {featuredOnly && entry.kind === "zendesk" ? "Zendesk" : entry.label}
                           </span>
-                          <Badge tone={entry.category === "core" ? "accent" : "neutral"}>
-                            {entry.category === "core"
-                              ? "Core"
-                              : entry.category === "connector"
-                                ? "Connector"
-                                : "Webhook"}
-                          </Badge>
-                        </span>
-                        <span className="text-[0.6875rem] leading-relaxed text-ds-muted">
-                          {entry.description}
-                        </span>
-                        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.6875rem] text-ds-muted">
-                          <span className="aui-mono truncate">{entry.kind}</span>
-                          {entry.signatureScheme ? (
-                            <span className="aui-mono truncate">{entry.signatureScheme}</span>
-                          ) : null}
-                          {entry.eventCount !== null ? (
-                            <span>
-                              <span className="aui-num">{entry.eventCount}</span> mapped events
-                            </span>
-                          ) : null}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
+                          <span className="mt-1 block max-w-[17ch] text-[13px] text-ds-muted">
+                            {item?.description ?? (entry.category === "webhook" ? "Signed webhook" :
+                              entry.eventCount === null ? "App connector" : entry.eventCount + " mapped events")}
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
+            <DialogFooter>
+              {featuredOnly && visible.length < catalog.length && (
+                <Button size="sm" variant="ghost" className="mr-auto" onClick={() => setExpanded(true)}>More sources<ChevronDown aria-hidden className="size-3" /></Button>
+              )}
+              <Button size="sm" variant="secondary" onClick={() => handleOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button size="sm" variant="primary" disabled={!selected} onClick={() => selected && pick(selected)}>
+                Next
+              </Button>
+            </DialogFooter>
           </>
         ) : null}
-
         {state.step === "configure" ? (
-          <form onSubmit={(e) => void submit(e)} className="flex min-w-0 flex-col gap-4">
-            <DialogHeader>
-              <DialogTitle>Configure {state.entry.label}</DialogTitle>
+          <form onSubmit={(e) => void submit(e)} className="grid min-w-0 gap-3">
+            <DialogHeader className="mb-0">
+              <DialogTitle>
+                Add {state.entry.kind === "pixel" ? "your website" : state.entry.label}
+              </DialogTitle>
               <DialogDescription>
-                <span className="aui-mono">{state.entry.kind}</span>
-                {state.entry.signatureScheme ? (
-                  <>
-                    {" · "}
-                    <span className="aui-mono">{state.entry.signatureScheme}</span>
-                  </>
-                ) : null}
+                {mode === "write_key" ? "You get a key after you create it. It is shown once." : `Connect a signed source from ${form.name.trim() || state.entry.label}.`}
               </DialogDescription>
             </DialogHeader>
-            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+            <div className={`grid min-w-0 gap-3 ${mode === "write_key" ? "sm:grid-cols-2" : "sm:[&>*]:col-span-2"}`}>
               <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
-                <Label htmlFor="add-source-name">Source name</Label>
+                <Label htmlFor="add-source-name">Name</Label>
                 <Input
                   id="add-source-name"
                   value={form.name}
@@ -556,18 +611,33 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                   autoFocus
                 />
               </div>
+              {mode === "signing_secret" || mode === "engine" ? (
+                <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
+                  <Label htmlFor="add-source-secret">
+                    {mode === "engine" ? "Verification key (optional)" : "Verification key"}
+                  </Label>
+                  <Input
+                    id="add-source-secret"
+                    aria-describedby="add-source-secret-hint"
+                    placeholder={mode === "engine" ? "Leave blank to generate a key" : "Paste the key"}
+                    type="password"
+                    autoComplete="off"
+                    className={form.secret ? "aui-mono" : undefined}
+                    value={form.secret}
+                    onChange={(e) => setForm({ ...form, secret: e.target.value })}
+                    required={mode === "signing_secret"}
+                    minLength={mode === "signing_secret" ? MIN_SIGNING_SECRET_LENGTH : undefined}
+                    maxLength={4096}
+                  />
+                  <p id="add-source-secret-hint" className="text-[13px] text-ds-dim">
+                    {mode === "engine"
+                      ? "Leave blank to generate a secret. Copy a generated secret before closing."
+                      : `At least ${MIN_SIGNING_SECRET_LENGTH} characters. It is shown only once.`}
+                  </p>
+                </div>
+              ) : null}
               <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="add-source-env">Environment</Label>
-                <SelectField
-                  id="add-source-env"
-                  aria-label="Environment"
-                  value={form.environment}
-                  onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })}
-                  options={ENVIRONMENT_OPTIONS}
-                />
-              </div>
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="add-source-consent">Default consent scope</Label>
+                <Label htmlFor="add-source-consent">Consent when an event says nothing</Label>
                 <SelectField
                   id="add-source-consent"
                   aria-label="Default consent scope"
@@ -577,50 +647,30 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                 />
               </div>
               <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="add-source-rate">Rate limit per minute</Label>
-                <Input
-                  id="add-source-rate"
-                  className="aui-num"
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  max={MAX_RATE_LIMIT_PER_MINUTE}
-                  step={1}
-                  value={form.rateLimit}
-                  onChange={(e) => setForm({ ...form, rateLimit: e.target.value })}
-                />
-              </div>
-              {mode === "signing_secret" || mode === "engine" ? (
-                <div className="flex min-w-0 flex-col gap-1.5 sm:col-span-2">
-                  <Label htmlFor="add-source-secret">
-                    {mode === "engine" ? "HMAC secret (optional)" : "Signing secret"}
-                  </Label>
-                  <Input
-                    id="add-source-secret"
-                    type="password"
-                    autoComplete="off"
-                    className="aui-mono"
-                    value={form.secret}
-                    onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                    required={mode === "signing_secret"}
-                    minLength={mode === "signing_secret" ? MIN_SIGNING_SECRET_LENGTH : undefined}
-                    maxLength={4096}
-                  />
-                  <p className="text-[0.6875rem] text-ds-muted">
-                    {mode === "engine"
-                      ? "Leave blank to generate a secret. You see a generated secret once."
-                      : `Paste the provider's signing secret. At least ${MIN_SIGNING_SECRET_LENGTH} characters.`}
-                  </p>
-                </div>
-              ) : (
-                <p className="text-[0.6875rem] text-ds-muted sm:col-span-2">
-                  A write key is generated when you create this source. You see it once.
+                <Label htmlFor="add-source-rate">Most requests a minute</Label>
+                <SourceRateInput id="add-source-rate" value={form.rateLimit}
+                  onChange={(rateLimit) => setForm({ ...form, rateLimit })} />
+                <p className="text-[13px] text-ds-muted">
+                  1 to 100,000. One batch counts as one request. Requests over this limit are refused.
                 </p>
-              )}
+              </div>
             </div>
-            {validation && form.name.trim() ? (
-              <p className="text-xs text-ds-muted">{validation}</p>
-            ) : null}
+            <Disclosure openOnError summary="For developers" className={mode === "write_key" ? "" : "[&_summary]:text-sm! [&_summary]:font-medium! [&_summary]:text-ds-foreground!"}>
+              <div className="mt-3 grid gap-1.5">
+                <Label htmlFor="add-source-env">Environment</Label>
+                <SelectField
+                  id="add-source-env"
+                  aria-label="Environment"
+                  value={form.environment}
+                  onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })}
+                  options={ENVIRONMENT_OPTIONS}
+                />
+                {state.entry.signatureScheme && state.entry.signatureScheme !== "Provider signature" && (
+                  <p className="text-[13px] text-ds-muted">{state.entry.signatureScheme}</p>
+                )}
+              </div>
+            </Disclosure>
+            {validation && form.name.trim() ? <p className="text-[13px] text-ds-muted">{validation}</p> : null}
             {submitError ? (
               <div
                 role="alert"
@@ -629,24 +679,27 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
                 {submitError}
               </div>
             ) : null}
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <DialogFooter>
               <Button
                 type="button"
-                variant="ghost"
+                variant="secondary"
                 size="sm"
-                className="gap-1.5"
                 onClick={() => setState({ step: "pick" })}
               >
-                <ArrowLeft className="size-3.5" aria-hidden="true" />
                 <span>Back</span>
               </Button>
               <div className="flex items-center gap-2">
                 {!canWrite ? <span className="text-xs text-ds-muted">Read-only console role</span> : null}
-                <Button type="submit" size="sm" disabled={submitting || Boolean(validation) || !canWrite}>
+                <Button
+                  variant="primary"
+                  type="submit"
+                  size="sm"
+                  disabled={submitting || Boolean(validation) || !canWrite}
+                >
                   {submitting ? "Creating…" : "Create source"}
                 </Button>
               </div>
-            </div>
+            </DialogFooter>
           </form>
         ) : null}
 
@@ -672,54 +725,65 @@ function CredentialReceipt({
   readonly onDone: () => void;
 }) {
   const instructions = buildIngestInstructions(created.kind, created.id);
+  const [failed, setFailed] = useState(false);
+  const websiteFailure = entry.kind === "pixel" && failed;
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <DialogHeader>
-        <DialogTitle>Source created</DialogTitle>
+    <div className="min-w-0 space-y-2.5">
+      {(websiteFailure || created.hmac_secret) && (
+        <div className="-mx-(--aui-dialog-pad) -mt-(--aui-dialog-pad) mb-6 border-b border-ds-line bg-ds-subtle px-(--aui-dialog-pad) py-2.5 text-[13px] text-ds-muted">
+          {websiteFailure ? "Copy failed" : "Generated key"}
+        </div>
+      )}
+      <DialogHeader className="gap-2 pb-0">
+        <DialogTitle>{websiteFailure ? "Copy the website key" : `${created.name} is ready`}</DialogTitle>
         <DialogDescription>
-          {created.name} · {entry.label}
+          {websiteFailure ? "It is shown only once." : created.write_key ? "Copy the key now. It is not shown again." :
+            created.hmac_secret ? "Copy the key now. It is shown only once." : entry.label}
         </DialogDescription>
       </DialogHeader>
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <span className="text-[0.6875rem] font-medium text-ds-muted">Source ID</span>
-        <div className="flex min-w-0 items-center gap-2">
-          <code className="aui-mono min-w-0 flex-1 break-all rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
-            {created.id}
-          </code>
-          <CopyButton value={created.id} />
-        </div>
-      </div>
-      {created.write_key ? <OneTimeSecret label="Write key" value={created.write_key} /> : null}
-      {created.hmac_secret ? <OneTimeSecret label="HMAC secret" value={created.hmac_secret} /> : null}
+      {created.write_key && <OneTimeSecret label="Key" value={created.write_key} snippet={instructions?.snippet} onCopyFailure={setFailed} />}
+      {created.hmac_secret && <OneTimeSecret label="Verification key" value={created.hmac_secret} onCopyFailure={setFailed} />}
       {!created.write_key && !created.hmac_secret ? (
         <p className="text-xs text-ds-muted">
           The signing secret you entered is stored sealed. Connections never shows it again.
         </p>
       ) : null}
-      {instructions ? (
+      {instructions && !created.write_key && !created.hmac_secret && <div><CopyButton value={instructions.snippet} label="Copy install code" /></div>}
+      <Disclosure summary={instructions && failed && !created.hmac_secret ? "Install code" : "For developers"}>
         <div className="flex min-w-0 flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[0.6875rem] font-medium text-ds-muted">Send events</span>
-            <CopyButton value={instructions.snippet} label="Copy snippet" />
+          <span className="text-[0.6875rem] font-medium text-ds-muted">Source ID</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <code className="aui-mono min-w-0 flex-1 break-all rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
+              {created.id}
+            </code>
+            <CopyButton value={created.id} />
           </div>
-          <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-            {instructions.snippet}
-          </pre>
-          <p className="text-[0.6875rem] text-ds-muted">{instructions.note}</p>
         </div>
-      ) : null}
-      <div className="flex flex-wrap items-center justify-end gap-2">
+        {instructions ? (
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[0.6875rem] font-medium text-ds-muted">Send events</span>
+              {(failed || created.hmac_secret) && <CopyButton value={instructions.snippet} label="Copy install code" />}
+            </div>
+            <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
+              {instructions.snippet}
+            </pre>
+            <p className="text-[0.6875rem] text-ds-muted">{instructions.note}</p>
+          </div>
+        ) : null}
+      </Disclosure>
+      <DialogFooter>
+        <Button type="button" variant="secondary" size="sm" onClick={onDone}>
+          Done
+        </Button>
         <Link
           href={`/sources/${encodeURIComponent(created.id)}`}
           onClick={onDone}
-          className="inline-flex h-8 items-center rounded-ds-sm border border-ds-line px-3 text-xs font-medium text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
+          className="inline-flex h-8 items-center rounded-ds-sm bg-ds-foreground px-3 text-[13px] font-medium text-ds-ground"
         >
-          Open source workspace
+          Open source
         </Link>
-        <Button type="button" size="sm" onClick={onDone}>
-          Done
-        </Button>
-      </div>
+      </DialogFooter>
     </div>
   );
 }

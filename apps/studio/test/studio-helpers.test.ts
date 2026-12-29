@@ -10,7 +10,9 @@ import {
   deriveDay0Lifecycle,
   formatCount,
   formatCurrencyMinor,
+  formatCurrencyEstimate,
   formatRate,
+  formatSensitiveFields,
   formatSuccessRate,
   humanizeSourceKind,
   humanizeSourceName,
@@ -25,7 +27,7 @@ import {
 } from "../src/lib/oidc-session.ts";
 import {
   computeAccountInitials,
-  resolveAccountDisplayName,
+  resolveAccount,
   resolveActiveStoreDisplay,
   resolveShadowBadge,
 } from "../src/lib/shell-chrome.ts";
@@ -112,7 +114,7 @@ describe("OIDC silent passthrough & auth state helpers", () => {
   });
 
   it("surfaces calm auth error and prevents auto-loop on ?auth_error or ?error", () => {
-    assert.match(readAuthErrorParam("?error=access_denied") ?? "", /cancelled|denied/i);
+    assert.equal(readAuthErrorParam("?error=access_denied"), "Console sign-in was cancelled or access was denied. Sign in again to continue.");
     assert.match(readAuthErrorParam("?auth_error=1") ?? "", /could not be completed/i);
     assert.equal(readAuthErrorParam("?foo=bar"), null);
 
@@ -161,17 +163,17 @@ describe("OIDC silent passthrough & auth state helpers", () => {
 
 describe("Shell chrome helpers", () => {
   it("resolves operator display name and computes MW initials", () => {
-    const name = resolveAccountDisplayName(makeSession());
+    const { name } = resolveAccount(makeSession());
     assert.equal(name, "Maya Wu");
     assert.equal(computeAccountInitials(name), "MW");
 
-    const emailFallback = resolveAccountDisplayName(
+    const emailFallback = resolveAccount(
       makeSession({
         claims: { sub: "usr_1", orgId: "org_1", email: "maya.wu@example.com", name: null },
       }),
     );
-    assert.equal(emailFallback, "maya.wu@example.com");
-    assert.equal(computeAccountInitials(emailFallback), "MW");
+    assert.deepEqual(emailFallback, { name: "Store operator", email: "maya.wu@example.com" });
+    assert.equal(computeAccountInitials(emailFallback.email!), "MW");
   });
 
   it("resolves friendly store name from Console frame and never raw UUID", () => {
@@ -222,7 +224,7 @@ describe("Shell chrome helpers", () => {
     assert.equal(resolveShadowBadge(undefined), null);
     const badge = resolveShadowBadge(true);
     assert.ok(badge);
-    assert.equal(badge.label, "Shadow");
+    assert.equal(badge.label, "Delivery is paused");
     assert.equal(badge.tone, "warn");
   });
 });
@@ -255,6 +257,26 @@ describe("Day-0 lifecycle state derivation", () => {
   });
 });
 
+describe("Sensitive field summaries", () => {
+  it("distinguishes missing classifications from a known zero", () => {
+    assert.equal(formatSensitiveFields(undefined), "Not known");
+    assert.equal(formatSensitiveFields({ models: {} }), "Not known");
+    assert.equal(formatSensitiveFields({ models: { customers: { columns: { city: {} } } } }), "Not known");
+    assert.equal(formatSensitiveFields({ models: {
+      customers: { columns: { city: { sensitivity: "public" } } },
+      orders: { columns: { state: { sensitivity: "internal" } } },
+    } }), "0 of 2 are personal or secret");
+  });
+
+  it("counts classified fields across the graph and reports unknown entries separately", () => {
+    assert.equal(formatSensitiveFields({
+      models: { customers: { columns: { region: { sensitivity: "public" }, legacy: {} } } },
+      traits: { preference: { sensitivity: "pii" } },
+      eventProperties: { note: { sensitivity: "secret" }, future: { sensitivity: "unrecognized" } },
+    }), "2 unknown · 2 of 3 are personal or secret");
+  });
+});
+
 describe("Number, rate, currency, and humanization formatting", () => {
   it("formats integers and returns '-' for unavailable numbers", () => {
     assert.equal(formatCount(123456), "123,456");
@@ -271,9 +293,22 @@ describe("Number, rate, currency, and humanization formatting", () => {
     assert.equal(formatRate(0.985), "98.5%");
   });
 
+  it("keeps the direction of fractional per-profile estimates", () => {
+    assert.equal(formatCurrencyEstimate(0.404, "USD"), "$0.00404");
+    assert.equal(formatCurrencyEstimate(-0.404, "USD"), "-$0.00404");
+    assert.equal(formatCurrencyEstimate(-0.0001, "USD"), "Negative, less than $0.01");
+    assert.equal(formatCurrencyEstimate(0, "USD"), "$0.00");
+    assert.equal(formatCurrencyEstimate(0.5, "JPY"), "¥0.5");
+    assert.match(formatCurrencyEstimate(0.5, "KWD"), /KWD\s0\.0005/);
+  });
+
   it("formats minor currency values cleanly", () => {
     assert.equal(formatCurrencyMinor(14995, "USD"), "$149.95");
+    assert.equal(formatCurrencyMinor(4199, "JPY"), "¥4,199");
+    assert.match(formatCurrencyMinor(4199, "KWD"), /KWD\s4\.199/);
     assert.equal(formatCurrencyMinor(null, "USD"), "-");
+    assert.equal(formatCurrencyMinor(4199, undefined), "-");
+    assert.equal(formatCurrencyMinor(4199.5, "USD"), "-");
   });
 
   it("humanizes internal source names and kinds", () => {

@@ -70,3 +70,33 @@ pnpm db:schema:check
 `scripts/db-schema.mjs` creates a disposable UTC scratch database, runs `runMigrations()` + `runCdpMigrations()`, dumps `--schema-only --no-owner --no-privileges --exclude-schema=drizzle` with PostgreSQL 18 `pg_dump`, and strips volatile `pg_dump` version headers, `\restrict`/`\unrestrict` tokens, and cross-minor `pg_attver` lines for deterministic diffs.
 
 `packages/server/test/schema-snapshot.test.ts` runs in CI on PostgreSQL 18 to enforce both **zero snapshot drift** and **100% `COMMENT ON TABLE` coverage**.
+
+### 6. Role setup and privilege manifests
+
+Role setup revokes database `TEMP` from `PUBLIC`, `connections_runtime`, and `connections_worker`. Revoking it from `PUBLIC` affects every user of a shared database. Grant `TEMP` explicitly to other roles that need temporary tables.
+
+After enabling CDP on a Core database, run `deploy/single-host/setup-app-role.sql` again. Default table grants also apply to views created later; setup removes their write grants and restores `SELECT` access. The default grants for future tables remain in place.
+
+Check a provisioned PostgreSQL 18 database after migrations and role setup. Supply its URL through `PRIVILEGE_TARGET_URL` or `--url`. Set `--owner` to the database owner that ran the migrations and owns the application objects. Quickstart uses the same role for setup. On a single host, add `--setup` for the administrator that ran `setup-app-role.sql`.
+
+```sh
+PRIVILEGE_TARGET_URL="$CORE_URL" pnpm db:privileges:check --profile core --owner "$DB_OWNER"
+PRIVILEGE_TARGET_URL="$CDP_URL" pnpm db:privileges:check --profile cdp --owner "$DB_OWNER"
+PRIVILEGE_TARGET_URL="$SINGLE_HOST_URL" pnpm db:privileges:check --profile core --owner connections --setup postgres
+```
+
+The check uses one repeatable-read, read-only snapshot and compares it with `packages/server/db/privileges-core.json` or `packages/server/db/privileges-cdp.json`. When setup runs as a separate administrator, the check requires default privileges for both creators. The database owner still owns Drizzle, application tables, routines and the optional `cdp_related` schema. The reader needs catalog visibility for both logins. A missing role, empty database, contract violation or byte mismatch fails the command.
+
+For regeneration and CI use a disposable PostgreSQL 18 cluster with neither Connections login present. Set `TEST_DATABASE_ADMIN_URL` to its superuser connection and export `PRIVILEGE_DISPOSABLE=1`. Run `pnpm db:privileges:write` for intentional regeneration and review both JSON diffs. Run `node --test scripts/db-privileges.test.mjs` for fresh installs, replay, deferred activation, target checks, drift and service smoke. Each initializer has a 60-second limit.
+
+On a Docker host follow the [bounded Compose role smoke](dogfood.md#bounded-compose-role-smoke).
+
+```sh
+timeout 300s docker compose -f compose.quickstart.yml up --build -d --wait --wait-timeout 180
+timeout 90s node scripts/privilege-smoke.mjs
+```
+
+
+Full-stack Docker Compose cold and warm startup measurements remain open on a Docker host. They must include readiness and a scoped runtime tenant proof; database-only timings do not establish full-stack startup time. See [the quickstart](dogfood.md) for the launch procedure.
+
+On 2026-12-28, one database-only Core run at base revision `5915ba9bcaf5beeaf2d895b1fe75b538b5ab6270` with the role setup changes in this commit took **1.758 seconds** for fresh `node scripts/quickstart-db-init.mjs` and **1.228 seconds** for replay on the same database. The lane workbench had 8 logical CPUs, Linux 6.12.117, PostgreSQL 18.7, and Node 26.14.0. These monotonic elapsed times include migrations and role setup through successful exit. The fresh run used an empty database on an already running local cluster; replay reused it. No image pull, build, API, worker, seed, or tenant proof was timed. Load average was 12.76 over one minute before the run. These single observations are informational, not a cold/warm Compose comparison or a performance benchmark.

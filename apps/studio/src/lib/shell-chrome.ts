@@ -18,7 +18,7 @@ export interface ActiveStoreDisplay {
 }
 
 export interface ShadowBadgeView {
-  readonly label: "Shadow";
+  readonly label: "Delivery is paused";
   readonly tone: "warn";
   readonly description: string;
 }
@@ -51,30 +51,18 @@ export function computeAccountInitials(displayName: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
-/**
- * Resolves the operator display name shown in the shell account menu and used by `@archwayai/ui`
- * `AppFrame` to render top-right avatar initials.
- */
-export function resolveAccountDisplayName(
+export function resolveAccount(
   session: ShellConsoleSession | null | undefined,
   consoleFrame?: ConsoleFrameState,
-): string {
-  const claimName = oidcDisplayString(session?.claims.name);
-  if (claimName) return claimName;
-
-  if (consoleFrame && typeof consoleFrame === "object") {
-    const frameRecord = consoleFrame as unknown as Record<string, unknown>;
-    const frameUser = asOidcRecord(frameRecord["user"] ?? frameRecord["operator"]);
-    const frameName = extractOidcDisplayName(frameUser);
-    if (frameName) return frameName;
-    const frameEmail = oidcDisplayString(frameUser["email"]);
-    if (frameEmail) return frameEmail;
-  }
-
-  const claimEmail = oidcDisplayString(session?.claims.email);
-  if (claimEmail) return claimEmail;
-
-  return "Store operator";
+) {
+  const frame = asOidcRecord(consoleFrame);
+  const user = asOidcRecord(frame["user"] ?? frame["operator"]);
+  const email = oidcDisplayString(session?.claims.email) ?? oidcDisplayString(user["email"]);
+  const name = oidcDisplayString(session?.claims.name) ?? extractOidcDisplayName(user);
+  return {
+    name: name && name !== email ? name : "Store operator",
+    ...(email ? { email } : {}),
+  };
 }
 
 /**
@@ -137,8 +125,8 @@ export function resolveActiveStoreDisplay(input: {
 export function resolveShadowBadge(dryRunMode: boolean | null | undefined): ShadowBadgeView | null {
   if (dryRunMode !== true) return null;
   return {
-    label: "Shadow",
+    label: "Delivery is paused",
     tone: "warn",
-    description: "Shadow dry-run mode is active. Outbound destination deliveries are fenced.",
+    description: "Events still arrive. Nothing is sent to destinations.",
   };
 }

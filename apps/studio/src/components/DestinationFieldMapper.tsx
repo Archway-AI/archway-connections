@@ -1,22 +1,16 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
+import { ChevronRight, Trash2 } from "lucide-react";
 import {
-  Badge,
   Button,
+  Disclosure,
   Card,
   CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
   Input,
   SelectField,
   Switch,
 } from "@archwayai/ui/ui";
-import { ErrorAlert, READ_ONLY_HINT, describeStudioError, type StudioErrorView } from "./AddDestinationModal.tsx";
-import { useStudio } from "./StudioProvider.tsx";
-import { formatTimestamp } from "../lib/format.ts";
 import { sanitizeConfigRecord } from "../lib/studio-ui-helpers.ts";
 import {
   SAMPLE_PREVIEW_EVENT,
@@ -123,37 +117,73 @@ function targetPlaceholder(op: FieldMappingOpKind): string {
   return "properties.destination_field";
 }
 
-export function DestinationFieldMapper({
-  destination,
-  canWrite,
-  onSaved,
-  initialNotice,
-}: {
-  readonly destination: DestinationRecord;
-  readonly canWrite: boolean;
-  readonly onSaved: (next: DestinationRecord) => void;
-  readonly initialNotice: string | null;
-}) {
-  const { mutateJson } = useStudio();
-  const hydrated = useMemo(
-    () => hydrateFieldMappingsFromConfig(destination.config),
-    [destination.config],
-  );
+function savedRows(destination: DestinationRecord) {
+  const mapping = hydrateFieldMappingsFromConfig(destination.config);
+  return mapping.kind === "hydrated" ? mapping.rows : [];
+}
+
+export function useFieldMappings(destination: DestinationRecord) {
+  const hydrated = useMemo(() => hydrateFieldMappingsFromConfig(destination.config), [destination.config]);
   const [rows, setRows] = useState<readonly FieldMappingRow[]>(() =>
     hydrated.kind === "hydrated" && hydrated.rows.length > 0 ? hydrated.rows : [],
   );
-  const [showPreview, setShowPreview] = useState(true);
-  const [showJson, setShowJson] = useState(false);
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<StudioErrorView | null>(null);
-  const [notice, setNotice] = useState<string | null>(initialNotice);
-
   const compiledPreview = useMemo(
     () => compileFieldMappingsToTransform(rows, hydrated.kind === "hydrated" ? hydrated.name : undefined),
     [rows, hydrated],
   );
 
+  function prepare() {
+    if (!compiledPreview.ok) {
+      setRowErrors(compiledPreview.errors);
+      return null;
+    }
+    const config = sanitizeConfigRecord(destination.config);
+    if (compiledPreview.transform) config["transform"] = compiledPreview.transform;
+    else delete config["transform"];
+    return config;
+  }
+  return {
+    rows,
+    setRows,
+    rowErrors,
+    setRowErrors,
+    hydrated,
+    compiledPreview,
+    prepare,
+    dirty: JSON.stringify(rows) !== JSON.stringify(savedRows(destination)),
+    accept: (saved: DestinationRecord) => {
+      setRows(savedRows(saved));
+      setRowErrors({});
+    },
+  };
+}
+
+function fieldName(path: string) {
+  const name = path.split(".").at(-1)?.replaceAll("_", " ") || "Choose a field";
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+export function DestinationFieldMapper({
+  children,
+  conditions,
+  sourceLabel,
+  summary,
+  fields,
+  canWrite,
+  saving,
+}: {
+  children: ReactNode;
+  conditions: (details: ReactNode) => ReactNode;
+  sourceLabel: string;
+  summary: ReactNode;
+  fields: ReturnType<typeof useFieldMappings>;
+  canWrite: boolean;
+  saving: boolean;
+}) {
+  const { rows, setRows, rowErrors, setRowErrors, hydrated } = fields;
+  const [showPreview, setShowPreview] = useState(true);
+  const advanced = useRef<HTMLDetailsElement>(null);
   const previews = useMemo(
     () => (showPreview ? previewFieldMappings(rows, SAMPLE_PREVIEW_EVENT) : {}),
     [rows, showPreview],
@@ -165,102 +195,23 @@ export function DestinationFieldMapper({
   };
 
   const addRow = () => {
+    if (advanced.current) advanced.current.open = true;
     setRows((prev) => [...prev, createEmptyRow(prev.length)]);
   };
 
   const suggestDefaults = () => {
     setRows(SUGGESTED_COMMERCE_ROWS.map((r, i) => ({ ...r, id: `fm_s_${Date.now()}_${i}` })));
     setRowErrors({});
-    setError(null);
-  };
-
-  const save = async () => {
-    const compiled = compileFieldMappingsToTransform(
-      rows,
-      hydrated.kind === "hydrated" ? hydrated.name : undefined,
-    );
-    if (!compiled.ok) {
-      setRowErrors(compiled.errors);
-      setError({
-        code: "invalid_transform",
-        message: compiled.errors["_form"] ?? "Fix the highlighted field mapping rows before saving.",
-        issues: [],
-      });
-      return;
-    }
-
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    setRowErrors({});
-
-    try {
-      // Always strip `money` and prototype-polluting keys while preserving all other destination config keys.
-      const baseConfig = sanitizeConfigRecord(destination.config);
-      if (compiled.transform) {
-        baseConfig["transform"] = compiled.transform;
-      } else {
-        delete baseConfig["transform"];
-      }
-
-      const next = await mutateJson<DestinationRecord>(
-        `/api/studio/destinations/${encodeURIComponent(destination.id)}`,
-        {
-          method: "PATCH",
-          body: { config: baseConfig, expected_updated_at: destination.updated_at },
-        },
-      );
-      setNotice(`Saved ${formatTimestamp(next.updated_at)}.`);
-      onSaved(next);
-    } catch (err) {
-      setError(describeStudioError(err, "Failed to save field mappings."));
-    } finally {
-      setSaving(false);
-    }
   };
 
   return (
+    <>
     <Card className="min-w-0">
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle>Field mappings</CardTitle>
-            <Badge tone="neutral" className="aui-mono">
-              archway.transform/1
-            </Badge>
-          </div>
-          <CardDescription>
-            Map, rename, template, coerce, or SHA-256 hash source fields before delivery to{" "}
-            {destination.name}. Runs after consent gating in both live delivery and Event Tester.
-          </CardDescription>
-        </div>
-
-        {hydrated.kind !== "complex" ? (
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-ds-muted">
-              <Switch
-                checked={showPreview}
-                onCheckedChange={setShowPreview}
-                aria-label="Show preview values"
-              />
-              <span>Show preview values</span>
-            </label>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              disabled={!canWrite || saving}
-              onClick={suggestDefaults}
-              className="gap-1.5"
-            >
-              <Sparkles className="size-3.5" aria-hidden="true" />
-              <span>Suggest mappings</span>
-            </Button>
-          </div>
-        ) : null}
-      </CardHeader>
-
       <CardContent className="min-w-0 space-y-4">
+        <div className="mb-0 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">Fields</h3>
+          <span className="text-xs text-ds-muted">Sample from order {String((SAMPLE_PREVIEW_EVENT["properties"] as Record<string, unknown>)["order_id"])}</span>
+        </div>
         {hydrated.kind === "complex" ? (
           <div className="space-y-2 rounded-ds-sm border border-ds-warning/40 bg-ds-warning-soft p-3.5 text-xs">
             <div className="flex flex-wrap items-center gap-2 font-medium text-ds-warning">
@@ -270,14 +221,67 @@ export function DestinationFieldMapper({
           </div>
         ) : (
           <>
+            <div className="divide-y divide-ds-line border-t border-ds-line text-sm">
+              {rows.map((row) => (
+                <div key={row.id} className="grid min-w-0 grid-cols-[1fr_auto_1fr_minmax(0,0.8fr)] items-center gap-3 py-2 break-words">
+                  <span>{row.op === "set" ? "Fixed value" : row.op === "template" ? "Template" : fieldName(row.source || row.target)}</span>
+                  <ChevronRight aria-hidden="true" className="size-4 text-ds-muted" />
+                  <span>{fieldName(row.target)}</span>
+                  {showPreview && previews[row.id] && <span className="text-right text-[13px] text-ds-muted">{row.op === "set" ? "Set" : previews[row.id]}</span>}
+                  {rowErrors[row.id] && <p role="alert" className="col-span-full text-ds-danger">{rowErrors[row.id]}</p>}
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={!canWrite || saving || rows.length >= 64}
+                onClick={addRow}
+                className="gap-1.5 text-ds-accent"
+              >
+                <span>Add field</span>
+              </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={!canWrite || saving}
+              onClick={suggestDefaults}
+              className="gap-1.5"
+            >
+              <span>Suggest fields</span>
+            </Button>
+            </div>
+          </>
+        )}
+        <p className="text-[13px] text-ds-muted">Selected source: {sourceLabel}</p>
+      </CardContent>
+    </Card>
+    {conditions(
+      <Disclosure ref={advanced} summary="For developers" openOnError>
+        <div className="grid min-w-0 gap-3 text-sm">
+          {summary}
+          {hydrated.kind !== "complex" && <>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-ds-muted">
+              <Switch
+                checked={showPreview}
+                onCheckedChange={setShowPreview}
+                aria-label="Show preview values"
+              />
+              <span>Show preview values</span>
+            </label>
+
             {rows.length === 0 ? (
               <div className="rounded-ds-sm border border-dashed border-ds-line bg-ds-subtle/50 px-4 py-6 text-center text-xs text-ds-muted">
-                No field mappings configured yet. Events pass straight to the adapter using its
-                default schema, or add mapping rows below to reshape properties before delivery.
+                No field mappings configured yet. Events pass straight to the adapter using its default
+                schema, or add mapping rows below to reshape properties before delivery.
               </div>
             ) : (
               <div className="space-y-2.5">
-                <div className="hidden grid-cols-[10rem_minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-2 px-1 text-[0.6875rem] font-medium uppercase tracking-wide text-ds-muted lg:grid">
+                <div className="hidden grid-cols-[10rem_minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-2 px-1 text-[0.6875rem] font-medium tracking-wide text-ds-muted lg:grid">
                   <span>Operation</span>
                   <span>Source value / path</span>
                   <span aria-hidden="true" />
@@ -298,6 +302,9 @@ export function DestinationFieldMapper({
                   return (
                     <div
                       key={row.id}
+                      role="group"
+                      aria-label="Field mapping"
+                      aria-invalid={!!rowErr}
                       className={`space-y-2 rounded-ds-sm border p-3 ${
                         rowErr ? "border-ds-danger/60 bg-ds-danger-soft/30" : "border-ds-line bg-ds-subtle/40"
                       }`}
@@ -307,9 +314,7 @@ export function DestinationFieldMapper({
                           aria-label="Transform operation"
                           value={row.op}
                           disabled={!canWrite || saving}
-                          onValueChange={(nextOp) =>
-                            updateRow(row.id, { op: nextOp as FieldMappingOpKind })
-                          }
+                          onValueChange={(nextOp) => updateRow(row.id, { op: nextOp as FieldMappingOpKind })}
                           options={OP_OPTIONS}
                         />
 
@@ -344,9 +349,7 @@ export function DestinationFieldMapper({
                             aria-label="Coerce target type"
                             value={row.coerceTo ?? "string"}
                             disabled={!canWrite || saving}
-                            onValueChange={(v) =>
-                              updateRow(row.id, { coerceTo: v as CoerceTarget })
-                            }
+                            onValueChange={(v) => updateRow(row.id, { coerceTo: v as CoerceTarget })}
                             options={COERCE_OPTIONS}
                           />
                         ) : row.op === "rename_event" ? (
@@ -359,11 +362,8 @@ export function DestinationFieldMapper({
                           </div>
                         )}
 
-                        <div
-                          className="hidden justify-center text-ds-dim lg:flex"
-                          aria-hidden="true"
-                        >
-                          <ArrowRight className="size-3.5" />
+                        <div className="hidden justify-center text-ds-dim lg:flex" aria-hidden="true">
+                          <ChevronRight className="size-3.5" />
                         </div>
 
                         <div className="flex min-w-0 items-center gap-2">
@@ -380,9 +380,7 @@ export function DestinationFieldMapper({
                               aria-label="Hash normalization"
                               value={row.normalize ?? "trim_lower"}
                               disabled={!canWrite || saving}
-                              onValueChange={(v) =>
-                                updateRow(row.id, { normalize: v as HashNormalizeMode })
-                              }
+                              onValueChange={(v) => updateRow(row.id, { normalize: v as HashNormalizeMode })}
                               options={HASH_NORMALIZE_OPTIONS}
                               className="w-32 shrink-0"
                             />
@@ -410,77 +408,18 @@ export function DestinationFieldMapper({
                         </div>
                       ) : null}
 
-                      {rowErr ? (
-                        <p className="text-[0.6875rem] text-ds-danger">{rowErr}</p>
-                      ) : null}
+                      {rowErr ? <p className="text-[0.6875rem] text-ds-danger">{rowErr}</p> : null}
                     </div>
                   );
                 })}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                disabled={!canWrite || saving || rows.length >= 64}
-                onClick={addRow}
-                className="gap-1.5 text-ds-accent"
-              >
-                <Plus className="size-3.5" aria-hidden="true" />
-                <span>Add Mapping Field</span>
-              </Button>
-
-              <button
-                type="button"
-                aria-expanded={showJson}
-                onClick={() => setShowJson((v) => !v)}
-                className="inline-flex cursor-pointer items-center gap-1 text-xs text-ds-muted hover:text-ds-foreground"
-              >
-                {showJson ? (
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5" aria-hidden="true" />
-                )}
-                <span>Compiled archway.transform/1 JSON</span>
-              </button>
-            </div>
-
-            {showJson ? (
-              <pre className="aui-mono max-h-60 overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.6875rem] leading-relaxed text-ds-foreground">
-                {compiledPreview.ok && compiledPreview.transform
-                  ? JSON.stringify(compiledPreview.transform, null, 2)
-                  : compiledPreview.ok
-                    ? "// No active field mappings (config.transform omitted)"
-                    : "// Fix validation errors above to preview compiled spec"}
-              </pre>
-            ) : null}
-
-            <ErrorAlert error={error} />
-
-            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-ds-line pt-4">
-              {notice ? (
-                <p role="status" className="text-xs text-ds-muted">
-                  {notice}
-                </p>
-              ) : null}
-              {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
-              <Button
-                type="button"
-                size="sm"
-                className="gap-1.5"
-                disabled={!canWrite || saving}
-                title={!canWrite ? READ_ONLY_HINT : undefined}
-                onClick={() => void save()}
-              >
-                <Save className="size-3.5" aria-hidden="true" />
-                {saving ? "Saving…" : "Save field mappings"}
-              </Button>
-            </div>
-          </>
-        )}
-      </CardContent>
-    </Card>
+          </>}
+          {children}
+        </div>
+      </Disclosure>
+    )}
+    </>
   );
 }

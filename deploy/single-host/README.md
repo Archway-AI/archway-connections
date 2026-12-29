@@ -112,6 +112,8 @@ Before applying migration `0048`, [follow the Step 5 (C5) deployment order](../.
 - **Workspace scope:** `runWithWorkspaceScope` and `withWorkspaceScope` set only `app.workspace_id` to the workspace UUID and `app.system_scope` to `0` in the transaction. Use a clean connection. The scope writers reject nonblank legacy scope.
 - **System scope:** Authorized workers set `app.workspace_id` to an empty string and `app.system_scope` to `1` in the transaction. PostgreSQL denies system scope to `connections_runtime` even with the flag set.
 - **Role separation:** Keep schema ownership and migrations on the `connections` owner role, run HTTP API traffic as `connections_runtime`, and run background workers as `connections_worker` (both provisioned by `deploy/single-host/setup-app-role.sql` with DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+- **Database TEMP:** Role setup revokes `TEMP` on the database from `PUBLIC` and both Connections logins. The `PUBLIC` revocation affects every role using a shared database; other applications that need temporary tables require explicit grants to their own roles.
+- **Deferred CDP:** Run role setup again after applying CDP migrations to reconcile new views to `SELECT` only. PostgreSQL applies the future-table defaults to newly created views too, so the rerun removes their inherited write grants while retaining defaults for future tables.
 
 ## Backup and restore
 

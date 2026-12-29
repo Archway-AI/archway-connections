@@ -162,6 +162,7 @@ export interface DataGraph {
 }
 export interface DataGraphResponse { readonly graph: DataGraph; readonly version: number; readonly isDefault: boolean }
 export interface SavedAudience {
+  readonly holdout_pct?: number;
   readonly audience_id: string; readonly name: string; readonly portability_tier: string; readonly ir_json: Json;
   readonly created_at: string; readonly updated_at: string; readonly graph_usable: boolean;
 }
@@ -186,6 +187,13 @@ export interface JourneySummary {
   readonly latest_version_num: number | null; readonly active_runs: number;
 }
 export type JourneyNodeStatus = "draft" | "manual" | "live" | "disabled";
+export interface JourneyDetail {
+  readonly journey_id: string;
+  readonly name: string;
+  readonly version_num: number | null;
+  readonly graph: Json;
+  readonly node_statuses: Readonly<Record<string, JourneyNodeStatus>>;
+}
 export interface JourneyRun {
   readonly run_id: string; readonly profile_id: string; readonly current_node_id: string | null; readonly status: string;
   readonly next_wake_at: string | null; readonly created_at: string; readonly updated_at: string;
@@ -431,6 +439,8 @@ function errorFields(body: unknown): { serverError: string | null; detail: strin
 }
 
 export class StudioApiClient {
+  #readOnly = false;
+  get readOnly() { return this.#readOnly; }
   readonly workspace: string;
   #token: string;
   readonly #base: string;
@@ -487,6 +497,9 @@ export class StudioApiClient {
       }
       const { serverError, detail } = errorFields(parsed);
       throw new StudioApiError(codeFor(response.status, serverError), response.status, serverError, detail, parsed);
+    }
+    if (method === "GET" && path === `${this.#ws}/destinations`) {
+      this.#readOnly = response.headers.get("X-Connections-Role") === "read_only";
     }
     return text;
   }
@@ -546,7 +559,7 @@ export class StudioApiClient {
   replayDestination(id: string, range: { readonly from: string; readonly to: string; readonly mode: "failed" | "all" }) {
     return this.#call<ReplayResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/replay`, range);
   }
-  /** Always a dry run: the Studio never sets `live`, so the adapter runs in test mode. */
+  /** Always requests test mode. Use the reply to identify simulation or vendor acceptance. */
   testSend(id: string, input: { readonly event?: JsonRecord; readonly source_id?: string } = {}) {
     return this.#call<TestSendResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/test-send`, input);
   }
@@ -612,15 +625,18 @@ export class StudioApiClient {
   }
   getProfile(profileId: string) { return this.#call<JsonRecord>("GET", `${this.#ws}/cdp/profiles/${this.#id(profileId)}`); }
   listJourneys() { return this.#cdpCollection<{ readonly journeys: readonly JourneySummary[] }>("/cdp/journeys"); }
+  getJourney(journeyId: string) {
+    return this.#call<JourneyDetail>("GET", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}`);
+  }
   simulateJourney(input: { readonly graph: Json; readonly profiles: readonly SimulationProfileInput[]; readonly horizon_sec?: number; readonly node_statuses?: Readonly<Record<string, JourneyNodeStatus>> }) {
     return this.#call<SimulationReport>("POST", `${this.#ws}/cdp/journeys/simulate`, input);
   }
   journeyRuns(journeyId: string, query: { readonly status?: string; readonly limit?: number } = {}) {
     return this.#call<{ readonly journey_id: string; readonly runs: readonly JourneyRun[] }>("GET", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/runs`, undefined, query);
   }
-  setJourneyNodeStatus(journeyId: string, nodeId: string, status: JourneyNodeStatus) {
+  setJourneyNodeStatus(journeyId: string, nodeId: string, status: JourneyNodeStatus, expectedVersion?: number) {
     return this.#call<{ readonly journey_id: string; readonly node_id: string; readonly status: JourneyNodeStatus }>(
-      "PATCH", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/nodes/${this.#id(nodeId)}/status`, { status },
+      "PATCH", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/nodes/${this.#id(nodeId)}/status`, { status, ...(expectedVersion === undefined ? {} : { expected_version_num: expectedVersion }) },
     );
   }
   listAudienceSyncs() { return this.#cdpCollection<readonly AudienceSync[]>("/cdp/audience-syncs"); }

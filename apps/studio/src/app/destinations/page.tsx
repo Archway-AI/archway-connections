@@ -1,18 +1,14 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { LoadingList } from "../../components/LoadingList.tsx";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InventoryControls } from "../../components/InventoryControls.tsx";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Activity, FlaskConical, Plus, RefreshCw, Route, Search, Settings2, ShieldAlert } from "lucide-react";
+import { ArrowUpRight, LockKeyhole, Search, TriangleAlert } from "lucide-react";
 import {
-  Badge,
   Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  EmptyState,
+  Card, EmptyState,
   Input,
   SelectField,
   Tabs,
@@ -21,12 +17,16 @@ import {
   TabsTrigger,
 } from "@archwayai/ui/ui";
 import { AddDestinationModal, LINK_BUTTON, READ_ONLY_HINT } from "../../components/AddDestinationModal.tsx";
-import { StatusPill } from "../../components/StatusPill.tsx";
+import { PageActions } from "@archwayai/ui/frame";
+import { SidePanel, Disclosure, DataTable, FilterChips } from "@archwayai/ui/ui";
+import { MoreActions } from "../../components/MoreActions.tsx";
+import { ProviderName } from "../../components/ProviderMark.tsx";
+import { DestinationStatus, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
+  eventLabel,
   formatCount,
   formatRate,
-  formatRelativeTime,
   formatTimestamp,
   humanizeDestinationType,
   humanizeSourceName,
@@ -41,12 +41,24 @@ import type {
   StudioDestinationSummary,
 } from "../../lib/types.ts";
 
+function deliveryResult(status: string): string {
+  switch (status) {
+    case "delivered": return "Accepted";
+    case "dead": return "Failed";
+    case "pending": return "Waiting";
+    case "reauth": return "Sign-in needed";
+    case "blocked_consent": return "No consent";
+    case "maybe_delivered": return "Unconfirmed";
+    default: return eventLabel(status);
+  }
+}
+
 const STATUS_FILTERS = [
   { value: "all", label: "All statuses", test: () => true },
   { value: "enabled", label: "Enabled", test: (d: StudioDestinationSummary) => d.enabled },
   { value: "disabled", label: "Disabled", test: (d: StudioDestinationSummary) => !d.enabled },
   { value: "paused", label: "Paused", test: (d: StudioDestinationSummary) => d.paused_reason !== null },
-  { value: "reauth", label: "Needs reauth", test: (d: StudioDestinationSummary) => d.needs_reauth },
+  { value: "reauth", label: "Needs sign-in", test: (d: StudioDestinationSummary) => d.needs_reauth },
 ] as const;
 
 type DestinationConnectionTab = "all" | "event_streams" | "storage" | "bridge";
@@ -93,17 +105,15 @@ function SourcesCell({
 }) {
   if (sourceIds === undefined) return <span className="text-ds-dim">-</span>;
   if (sourceIds === null) return <span className="text-ds-muted">All sources</span>;
+  if (!sourceIds.some((id) => sourceNameById.has(id))) {
+    return <span className="text-ds-foreground">{sourceIds.length} selected {sourceIds.length === 1 ? "source" : "sources"}</span>;
+  }
   return (
     <div className="flex flex-wrap items-center gap-1">
-      {sourceIds.slice(0, 2).map((sid) => (
-        <Link
-          key={sid}
-          href={`/sources/${encodeURIComponent(sid)}`}
-          onClick={(e) => e.stopPropagation()}
-          className="max-w-[7.5rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
-        >
-          {sourceNameById.get(sid) ?? sid.slice(0, 8)}
-        </Link>
+      {sourceIds.slice(0, 2).map((sid, index) => (
+        <span className="text-ds-muted" key={sid}>
+          {sourceNameById.get(sid) ?? "Unknown source"}{index === 0 && sourceIds.length > 1 ? "," : ""}
+        </span>
       ))}
       {sourceIds.length > 2 ? (
         <span className="aui-num rounded-full border border-ds-line bg-ds-subtle px-1.5 py-0.5 text-[0.6875rem] text-ds-muted">
@@ -114,13 +124,24 @@ function SourcesCell({
   );
 }
 
+function DeliveryIssue({ reason, destinationId }: { reason: string | null | undefined; destinationId: string | undefined }) {
+  return <div className="grid gap-1 wrap-anywhere">
+    {reason || "—"}
+    {reason && destinationId && <Link className="text-[13px] underline underline-offset-2"
+      href={`/destinations/${encodeURIComponent(destinationId)}?tab=settings`}>Review connection</Link>}
+  </div>;
+}
+
 function DestinationsInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialSelected = searchParams.get("selected");
 
   const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
-  const [activeTab, setActiveTab] = useState("connected");
+  const requestedTab = searchParams.get("tab");
+  const tabFromQuery = requestedTab === "dlq" || requestedTab === "queue"
+    ? "dlq" : requestedTab === "log" ? "log" : "connected";
+  const [activeTab, setActiveTab] = useState(tabFromQuery);
   const [connectionTab, setConnectionTab] = useState<DestinationConnectionTab>("all");
   const [addOpen, setAddOpen] = useState(() => searchParams.get("add") === "1");
   const [search, setSearch] = useState("");
@@ -131,6 +152,8 @@ function DestinationsInner() {
   const [destsLoading, setDestsLoading] = useState(true);
   const [destsError, setDestsError] = useState<string | null>(null);
   const [selectedDestId, setSelectedDestId] = useState<string | null>(initialSelected);
+  const [testSource, setTestSource] = useState("");
+  const [healthOpen, setHealthOpen] = useState(Boolean(initialSelected));
   const [health, setHealth] = useState<DestinationHealthResponse | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -141,14 +164,23 @@ function DestinationsInner() {
   const [deliveries, setDeliveries] = useState<readonly StudioDeliveryItem[]>([]);
   const [dlqLoading, setDlqLoading] = useState(false);
   const [dlqError, setDlqError] = useState<string | null>(null);
+  const dlqRead = useRef(0);
 
   // Delivery log
   const [logDestFilter, setLogDestFilter] = useState("all");
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [logEventFilter, setLogEventFilter] = useState("");
+  const [logEventSearch, setLogEventSearch] = useState("");
   const [logEntries, setLogEntries] = useState<readonly DeliveryLogEntry[]>([]);
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
+  const logRead = useRef(0);
+
+  useEffect(() => setActiveTab(tabFromQuery), [tabFromQuery, searchParams]);
+  const addRequested = searchParams.get("add") === "1";
+  useEffect(() => {
+    if (addRequested) setAddOpen(true);
+  }, [addRequested]);
 
   const loadDestinations = useCallback(async () => {
     setDestsLoading(true);
@@ -186,16 +218,7 @@ function DestinationsInner() {
     [sources],
   );
 
-  const destRecordById = useMemo(
-    () => new Map((dests ?? []).map((d) => [d.id, d] as const)),
-    [dests],
-  );
-
-  const sourcesTitle = (destId: string): string | undefined => {
-    const ids = destRecordById.get(destId)?.event_filter["source_ids"];
-    if (!Array.isArray(ids) || ids.length === 0) return undefined;
-    return ids.map((id) => sourceNameById.get(String(id)) ?? String(id)).join(", ");
-  };
+  const destRecordById = useMemo(() => new Map((dests ?? []).map((d) => [d.id, d] as const)), [dests]);
 
   const closeAdd = (open: boolean) => {
     setAddOpen(open);
@@ -247,32 +270,44 @@ function DestinationsInner() {
     }
   }, [selectedDestId, enrichedDestinations]);
 
+  const healthRequest = useRef(0);
+  const [week, setWeek] = useState<DestinationHealthResponse | null>(null);
   const loadHealth = useCallback(
     async (destId: string) => {
+      const request = ++healthRequest.current;
+      setWeek(null);
       setHealthLoading(true);
+      const endpoint = `/api/studio/destinations/${encodeURIComponent(destId)}/health`;
+      void fetchJson<DestinationHealthResponse>(`${endpoint}?hours=168`).then((week) => {
+        if (request === healthRequest.current && week.destination_id === destId && week.window_hours === 168) {
+          setWeek(week);
+        }
+      }).catch(() => { /* The daily snapshot is independent. */ });
       setHealthError(null);
       try {
         const data = await fetchJson<DestinationHealthResponse>(
           `/api/studio/destinations/${encodeURIComponent(destId)}/health?hours=24`,
         );
-        setHealth(data);
+        if (request === healthRequest.current) setHealth(data);
       } catch (err) {
+        if (request !== healthRequest.current) return;
         setHealth(null);
         setHealthError(err instanceof Error ? err.message : "Failed to load destination health.");
       } finally {
-        setHealthLoading(false);
+        if (request === healthRequest.current) setHealthLoading(false);
       }
     },
     [fetchJson],
   );
 
   useEffect(() => {
-    if (selectedDestId) {
+    if (healthOpen && selectedDestId) {
       void loadHealth(selectedDestId);
     }
-  }, [selectedDestId, loadHealth]);
+  }, [healthOpen, selectedDestId, loadHealth]);
 
   const loadDeliveries = useCallback(async () => {
+    const read = ++dlqRead.current;
     setDlqLoading(true);
     setDlqError(null);
     try {
@@ -282,11 +317,11 @@ function DestinationsInner() {
       const data = await fetchJson<{ readonly deliveries?: readonly StudioDeliveryItem[] }>(
         `/api/studio/deliveries?${params.toString()}`,
       );
-      setDeliveries(data.deliveries ?? []);
+      if (dlqRead.current === read) setDeliveries(data.deliveries ?? []);
     } catch (err) {
-      setDlqError(err instanceof Error ? err.message : "Failed to load deliveries.");
+      if (dlqRead.current === read) setDlqError(err instanceof Error ? err.message : "Failed to load deliveries.");
     } finally {
-      setDlqLoading(false);
+      if (dlqRead.current === read) setDlqLoading(false);
     }
   }, [fetchJson, dlqFilter, dlqDestFilter]);
 
@@ -297,6 +332,7 @@ function DestinationsInner() {
   }, [activeTab, loadDeliveries]);
 
   const loadLog = useCallback(async () => {
+    const read = ++logRead.current;
     setLogLoading(true);
     setLogError(null);
     try {
@@ -305,13 +341,18 @@ function DestinationsInner() {
       if (logStatusFilter !== "all") params.set("status", logStatusFilter);
       if (logEventFilter.trim()) params.set("event_id", logEventFilter.trim());
       const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?${params.toString()}`);
-      setLogEntries(data.entries ?? []);
+      if (logRead.current === read) setLogEntries(data.entries ?? []);
     } catch (err) {
-      setLogError(err instanceof Error ? err.message : "Failed to load delivery log.");
+      if (logRead.current === read) setLogError(err instanceof Error ? err.message : "Failed to load delivery log.");
     } finally {
-      setLogLoading(false);
+      if (logRead.current === read) setLogLoading(false);
     }
   }, [fetchJson, logDestFilter, logStatusFilter, logEventFilter]);
+
+  useEffect(() => {
+    const apply = setTimeout(() => setLogEventFilter(logEventSearch), 250);
+    return () => clearTimeout(apply);
+  }, [logEventSearch]);
 
   useEffect(() => {
     if (activeTab === "log") {
@@ -332,21 +373,14 @@ function DestinationsInner() {
     [enrichedDestinations],
   );
 
+  const record = selectedDestId ? destRecordById.get(selectedDestId) : undefined;
+  const scope = sourceIdsOfRecord(record);
+  const testSources = record ? (sources ?? []).filter(s => !scope || scope.includes(s.id)) : [];
+  const selectedSource = testSources.some(s => s.id === testSource) ? testSource : "";
   const selectedDest = enrichedDestinations.find((d) => d.id === selectedDestId) ?? null;
 
-  const connectionCounts = useMemo(() => {
-    const counts: Record<DestinationConnectionTab, number> = {
-      all: enrichedDestinations.length,
-      event_streams: 0,
-      storage: 0,
-      bridge: 0,
-    };
-    for (const d of enrichedDestinations) {
-      counts[classifyDestinationConnection(d.type)] += 1;
-    }
-    return counts;
-  }, [enrichedDestinations]);
-
+  const [delivery, setDelivery] = useState("all");
+  const measured = (d: StudioDestinationSummary) => overview?.destinations_summary.find((r) => r.id === d.id);
   const visibleDestinations = useMemo(() => {
     const q = search.trim().toLowerCase();
     const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
@@ -362,580 +396,397 @@ function DestinationsInner() {
     );
   }, [enrichedDestinations, connectionTab, search, statusFilter]);
 
+  const shown = visibleDestinations.filter(
+    (d) => delivery === "all" || (delivery === "pending" ? d.pending : d.delivered_24h) > 0,
+  );
+  const locked = !canWrite || destsLoading;
+  const showCounts = !destsLoading && !destsError;
+  const primaryAdd = !locked && !destsError && (activeTab !== "connected" || shown.length > 0 || !enrichedDestinations.length);
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 max-w-full overflow-x-auto">
-          <TabsList>
-            <TabsTrigger value="connected">Connected destinations</TabsTrigger>
-            <TabsTrigger value="dlq">Delivery queue &amp; DLQ</TabsTrigger>
-            <TabsTrigger value="log">Delivery log</TabsTrigger>
-          </TabsList>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => {
-              void loadDestinations();
-              void loadSources();
-              void refreshOverview();
-              if (activeTab === "dlq") void loadDeliveries();
-              if (activeTab === "log") void loadLog();
-              if (selectedDestId) void loadHealth(selectedDestId);
-            }}
-            className="gap-1.5"
-          >
-            <RefreshCw className="size-3.5" aria-hidden="true" />
-            <span>Refresh</span>
-          </Button>
-          <Button
-            size="sm"
-            disabled={!canWrite}
-            title={canWrite ? undefined : READ_ONLY_HINT}
-            onClick={() => setAddOpen(true)}
-            className="gap-1.5"
-          >
-            <Plus className="size-3.5" aria-hidden="true" />
-            <span>Add destination</span>
-          </Button>
-        </div>
-      </div>
-
-      {/* Sub-tab 1: Connected Destinations + 24h Match-Input Coverage */}
-      <TabsContent value="connected" className="m-0 min-w-0 space-y-5">
-        {destsError ? (
-          <div
-            role="alert"
-            className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-          >
-            {destsError}
-          </div>
-        ) : null}
-
-        {!destsLoading && enrichedDestinations.length === 0 ? (
-          <EmptyState
-            icon={<Route className="size-5 text-ds-muted" aria-hidden="true" />}
-            title="No destinations configured"
-            description="Connect Meta CAPI, Google Ads, GA4, Klaviyo, or webhook destinations to start routing events."
-            {...(canWrite ? { primaryLabel: "Add destination", onPrimary: () => setAddOpen(true) } : {})}
+      <PageActions>
+        <MoreActions
+          refreshing={activeTab === "dlq" ? dlqLoading : activeTab === "log" ? logLoading : destsLoading}
+          onRefresh={() => {
+            void loadDestinations();
+            void loadSources();
+            void refreshOverview();
+            if (activeTab === "dlq") void loadDeliveries();
+            if (activeTab === "log") void loadLog();
+            if (healthOpen && selectedDestId) void loadHealth(selectedDestId);
+          }}
+        />
+        <Button
+          size="sm"
+          variant={primaryAdd ? "primary" : "secondary"}
+          disabled={locked}
+          title={canWrite ? undefined : READ_ONLY_HINT}
+          onClick={() => setAddOpen(true)}
+          className="gap-1.5"
+        >
+          {locked && <LockKeyhole className="size-3.5" aria-hidden="true" />}
+          <span>Add destination</span>
+        </Button>
+      </PageActions>{" "}
+      <TabsList variant="page">
+        <TabsTrigger value="connected">All destinations</TabsTrigger>
+        <TabsTrigger value="dlq">Queue</TabsTrigger>
+        <TabsTrigger value="log">Log</TabsTrigger>
+      </TabsList>
+      <TabsContent value="connected" className="min-w-0 space-y-4 xl:[--aui-table-actions-width:15rem]">
+        <InventoryControls compact
+          filterTitle="Filter destinations"
+          onClearFilters={() => { setStatusFilter("all"); setConnectionTab("all"); }}
+          label="Search destinations"
+          placeholder="Search destinations"
+          query={search}
+          onSearch={setSearch}
+          filters={
+            <div className="grid gap-3">
+              <label className="grid gap-1 text-[13px] font-medium">Status
+              <SelectField
+                aria-label="Status"
+                value={statusFilter}
+                onValueChange={setStatusFilter}
+                options={STATUS_FILTERS}
+              />
+              <span className="text-[13px] font-normal text-ds-dim">Enabled, Disabled, Paused or Needs sign-in</span>
+              </label>
+              <label className="grid gap-1 text-[13px] font-medium">Delivery kind
+              <SelectField
+                aria-label="Delivery kind"
+                value={connectionTab}
+                onValueChange={(v) => setConnectionTab(v as DestinationConnectionTab)}
+                options={[
+                  { value: "all", label: "All kinds" },
+                  { value: "storage", label: "Storage" },
+                  { value: "bridge", label: "Bridge" },
+                  { value: "event_streams", label: "Event streams" },
+                ]}
+              />
+              <span className="text-[13px] font-normal text-ds-dim">Storage, Bridge or Event streams</span>
+              </label>
+            </div>
+          }
+          appliedFilters={[
+            ...(statusFilter !== "all"
+              ? [{ id: "status", label: statusFilter, onRemove: () => setStatusFilter("all") }]
+              : []),
+            ...(connectionTab !== "all"
+              ? [
+                  {
+                    id: "type",
+                    label: connectionTab.replace("_", " "),
+                    onRemove: () => setConnectionTab("all"),
+                  },
+                ]
+              : []),
+          ]}
+        >
+          <FilterChips
+            label="Deliveries"
+            value={delivery}
+            onValueChange={setDelivery}
+            options={[
+              { label: "All", value: "all", count: showCounts ? enrichedDestinations.length : undefined },
+              { label: "Waiting to send", value: "pending", count: showCounts ? overview?.counts.deliveries_pending : undefined },
+              { label: "Sent", value: "sent" },
+            ]}
           />
-        ) : (
-          <div className="grid min-w-0 grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
-            <Card className="min-w-0 overflow-hidden">
-              <CardHeader>
-                <CardTitle>My destinations</CardTitle>
-                <CardDescription>
-                  Select a row to inspect 24h health, or open a destination for Delivery Overview, Mappings, and Event Tester.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3 p-0">
-                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-5">
-                  <div
-                    role="tablist"
-                    aria-label="Filter destinations by connection type"
-                    className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+        </InventoryControls>
+        {destsError ? (
+          <EmptyState icon={<TriangleAlert className="text-ds-warning" />} title="Could not load destinations"
+            description={["unavailable", "The request failed. Try again.", "Failed to load destinations."].includes(destsError) ? "Try loading the destinations list again." : destsError}
+            role="alert" primaryLabel="Try again" onPrimary={() => void loadDestinations()} />
+        ) : !destsLoading && !enrichedDestinations.length ? (
+          <EmptyState
+            icon={<ArrowUpRight />}
+            title="No destinations yet"
+            description="Add a destination to send events."
+          />
+        ) : !destsLoading && !shown.length ? (
+          <EmptyState icon={<Search />} title="No matching destinations"
+            description="Check the spelling or clear a filter." primaryLabel="Clear filters"
+            onPrimary={() => { setSearch(""); setDelivery("all"); setStatusFilter("all"); setConnectionTab("all"); }} />
+        ) : destsLoading ? <LoadingList label="Destinations" /> : <DataTable
+          label="Destinations"
+          rows={shown}
+          compactColumns={["name", "rate", "failed", "waiting"]}
+          keyboardNavigation
+          rowId={(d) => d.id}
+          rowLabel={(d) => d.name}
+          rowHref={(d) => "/destinations/" + encodeURIComponent(d.id)}
+          state="ready"
+          columns={[
+            {
+              id: "name",
+              label: "Destination",
+              width: "22%",
+              phone: "primary",
+              cell: (d) => <ProviderName kind={d.type} name={d.name} description={humanizeDestinationType(d.type)} />,
+            },
+            {
+              id: "sources",
+              label: "Gets data from",
+              width: "21%",
+              phone: "secondary",
+              cell: (d) => (
+                <SourcesCell
+                  sourceIds={
+                    destRecordById.has(d.id) ? sourceIdsOfRecord(destRecordById.get(d.id)) : undefined
+                  }
+                  sourceNameById={sourceNameById}
+                />
+              ),
+            },
+            {
+              id: "rate",
+              label: "Success, 24 h",
+              width: "7rem",
+              phone: "value",
+              align: "right",
+              cell: (d) => <>{formatRate(d.success_rate_24h)}{d.uncertain_24h > 0 && <div>{formatCount(d.uncertain_24h)} uncertain</div>}</>,
+            },
+            {
+              id: "failed",
+              label: "Failed",
+              phone: "extra",
+              align: "right",
+              cell: (d) => (measured(d) ? formatCount(d.failed_24h) : "—"),
+            },
+            {
+              id: "waiting",
+              label: "Waiting",
+              phone: "extra",
+              align: "right",
+              cell: (d) => (measured(d) ? formatCount(d.pending) : "—"),
+            },
+            {
+              id: "status",
+              label: "Status",
+              width: "12%",
+              phone: "state",
+              cell: (d) => <DestinationStatus destination={d} />,
+            },
+          ]}
+          rowActions={(d) => (
+            <div className="flex flex-wrap items-center justify-end gap-1 xl:flex-nowrap">
+              {d.needs_reauth && <Link className="whitespace-nowrap px-2 py-1 text-[13px]! font-medium! text-ds-muted! hover:underline"
+                href={`/destinations/${encodeURIComponent(d.id)}?tab=settings`}>Review connection</Link>}
+              {!d.needs_reauth && measured(d) && d.failed_24h > 0 && (
+                <Button variant="ghost" size="sm" onClick={() => {
+                  setDlqDestFilter(d.id);
+                  setDlqFilter("failed");
+                  setActiveTab("dlq");
+                }}>See failed</Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setTestSource("");
+                  setSelectedDestId(d.id);
+                  setHealthOpen(true);
+                }}
+              >
+                Health
+              </Button>
+            </div>
+          )}
+        />}
+        {healthOpen && (
+          <SidePanel
+            title={`${selectedDest?.name ?? "Destination"} health`}
+            onClose={() => setHealthOpen(false)}
+            footer={
+              selectedDest ? (
+                <div className="flex flex-wrap gap-2 [&>a]:px-3 [&>a]:text-[13px]">
+                  <Link
+                    href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=settings`}
+                    className={LINK_BUTTON.primary}
                   >
-                    {(
-                      [
-                        { id: "all", label: "All" },
-                        { id: "event_streams", label: "Event streams" },
-                        { id: "storage", label: "Storage" },
-                        { id: "bridge", label: "Bridge" },
-                      ] as const
-                    ).map((t) => {
-                      const active = connectionTab === t.id;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => setConnectionTab(t.id)}
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-                            active
-                              ? "bg-ds-card text-ds-foreground shadow-sm"
-                              : "text-ds-muted hover:text-ds-foreground"
-                          }`}
-                        >
-                          <span>{t.label}</span>
-                          <span className="aui-num text-[0.6875rem] text-ds-dim">
-                            {formatCount(connectionCounts[t.id])}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-                    <div className="relative min-w-[11rem] flex-1 max-w-xs">
-                      <Search
-                        className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ds-dim"
-                        aria-hidden="true"
-                      />
-                      <Input
-                        value={search}
-                        onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Search for destinations by name…"
-                        aria-label="Search destinations"
-                        className="pl-8"
-                      />
+                    Configure
+                  </Link>
+                  <Link
+                    href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=tester${selectedSource ? "&source=" + encodeURIComponent(selectedSource) : ""}`}
+                    className={LINK_BUTTON.secondary}
+                  >
+                    Test event
+                  </Link>
+                  <Link href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=settings&amounts=review`}
+                    className={LINK_BUTTON.secondary + " whitespace-nowrap"}>Review amounts</Link>
+                </div>
+              ) : null
+            }
+          >
+            <div className="grid gap-4">
+              {healthLoading ? (
+                <p className="text-xs text-ds-muted">Loading 24h health…</p>
+              ) : healthError ? (
+                <div role="alert" className="grid justify-items-start gap-2 text-sm text-ds-danger">
+                  {healthError}
+                  {selectedDestId && (
+                    <Button variant="secondary" size="sm" onClick={() => void loadHealth(selectedDestId)}>
+                      Try again
+                    </Button>
+                  )}
+                </div>
+              ) : health && health.destination_id === selectedDestId ? (
+                <>
+                  <dl className="grid grid-cols-2 divide-x divide-ds-line rounded-ds-md border border-ds-line text-[13px] text-ds-muted [&>div]:p-4 [&_dd]:text-2xl [&_dd]:font-semibold [&_dd]:text-ds-foreground">
+                    <div><dt>Success, 24 h</dt><dd>{formatRate(health.success_rate)}</dd></div>
+                    <div><dt>Waiting</dt><dd>{formatCount(health.queue.pending + health.queue.in_flight)}</dd></div>
+                  </dl>
+                  <dl className="grid grid-cols-[1fr_auto] gap-2 px-4 text-[13px] text-ds-muted [&_dd]:text-right [&_dd]:text-ds-foreground">
+                    <dt>Last success</dt><dd>{formatTimestamp(health.last_success_at)}</dd>
+                    <dt>Sendable events, 24 h</dt><dd>{formatCount(health.match_inputs.events)}</dd>
+                    {Object.entries(health.match_inputs.present).map(([key, count]) => (
+                      <div key={key} className="contents">
+                        <dt>{eventLabel(key)} match input</dt>
+                        <dd title={formatCount(count)}>{health.match_inputs.events > 0 ? Math.round(100 * count / health.match_inputs.events) + "%" : "—"}</dd>
+                      </div>
+                    ))}
+                    {!Object.keys(health.match_inputs.present).length && <dd className="col-span-2">No match inputs observed in the last 24 hours.</dd>}
+                  </dl>
+                  {health.last_error && (
+                    <div className="flex items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
+                      <TriangleAlert className="size-4 shrink-0 text-ds-danger" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 wrap-anywhere font-medium">Last error: {health.last_error.message ?? deliveryResult(health.last_error.outcome)}
+                        <span className="block text-[13px] font-normal text-ds-muted">{formatTimestamp(health.last_error.at)}</span>
+                      </span>
+                      {selectedDestId && <Button variant="secondary" size="sm" onClick={() => {
+                        setDlqDestFilter(selectedDestId);
+                        setDlqFilter("failed");
+                        setActiveTab("dlq");
+                        setHealthOpen(false);
+                      }}>See failed</Button>}
                     </div>
-                    <SelectField
-                      aria-label="Filter destinations by status"
-                      value={statusFilter}
-                      onValueChange={setStatusFilter}
-                      options={STATUS_FILTERS.map(({ value, label }) => ({ value, label }))}
-                      className="w-40"
-                    />
-                  </div>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[40rem] text-left text-xs">
-                    <thead>
-                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
-                        <th className="py-2.5 pl-4 pr-2.5">Name</th>
-                        <th className="py-2.5 pr-2.5">Sources</th>
-                        <th className="py-2.5 pr-2.5">Status</th>
-                        <th className="py-2.5 pr-2.5 text-right">24h Accepted / Failed</th>
-                        <th className="py-2.5 pr-4 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-ds-line-soft">
-                      {visibleDestinations.length === 0 ? (
-                        <tr>
-                          <td colSpan={5} className="px-5 py-6 text-center text-ds-muted">
-                            No destinations match this filter.
-                          </td>
-                        </tr>
-                      ) : null}
-                      {visibleDestinations.map((dest) => {
-                        const isSelected = dest.id === selectedDestId;
-                        const record = destRecordById.get(dest.id);
-                        const scopedIds = record ? sourceIdsOfRecord(record) : undefined;
-                        return (
-                          <tr
-                            key={dest.id}
-                            onClick={() => setSelectedDestId(dest.id)}
-                            className={`cursor-pointer transition-colors ${
-                              isSelected ? "bg-ds-accent-soft" : "hover:bg-ds-subtle/60"
-                            }`}
-                          >
-                            <td className="py-3 pl-4 pr-2.5">
-                              <Link
-                                href={`/destinations/${encodeURIComponent(dest.id)}`}
-                                onClick={(e) => e.stopPropagation()}
-                                className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                              >
-                                {dest.name}
-                              </Link>
-                              <div className="text-[0.6875rem] text-ds-muted">
-                                {humanizeDestinationType(dest.type)} · {destinationConnectionLabel(dest.type)}
-                              </div>
-                            </td>
-                            <td className="py-3 pr-2.5" title={sourcesTitle(dest.id)}>
-                              <SourcesCell sourceIds={scopedIds} sourceNameById={sourceNameById} />
-                            </td>
-                            <td className="py-3 pr-2.5">
-                              <div className="flex flex-wrap gap-1">
-                                <StatusPill
-                                  status={dest.enabled ? "active" : "disabled"}
-                                  label={dest.enabled ? "Enabled" : "Disabled"}
-                                />
-                                {dest.paused_reason ? (
-                                  <StatusPill status="paused" label="Paused" />
-                                ) : null}
-                                {dest.needs_reauth ? (
-                                  <StatusPill status="reauth" label="Needs reauth" />
-                                ) : null}
-                                {dest.test_mode ? <Badge tone="warn">Test mode</Badge> : null}
-                                {dest.breaker_state !== "closed" ? (
-                                  <StatusPill status={dest.breaker_state} />
-                                ) : null}
-                                {overview?.dry_run_mode ? (
-                                  <Badge tone="warn">Shadow</Badge>
-                                ) : null}
-                              </div>
-                            </td>
-                            <td className="aui-num py-3 pr-2.5 text-right whitespace-nowrap">
-                              <div>
-                                <span className="font-medium text-ds-foreground">
-                                  {formatCount(dest.delivered_24h)}
-                                </span>
-                                <span className="text-ds-dim"> / </span>
-                                <span
-                                  className={
-                                    dest.failed_24h > 0 ? "font-medium text-ds-danger" : "text-ds-muted"
-                                  }
-                                >
-                                  {formatCount(dest.failed_24h)}
-                                </span>
-                              </div>
-                              <div className="text-[0.6875rem] text-ds-muted">
-                                {formatRate(dest.success_rate_24h)}
-                                {dest.uncertain_24h > 0 && ` · ${formatCount(dest.uncertain_24h)} uncertain`}
-                              </div>
-                            </td>
-                            <td className="py-3 pr-4 text-right whitespace-nowrap">
-                              <Link
-                                href={`/destinations/${encodeURIComponent(dest.id)}`}
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-1 font-medium text-ds-accent hover:underline"
-                              >
-                                <Settings2 className="size-3.5" aria-hidden="true" />
-                                Open
-                              </Link>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* Right panel: 24h Destination Health & Match-Input Coverage */}
-            <Card className="min-w-0">
-              <CardHeader className="flex flex-row items-start justify-between gap-2">
-                <div>
-                  <CardTitle>{selectedDest?.name ?? "Destination health"}</CardTitle>
-                  <CardDescription>
-                    24-hour delivery breakdown and match-input coverage.
-                  </CardDescription>
-                </div>
-                <Activity className="size-4 text-ds-muted" aria-hidden="true" />
-              </CardHeader>
-              <CardContent className="space-y-5">
-                {selectedDest ? (
-                  <div className="flex flex-wrap gap-2">
-                    <Link href={`/destinations/${encodeURIComponent(selectedDest.id)}`} className={LINK_BUTTON.primary}>
-                      <Settings2 className="size-3.5" aria-hidden="true" />
-                      Configure
-                    </Link>
-                    <Link
-                      href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=tester`}
-                      className={LINK_BUTTON.secondary}
-                    >
-                      <FlaskConical className="size-3.5" aria-hidden="true" />
-                      Test event
-                    </Link>
-                  </div>
-                ) : null}
-                {healthLoading ? (
-                  <p className="text-xs text-ds-muted">Loading 24h health…</p>
-                ) : healthError ? (
-                  <p role="alert" className="text-xs text-ds-danger">
-                    {healthError}
-                  </p>
-                ) : health ? (
-                  <>
-                    <dl className="grid grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs">
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Success rate (24h)</dt>
-                        <dd className="aui-num mt-0.5 text-base font-semibold text-ds-foreground">
-                          {formatRate(health.success_rate)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Queue depth</dt>
-                        <dd className="aui-num mt-0.5 text-base font-semibold text-ds-foreground">
-                          {formatCount(health.queue.pending + health.queue.in_flight)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Last success</dt>
-                        <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-                          {formatRelativeTime(health.last_success_at)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Sendable events</dt>
-                        <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-                          {formatCount(health.match_inputs.events)}
-                        </dd>
-                      </div>
+                  )}
+                  <Card>
+                    <h3 className="px-4 py-2 text-xs text-ds-dim">Delivery, last 7 days</h3>
+                    <dl className="divide-y divide-ds-line border-t border-ds-line text-sm">
+                      {[
+                        ["Accepted", week?.counts ? formatCount(week.counts["delivered"] ?? 0) : "—"],
+                        ["Failed", week?.counts ? formatCount((week.counts["dead"] ?? 0) + (week.counts["dropped"] ?? 0)) : "—"],
+                        ["Blocked by consent", week?.counts ? formatCount(week.counts["blocked_consent"] ?? 0) : "—"],
+                        ["Waiting", week?.queue ? formatCount(week.queue.pending + week.queue.in_flight) : "—"],
+                        ["Success", formatRate(week?.success_rate ?? null)],
+                        ["Marketing consent", "—"],
+                      ].map(([label, value]) => <div key={label} className="flex justify-between px-4 py-1.5"><dt>{label}</dt><dd>{value}</dd></div>)}
                     </dl>
-
-                    {health.last_error ? (
-                      <div className="rounded-ds-sm border border-ds-danger/30 bg-ds-danger-soft p-3 text-xs">
-                        <div className="flex items-center justify-between gap-2 font-medium text-ds-danger">
-                          <span className="flex items-center gap-1.5">
-                            <ShieldAlert className="size-3.5" aria-hidden="true" />
-                            Last error ({health.last_error.outcome})
-                          </span>
-                          {health.last_error.http_status ? (
-                            <span className="aui-num">HTTP {health.last_error.http_status}</span>
-                          ) : null}
-                        </div>
-                        <p className="mt-1 text-ds-foreground">
-                          {health.last_error.message ?? "Delivery error recorded"}
-                        </p>
-                        <p className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
-                          {formatTimestamp(health.last_error.at)}
-                        </p>
-                      </div>
-                    ) : null}
-
-                    <div className="space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-xs font-semibold text-ds-foreground">
-                          Match-input coverage
-                        </h3>
-                        <span className="aui-num text-[0.6875rem] text-ds-muted">
-                          Base: {formatCount(health.match_inputs.events)} events
-                        </span>
-                      </div>
-                      {Object.keys(health.match_inputs.present).length === 0 ? (
-                        <p className="text-xs text-ds-muted">
-                          No match inputs observed in the last 24 hours.
-                        </p>
-                      ) : (
-                        <div className="space-y-2">
-                          {Object.entries(health.match_inputs.present)
-                            .sort(([, a], [, b]) => b - a)
-                            .map(([key, count]) => {
-                              const denom = health.match_inputs.events;
-                              const pct = denom > 0 ? count / denom : null;
-                              return (
-                                <div key={key} className="space-y-1">
-                                  <div className="flex items-center justify-between gap-2 text-xs">
-                                    <span className="aui-mono text-ds-foreground">{key}</span>
-                                    <span className="aui-num text-ds-muted">
-                                      {formatCount(count)} ({formatRate(pct)})
-                                    </span>
-                                  </div>
-                                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-ds-subtle">
-                                    <div
-                                      className="h-full rounded-full bg-ds-accent"
-                                      style={{
-                                        width: `${pct !== null ? Math.max(3, Math.round(pct * 100)) : 0}%`,
-                                      }}
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                        </div>
-                      )}
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-xs text-ds-muted">
-                    Select a destination to inspect its 24-hour health snapshot.
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-          </div>
+                  </Card>
+                  {testSources.length > 0 && <div className="grid gap-1 text-sm">
+                    <label className="text-[13px] font-medium" htmlFor="test-source">Test event source</label>
+                    <SelectField id="test-source" aria-label="Test event source" value={selectedSource || "choose"} onValueChange={id => setTestSource(id === "choose" ? "" : id)}
+                      options={[{ value: "choose", label: "Choose in Test" }, ...testSources.map(source => ({ value: source.id, label: sourceNameById.get(source.id) ?? source.name }))]} />
+                  </div>}
+                  <section className="text-[13px] text-ds-muted">
+                    <h3>Delivery, last 24 hours</h3>
+                    <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                      {Object.entries(health.counts).map(([key, count]) => (
+                        <div key={key} className="flex gap-1"><dt>{deliveryResult(key)}</dt><dd>{formatCount(count)}</dd></div>
+                      ))}
+                    </dl>
+                  </section>
+                  <Disclosure summary="For developers">
+                    {health.last_error && <p>{deliveryResult(health.last_error.outcome)} {health.last_error.http_status}</p>}
+                    {Object.entries(health.match_inputs.present).map(([key, count]) => <p key={key}>{eventLabel(key)} {formatCount(count)} of {formatCount(health.match_inputs.events)}</p>)}
+                  </Disclosure>
+                </>
+              ) : (
+                <p className="text-xs text-ds-muted">
+                  Select a destination to inspect its 24-hour health snapshot.
+                </p>
+              )}
+            </div>
+          </SidePanel>
         )}
       </TabsContent>
-
-      {/* Sub-tab 2: Delivery Queue & DLQ */}
       <TabsContent value="dlq" className="m-0 min-w-0 space-y-4">
-        <Card>
-          <CardHeader>
-            <CardTitle>Delivery queue &amp; dead-letter queue</CardTitle>
-            <CardDescription>
-              Inspect dead/dropped deliveries, pending retries, and consent-blocked items.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              {[
-                { id: "failed", label: "Failed / DLQ" },
-                { id: "pending", label: "Pending" },
-                { id: "blocked_consent", label: "Blocked consent" },
-                { id: "all", label: "All statuses" },
-              ].map((opt) => (
-                <Button
-                  key={opt.id}
-                  size="sm"
-                  variant={dlqFilter === opt.id ? "ink" : "secondary"}
-                  onClick={() => setDlqFilter(opt.id)}
-                >
-                  {opt.label}
-                </Button>
-              ))}
-              <SelectField
-                aria-label="Filter deliveries by destination"
-                value={dlqDestFilter}
-                onValueChange={setDlqDestFilter}
-                options={destOptions}
-                className="ml-auto w-52"
-              />
-            </div>
-
-            {dlqError ? (
-              <p role="alert" className="text-xs text-ds-danger">
-                {dlqError}
-              </p>
-            ) : null}
-
-            {!dlqLoading && deliveries.length === 0 ? (
-              <EmptyState
-                title="Queue is clear"
-                description="No deliveries match the selected status and destination filters."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[44rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Event</th>
-                      <th className="py-2 pr-3 font-medium">Destination</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Attempts</th>
-                      <th className="py-2 pr-3 font-medium">Error</th>
-                      <th className="py-2 text-right font-medium">Updated</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {deliveries.map((item) => (
-                      <tr key={item.id} className="hover:bg-ds-subtle/60">
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">
-                            {item.event_name ?? "-"}
-                          </div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                            {item.event_id}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">
-                            {item.destination_name}
-                          </div>
-                          <div className="text-[0.6875rem] text-ds-muted">
-                            {humanizeDestinationType(item.destination_type)}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <StatusPill status={item.status} />
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(item.attempts)}
-                        </td>
-                        <td className="max-w-xs py-2.5 pr-3">
-                          {item.last_error_class ? (
-                            <span className="aui-mono mr-1.5 text-[0.6875rem] text-ds-danger">
-                              [{item.last_error_class}]
-                            </span>
-                          ) : null}
-                          <span className="text-ds-muted">{item.last_error ?? "-"}</span>
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatRelativeTime(item.updated_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <FilterChips label="Queue status" value={dlqFilter} onValueChange={setDlqFilter}
+            options={[
+              { value: "failed", label: "Failed" }, { value: "pending", label: "Waiting" },
+              { value: "blocked_consent", label: "No consent" }, { value: "all", label: "All" },
+            ]} />
+          <div className="w-full sm:w-36">
+            <SelectField triggerClassName="h-8! border-ds-line! text-[13px]! font-medium!" aria-label="Filter deliveries by destination" value={dlqDestFilter}
+              onValueChange={setDlqDestFilter} options={destOptions} />
+          </div>
+        </div>
+        {dlqError && deliveries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
+          <p className="text-sm text-ds-danger">{dlqError}</p>
+          <Button variant="secondary" size="sm" onClick={() => void loadDeliveries()}>Try again</Button>
+        </div>}
+        <DataTable label="Delivery queue & dead-letter queue" rows={deliveries} rowId={(item) => item.id}
+          state={deliveries.length ? "ready" : dlqLoading ? "loading" : dlqError ? "failed" : "empty"}
+          message={dlqError ?? "No deliveries match these filters."}
+          onRetry={() => void loadDeliveries()}
+          columns={[
+            { id: "event", label: "Event", width: "28%", phone: "primary", cell: (item) => item.event_name ? eventLabel(item.event_name) : "Event name unavailable" },
+            { id: "destination", label: "Destination", phone: "secondary", cell: (item) =>
+              <span className="block truncate" title={item.destination_name} tabIndex={0}>{item.destination_name}</span> },
+            { id: "status", label: "Status", phone: "state", cell: (item) => <StatusPill quiet status={item.status} label={deliveryResult(item.status)} /> },
+            { id: "tries", label: "Tries", phone: "extra", align: "right", cell: (item) => formatCount(item.attempts) },
+            { id: "issue", label: "Last issue", phone: "extra", cell: (item) => <DeliveryIssue reason={item.last_error} destinationId={item.destination_id} /> },
+            { id: "updated", label: "Updated", phone: "value", cell: (item) => formatTimestamp(item.updated_at) },
+          ]} />
+        {deliveries.length > 0 && <Disclosure summary="For developers">
+          <ul className="grid gap-2">
+            {deliveries.map((item) => <li key={item.id} className="break-all">Event {item.event_id}{item.last_error_class ? ` · ${item.last_error_class}` : ""}</li>)}
+          </ul>
+        </Disclosure>}
       </TabsContent>
-
-      {/* Sub-tab 3: Delivery Log */}
       <TabsContent value="log" className="m-0 min-w-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <FilterChips label="Delivery result" value={logStatusFilter} onValueChange={setLogStatusFilter}
+            options={[
+              { value: "all", label: "All" }, { value: "delivered", label: "Accepted" }, { value: "dry_run", label: "Dry run" }, { value: "retry", label: "Try again" },
+              { value: "dead", label: "Failed" }, { value: "dropped", label: "Dropped" }, { value: "reauth", label: "Sign-in needed" },
+            ]} />
+          <div className="grid min-w-0 grid-cols-2 items-center gap-2 sm:grid-cols-[9rem_12rem]">
+            <SelectField triggerClassName="h-8! border-ds-line! text-[13px]! font-medium!" aria-label="Filter log by destination" value={logDestFilter} onValueChange={setLogDestFilter} options={destOptions} />
+            <form className="relative" onSubmit={(event) => { event.preventDefault(); setLogEventFilter(logEventSearch); }}>
+              <Search aria-hidden="true" className="absolute left-2 top-1/2 size-4 -translate-y-1/2 text-ds-muted" />
+              <Input className="h-8 pl-8" value={logEventSearch} onChange={(event) => {
+                setLogEventSearch(event.target.value);
+                if (!event.target.value) setLogEventFilter("");
+              }} placeholder="Search by event ID" aria-label="Search log by event ID" />
+            </form>
+          </div>
+        </div>
+        {logError && logEntries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
+          <p className="text-sm text-ds-danger">{logError}</p>
+          <Button variant="secondary" size="sm" onClick={() => void loadLog()}>Try again</Button>
+        </div>}
         <Card>
-          <CardHeader>
-            <CardTitle>Delivery log</CardTitle>
-            <CardDescription>
-              Attempt-level audit trail of outbound destination requests.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <SelectField
-                aria-label="Filter log by destination"
-                value={logDestFilter}
-                onValueChange={setLogDestFilter}
-                options={destOptions}
-                className="w-52"
-              />
-              <SelectField
-                aria-label="Filter log by outcome"
-                value={logStatusFilter}
-                onValueChange={setLogStatusFilter}
-                options={[
-                  { value: "all", label: "All outcomes" },
-                  { value: "delivered", label: "Accepted" },
-                  { value: "dry_run", label: "Dry run" },
-                  { value: "retry", label: "Retry" },
-                  { value: "dead", label: "Dead" },
-                  { value: "dropped", label: "Dropped" },
-                  { value: "reauth", label: "Reauth" },
-                ]}
-                className="w-44"
-              />
-              <Input
-                value={logEventFilter}
-                onChange={(e) => setLogEventFilter(e.target.value)}
-                placeholder="Filter by event_id"
-                aria-label="Filter log by event ID"
-                className="min-w-[14rem] flex-1"
-              />
-            </div>
-
-            {logError ? (
-              <p role="alert" className="text-xs text-ds-danger">
-                {logError}
-              </p>
-            ) : null}
-
-            {!logLoading && logEntries.length === 0 ? (
-              <EmptyState
-                title="No delivery attempts logged"
-                description="Adjust your filters or wait for outbound deliveries to run."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Event ID</th>
-                      <th className="py-2 pr-3 font-medium">Destination</th>
-                      <th className="py-2 pr-3 font-medium">Outcome</th>
-                      <th className="py-2 pr-3 text-right font-medium">HTTP</th>
-                      <th className="py-2 pr-3 font-medium">Error</th>
-                      <th className="py-2 text-right font-medium">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {logEntries.map((entry) => {
-                      const eventId = entry.event_id ?? entry.eventId ?? "-";
-                      const destId = entry.destination_id ?? entry.destinationId ?? "";
-                      const httpStatus = entry.response_status ?? entry.responseStatus ?? null;
-                      const createdAt = entry.created_at ?? entry.createdAt ?? null;
-                      return (
-                        <tr key={entry.id} className="hover:bg-ds-subtle/60">
-                          <td className="aui-mono py-2.5 pr-3 text-ds-foreground">{eventId}</td>
-                          <td className="py-2.5 pr-3 text-ds-foreground">
-                            {destNameById.get(destId) ?? destId}
-                          </td>
-                          <td className="py-2.5 pr-3">
-                            <StatusPill status={entry.outcome} />
-                          </td>
-                          <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                            {httpStatus !== null ? httpStatus : "-"}
-                          </td>
-                          <td className="max-w-xs py-2.5 pr-3 text-ds-muted">
-                            {entry.error ?? "-"}
-                          </td>
-                          <td className="aui-num py-2.5 text-right text-ds-muted">
-                            {formatTimestamp(createdAt)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
+        <DataTable label="Delivery log" rows={logEntries} rowId={(entry) => String(entry.id)}
+          state={logEntries.length ? "ready" : logLoading ? "loading" : logError ? "failed" : "empty"}
+          message={logError ?? "No delivery attempts match these filters."}
+          onRetry={() => void loadLog()}
+          columns={[
+            { id: "time", label: "Time", phone: "value", cell: (entry) => formatTimestamp(entry.created_at ?? entry.createdAt) },
+            { id: "destination", label: "Destination", phone: "primary", cell: (entry) => {
+              const name = destNameById.get(entry.destination_id ?? entry.destinationId ?? "") ?? "Unknown destination";
+              return <span className="block truncate" title={name} tabIndex={0}>{name}</span>;
+            } },
+            { id: "event", label: "Event", width: "28%", phone: "secondary", cell: () => "—" },
+            { id: "result", label: "Result", phone: "state", cell: (entry) => <StatusPill quiet status={entry.outcome} label={deliveryResult(entry.outcome)} /> },
+            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={entry.destination_id ?? entry.destinationId} /> },
+          ]} />
+        {logEntries.length > 0 && <p className="aui-table__footer">Latest 100 attempts</p>}
         </Card>
+        {logEntries.length > 0 && <>
+          <Disclosure summary="For developers">
+            <ul className="grid gap-2">
+              {logEntries.map((entry) => <li key={entry.id} className="break-all">
+                Attempt {entry.id} · Event {entry.event_id ?? entry.eventId ?? "unavailable"}
+                {(entry.response_status ?? entry.responseStatus) ? ` · HTTP ${entry.response_status ?? entry.responseStatus}` : ""}
+              </li>)}
+            </ul>
+          </Disclosure>
+        </>}
       </TabsContent>
-
       {/* Portals out of the tab layout. Opens from the header button, the empty state, or ?add=1. */}
       <AddDestinationModal open={addOpen} onOpenChange={closeAdd} onCreated={onCreated} />
     </Tabs>

@@ -2223,6 +2223,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.get("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
+    const caller = principalByRequest.get(c.req.raw);
+    if (caller) c.header("X-Connections-Role", caller.localRole);
     return c.json((await deps.db.select().from(destinations).where(eq(destinations.workspaceId, w.id))).map(view));
   });
   const validateConfig = (type: string, config: Record<string, unknown>, changed = true) => {
