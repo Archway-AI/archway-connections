@@ -163,6 +163,7 @@ const SAMPLES: Record<CdpWriteAction, Sample> = {
   syncUpdate: { params: { syncId: SYNC_ID }, contentType: "application/json", body: JSON.stringify({ enabled: false }) },
   syncDelete: { params: { syncId: SYNC_ID } },
   syncRun: { params: { syncId: SYNC_ID } },
+  warehouseRun: { params: { syncId: SYNC_ID } },
   objectTypeUpsert: { params: {}, contentType: "application/json", body: JSON.stringify({ slug: "order", name: "Order", fields: {} }) },
   objectRecordsUpsert: { params: { slug: "order" }, contentType: "application/json", body: JSON.stringify({ record_id: "o1" }) },
   profilePatch: { params: { profileId: PROFILE_ID }, contentType: "application/json", body: JSON.stringify({ ops: [{ op: "clearAll" }] }) },

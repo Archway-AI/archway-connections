@@ -18,7 +18,7 @@ function LocalDiff({ preview }: { preview: PromotionPreview }) {
     ? [preview.mapping_change.before ?? "Not mapped", preview.mapping_change.after ?? "Not mapped"]
     : [scheduleLabel(preview.before_schedule_minutes), scheduleLabel(preview.proposed_schedule_minutes)];
   return (
-    <dl className="grid min-w-0 gap-2 rounded-ds-sm border border-ds-line bg-ds-card p-3 sm:grid-cols-2">
+    <dl className="grid min-w-0 gap-2 rounded-ds-sm border border-ds-line bg-ds-card p-3 [&_div]:flex [&_div]:justify-between [&_dd]:text-right">
       <div className="min-w-0">
         <dt>Current here</dt>
         <dd className="aui-num break-words font-semibold text-ds-foreground">{before}</dd>
@@ -126,7 +126,11 @@ export function PromotionProposal({ sync, disabled, submit }: {
       {mapping?.operation === "remove" && <p>Removing this mapping leaves existing values in Klaviyo untouched.</p>}
       {issue && (!bind || column) && <p role="alert" className="text-ds-danger">{issue}</p>}
       {error && <p role="alert" className="text-ds-danger">{error}</p>}
-      {review && <LocalDiff preview={review.preview} />}
+      {review && <>
+        <h4 className="font-medium text-ds-foreground">Preview change</h4>
+        <LocalDiff preview={review.preview} />
+        <p>Another operator must approve this change before a run can use it.</p>
+      </>}
       {promotion && (
         <Button size="sm" variant="ink" type="submit" disabled={disabled || loading || !!issue}>
           {review ? "Submit for review" : loading ? "Checking…" : "Preview change"}

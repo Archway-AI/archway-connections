@@ -1,3 +1,4 @@
+import { formatMinor as decimal } from "@archwayai/connections-spec";
 // Order trace model: turns the server's PII-safe trace (packages/server/src/admin/inspect.ts traceOrder) into one timeline
 // with trust lanes, per-event deliveries and a consent verdict per observation.
 
@@ -39,8 +40,8 @@ export interface TraceSummary {
 
 export function formatMinor(value: number | null, currency: string | null): string | null {
   if (value === null || !Number.isFinite(value)) return null;
-  const major = (value / 100).toFixed(2);
-  return currency ? `${major} ${currency}` : major;
+  if (!currency || !/^[a-z]{3}$/i.test(currency) || !Number.isSafeInteger(value)) return null;
+  return `${decimal(value, currency)} ${currency}`;
 }
 
 /** Marketing scope is what ad and messaging destinations need; analytics allows measurement only; denied and unknown block. */

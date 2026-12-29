@@ -144,7 +144,7 @@ export function RunHistory({ sync, cancelRun }: {
           setOpen(!open);
         }}>Run history</Button>
       {open && (
-        <section aria-label={`Run history for ${sync.name}`} className="space-y-2 border-t border-ds-line pt-3">
+        <section aria-label={`Run history for ${sync.name}`} className="space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p>Newest runs first. Previews and silent baselines are excluded.</p>
             <Button size="sm" variant="ghost" disabled={cancelling}
@@ -165,7 +165,11 @@ export function RunHistory({ sync, cancelRun }: {
                       <span>{run.trigger === "scheduled" ? "Scheduled" : "Manual"}</span>
                       <time className="aui-num" dateTime={run.started_at}>{formatTimestamp(run.started_at)}</time>
                       {run.status === "completed" && run.summary && (
-                        <span className="aui-num">{formatCount(run.summary.rows_scanned)} scanned</span>
+                        <span className="aui-num">{formatCount(run.summary.rows_scanned)} scanned
+                          {run.summary.added != null && <> · {formatCount(run.summary.added)} new</>}
+                          {run.summary.updated != null && <> · {formatCount(run.summary.updated)} updated</>}
+                          {run.summary.queued_for_test != null && <> · {formatCount(run.summary.queued_for_test)} queued for test</>}
+                        </span>
                       )}
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -183,7 +187,8 @@ export function RunHistory({ sync, cancelRun }: {
                   {expanded && <RunDetails run={run} />}
                   {canCancel && confirm === run.id && (
                     <div className="space-y-2 rounded-ds-sm bg-ds-card p-3">
-                      <p>Cancel this test run before changes apply? Connections will try to stop the warehouse query.
+                      <p>Cancel this test run before changes apply?</p>
+                      <p>Connections will try to stop the warehouse query.
                         The saved checkpoint and schedule stay unchanged.</p>
                       <div className="flex flex-wrap gap-2">
                         <Button size="sm" variant="danger" disabled={cancelling}

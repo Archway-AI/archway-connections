@@ -14,8 +14,10 @@ const pValue = (value: number | null | undefined): string => (value === null || 
 /** A signed money delta in major units, such as `+1.25 USD`. */
 export function signedMinor(value: number | null | undefined, currency: string): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  const text = formatMinor(Math.abs(value), currency)!;
-  return value > 0 ? `+${text}` : value < 0 ? `-${text}` : text;
+  const magnitude = Math.round(Math.abs(value));
+  const text = formatMinor(magnitude, currency);
+  if (text === null) return "—";
+  return magnitude === 0 ? text : value < 0 ? `-${text}` : `+${text}`;
 }
 
 const rangeMinor = (pair: readonly [number, number] | null | undefined, currency: string): string =>
@@ -59,7 +61,8 @@ export function summarizeHoldoutLift(report: JourneyHoldoutLiftResponse): Holdou
     arm: name, profiles: a.profiles, converters: a.converters,
     conversion: a.conversion_rate === null ? "—" : pct(a.conversion_rate * 100, 2),
     gross: formatMinor(a.gross_revenue_minor, c) ?? "—", refunds: formatMinor(a.refunds_minor, c) ?? "—",
-    net: formatMinor(a.net_revenue_minor, c) ?? "—", perUser: formatMinor(a.net_revenue_per_user_minor, c) ?? "—",
+    net: formatMinor(a.net_revenue_minor, c) ?? "—", perUser: typeof a.net_revenue_per_user_minor === "number"
+      ? formatMinor(Math.round(a.net_revenue_per_user_minor), c) ?? "—" : "—",
   });
   const r = report.net_revenue_per_user;
   const raw: LiftEstimate = {

@@ -9,7 +9,7 @@ export interface VisualTriggerRow {
   readonly id: string;
   readonly fieldType: "event_name" | "property" | "trait" | "consent_scope";
   readonly fieldKey: string;
-  readonly op: "eq" | "neq" | "exists" | "not_exists" | "contains" | "gte" | "lte";
+  readonly op: "eq" | "neq" | "exists" | "not_exists" | "contains" | "gt" | "gte" | "lte";
   readonly value: string;
 }
 
@@ -68,7 +68,7 @@ export function buildAstFromTriggerRows(
     }
     const rawVal = row.value.trim();
     if (!rawVal) continue;
-    if (row.op === "gte" || row.op === "lte") {
+    if (row.op === "gt" || row.op === "gte" || row.op === "lte") {
       const num = Number(rawVal);
       if (!Number.isFinite(num)) continue;
       nodes.push({ op: row.op, path, value: num });
@@ -140,7 +140,7 @@ function hydrateLeafNode(node: unknown, id: string): VisualTriggerRow | null {
     if (typeof rec["value"] !== "string" || rec["caseInsensitive"] === true) return null;
     return { id, fieldType, fieldKey, op: "contains", value: rec["value"] };
   }
-  if (op === "gte" || op === "lte") {
+  if (op === "gt" || op === "gte" || op === "lte") {
     if (typeof rec["value"] !== "number" || !Number.isFinite(rec["value"])) return null;
     return { id, fieldType, fieldKey, op, value: String(rec["value"]) };
   }

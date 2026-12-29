@@ -20,6 +20,9 @@ export interface CsvPreview {
   /** Data rows (1-based, as the server numbers them) whose width differs from the header. */
   readonly widthMismatches: readonly number[];
   readonly bytes: number;
+  readonly rowIssues: readonly { readonly row: number; readonly message: string }[];
+  readonly hasTextSubscriptions: boolean;
+  readonly hasPhonesWithoutTextConsent: boolean;
 }
 
 /** RFC 4180 records: quoted fields, doubled quotes, CRLF or LF. Returns null on an unterminated quote. */
@@ -110,7 +113,10 @@ function planHeader(header: readonly string[]): { readonly columns: CsvPreview["
 
 export function previewProfileCsv(text: string, sampleRows = 10): CsvPreview {
   const bytes = new TextEncoder().encode(text).byteLength;
-  const base = { columns: [], rowCount: 0, sample: [], widthMismatches: [], bytes };
+  const base = {
+    columns: [], rowCount: 0, sample: [], widthMismatches: [], rowIssues: [], bytes,
+    hasTextSubscriptions: false, hasPhonesWithoutTextConsent: false,
+  };
   if (bytes > MAX_IMPORT_BYTES) return { ...base, fatal: "The file is larger than 8 MiB." };
   const records = parseCsvRecords(text);
   if (!records) return { ...base, fatal: "A quoted field is never closed." };
@@ -118,9 +124,31 @@ export function previewProfileCsv(text: string, sampleRows = 10): CsvPreview {
   if (!header) return { ...base, fatal: "The file is empty." };
   const plan = planHeader(header);
   const widthMismatches: number[] = [];
-  rows.forEach((r, i) => {
-    if (r.length !== header.length && widthMismatches.length < 50) widthMismatches.push(i + 1);
+  const rowIssues: { row: number; message: string }[] = [];
+  const keys = header.map((name) => name.trim().toLowerCase());
+  const identifiers = keys.flatMap((key, index) => IDENTIFIERS.has(key) ? [index] : []);
+  const smsIndex = keys.indexOf("sms_consent");
+  const phoneIndex = keys.indexOf("phone");
+  let hasTextSubscriptions = false;
+  let hasPhonesWithoutTextConsent = false;
+  rows.forEach((row, index) => {
+    if (row.length !== header.length) {
+      if (widthMismatches.length < 50) widthMismatches.push(index + 1);
+      rowIssues.push({ row: index + 1, message: `Expected ${header.length} fields but found ${row.length}.` });
+      return;
+    }
+    if (identifiers.length && !identifiers.some((column) => row[column]?.trim())) {
+      rowIssues.push({ row: index + 1, message: "No email, phone, customer number or external ID." });
+      return;
+    }
+    if (!row[phoneIndex]?.trim()) return;
+    const consent = row[smsIndex]?.trim().toLowerCase() ?? "";
+    if (consent === "subscribed") hasTextSubscriptions = true;
+    if (!consent) hasPhonesWithoutTextConsent = true;
   });
   const fatal = plan.fatal ?? (rows.length === 0 ? "The file has a header but no rows." : rows.length > MAX_IMPORT_ROWS ? `The file has more than ${MAX_IMPORT_ROWS} rows.` : null);
-  return { fatal, columns: plan.columns, rowCount: rows.length, sample: rows.slice(0, sampleRows), widthMismatches, bytes };
+  return {
+    fatal, columns: plan.columns, rowCount: rows.length, sample: rows.slice(0, sampleRows), widthMismatches, bytes,
+    rowIssues, hasTextSubscriptions, hasPhonesWithoutTextConsent,
+  };
 }

@@ -296,7 +296,7 @@ describe("metrics catalog", () => {
     assert.deepEqual(p2?.volume["30d"], { count: 40, exact: true }, "the overview gives the exact 30-day count");
     const pv = truncated.metrics.find((m) => m.event_name === "page_view");
     assert.deepEqual(pv?.volume["30d"], { count: 1, exact: false }, "a window the sample does not reach is a lower bound");
-    assert.equal(formatMetricCount({ count: 1200, exact: false }), "≥ 1,200");
+    assert.equal(formatMetricCount({ count: 1200, exact: false }), "At least 1,200");
     assert.equal(truncated.metrics[0]?.event_name, "signup");
   });
 
@@ -330,6 +330,16 @@ describe("journey canvas layout", () => {
     assert.ok(layout.boxes.filter((b) => b.effect).map((b) => b.type).includes("webhook"));
   });
 
+  it("distinguishes an unsupported end step from an unreachable one", () => {
+    for (const next of ["end", null]) {
+      const layout = layoutJourney({ entryNodeId: "start", nodes: [
+        { id: "start", type: "entry", next }, { id: "end", type: "end" },
+      ] });
+      assert.equal(layout.boxes.find(box => box.id === "end")?.reachable, next !== null);
+      assert.deepEqual(layout.issues, ["End step is not supported."]);
+    }
+  });
+
   it("marks loop edges, unreachable tiles and dangling targets without hanging", () => {
     const graph: GraphShape = {
       entryNodeId: "a",
@@ -355,6 +365,7 @@ describe("journey canvas layout", () => {
 
   it("asks for explicit confirmation only when a tile moves to live", () => {
     assert.match(statusChangeWarning("send_message", "draft", "live") ?? "", /cannot be recalled/);
+    assert.match(statusChangeWarning("send_message", "draft", "live", "email") ?? "", /^Future runs can send email to customers\..*real profiles.*cannot be recalled/);
     assert.match(statusChangeWarning("path_join", "manual", "live") ?? "", /goes live/);
     assert.equal(statusChangeWarning("send_message", "live", "live"), null);
     assert.equal(statusChangeWarning("send_message", "live", "disabled"), null);
@@ -433,6 +444,12 @@ describe("order trace grouping", () => {
     engine_rejections: [{ id: "x1", topic: "refunds/create", code: "unknown_order", error: "order not found", refund_id: "r9", created_at: "2026-03-03T08:00:00Z" }],
   };
 
+  it("uses the refund currency's minor units", () => {
+    for (const [currency, total] of [["JPY", "4199 JPY"], ["USD", "41.99 USD"], ["KWD", "4.199 KWD"]] as const) {
+      const refunds = trace.refunds.map((refund) => ({ ...refund, currency, value_minor: 4199 }));
+      assert.equal(summarizeTrace({ ...trace, verified_purchase: null, refunds, refund_total_minor: 4199 }).refundTotal, total);
+    }
+  });
   it("groups browser, verified, refund and rejection entries by day in time order", () => {
     const s = summarizeTrace(trace);
     assert.equal(s.verdict, "verified");
@@ -480,11 +497,12 @@ describe("inspector and destination models", () => {
       last_error: null, last_success_at: null, match_inputs: { events: 100, present: { em: 90 } },
     };
     const c = healthCard(base);
+    assert.equal(healthCard({ ...base, success_rate: 1 }).successRate, "100%");
     assert.deepEqual([c.state, c.delivered, c.failed, c.deadLetter, c.blockedConsent, c.queued, c.circuitOpen, c.successRate], ["healthy", 97, 3, 2, 5, 4, false, "97.0%"]);
     const paused = healthCard({ ...base, paused: true, paused_reason: "too many 5xx" });
     assert.deepEqual([paused.state, paused.circuitOpen, paused.pausedReason, paused.tone], ["paused", true, "too many 5xx", "danger"]);
     assert.equal(healthCard({ ...base, success_rate: 0.5 }).state, "degraded");
-    assert.equal(healthCard({ ...base, counts: {}, success_rate: null }).successRate, "n/a");
+    assert.equal(healthCard({ ...base, counts: {}, success_rate: null }).successRate, "—");
   });
 
   it("reconciles delivery outcomes without counting consent blocks as failures", () => {
@@ -529,10 +547,24 @@ describe("holdout lift summary", () => {
     const s = summarizeHoldoutLift(r);
     assert.deepEqual(s.arms.map((a) => [a.arm, a.profiles, a.perUser]), [["Treatment", 4_000, "9.00 USD"], ["Holdout", 1_000, "6.00 USD"]]);
     assert.equal(s.raw.lift, "+3.00 USD");
-    assert.equal(s.raw.lift, signedMinor(r.net_revenue_per_user.absolute_lift_minor, "USD"));
+    assert.equal(s.raw.ci95, "+2.65 USD to +3.35 USD");
     assert.equal(s.cuped, null);
     assert.equal(s.srm.tone, "neutral", "no expected share means SRM was not checked, which is not the same as healthy");
     assert.match(s.notes.join(" "), /Left out 3 suppressed and 1 erased/);
+  });
+
+  it("rounds computed amounts in the report currency and leaves missing estimates unsigned", () => {
+    const r = report();
+    const summary = summarizeHoldoutLift({
+      ...r, arms: { ...r.arms, treatment: { ...r.arms.treatment, net_revenue_per_user_minor: 200.7 } },
+      net_revenue_per_user: { ...r.net_revenue_per_user, absolute_lift_minor: -123.6 },
+    });
+    assert.equal(summary.arms[0]!.perUser, "2.01 USD");
+    assert.equal(summary.raw.lift, "-1.24 USD");
+    assert.equal(signedMinor(123.6, "JPY"), "+124 JPY");
+    assert.equal(signedMinor(-123.6, "KWD"), "-0.124 KWD");
+    assert.equal(signedMinor(null, "USD"), "—");
+    assert.equal(signedMinor(42, ""), "—");
   });
 
   it("shows CUPED variance reduction and the mSPRT verdict", () => {
@@ -675,4 +707,11 @@ describe("profile decision summary", () => {
       assert.equal(decisionRequest(lookup, value, { bypassCache: false }).ok, false, `${lookup} ${value}`);
     }
   });
+});
+
+it("group summaries use the saved rule and omit unavailable values", async () => {
+  const { groupSummary } = await import("./model/audience-builder.ts");
+  assert.equal(groupSummary(undefined), "—");
+  assert.equal(groupSummary({ version: "audience-ir/1", root: { kind: "event", eventName: "purchase",
+    quantifier: { op: ">=", value: 2 }, window: { kind: "last_days", days: 30 } } }), "2 purchases or more in 30 days");
 });

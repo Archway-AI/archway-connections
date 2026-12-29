@@ -27,15 +27,15 @@ export function ModelProposal({ current, restore, disabled, submit }: {
     <form className="min-w-0 space-y-2" onSubmit={propose}>
       {restore && <p role="status">The previous SQL is ready to review. The current query stays active until approval.</p>}
       <label className="block space-y-1 font-medium text-ds-foreground">
-        <span>Proposed SQL</span>
-        <textarea className="aui-mono block w-full rounded-ds-sm border border-ds-line bg-ds-card p-3 font-normal"
+        <span className="text-[13px]">Proposed SQL</span>
+        <textarea className="block w-full text-sm rounded-ds-sm border border-ds-line bg-ds-card p-3 font-normal"
           value={sql} onChange={event => setSql(event.target.value)} rows={6} maxLength={16384} required
           autoComplete="off" spellCheck={false} autoCapitalize="off" disabled={disabled} />
       </label>
       <p>List the columns from one table. Use <code className="aui-mono">AS</code> to keep the same output names.
         Change only optional fields. Keep the table, row keys, customer matches, email addresses, consent and filters unchanged.</p>
       <p>Use unquoted names. You can apply <code className="aui-mono">UPPER</code>, <code className="aui-mono">LOWER</code> or <code className="aui-mono">TRIM</code> to a column with an alias. Leave out wildcards, comments, joins, secrets and personal data.</p>
-      <p>Submitting compares both queries in the test warehouse. It sends no profiles and keeps the checkpoint.</p>
+      <p>Submitting compares both queries in the test warehouse. It sends no profiles and keeps the checkpoint. Another operator must approve this change before a run can use it.</p>
       <Button type="submit" variant="ink" size="sm" disabled={disabled || !valid}>Submit draft</Button>
     </form>
   );
@@ -51,7 +51,7 @@ export function QueryReview({ change, sql, disabled, inspect, restore }: {
   return (
     <div className="min-w-0 space-y-2">
       <p className="font-semibold text-ds-foreground">Model SQL at submission</p>
-      <dl className="grid gap-2 sm:grid-cols-3">
+      <dl className="flex flex-wrap gap-x-4 gap-y-1 [&_div]:flex [&_div]:gap-1">
         {([["Rows", change.rows], ["Changed", change.changed], ["Held by consent", change.held]] as const).map(([name, value]) => (
           <div key={name}>
             <dt>{name}</dt>
@@ -66,7 +66,7 @@ export function QueryReview({ change, sql, disabled, inspect, restore }: {
           {([["Previous SQL", sql.before_sql], ["Proposed SQL", sql.after_sql]] as const).map(([name, text]) => (
             <section key={name} aria-label={name} className="min-w-0 space-y-1">
               <h4 className="font-semibold text-ds-foreground">{name}</h4>
-              <pre className="aui-mono whitespace-pre-wrap break-all rounded-ds-sm bg-ds-subtle p-2 text-ds-foreground">{text}</pre>
+              <pre className="aui-mono min-h-24 whitespace-pre-wrap wrap-anywhere rounded-ds-sm border border-ds-line p-3 text-ds-foreground">{text}</pre>
             </section>
           ))}
           {restore && (
