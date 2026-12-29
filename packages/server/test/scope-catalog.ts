@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { sql } from "drizzle-orm";
 import type pg from "pg";
+import type { DbTx } from "../src/db/client.ts";
 
-export async function assertNoLegacy(client: pg.Pool | pg.PoolClient) {
-  const result = await client.query(`
+const legacyQuery = `
 WITH definitions AS (
   SELECT 'routine' AS kind, p.oid::regprocedure::text AS object_name,
          CASE WHEN p.prokind IN ('f','p') THEN pg_get_functiondef(p.oid) END AS body
@@ -20,6 +21,14 @@ WITH definitions AS (
 SELECT kind, object_name FROM definitions
  WHERE body ~* '(archway[.](workspace_id|system_scope)|app[.](current_org_id|current_user_id|tenant_id|current_tenant_id|worker_bypass))'
  ORDER BY 1,2
-  `);
+  `;
+
+export async function assertNoLegacy(client: pg.Pool | pg.PoolClient) {
+  const result = await client.query(legacyQuery);
+  assert.deepEqual(result.rows, []);
+}
+
+export async function assertNoLegacyInTx(tx: DbTx) {
+  const result = await tx.execute(sql.raw(legacyQuery));
   assert.deepEqual(result.rows, []);
 }

@@ -17,6 +17,7 @@ import { sql } from "drizzle-orm";
 import pg from "pg";
 import {
   createDb,
+  type Db,
   type DbTx,
   runCdpMigrations,
   runMigrations,
@@ -28,7 +29,7 @@ import {
 } from "../src/db/client.ts";
 import { lookupWorkspacesByRef } from "../src/db/preauth-lookups.ts";
 import { createTestDb, TEST_OWNER_PASSWORD, TEST_OWNER_ROLE } from "./helpers.ts";
-import { assertNoLegacy } from "./scope-catalog.ts";
+import { assertNoLegacy, assertNoLegacyInTx } from "./scope-catalog.ts";
 import { composeLogins, preflight, smoke } from "./privilege-smoke.ts";
 import { cleanup } from "../../../scripts/privilege-fixture.mjs";
 
@@ -722,10 +723,10 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       "0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql",
     ] as const;
     const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038"] as const;
-    const ledger = async (pool: pg.Pool) => (await pool.query<{ name: string; applied_at: Date }>(
-      "SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name",
-    )).rows;
-    const routines = async (pool: pg.Pool) => (await pool.query(`
+    const ledger = async (db: Db | DbTx) => (await db.execute<{ name: string; applied_at: Date }>(sql`
+      SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name
+    `)).rows;
+    const routines = async (db: Db | DbTx) => (await db.execute<{ proname: string }>(sql`
       SELECT proname, pg_get_function_identity_arguments(oid) AS arguments,
              proowner, proacl, provolatile, prosecdef, proparallel, proconfig,
              pg_get_functiondef(oid) AS definition
@@ -757,7 +758,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       let expectedRoutines;
       try {
         await runMigrations(templateDb.db);
-        expectedRoutines = await routines(templateDb.pool);
+        expectedRoutines = await routines(templateDb.db);
         assert.equal(expectedRoutines.length, 13);
         const { rows: [state] } = await templateDb.pool.query(
           "SELECT to_regclass('public.cdp_schema_migrations') IS NULL AS clean",
@@ -776,9 +777,9 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       try {
         for (const [index, through] of prefixes.entries()) {
           await runCdpMigrations(reference.db, { through });
-          const applied = await ledger(reference.pool);
+          const applied = await ledger(reference.db);
           assert.deepEqual(applied.map(({ name }) => name), migrations.slice(0, index + 1));
-          const installed = await routines(reference.pool);
+          const installed = await routines(reference.db);
           assert.deepEqual(installed.filter(({ proname }) => !proname.startsWith("cdp_")), expectedRoutines);
           expectedByPrefix.push(installed);
         }
@@ -786,43 +787,87 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         await cleanup([() => reference.pool.end(), () => admin.query(`DROP DATABASE ${referenceName} WITH (FORCE)`)]);
       }
 
-      for (let mask = 0; mask < 2 ** prefixes.length; mask++) {
+      const seenMasks = new Set<number>();
+      let idempotentFinalCalls = 0;
+      const runSubtree = async (firstBit: 0 | 1) => {
         const name = `connections_replay_${randomBytes(5).toString("hex")}`;
         await admin.query(`CREATE DATABASE ${name} OWNER ${TEST_OWNER_ROLE} TEMPLATE ${template}`);
         const url = new URL(templateUrl);
         url.pathname = `/${name}`;
         const db = createDb(url.toString(), { max: 1 });
+        const rollback = new Error("rollback CDP replay tree");
         try {
           const { rows: [state] } = await db.pool.query(
             "SELECT to_regclass('public.cdp_schema_migrations') IS NULL AS clean",
           );
-          assert.equal(state.clean, true, `schedule ${mask} starts with no CDP ledger`);
-          let previous: Awaited<ReturnType<typeof ledger>> = [];
-          for (const [index, through] of prefixes.entries()) {
-            if (!(mask & (1 << index))) continue;
-            await runCdpMigrations(db.db, { through });
-            const current = await ledger(db.pool);
-            assert.deepEqual(current.map(({ name }) => name), migrations.slice(0, index + 1), `schedule ${mask} through ${through}`);
-            assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger`);
-            assert.ok(current.length > previous.length, `schedule ${mask} advances through ${through}`);
-            advances++;
-            previous = current;
-            assert.deepEqual(await routines(db.pool), expectedByPrefix[index], `schedule ${mask} routines through ${through}`);
-            await assertNoLegacy(db.pool);
+          assert.equal(state.clean, true, "replay starts with no CDP ledger");
+          try {
+            await db.db.transaction(async (tx) => {
+              type Ledger = Awaited<ReturnType<typeof ledger>>;
+              const explore = async (index: number, previous: Ledger, mask: number): Promise<void> => {
+                if (index === prefixes.length) {
+                  seenMasks.add(mask);
+                  await tx.execute(sql.raw("SAVEPOINT sp_final"));
+                  await runCdpMigrations(tx);
+                  const current = await ledger(tx);
+                  assert.deepEqual(current.map(({ name }) => name), migrations, `schedule ${mask} complete ledger`);
+                  assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger at completion`);
+                  if (previous.length < migrations.length) {
+                    assert.ok(current.length > previous.length, `schedule ${mask} advances at completion`);
+                    advances++;
+                  } else {
+                    assert.deepEqual(current, previous, `schedule ${mask} idempotent completion`);
+                    idempotentFinalCalls++;
+                  }
+                  assert.deepEqual(await routines(tx), expectedByPrefix.at(-1), `schedule ${mask} complete routines`);
+                  await assertNoLegacyInTx(tx);
+                  await tx.execute(sql.raw("ROLLBACK TO SAVEPOINT sp_final"));
+                  await tx.execute(sql.raw("RELEASE SAVEPOINT sp_final"));
+                  return;
+                }
+                if (index !== 0 || firstBit === 0) await explore(index + 1, previous, mask);
+                if (index === 0 && firstBit === 0) return;
+                const savepoint = `sp_${index}`;
+                await tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
+                const before = previous.length === 0
+                  ? (await tx.execute<{ clean: boolean }>(sql`SELECT to_regclass('public.cdp_schema_migrations') IS NULL AS clean`)).rows
+                  : await ledger(tx);
+                if (previous.length === 0) assert.deepEqual(before, [{ clean: true }]);
+                else assert.deepEqual(before, previous, `schedule ${mask} ledger before ${prefixes[index]}`);
+                await runCdpMigrations(tx, { through: prefixes[index] });
+                const current = await ledger(tx);
+                assert.deepEqual(current.map(({ name }) => name), migrations.slice(0, index + 1), `schedule ${mask} through ${prefixes[index]}`);
+                assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger`);
+                assert.ok(current.length > previous.length, `schedule ${mask} advances through ${prefixes[index]}`);
+                advances++;
+                assert.deepEqual(await routines(tx), expectedByPrefix[index], `schedule ${mask} routines through ${prefixes[index]}`);
+                await assertNoLegacyInTx(tx);
+                await explore(index + 1, current, mask | (1 << index));
+                await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
+                await tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+              };
+              await explore(0, [], 0);
+              throw rollback;
+            });
+          } catch (error) {
+            if (error !== rollback) throw error;
           }
-          await runCdpMigrations(db.db);
-          const current = await ledger(db.pool);
-          assert.deepEqual(current.map(({ name }) => name), migrations, `schedule ${mask} complete ledger`);
-          assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger at completion`);
-          if (current.length > previous.length) advances++;
-          assert.deepEqual(await routines(db.pool), expectedByPrefix.at(-1), `schedule ${mask} complete routines`);
-          await assertNoLegacy(db.pool);
         } finally {
           await cleanup([() => db.pool.end(), () => admin.query(`DROP DATABASE ${name} WITH (FORCE)`)]);
         }
+      };
+      const subtrees = [runSubtree(0), runSubtree(1)];
+      try {
+        await Promise.all(subtrees);
+      } catch (error) {
+        await Promise.allSettled(subtrees);
+        throw error;
       }
-      assert.ok(advances > 0);
-      console.log(`CDP replay schedules: ${2 ** prefixes.length}; ledger-advancing calls: ${advances}`);
+      assert.equal(seenMasks.size, 512);
+      for (let mask = 0; mask < 512; mask++) assert.ok(seenMasks.has(mask));
+      assert.equal(advances, 767);
+      assert.equal(idempotentFinalCalls, 256);
+      console.log(`CDP replay schedules: ${seenMasks.size} (2-db savepoint tree); ledger-advancing transitions: ${advances}; idempotent completions: ${idempotentFinalCalls}`);
     } finally {
       await cleanup([
         async () => { if (templateCreated) await admin.query(`DROP DATABASE ${template} WITH (FORCE)`); },
