@@ -19,6 +19,7 @@ import {
   createDb,
   type DbTx,
   runCdpMigrations,
+  runMigrations,
   runWithSystemScope,
   splitSqlStatements,
   withScopedClient,
@@ -26,7 +27,7 @@ import {
   withWorkspaceScope,
 } from "../src/db/client.ts";
 import { lookupWorkspacesByRef } from "../src/db/preauth-lookups.ts";
-import { createTestDb } from "./helpers.ts";
+import { createTestDb, TEST_OWNER_PASSWORD, TEST_OWNER_ROLE } from "./helpers.ts";
 import { composeLogins, preflight, smoke } from "./privilege-smoke.ts";
 import { cleanup } from "../../../scripts/privilege-fixture.mjs";
 
@@ -611,24 +612,26 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         await assertScope(tx, wsA, "0");
       });
 
-      await runtimeConn.db.transaction(async (tx) => {
-        const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
-        assert.equal(lookedUp.length, 1);
-        assert.equal(lookedUp[0]!.id, wsA);
-        const afterLookup = await tx.execute<{ sys_ok: boolean; app_sys: string | null; legacy_sys: string | null; src_count: number }>(sql`
-          SELECT
-            public.archway_is_system_scope() AS sys_ok,
-            current_setting('app.system_scope', true) AS app_sys,
-            COALESCE(current_setting('archway.system_scope', true), '') AS legacy_sys,
-            (SELECT count(*)::int FROM public.sources) AS src_count
-        `);
-        assert.deepEqual(afterLookup.rows[0], {
-          sys_ok: false,
-          app_sys: "",
-          legacy_sys: "",
-          src_count: 0,
+      for (const conn of [workerConn, runtimeConn]) {
+        await conn.db.transaction(async (tx) => {
+          const lookedUp = await lookupWorkspacesByRef(tx, "gate-a");
+          assert.equal(lookedUp.length, 1);
+          assert.equal(lookedUp[0]!.id, wsA);
+          const afterLookup = await tx.execute<{ sys_ok: boolean; app_sys: string | null; legacy_sys: string | null; src_count: number }>(sql`
+            SELECT
+              public.archway_is_system_scope() AS sys_ok,
+              current_setting('app.system_scope', true) AS app_sys,
+              COALESCE(current_setting('archway.system_scope', true), '') AS legacy_sys,
+              (SELECT count(*)::int FROM public.sources) AS src_count
+          `);
+          assert.deepEqual(afterLookup.rows[0], {
+            sys_ok: false,
+            app_sys: "",
+            legacy_sys: "",
+            src_count: 0,
+          });
         });
-      });
+      }
     });
 
     it("cancels a blocked runtime query on a replacement connection within the smoke deadline", { timeout: 60_000 }, async () => {
@@ -745,53 +748,118 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     await assertCatalogCanonical(cdpDb.pool, "core+CDP fresh install", 70);
   });
 
-  it("preserves the ledger and scope routines across all 512 CDP replay schedules", { timeout: 180_000 }, async (ctx) => {
+  it("preserves the ledger and scope routines across all 512 CDP replay schedules", { timeout: 3_600_000 }, async () => {
+    const migrations = [
+      "0011_cdp_v1_1a_composable_core.sql", "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
+      "0013_cdp_cohort_consent.sql", "0014_cdp_lists.sql", "0027_cdp_campaigns_parity.sql",
+      "0028_cdp_identities_lower_uuid_idx.sql", "0029_frequency_caps_and_stripe_idx.sql",
+      "0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql",
+    ] as const;
     const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038"] as const;
     const ledger = async (pool: pg.Pool) => (await pool.query<{ name: string; applied_at: Date }>(
       "SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name",
     )).rows;
     const routines = async (pool: pg.Pool) => (await pool.query(`
-      SELECT proname, proowner, proacl, pg_get_functiondef(oid) AS definition
+      SELECT proname, pg_get_function_identity_arguments(oid) AS arguments,
+             proowner, proacl, provolatile, prosecdef, proparallel, proconfig,
+             pg_get_functiondef(oid) AS definition
         FROM pg_proc
        WHERE pronamespace = 'public'::regnamespace
-         AND (proname LIKE 'archway_lookup_%' OR proname IN (
+         AND (starts_with(proname, 'cdp_') OR proname LIKE 'archway_lookup_%' OR proname IN (
            'archway_workspace_id', 'archway_is_system_scope', 'archway_list_workspaces',
            'archway_create_workspace', 'archway_apply_workspace_rls', 'archway_force_workspace_rls'
          ))
        ORDER BY proname
     `)).rows;
 
-    // Keep a live fixture at each checkpoint so no schedule has to remove an applied receipt.
-    const checkpoints: {
-      db: Awaited<ReturnType<typeof createTestDb>>;
-      through: (typeof prefixes)[number];
-      applied: Awaited<ReturnType<typeof ledger>>;
-      installed: Awaited<ReturnType<typeof routines>>;
-    }[] = [];
-    for (const [index, through] of prefixes.entries()) {
-      const db = await createTestDb();
-      ctx.after(() => db.drop());
-      const installed = await routines(db.runtimePool);
-      assert.equal(installed.length, 13);
-      await runCdpMigrations(db.runtimeDb, { through });
-      const applied = await ledger(db.runtimePool);
-      assert.deepEqual(applied.map(({ name }) => name.slice(0, 4)), prefixes.slice(0, index + 1));
-      assert.deepEqual(await routines(db.runtimePool), installed, `scope routines after installing through ${through}`);
-      checkpoints.push({ db, through, applied, installed });
-    }
-
-    const complete = checkpoints.at(-1)!;
-    for (let mask = 0; mask < 2 ** checkpoints.length; mask++) {
-      for (const [index, checkpoint] of checkpoints.entries()) {
-        if (!(mask & (1 << index))) continue;
-        const { db, through, applied, installed } = checkpoint;
-        await runCdpMigrations(db.runtimeDb, { through });
-        assert.deepEqual(await ledger(db.runtimePool), applied, `schedule ${mask}, ledger through ${through}`);
-        assert.deepEqual(await routines(db.runtimePool), installed, `schedule ${mask}, routines through ${through}`);
+    // createTestDb ensures the unprivileged owner exists; the template has no open
+    // sessions while PostgreSQL copies it for each independent schedule.
+    const seed = await createTestDb();
+    await seed.drop();
+    const admin = new pg.Pool({ connectionString: ADMIN_URL, max: 1 });
+    const template = `connections_replay_template_${randomBytes(5).toString("hex")}`;
+    let templateCreated = false;
+    let advances = 0;
+    try {
+      await admin.query(`CREATE DATABASE ${template} OWNER ${TEST_OWNER_ROLE}`);
+      templateCreated = true;
+      const templateUrl = new URL(ADMIN_URL);
+      templateUrl.pathname = `/${template}`;
+      templateUrl.username = TEST_OWNER_ROLE;
+      templateUrl.password = TEST_OWNER_PASSWORD;
+      const templateDb = createDb(templateUrl.toString(), { max: 1 });
+      let expectedRoutines;
+      try {
+        await runMigrations(templateDb.db);
+        expectedRoutines = await routines(templateDb.pool);
+        assert.equal(expectedRoutines.length, 13);
+        const { rows: [state] } = await templateDb.pool.query(
+          "SELECT to_regclass('public.cdp_schema_migrations') IS NULL AS clean",
+        );
+        assert.equal(state.clean, true);
+      } finally {
+        await templateDb.pool.end();
       }
-      await runCdpMigrations(complete.db.runtimeDb);
-      assert.deepEqual(await ledger(complete.db.runtimePool), complete.applied, `schedule ${mask}, complete ledger`);
-      assert.deepEqual(await routines(complete.db.runtimePool), complete.installed, `schedule ${mask}, complete routines`);
+
+      const referenceName = `connections_replay_reference_${randomBytes(5).toString("hex")}`;
+      await admin.query(`CREATE DATABASE ${referenceName} OWNER ${TEST_OWNER_ROLE} TEMPLATE ${template}`);
+      const referenceUrl = new URL(templateUrl);
+      referenceUrl.pathname = `/${referenceName}`;
+      const reference = createDb(referenceUrl.toString(), { max: 1 });
+      const expectedByPrefix: Awaited<ReturnType<typeof routines>>[] = [];
+      try {
+        for (const [index, through] of prefixes.entries()) {
+          await runCdpMigrations(reference.db, { through });
+          const applied = await ledger(reference.pool);
+          assert.deepEqual(applied.map(({ name }) => name), migrations.slice(0, index + 1));
+          const installed = await routines(reference.pool);
+          assert.deepEqual(installed.filter(({ proname }) => !proname.startsWith("cdp_")), expectedRoutines);
+          expectedByPrefix.push(installed);
+        }
+      } finally {
+        await cleanup([() => reference.pool.end(), () => admin.query(`DROP DATABASE ${referenceName} WITH (FORCE)`)]);
+      }
+
+      for (let mask = 0; mask < 2 ** prefixes.length; mask++) {
+        const name = `connections_replay_${randomBytes(5).toString("hex")}`;
+        await admin.query(`CREATE DATABASE ${name} OWNER ${TEST_OWNER_ROLE} TEMPLATE ${template}`);
+        const url = new URL(templateUrl);
+        url.pathname = `/${name}`;
+        const db = createDb(url.toString(), { max: 1 });
+        try {
+          const { rows: [state] } = await db.pool.query(
+            "SELECT to_regclass('public.cdp_schema_migrations') IS NULL AS clean",
+          );
+          assert.equal(state.clean, true, `schedule ${mask} starts with no CDP ledger`);
+          let previous: Awaited<ReturnType<typeof ledger>> = [];
+          for (const [index, through] of prefixes.entries()) {
+            if (!(mask & (1 << index))) continue;
+            await runCdpMigrations(db.db, { through });
+            const current = await ledger(db.pool);
+            assert.deepEqual(current.map(({ name }) => name), migrations.slice(0, index + 1), `schedule ${mask} through ${through}`);
+            assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger`);
+            assert.ok(current.length > previous.length, `schedule ${mask} advances through ${through}`);
+            advances++;
+            previous = current;
+            assert.deepEqual(await routines(db.pool), expectedByPrefix[index], `schedule ${mask} routines through ${through}`);
+          }
+          await runCdpMigrations(db.db);
+          const current = await ledger(db.pool);
+          assert.deepEqual(current.map(({ name }) => name), migrations, `schedule ${mask} complete ledger`);
+          assert.deepEqual(current.slice(0, previous.length), previous, `schedule ${mask} preserves previous ledger at completion`);
+          if (current.length > previous.length) advances++;
+          assert.deepEqual(await routines(db.pool), expectedByPrefix.at(-1), `schedule ${mask} complete routines`);
+        } finally {
+          await cleanup([() => db.pool.end(), () => admin.query(`DROP DATABASE ${name} WITH (FORCE)`)]);
+        }
+      }
+      assert.ok(advances > 0);
+      console.log(`CDP replay schedules: ${2 ** prefixes.length}; ledger-advancing calls: ${advances}`);
+    } finally {
+      await cleanup([
+        async () => { if (templateCreated) await admin.query(`DROP DATABASE ${template} WITH (FORCE)`); },
+        () => admin.end(),
+      ]);
     }
   });
 
