@@ -122,6 +122,13 @@ export interface SourceHourlyBucket {
   readonly order: number;
 }
 
+export interface SourceEventCount {
+  readonly label: string;
+  readonly received: number | null;
+  readonly did_not_match: number | null;
+  readonly last_received_at: string | null;
+}
+
 /** 24-hour hourly event ingest series for a single workspace source, used for Source Overview sparklines. */
 export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: string, hours = 24) {
   return runWithWorkspaceScope(workspaceId, async () => {
@@ -132,6 +139,9 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
       source_id: string;
       total_24h: number;
       hourly_24h: SourceHourlyBucket[] | null;
+      by_name: SourceEventCount[] | null;
+      by_type: SourceEventCount[] | null;
+      did_not_match: number;
     }>(sql`
       with src as (
         select id
@@ -175,6 +185,47 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
           and e.received_at >= (select end_hour from bounds) - ((${safeHours - 1})::text || ' hours')::interval
         group by bucket_hour
       ),
+      recent as (
+        select e.event_name, e.received_at,
+          case
+            when e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started')
+              or starts_with(e.event_name, 'order_') then 'Order'
+            when e.type = 'identify' or e.event_name = 'identify' then 'Identify'
+            when e.type = 'page' or e.event_name in ('page', 'page_viewed') then 'Page'
+            when e.type = 'screen' or e.event_name in ('screen', 'screen_viewed') then 'Screen'
+            when e.type = 'group' or e.event_name = 'group' then 'Group'
+            else 'Track'
+          end as kind
+        from events e
+        join src on src.id = e.source_id
+        where e.workspace_id = ${workspaceId}::uuid
+          and e.received_at >= ${nowIso}::timestamptz - (${safeHours} * interval '1 hour')
+          and e.received_at <= ${nowIso}::timestamptz
+      ),
+      misses as (
+        select v.event_name, count(distinct v.event_id)::int as did_not_match
+        from tracking_plan_violations v
+        join src on src.id = v.source_id
+        where v.workspace_id = ${workspaceId}::uuid
+          and v.occurred_at >= ${nowIso}::timestamptz - (${safeHours} * interval '1 hour')
+          and v.occurred_at <= ${nowIso}::timestamptz
+        group by v.event_name
+      ),
+      by_name as (
+        select coalesce(r.event_name, m.event_name) as label, coalesce(r.received, 0) as received,
+          coalesce(m.did_not_match, 0) as did_not_match, r.last_received_at
+        from (
+          select event_name, count(*)::int as received, max(received_at) as last_received_at
+          from recent group by event_name
+        ) r full join misses m on m.event_name = r.event_name
+        order by received desc, label
+        limit 50
+      ),
+      by_type as (
+        select kind as label, count(*)::int as received, null::int as did_not_match,
+          max(received_at) as last_received_at
+        from recent group by kind
+      ),
       series as (
         select
           b.bucket_hour,
@@ -204,7 +255,10 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
             ) order by bucket_hour asc
           )
           from series
-        ), '[]'::jsonb) as hourly_24h
+        ), '[]'::jsonb) as hourly_24h,
+        (select coalesce(sum(did_not_match), 0)::int from misses) as did_not_match,
+        (select coalesce(jsonb_agg(to_jsonb(n) order by n.received desc, n.label), '[]'::jsonb) from by_name n) as by_name,
+        (select coalesce(jsonb_agg(to_jsonb(t) order by t.received desc, t.label), '[]'::jsonb) from by_type t) as by_type
       from src
     `);
     const row = res.rows[0];
@@ -214,6 +268,9 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
       window_hours: safeHours,
       total_24h: Number(row.total_24h ?? 0),
       hourly_24h: Array.isArray(row.hourly_24h) ? row.hourly_24h : [],
+      did_not_match: row.did_not_match,
+      by_name: row.by_name ?? [],
+      by_type: row.by_type ?? [],
     };
   });
 }

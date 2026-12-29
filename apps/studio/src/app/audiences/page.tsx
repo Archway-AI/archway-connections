@@ -1,17 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Download, PieChart, RefreshCw } from "lucide-react";
+import { groupSummary } from "../../../../../packages/studio/src/model/audience-builder.ts";
+import { Users, TriangleAlert } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
+import { MoreActions } from "../../components/MoreActions.tsx";
 import {
   Badge,
-  Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
+  DataTable,
+  Disclosure,
   EmptyState,
-  KpiCard,
+  MetricStrip,
   Tabs,
   TabsContent,
   TabsList,
@@ -19,11 +18,11 @@ import {
 } from "@archwayai/ui/ui";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
-import type { AudiencesResponse } from "../../lib/types.ts";
+import { eventLabel, formatCalendarDate, formatCount, formatTimestamp } from "../../lib/format.ts";
+import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../../lib/types.ts";
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
-import { CohortSyncsPanel } from "./CohortSyncsPanel.tsx";
+import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
 import { ErrorAlert, WriteButton } from "./write-ui.tsx";
 
 export default function AudiencesPage() {
@@ -32,6 +31,8 @@ export default function AudiencesPage() {
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("audiences");
+  const syncs = useCohortSyncs();
+  const syncCount = syncs.error || syncs.data?.cdpDisabled ? undefined : syncs.data?.syncs.length;
   const [data, setData] = useState<AudiencesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -71,14 +72,13 @@ export default function AudiencesPage() {
   const exportButton = (kind: "audience_id" | "list_id", id: string, name: string) => (
     <WriteButton
       canWrite={access.canWrite}
-      variant="ghost"
+      variant="secondary"
       size="sm"
       className="gap-1"
       disabled={exportingId === id}
       aria-label={`Export ${name} as CSV`}
       onClick={() => void exportCsv(kind, id)}
     >
-      <Download className="size-3.5" aria-hidden="true" />
       <span>{exportingId === id ? "Exporting…" : "Export CSV"}</span>
     </WriteButton>
   );
@@ -86,310 +86,134 @@ export default function AudiencesPage() {
   if (data?.cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
-        icon={<PieChart className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Audiences & Journeys require Composable CDP"
-        description="CDP is currently disabled on this Connections backend. Enable CDP to author dynamic audiences, static lists, journeys, and cohort sync outboxes."
+        icon={<Users aria-hidden="true" />}
+        title="Groups are turned off"
+        description="Ask your workspace administrator to turn on people features to use groups, lists and journeys."
       />
     );
   }
 
   const outbox = data?.cohort_outbox ?? null;
+  const groupNames = new Map(data?.audiences.map((group) => [group.audience_id, group.name]));
+  const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="audiences">
-            Audiences ({formatCount(data?.audiences.length ?? 0)})
-          </TabsTrigger>
-          <TabsTrigger value="lists">
-            Static lists ({formatCount(data?.lists.length ?? 0)})
-          </TabsTrigger>
-          <TabsTrigger value="journeys">
-            Journeys ({formatCount(data?.journeys.length ?? 0)})
-          </TabsTrigger>
-          <TabsTrigger value="outbox">Cohort syncs</TabsTrigger>
-        </TabsList>
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={loading}
-          onClick={() => void loadAudiences()}
-          className="gap-1.5"
-        >
-          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
-      </div>
+      {activeTab !== "lists" && activeTab !== "outbox" && !(activeTab === "journeys" && data?.journeysUnavailable) && (
+        <PageActions><MoreActions onRefresh={() => void loadAudiences()} refreshing={loading} /></PageActions>
+      )}
+      <TabsList variant="page">
+        <TabsTrigger value="audiences" count={data?.audiences.length}>Groups</TabsTrigger>
+        <TabsTrigger value="lists" count={data?.lists.length}>Lists</TabsTrigger>
+        <TabsTrigger value="journeys" count={data?.journeysUnavailable ? undefined : data?.journeys.length}>Journeys</TabsTrigger>
+        <TabsTrigger value="outbox" count={syncCount}>Syncs</TabsTrigger>
+      </TabsList>
+      <ErrorAlert message={exportError ?? (data ? error : null)} />
 
-      <ErrorAlert message={exportError} />
-
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-        >
-          {error}
-        </div>
-      ) : null}
-
-      <TabsContent value="audiences" className="m-0">
-        <Card>
-          <CardHeader>
-            <CardTitle>Saved audiences</CardTitle>
-            <CardDescription>
-              Compiled, consent-aware profile segments evaluated against your workspace Data Graph.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!loading && (data?.audiences.length ?? 0) === 0 ? (
-              <EmptyState
-                title="No saved audiences yet"
-                description="Create audiences through the Connections CDP API or config-as-code."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Audience</th>
-                      <th className="py-2 pr-3 font-medium">Portability tier</th>
-                      <th className="py-2 pr-3 font-medium">Graph status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Holdout</th>
-                      <th className="py-2 pr-3 text-right font-medium">Updated</th>
-                      <th className="py-2 text-right font-medium">Export</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {(data?.audiences ?? []).map((aud) => (
-                      <tr key={aud.audience_id}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">{aud.name}</div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                            {aud.audience_id}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone="neutral">{aud.portability_tier}</Badge>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone={aud.graph_usable ? "ok" : "warn"}>
-                            {aud.graph_usable ? "Usable" : "Needs rebuild"}
-                          </Badge>
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                          {aud.holdout_pct > 0 ? `${aud.holdout_pct}%` : "-"}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                          {formatRelativeTime(aud.updated_at)}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          {exportButton("audience_id", aud.audience_id, aud.name)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+      <TabsContent value="audiences" className="m-0 [--aui-table-actions-width:8rem] md:[&_tbody_tr]:h-[60px]">
+        <DataTable<AudienceRecord>
+          label="Groups"
+          rows={data?.audiences ?? []}
+          state={state}
+          loadingRows={4}
+          message={error ?? undefined}
+          onRetry={loadAudiences}
+          rowId={(group) => group.audience_id}
+          columns={[
+            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{group.name}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupSummary(group.ir_json)}</span></> },
+            { id: "portability", label: "Data level", width: "17%", phone: "secondary", cell: (group) => eventLabel(group.portability_tier) },
+            { id: "graph", label: "State", phone: "state", cell: (group) => (
+              <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Ready" : "Needs rebuild"}</Badge>
+            ) },
+            { id: "held", label: "Held back", align: "right", cell: (group) => group.holdout_pct ? `${group.holdout_pct}%` : "None" },
+            { id: "updated", label: "Updated", phone: "value", cell: (group) => formatCalendarDate(group.updated_at, false) },
+          ]}
+          {...(access.canWrite ? { rowActions: (group) => exportButton("audience_id", group.audience_id, group.name) } : {})}
+        />
       </TabsContent>
 
       <TabsContent value="lists" className="m-0">
-        <Card>
-          <CardHeader>
-            <CardTitle>Static lists</CardTitle>
-            <CardDescription>
-              Curated profile lists for suppression, VIP cohorts, and manual targeting.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!loading && (data?.lists.length ?? 0) === 0 ? (
-              <EmptyState
-                title="No static lists yet"
-                description="Static lists created in this workspace will appear here."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[38rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">List name</th>
-                      <th className="py-2 pr-3 font-medium">Description</th>
-                      <th className="py-2 pr-3 text-right font-medium">Updated</th>
-                      <th className="py-2 text-right font-medium">Export</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {(data?.lists ?? []).map((list) => (
-                      <tr key={list.list_id}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">{list.name}</div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                            {list.list_id}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3 text-ds-muted">{list.description || "-"}</td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                          {formatRelativeTime(list.updated_at)}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          {exportButton("list_id", list.list_id, list.name)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        <DataTable<StaticListRecord>
+          label="Lists"
+          rows={data?.lists ?? []}
+          state={state}
+          loadingRows={3}
+          message={error ?? undefined}
+          onRetry={loadAudiences}
+          rowId={(list) => list.list_id}
+          columns={[
+            { id: "name", label: "List", phone: "primary", cell: (list) => list.name },
+            { id: "purpose", label: "What it is for", phone: "secondary", cell: (list) => list.description || "—" },
+            { id: "people", label: "People", phone: "secondary", align: "right", cell: () => "—" },
+            { id: "updated", label: "Updated", phone: "value", align: "right", cell: (list) => formatCalendarDate(list.updated_at, false) },
+          ]}
+          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, list.name) } : {})}
+        />
       </TabsContent>
 
-      <TabsContent value="journeys" className="m-0">
-        <Card>
-          <CardHeader>
-            <CardTitle>Journeys</CardTitle>
-            <CardDescription>
-              Multi-step customer lifecycle graphs with per-node governance controls.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!loading && (data?.journeys.length ?? 0) === 0 ? (
-              <EmptyState
-                title="No journeys published"
-                description="Lifecycle journeys created for this workspace will appear here."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[36rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Journey</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Version</th>
-                      <th className="py-2 pr-3 text-right font-medium">Active runs</th>
-                      <th className="py-2 text-right font-medium">Updated</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {(data?.journeys ?? []).map((j) => (
-                      <tr key={j.journey_id}>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-medium text-ds-foreground">{j.name}</div>
-                          <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                            {j.journey_id}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <StatusPill status={j.status} />
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                          {j.latest_version_num !== null ? `v${j.latest_version_num}` : "-"}
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
-                          {formatCount(j.active_runs)}
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatRelativeTime(j.updated_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+      <TabsContent value="journeys" className="grid min-w-0 gap-5">
+        {data?.journeysUnavailable ? (
+          <EmptyState
+            role="alert"
+            icon={<TriangleAlert aria-hidden="true" />}
+            title="Could not load journeys"
+            description="Groups and lists are available."
+            {...(!loading ? { primaryLabel: "Try again", onPrimary: () => void loadAudiences() } : {})}
+            secondaryLabel="Open groups"
+            onSecondary={() => setActiveTab("audiences")}
+          />
+        ) : (
+          <DataTable
+            label="Journeys"
+            rows={data?.journeys ?? []}
+            state={state}
+            loadingRows={3}
+            message={error ?? undefined}
+            onRetry={loadAudiences}
+            rowId={(journey) => journey.journey_id}
+            columns={[
+              { id: "journey", label: "Journey", phone: "primary", cell: (journey) => journey.name },
+              { id: "status", label: "Status", phone: "state", cell: (journey) => <StatusPill status={journey.status} label={journey.status === "active" ? "On" : eventLabel(journey.status)} /> },
+              { id: "version", label: "Version", align: "right", cell: (journey) => journey.latest_version_num ?? "—" },
+              { id: "people", label: "People in it", phone: "value", align: "right", cell: () =>
+                <span title="The number of distinct people is unavailable.">—</span> },
+            ]}
+          />
+        )}
+        {!data?.journeysUnavailable && !!data?.journeys.length && (
+          <Disclosure summary="Run counts and update times" className="[&_summary]:font-medium!">
+            <p>One person may have several runs. The number of distinct people is unavailable.</p>
+            {data.journeys.map((journey) => <p key={journey.journey_id}>
+              {journey.name} · Active runs {formatCount(journey.active_runs)} · Updated {formatTimestamp(journey.updated_at)}
+            </p>)}
+          </Disclosure>
+        )}
+        {outbox && !data?.journeysUnavailable && (
+          <>
+            <MetricStrip label="Group membership deliveries" items={[
+              { label: "Sends waiting", value: formatCount(outbox.counts.pending) },
+              { label: "Being sent", value: formatCount(outbox.counts.leased) },
+              { label: "Accepted", value: formatCount(outbox.counts.delivered) },
+              { label: "Gave up", value: formatCount(outbox.counts.dead_letter) },
+            ]} />
+            <DataTable
+              label="Recent group membership changes"
+              rows={outbox.rows}
+              rowId={(entry) => entry.id}
+              columns={[
+                { id: "action", label: "Recent group membership changes", phone: "primary", cell: (row) => row.action === "add" ? "Added 1 person" : row.action === "remove" ? "Removed 1 person" : row.action },
+                { id: "group", label: "Group", phone: "secondary", cell: (row) => groupNames.get(row.audience_id) ?? "Unknown group" },
+                { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "delivered" ? "Accepted" : undefined} /> },
+                { id: "attempts", label: "Tries", align: "right", cell: (row) => formatCount(row.attempts) },
+                { id: "error", label: "Last error", phone: "extra", cell: (row) => <span className="break-words">{row.last_error ?? "—"}</span> },
+              ]}
+            />
+          </>
+        )}
       </TabsContent>
 
       <TabsContent value="outbox" className="m-0 space-y-5">
-        <CohortSyncsPanel
-          key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`}
-          onChanged={() => void loadAudiences()}
-        />
-
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <KpiCard
-            label="Pending"
-            value={outbox ? formatCount(outbox.counts.pending) : undefined}
-            unavailable={!outbox}
-          />
-          <KpiCard
-            label="Leased"
-            value={outbox ? formatCount(outbox.counts.leased) : undefined}
-            unavailable={!outbox}
-          />
-          <KpiCard
-            label="Delivered"
-            value={outbox ? formatCount(outbox.counts.delivered) : undefined}
-            unavailable={!outbox}
-          />
-          <KpiCard
-            label="Dead letter"
-            value={outbox ? formatCount(outbox.counts.dead_letter) : undefined}
-            unavailable={!outbox}
-            deltaTone={outbox && outbox.counts.dead_letter > 0 ? "err" : "ok"}
-          />
-        </div>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Recent cohort sync outbox entries</CardTitle>
-            <CardDescription>
-              Ordered add/remove deltas dispatched to external ad platforms and CRMs.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {!outbox || outbox.rows.length === 0 ? (
-              <EmptyState
-                title="Outbox is empty"
-                description="No pending or recent audience cohort sync deltas."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-ds-line text-ds-muted">
-                      <th className="py-2 pr-3 font-medium">Action</th>
-                      <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 font-medium">Audience ID</th>
-                      <th className="py-2 pr-3 text-right font-medium">Attempts</th>
-                      <th className="py-2 pr-3 font-medium">Last error</th>
-                      <th className="py-2 text-right font-medium">Updated</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-ds-line-soft">
-                    {outbox.rows.map((row) => (
-                      <tr key={row.id}>
-                        <td className="py-2.5 pr-3">
-                          <Badge tone={row.action === "add" ? "ok" : "warn"}>{row.action}</Badge>
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <StatusPill status={row.status} />
-                        </td>
-                        <td className="aui-mono py-2.5 pr-3 text-ds-muted">
-                          {row.audience_id.slice(0, 12)}…
-                        </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                          {formatCount(row.attempts)}
-                        </td>
-                        <td className="max-w-xs py-2.5 pr-3 text-ds-muted">
-                          {row.last_error ?? "-"}
-                        </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
-                          {formatTimestamp(row.updated_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs} onChanged={() => void loadAudiences()} onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
     </Tabs>
   );

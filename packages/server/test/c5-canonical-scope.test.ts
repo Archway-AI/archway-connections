@@ -21,7 +21,7 @@ const migrations = readMigrationFiles({ migrationsFolder: MIGRATIONS_DIR });
 const writers = "0048_canonical_scope_writers.sql";
 const priorSql = readFileSync(new URL("../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url), "utf8");
 const forwardSql = readFileSync(new URL("../migrations/0048_canonical_scope_writers.sql", import.meta.url), "utf8");
-const retirementSql = readFileSync(new URL("../migrations/0049_retire_legacy_scope_readers.sql", import.meta.url), "utf8");
+const retirementSql = readFileSync(new URL("../migrations/0049_retire_legacy_guc_readers.sql", import.meta.url), "utf8");
 const snapshot = readFileSync(new URL("../db/schema.sql", import.meta.url), "utf8");
 
 const sqlState = (expected: string) => (error: unknown) =>
@@ -103,7 +103,7 @@ it("C6 preserves all eleven routines through immediate, deferred and repeated CD
   }
 });
 
-it("C6 upgrades populated 0047 through 0048 and preserves definitions on retry and delayed CDP", async t => {
+it("C6 rolls back failed 0048 and 0049 upgrades and preserves data and scope on retry and deferred CDP", async t => {
   const db = await createTestDb({ migrationsFolder: through(t, "0047") });
   t.after(() => db.drop());
   const owner = db.runtimePool;
@@ -189,7 +189,7 @@ it("C6 upgrades populated 0047 through 0048 and preserves definitions on retry a
   const c5Ledger = await ledger();
   assert.equal(c5Ledger.length, journal.entries.length - 1);
   const failedRetirement = through(t, "0049");
-  writeFileSync(join(failedRetirement, "0049_retire_legacy_scope_readers.sql"),
+  writeFileSync(join(failedRetirement, "0049_retire_legacy_guc_readers.sql"),
     retirementSql + "\n--> statement-breakpoint\nSELECT 1/0;");
   await assert.rejects(runMigrations(db.runtimeDb, failedRetirement), sqlState("22012"));
   assert.deepEqual(await catalog(db), c5);

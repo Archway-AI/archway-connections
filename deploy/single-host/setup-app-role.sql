@@ -3,8 +3,8 @@
 -- Purpose:
 --   Separate schema ownership/migrations (owner role) from:
 --     1. `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`): ordinary workspace-scoped HTTP API
---        traffic. C5 writers bind `app.workspace_id` with `app.system_scope = '0'` locally.
---        Readers accept both canonical and legacy keys until Step 6.
+--        traffic. Bind `app.workspace_id` with `app.system_scope = '0'` locally.
+--        Starting with migration 0049, both scope readers use only canonical keys.
 --        EXPLICITLY DENIED cross-workspace system scope (`public.archway_is_system_scope()` returns
 --        `false` even if `connections_runtime` executes `SET LOCAL app.system_scope = '1'`).
 --        Pre-auth lookups run strictly through narrow `SECURITY DEFINER` lookup functions.
@@ -65,6 +65,12 @@ BEGIN
     END IF;
   END LOOP;
 
+  -- PUBLIC receives TEMP by default; removing only the login grants is insufficient.
+  EXECUTE format(
+    'REVOKE TEMP ON DATABASE %I FROM PUBLIC, connections_runtime, connections_worker',
+    current_database()
+  );
+
   -- Strictly prohibit privilege escalation between the ordinary API role and the worker role.
   IF pg_has_role('connections_runtime', 'connections_worker', 'MEMBER') THEN
     REVOKE connections_worker FROM connections_runtime;
@@ -105,6 +111,8 @@ BEGIN
       FROM pg_views
       WHERE schemaname = 'public'
     LOOP
+      -- Table defaults also apply to views created after an earlier setup run.
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I', rec.viewname, target_role);
       EXECUTE format('GRANT SELECT ON public.%I TO %I', rec.viewname, target_role);
     END LOOP;
 

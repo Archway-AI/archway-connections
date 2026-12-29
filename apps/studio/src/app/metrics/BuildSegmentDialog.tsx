@@ -1,8 +1,9 @@
 "use client";
 
+import { eventLabel } from "../../lib/format.ts";
 import { useState } from "react";
 import Link from "next/link";
-import { Button, Input } from "@archwayai/ui/ui";
+import { DialogFooter, Button, Input } from "@archwayai/ui/ui";
 import {
   metricSegmentIr,
   type MetricEntry,
@@ -78,17 +79,18 @@ export function BuildSegmentDialog({
 
   return (
     <Modal
+      width="max-w-[560px]"
       open
       onClose={onClose}
-      title={`Build segment from ${metric.event_name}`}
-      description="Save an audience of profiles that did this event enough times in a recent window."
+      title={`Build a group from ${eventLabel(metric.event_name)}`}
+      description="People who did this enough times in the last days are in the group."
     >
       {created ? (
         <div className="space-y-3">
           <p role="status" className="rounded-ds-sm border border-ds-ok/40 bg-ds-ok-soft px-3 py-2 text-xs text-ds-foreground">
-            Saved audience &quot;{created.name}&quot; ({created.portability_tier}).
+            Saved group &quot;{created.name}&quot; ({created.portability_tier}).
           </p>
-          <div className="flex justify-end gap-2">
+          <DialogFooter>
             <Button variant="secondary" size="sm" onClick={onClose}>
               Close
             </Button>
@@ -96,9 +98,9 @@ export function BuildSegmentDialog({
               href="/audiences"
               className="inline-flex h-8 items-center rounded-ds-sm bg-ds-accent px-3 text-xs font-medium text-ds-on-accent"
             >
-              View audiences
+              View groups
             </Link>
-          </div>
+          </DialogFooter>
         </div>
       ) : (
         <form
@@ -108,28 +110,28 @@ export function BuildSegmentDialog({
             void submit();
           }}
         >
-          <Field label="Audience name" htmlFor="seg-name">
+          <Field label="Group name" htmlFor="seg-name">
             <Input id="seg-name" value={name} maxLength={128} onChange={(e) => setName(e.target.value)} />
           </Field>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field
-              label={aggregate ? `Minimum ${aggregate} of ${field || "property"}` : "Minimum count"}
-              htmlFor="seg-min"
+              label={aggregate ? `Minimum ${aggregate} of ${field || "property"}` : "At least"}
+              htmlFor="seg-min" hint="Zero or more"
             >
               <Input id="seg-min" inputMode="decimal" value={minCount} onChange={(e) => setMinCount(e.target.value)} />
             </Field>
-            <Field label="Within the last N days" htmlFor="seg-days">
+            <Field label="In the last (days)" htmlFor="seg-days" hint="1 to 365 days">
               <Input id="seg-days" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} />
             </Field>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Aggregate (optional)" htmlFor="seg-aggregate" hint="Default is the number of events.">
+            <Field label="Count or total" htmlFor="seg-aggregate">
               <NativeSelect
                 id="seg-aggregate"
                 value={aggregate ?? ""}
                 onChange={(e) => setAggregate(aggregateFrom(e.target.value))}
               >
-                <option value="">Count of events</option>
+                <option value="">Count events</option>
                 {AGGREGATES.map((a) => (
                   <option key={a} value={a} disabled={numericKeys.length === 0}>
                     {a} of a property
@@ -140,14 +142,14 @@ export function BuildSegmentDialog({
             <Field
               label="Numeric property"
               htmlFor="seg-field"
-              hint={numericKeys.length === 0 ? "No number-typed properties were seen in the sample." : undefined}
             >
               <NativeSelect
                 id="seg-field"
-                value={field}
+                value={aggregate ? field : ""}
                 disabled={aggregate === null}
                 onChange={(e) => setField(e.target.value)}
               >
+                <option value="" disabled>Used for a numeric measure</option>
                 {numericKeys.map((k) => (
                   <option key={k} value={k}>
                     {k}
@@ -163,15 +165,15 @@ export function BuildSegmentDialog({
               ))}
             </ul>
           ) : null}
-          <ErrorAlert message={action.error} />
-          <div className="flex justify-end gap-2">
+          <ErrorAlert code={action.code} message={action.error} />
+          <DialogFooter>
             <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" disabled={action.pending}>
-              {action.pending ? "Saving…" : "Save segment"}
+              {action.pending ? "Saving…" : "Save group"}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
       )}
     </Modal>

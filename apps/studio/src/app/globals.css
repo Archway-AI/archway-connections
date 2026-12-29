@@ -12,34 +12,10 @@
   --font-geist-mono: "Geist Mono Variable";
 }
 
-/* Archway New v3 Warm Stone (light) contrast refinement */
-:root,
-[data-ds-theme="archway"] {
-  --ds-dim: #5e5955;
+:root {
   --ds-font-sans: var(--font-instrument-sans), "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
   --ds-font-display: var(--ds-font-sans);
   --ds-font-mono: var(--font-geist-mono), "Geist Mono", ui-monospace, SFMono-Regular, monospace;
-}
-
-/* Archway New v3 Obsidian / Carbon (dark) — never invert Warm Stone into dark mode */
-[data-ds-mode="dark"] {
-  --ds-ground: #09090b;
-  --ds-background: #09090b;
-  --ds-rail: #111114;
-  --ds-fill: #111114;
-  --ds-card: #16161a;
-  --ds-surface: #16161a;
-  --ds-overlay: #1a1a1f;
-  --ds-subtle: #1c1c21;
-  --ds-surface-strong: #1c1c21;
-  --ds-hover: #24242b;
-  --ds-foreground: #fafaf9;
-  --ds-muted: #d4d4d8;
-  --ds-dim: #a1a1aa;
-  --ds-line: rgb(250 250 249 / 0.1);
-  --ds-line-soft: rgb(250 250 249 / 0.06);
-  --ds-line-strong: #70707a;
-  --ds-on-brand: #09090b;
 }
 
 html,
@@ -50,16 +26,192 @@ body {
   color: var(--ds-foreground);
   font-family: var(--ds-font-sans);
   -webkit-font-smoothing: antialiased;
-  overflow-x: clip;
 }
 
-.aui-shell__main {
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: clip;
-}
-
-/* A click on the page moves focus to <main>. The next key press then drew a ring around the whole page. */
-.aui-frame__main:focus-visible {
+[data-studio-input='pointer'] [data-slot='tabs-trigger']:focus,
+[data-slot='tabs-trigger']:focus:not(:focus-visible) {
   outline: none;
+}
+
+textarea {
+  resize: none;
+}
+textarea:not([aria-invalid="true"]):not(:focus) {
+  border-color: var(--ds-muted);
+}
+
+[data-slot='metric-strip'] dd:last-child:not(:has(span)) {
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
+}
+
+.aui-table:is([aria-label='Sources'], [aria-label='Destinations'], [aria-label='Received events']),
+.profile-events .aui-table[aria-label='Recent events'] {
+  th {
+    font-weight: 500;
+    color: var(--ds-muted);
+  }
+}
+
+@media (min-width: 48rem) {
+  .aui-table[aria-label='Destinations'] td {
+    height: 3.75rem;
+  }
+
+  .profile-events .aui-table[aria-label='Recent events'] td {
+    height: 3.5rem;
+    padding-inline: 1.25rem;
+  }
+
+  .profile-events .aui-table[aria-label='Recent events'] th {
+    padding-inline: 1.25rem;
+  }
+}
+
+.profile-events .aui-table[aria-label='Recent events'] td:nth-child(2) {
+  color: var(--ds-muted);
+}
+
+@media (min-width: 48rem) {
+  .aui-table:is([aria-label='Observed events'], [aria-label='Ad clicks on orders'], [aria-label='Recent events'], [aria-label='Recent event sample'], [aria-label='Events']) td {
+    height: 3rem;
+  }
+}
+
+.aui-table:is([aria-label='Observed events'], [aria-label='Recent events']) [data-slot='table-open'] {
+  font-weight: 400;
+}
+
+@media (min-width: 48rem) {
+  .aui-table[aria-label='Warehouse syncs'] td {
+    height: 3.5rem;
+  }
+
+  .aui-table[aria-label='People'] td {
+    height: 3.75rem;
+  }
+
+  .aui-table[aria-label='Received events'] td {
+    height: 2.75rem;
+  }
+}
+
+.activity-stream input[type='search']:not(:focus) {
+  border-color: var(--ds-line);
+  font-size: 0.8125rem;
+}
+
+.activity-stream .aui-table th {
+  font-weight: 500;
+}
+
+.activity-stream .aui-table td:nth-child(2),
+.activity-stream .aui-table td:nth-child(3) {
+  color: var(--ds-muted);
+}
+
+@media (width < 40rem) {
+  .activity-stream .aui-table [data-phone='state'] {
+    grid-row: 1 / 3;
+    align-self: center;
+    width: 6rem;
+    text-align: left;
+  }
+}
+
+[data-slot='empty-state'] > p {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+.overview-volume .aui-chart__axis {
+  display: none;
+}
+
+/* Share the title track with the desktop panel, even when the actions wrap. */
+@media (min-width: 48rem) {
+  .aui-frame:has([data-split-page]):has(> dialog.aui-side-panel[open]) {
+    --panel-width: min(23.75rem, 38vw);
+    grid-template-columns: var(--aui-frame-column) minmax(0, 1fr) var(--panel-width);
+    grid-template-rows: auto auto auto auto auto 1fr;
+
+    > .aui-frame__column {
+      grid-row: 2 / -1;
+    }
+
+    > .aui-frame__main {
+      grid-row: 2 / -1;
+      grid-template-rows: subgrid;
+    }
+
+    > .aui-frame__main::before {
+      height: var(--aui-frame-gap);
+    }
+
+    .aui-frame__heading {
+      width: calc(100% + var(--panel-width));
+    }
+
+    > dialog.aui-side-panel {
+      grid-row: 3 / -1;
+      height: calc(100dvh - var(--aui-frame-bar-h) - 3.5rem - var(--test-inset, 0px));
+    }
+  }
+}
+
+@media (min-width: 68rem) {
+  .aui-frame:has([data-split-page]) > dialog.aui-side-panel:has(.test-setup),
+  .aui-frame:has([data-mapping-feedback]) > dialog.aui-side-panel {
+    --test-inset: 5rem;
+    margin: var(--test-inset) 1.75rem 0 0;
+    width: calc(100% - 1.75rem);
+    border: 1px solid var(--ds-line);
+    border-radius: var(--ds-radius-md);
+  }
+}
+
+@media (width < 40rem) {
+  .event-catalog thead {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .event-catalog tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  .event-catalog tbody td {
+    height: auto;
+    padding: 4px 8px;
+  }
+}
+
+@media (width < 40rem) {
+  .aui-frame__main:has([data-source-settings]) .aui-frame__heading {
+    position: sticky;
+    top: var(--aui-frame-bar-now);
+    z-index: 2;
+    background: var(--ds-ground);
+  }
+
+  .activity-stream input[type='search']:not(:focus) {
+    font-size: 0.875rem;
+  }
+
+  .aui-table[aria-label='Group syncs'] td[data-phone='actions'] {
+    grid-area: auto / 1 / auto / -1;
+    margin: 0.25rem 0 0;
+  }
+}
+
+.source-placeholders .aui-table__skeleton:nth-of-type(3n + 2) span:nth-child(2) {
+  width: min(10rem, 60%);
+}
+
+.source-placeholders .aui-table__skeleton:nth-of-type(3n) span:nth-child(2) {
+  width: min(12rem, 70%);
 }

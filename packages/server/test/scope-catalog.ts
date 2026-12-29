@@ -18,7 +18,7 @@ WITH definitions AS (
    WHERE c.relkind IN ('v','m') AND n.nspname NOT IN ('pg_catalog','information_schema')
 )
 SELECT kind, object_name FROM definitions
- WHERE body ~* '(archway[.](workspace_id|system_scope)|app[.](current_org_id|current_user_id|tenant_id|current_tenant_id))'
+ WHERE body ~* '(archway[.](workspace_id|system_scope)|app[.](current_org_id|current_user_id|tenant_id|current_tenant_id|worker_bypass))'
  ORDER BY 1,2
   `);
   assert.deepEqual(result.rows, []);

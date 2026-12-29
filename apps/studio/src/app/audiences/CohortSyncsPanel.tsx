@@ -1,21 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Pencil, Pause, Play, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
+import { StatusPill } from "../../components/StatusPill.tsx";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, LockKeyhole, Users } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
+import { MoreActions } from "../../components/MoreActions.tsx";
 import {
   Badge,
   Button,
+  DataTable,
   Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
+  MetricStrip,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   EmptyState,
 } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { formatCount, formatRelativeTime } from "../../lib/format.ts";
+import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import {
-  cohortAdapter,
+  serviceName,
   type CohortSyncRecord,
   type CohortSyncsResponse,
 } from "../../lib/cdp-types.ts";
@@ -29,44 +33,45 @@ import { KlaviyoListComparison } from "./KlaviyoListComparison.tsx";
 import { CohortSyncDialog } from "./CohortSyncDialog.tsx";
 import {
   ConfirmDialog,
-  describeJson,
   ErrorAlert,
-  isPlainRecord,
-  Modal,
   ReadOnlyBanner,
   WriteButton,
 } from "./write-ui.tsx";
+
+interface RunResult {
+  readonly delivered: number;
+  readonly pending: number;
+  readonly dead_letter: number;
+}
+
+function syncInterval(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes < 1) return "—";
+  if (minutes % 1440 === 0) return minutes === 1440 ? "Every day" : `Every ${formatCount(minutes / 1440)} days`;
+  if (minutes % 60 === 0) return minutes === 60 ? "Every hour" : `Every ${formatCount(minutes / 60)} hours`;
+  return `Every ${formatCount(minutes)} min`;
+}
 
 type Dialog =
   | { readonly kind: "create" }
   | { readonly kind: "edit"; readonly sync: CohortSyncRecord }
   | { readonly kind: "pause"; readonly sync: CohortSyncRecord }
   | { readonly kind: "delete"; readonly sync: CohortSyncRecord }
-  | { readonly kind: "run"; readonly sync: CohortSyncRecord; readonly result: Readonly<Record<string, unknown>> };
+  | { readonly kind: "run"; readonly sync: CohortSyncRecord; readonly result: RunResult };
 
-function deleteFailureMessage(err: unknown): string {
-  if (err instanceof StudioWriteError && err.status === 409 && err.code === "drain_required") {
-    const detail = err.body && typeof err.body["detail"] === "string" ? ` ${err.body["detail"]}` : "";
-    return `This sync still has members downstream, so it cannot be deleted yet. Pause it and wait for the removals to drain from the outbox, then delete it.${detail}`;
-  }
-  return errorText(err);
-}
-
-export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => void }) {
-  const { fetchJson, activeWorkspaceId } = useStudio();
-  const access = useStudioWriteAccess();
+export function useCohortSyncs() {
+  const { fetchJson } = useStudio();
   const [data, setData] = useState<CohortSyncsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [rowError, setRowError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setData(await fetchJson<CohortSyncsResponse>("/api/studio/audience-syncs"));
+      const next = await fetchJson<CohortSyncsResponse>("/api/studio/audience-syncs");
+      if (!Array.isArray(next?.syncs) || !Array.isArray(next.audiences)) {
+        throw new Error("Could not load group syncs.");
+      }
+      setData(next);
     } catch (err) {
       setError(errorText(err, "Failed to load cohort syncs."));
     } finally {
@@ -78,34 +83,61 @@ export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => voi
     void load();
   }, [load]);
 
+  return { data, error, loading, load };
+}
+
+export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
+  readonly onChanged?: () => void;
+  readonly onOpenGroups: () => void;
+  readonly syncsState: ReturnType<typeof useCohortSyncs>;
+}) {
+  const { data, error, loading, load } = syncsState;
+  const { activeWorkspaceId } = useStudio();
+  const access = useStudioWriteAccess();
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
+  const busy = useRef(new Set<string>());
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [menuId, setMenuId] = useState<string | null>(null);
+
   const changed = () => {
     void load();
     onChanged?.();
   };
 
   const audienceName = (id: string): string =>
-    data?.audiences.find((a) => a.audience_id === id)?.name ?? `${id.slice(0, 8)}…`;
+    data?.audiences.find((a) => a.audience_id === id)?.name ?? "Unknown group";
+
+  const start = (id: string) => {
+    if (busy.current.has(id)) return false;
+    busy.current.add(id);
+    setBusyIds(new Set(busy.current));
+    setRowErrors((current) => ({ ...current, [id]: "" }));
+    return true;
+  };
+  const finish = (id: string) => {
+    busy.current.delete(id);
+    setBusyIds(new Set(busy.current));
+  };
 
   const runNow = async (sync: CohortSyncRecord) => {
-    setBusyId(sync.sync_id);
-    setRowError(null);
+    if (!start(sync.sync_id)) return;
     try {
-      const result = await cdpWrite<Readonly<Record<string, unknown>>>(
+      const result = await cdpWrite<RunResult>(
         `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/run`,
         { method: "POST", workspaceId: activeWorkspaceId },
       );
       setDialog({ kind: "run", sync, result });
       changed();
     } catch (err) {
-      setRowError(`Run now failed for ${sync.name}: ${errorText(err)}`);
+      setRowErrors((current) => ({ ...current, [sync.sync_id]: `Run now failed: ${errorText(err)}` }));
     } finally {
-      setBusyId(null);
+      finish(sync.sync_id);
     }
   };
 
   const resume = async (sync: CohortSyncRecord) => {
-    setBusyId(sync.sync_id);
-    setRowError(null);
+    if (!start(sync.sync_id)) return;
     try {
       await cdpWrite(`/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}`, {
         method: "PATCH",
@@ -114,167 +146,88 @@ export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => voi
       });
       changed();
     } catch (err) {
-      setRowError(`Resume failed for ${sync.name}: ${errorText(err)}`);
+      setRowErrors((current) => ({ ...current, [sync.sync_id]: `Resume failed: ${errorText(err)}` }));
     } finally {
-      setBusyId(null);
+      finish(sync.sync_id);
     }
   };
 
   const syncs = data?.syncs ?? [];
 
+  const noGroups = data !== null && data.audiences.length === 0;
   return (
-    <Card>
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-        <div>
-          <CardTitle>Cohort syncs</CardTitle>
-          <CardDescription>
-            Keep ad platforms, CRMs and webhooks in step with an audience&apos;s members.
-          </CardDescription>
-        </div>
-        <div className="flex gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => void load()}
-            disabled={loading}
-            className="gap-1.5"
-          >
-            <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>Reload</span>
-          </Button>
-          <WriteButton
-            canWrite={access.canWrite}
-            variant="primary"
-            size="sm"
-            className="gap-1.5"
-            onClick={() => setDialog({ kind: "create" })}
-          >
-            <Plus className="size-3.5" aria-hidden="true" />
-            <span>New cohort sync</span>
-          </WriteButton>
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
-        <ErrorAlert message={error ?? rowError ?? access.error} />
-        {!loading && syncs.length === 0 ? (
-          <EmptyState
-            title="No cohort syncs yet"
-            description="Create a sync to push an audience to Meta, Google, TikTok, HubSpot, Klaviyo or a signed webhook."
-          />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[56rem] text-left text-xs">
-              <thead>
-                <tr className="border-b border-ds-line text-ds-muted">
-                  <th className="py-2 pr-3 font-medium">Name</th>
-                  <th className="py-2 pr-3 font-medium">Audience</th>
-                  <th className="py-2 pr-3 font-medium">Destination</th>
-                  <th className="py-2 pr-3 font-medium">Status</th>
-                  <th className="py-2 pr-3 text-right font-medium">Schedule</th>
-                  <th className="py-2 pr-3 text-right font-medium">Last synced</th>
-                  <th className="py-2 pr-3 text-right font-medium">Generation</th>
-                  <th className="py-2 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-ds-line-soft">
-                {syncs.map((sync) => {
-                  const busy = busyId === sync.sync_id;
-                  return (
-                    <tr key={sync.sync_id}>
-                      <td className="py-2.5 pr-3">
-                        <div className="font-medium text-ds-foreground">{sync.name}</div>
-                        <div className="aui-mono text-[0.6875rem] text-ds-muted">
-                          {sync.sync_id.slice(0, 8)}…
-                        </div>
-                        {sync.destination_type === "klaviyo_list" && (
-                          <KlaviyoListComparison sync={sync} disabled={busy || loading} />
-                        )}
-                      </td>
-                      <td className="py-2.5 pr-3 text-ds-foreground">{audienceName(sync.audience_id)}</td>
-                      <td className="py-2.5 pr-3 text-ds-muted">
-                        {cohortAdapter(sync.destination_type)?.label ?? sync.destination_type}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <Badge tone={sync.enabled ? "ok" : "neutral"}>
-                          {sync.enabled ? "Enabled" : "Paused"}
-                        </Badge>
-                      </td>
-                      <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                        every {formatCount(sync.schedule_minutes)} min
-                      </td>
-                      <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
-                        {formatRelativeTime(sync.last_synced_at)}
-                      </td>
-                      <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                        {formatCount(sync.last_generation)}
-                      </td>
-                      <td className="py-2.5 text-right">
-                        <div className="flex flex-wrap justify-end gap-1">
-                          <WriteButton
-                            canWrite={access.canWrite}
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            aria-label={`Edit ${sync.name}`}
-                            onClick={() => setDialog({ kind: "edit", sync })}
-                          >
-                            <Pencil className="size-3.5" aria-hidden="true" />
-                          </WriteButton>
-                          {sync.enabled ? (
-                            <WriteButton
-                              canWrite={access.canWrite}
-                              variant="ghost"
-                              size="sm"
-                              disabled={busy}
-                              aria-label={`Pause ${sync.name}`}
-                              onClick={() => setDialog({ kind: "pause", sync })}
-                            >
-                              <Pause className="size-3.5" aria-hidden="true" />
-                            </WriteButton>
-                          ) : (
-                            <WriteButton
-                              canWrite={access.canWrite}
-                              variant="ghost"
-                              size="sm"
-                              disabled={busy}
-                              aria-label={`Resume ${sync.name}`}
-                              onClick={() => void resume(sync)}
-                            >
-                              <Play className="size-3.5" aria-hidden="true" />
-                            </WriteButton>
-                          )}
-                          <WriteButton
-                            canWrite={access.canWrite}
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            aria-label={`Run ${sync.name} now`}
-                            onClick={() => void runNow(sync)}
-                          >
-                            <Zap className="size-3.5" aria-hidden="true" />
-                            <span className="ml-1">{busy ? "Running…" : "Run now"}</span>
-                          </WriteButton>
-                          <WriteButton
-                            canWrite={access.canWrite}
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy}
-                            aria-label={`Delete ${sync.name}`}
-                            onClick={() => setDialog({ kind: "delete", sync })}
-                          >
-                            <Trash2 className="size-3.5 text-ds-danger" aria-hidden="true" />
-                          </WriteButton>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </CardContent>
+    <div className={`grid min-w-0 gap-4 ${Object.values(rowErrors).some(Boolean) ? "md:[--aui-table-actions-width:22%]" : ""}`}>
+      <PageActions>
+        {!noGroups && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={() => void load()} refreshing={loading} />}
+        <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={loading || !data?.audiences.length}
+          onClick={() => setDialog({ kind: "create" })}>
+          {(noGroups || !access.canWrite) && <LockKeyhole aria-hidden="true" className="size-3.5" />}
+          New sync
+        </WriteButton>
+      </PageActions>
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ErrorAlert message={access.error ?? (data ? error : null)} />
+      {!loading && noGroups && !syncs.length && !error ? (
+        <EmptyState icon={<Users aria-hidden="true" />} title="No groups to sync"
+          description="Save a group before creating a sync." primaryLabel="Open groups" onPrimary={onOpenGroups} />
+      ) : (
+        <DataTable<CohortSyncRecord>
+          label="Group syncs"
+          rows={syncs}
+          rowId={(sync) => sync.sync_id}
+          state={loading && !data ? "loading" : error && !data ? "failed" : "ready"}
+          loadingRows={3}
+          onRetry={load}
+          message={error ?? undefined}
+          columns={[
+            { id: "name", label: "Sync", width: "23%", phone: "primary", cell: (sync) => {
+            const pending = busyIds.has(sync.sync_id);
+            const pick = (next: Dialog) => { setMenuId(null); setDialog(next); };
+            return (
+              <>
+                <Popover open={menuId === sync.sync_id} onOpenChange={(open) => setMenuId(open ? sync.sync_id : null)}>
+                  <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
+                  <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
+                    <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
+                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || loading} />}
+                    {access.canWrite && <>
+                    <Button variant="ghost" size="sm" onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
+                    {sync.enabled ? (
+                      <Button variant="ghost" size="sm" onClick={() => pick({ kind: "pause", sync })}>Pause</Button>
+                    ) : (
+                      <Button variant="ghost" size="sm" onClick={() => { setMenuId(null); void runNow(sync); }}>Run now</Button>
+                    )}
+                    <Button variant="ghost" size="sm" onClick={() => pick({ kind: "delete", sync })}>Delete</Button>
+                    </>}
+                  </PopoverContent>
+                </Popover>
+              </>
+            );
+          } },
+            { id: "group", label: "Group", width: "16%", phone: "secondary", cell: (sync) => <span className="block max-w-[12rem] truncate" title={audienceName(sync.audience_id)} tabIndex={0}>{audienceName(sync.audience_id)}</span> },
+            { id: "destination", label: "Sends to", cell: (sync) => serviceName(sync.destination_type) },
+            { id: "schedule", label: "How often", phone: "extra", cell: (sync) => syncInterval(sync.schedule_minutes) },
+            { id: "last", label: "Last sync", phone: "value", cell: (sync) => formatRelativeTime(sync.last_synced_at) },
+            { id: "status", label: "Status", phone: "state", cell: (sync) =>
+              <Badge tone={sync.enabled ? "ok" : "idle"}>{sync.enabled ? "On" : "Paused"}</Badge> },
+          ]}
+          rowActions={(sync) => {
+            const pending = busyIds.has(sync.sync_id);
+            return (
+              <div className="grid w-full gap-2 sm:justify-items-end">
+                {rowErrors[sync.sync_id] && <p role="alert" className="rounded-ds-sm border border-ds-line p-2 text-left text-sm whitespace-normal">
+                  <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
+                  {rowErrors[sync.sync_id]}
+                </p>}
+                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending}
+                  onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
+                  {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
+                </Button>}
+              </div>
+            );
+          }}
+        />
+      )}
 
       {dialog?.kind === "create" || dialog?.kind === "edit" ? (
         <CohortSyncDialog
@@ -294,10 +247,9 @@ export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => voi
         <ConfirmDialog
           open
           onClose={() => setDialog(null)}
-          title={`Pause ${dialog.sync.name}?`}
-          description="Pausing removes this audience's current members from the destination. They are added back when you resume the sync."
+          title={`Pause ${dialog.sync.name} to ${serviceName(dialog.sync.destination_type)}?`}
+          description={`Pausing removes current group members from ${serviceName(dialog.sync.destination_type)}. Resume adds them back.`}
           confirmLabel="Pause sync"
-          destructive
           onConfirm={async () => {
             await cdpWrite(`/api/studio/audience-syncs/${encodeURIComponent(dialog.sync.sync_id)}`, {
               method: "PATCH",
@@ -319,30 +271,28 @@ export function CohortSyncsPanel({ onChanged }: { readonly onChanged?: () => voi
       ) : null}
 
       {dialog?.kind === "run" ? (
-        <Modal
-          open
-          onClose={() => setDialog(null)}
-          title={`Run summary for ${dialog.sync.name}`}
-          description="The result of the run you just started."
-        >
-          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
-            {Object.entries(dialog.result).map(([key, value]) => (
-              <div key={key} className="contents">
-                <dt className="text-ds-muted">{key}</dt>
-                <dd className="aui-mono break-all text-ds-foreground">
-                  {isPlainRecord(value) || Array.isArray(value) ? describeJson(value, 200) : String(value)}
-                </dd>
-              </div>
-            ))}
-          </dl>
-          <div className="flex justify-end">
-            <Button variant="primary" size="sm" onClick={() => setDialog(null)}>
-              Close
-            </Button>
-          </div>
-        </Modal>
+        <section className="grid gap-3" aria-live="polite">
+          <h2 className="sr-only">Run summary for {dialog.sync.name}</h2>
+          <MetricStrip label="Run result" items={[
+            { label: "Sent in this run", value: formatCount(dialog.result.delivered) },
+            { label: "Waiting", value: formatCount(dialog.result.pending) },
+            { label: "Failed for good", value: formatCount(dialog.result.dead_letter) },
+          ]} />
+          {data?.outbox && <Card><DataTable label="Membership changes"
+            rows={data.outbox.rows.filter((row) => row["sync_id"] === dialog.sync.sync_id)}
+            rowId={(row) => String(row["id"])}
+            columns={[
+              { id: "action", label: "Membership change", phone: "primary", cell: (row) => row["action"] === "add" ? "Added" : row["action"] === "remove" ? "Removed" : "—" },
+              { id: "group", label: "Group", phone: "secondary", cell: () => audienceName(dialog.sync.audience_id) },
+              { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={String(row["status"] ?? "—")} label={row["status"] === "delivered" ? "Accepted" : undefined} /> },
+              { id: "tries", label: "Tries", cell: (row) => typeof row["attempts"] === "number" ? formatCount(row["attempts"]) : "—" },
+              { id: "error", label: "Last error", cell: (row) => String(row["last_error"] ?? "—") },
+              { id: "time", label: "Updated", phone: "value", cell: (row) => formatTimestamp(String(row["updated_at"] ?? "")) },
+            ]} />
+          <p className="aui-table__footer">Across all syncs · {formatCount(data.outbox.counts.pending)} waiting · {formatCount(data.outbox.counts.leased)} being sent · {formatCount(data.outbox.counts.delivered)} accepted</p></Card>}
+        </section>
       ) : null}
-    </Card>
+    </div>
   );
 }
 
@@ -357,13 +307,18 @@ function DeleteSyncDialog({
   readonly onClose: () => void;
   readonly onDeleted: () => void;
 }) {
+  const [blocked, setBlocked] = useState(false);
   return (
     <ConfirmDialog
       open
       onClose={onClose}
-      title={`Delete ${sync.name}?`}
-      description="Deleting a sync stops all deliveries to this destination. This cannot be undone."
+      title={`Delete ${sync.name} to ${serviceName(sync.destination_type)}?`}
+      description="Pause the sync and let pending membership removals finish before deleting. Deleting stops future deliveries and cannot be undone."
       confirmLabel="Delete sync"
+      cancelLabel={blocked ? "Cancel" : "Keep sync"}
+      blockedLabel="Members still synced"
+      reasonLabel="Reason"
+      blocked={blocked}
       destructive
       requireReason
       onConfirm={async (reason) => {
@@ -374,7 +329,11 @@ function DeleteSyncDialog({
             reason,
           });
         } catch (err) {
-          throw new Error(deleteFailureMessage(err), { cause: err });
+          if (err instanceof StudioWriteError && err.status === 409 && err.code === "drain_required") {
+            setBlocked(true);
+            throw new Error(`${serviceName(sync.destination_type)} still has members from this sync.`, { cause: err });
+          }
+          throw err;
         }
         onDeleted();
       }}

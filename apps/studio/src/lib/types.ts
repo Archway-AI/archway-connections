@@ -218,11 +218,21 @@ export interface SourceHourlyBucket {
   readonly order: number;
 }
 
+export interface SourceEventCount {
+  readonly label: string;
+  readonly received: number | null;
+  readonly did_not_match: number | null;
+  readonly last_received_at: string | null;
+}
+
 export interface SourceMetricsResponse {
   readonly source_id: string;
   readonly window_hours: number;
   readonly total_24h: number;
   readonly hourly_24h: readonly SourceHourlyBucket[];
+  readonly did_not_match?: number;
+  readonly by_name?: readonly SourceEventCount[];
+  readonly by_type?: readonly SourceEventCount[];
 }
 
 export interface DestinationHourlyBucket {
@@ -305,6 +315,7 @@ export interface DeliveryLogResponse {
 }
 
 export interface ProfileSummary {
+  readonly identity_count?: number;
   readonly profile_id: string;
   readonly collection: string;
   readonly attributes: Readonly<Record<string, unknown>>;
@@ -554,6 +565,7 @@ export interface AudiencesResponse {
   readonly audiences: readonly AudienceRecord[];
   readonly lists: readonly StaticListRecord[];
   readonly journeys: readonly JourneyRecord[];
+  readonly journeysUnavailable?: boolean;
   readonly cohort_outbox: CohortOutboxResponse | null;
 }
 
@@ -659,12 +671,16 @@ export interface OrderAttributionRow {
   readonly received_at: string;
 }
 
+type GraphFields = Readonly<Record<string, { readonly sensitivity?: string | undefined }>>;
+
 export interface DataGraphSnapshot {
   readonly version: number;
   readonly isDefault: boolean;
   readonly graph: {
     readonly parentModel?: string | undefined;
-    readonly models?: Readonly<Record<string, unknown>> | undefined;
+    readonly models?: Readonly<Record<string, { readonly columns?: GraphFields }>> | undefined;
+    readonly traits?: GraphFields | undefined;
+    readonly eventProperties?: GraphFields | undefined;
     readonly relations?: readonly unknown[] | undefined;
   };
 }

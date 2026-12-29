@@ -16,7 +16,7 @@
     "@archwayai/connections-server": "workspace:*",
     "@archwayai/connections-spec": "workspace:*",
     "@archwayai/console-kit": "0.1.1",
-    "@archwayai/ui": "0.14.0",
+    "@archwayai/ui": "^0.15.0",
     "@fontsource-variable/geist-mono": "5.3.1",
     "@fontsource-variable/instrument-sans": "5.3.1",
     "@tailwindcss/postcss": "4.3.3",

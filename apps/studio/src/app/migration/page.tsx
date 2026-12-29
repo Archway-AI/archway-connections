@@ -71,21 +71,21 @@ function Comparison({ result }: { result: Preview }) {
         <h3 className="text-sm font-semibold">Current eligibility · {sample} recent {sample === 1 ? "event" : "events"}</h3>
         <p className="mt-1 text-xs text-ds-muted">Uses the latest consent decisions for up to 100 events. Withdrawing consent can change eligibility after delivery.</p>
       </div>
-      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-ds-md border border-ds-line bg-ds-line sm:grid-cols-4">
         {[
           ["Both routes", comparison.both],
           ["Segment only", comparison.segment_only],
           ["Klaviyo only", comparison.direct_only],
           ["Neither route", comparison.neither],
         ].map(([label, count]) => (
-          <div key={label} className="rounded-ds-sm border border-ds-line px-3 py-2">
+          <div key={label} className="bg-ds-card px-3 py-2">
             <dt className="text-xs text-ds-muted">{label}</dt>
             <dd className="text-lg font-semibold tabular-nums">{count}</dd>
           </div>
         ))}
       </dl>
       {(comparison.segment_only > 0 || comparison.direct_only > 0) && (
-        <p className="text-sm text-ds-muted">Some events qualify for only one route. Review their identity and integration settings in the debugger.</p>
+        <p className="text-sm text-ds-muted">Some events qualify for only one route. Review their identity and integration settings in Activity.</p>
       )}
       <p className="text-sm tabular-nums">
         Delivery history · Segment {segment.delivered ?? 0} · Klaviyo {direct.delivered ?? 0} · Dry runs {(segment.dry_run ?? 0) + (direct.dry_run ?? 0)} · Blocked by consent {(segment.blocked_consent ?? 0) + (direct.blocked_consent ?? 0)} · Open {unsettled}
@@ -200,9 +200,10 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
   const direct = configured && state.owner === "direct";
   const to = direct ? "segment" : "direct";
   return (
+    <>
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="min-w-0 flex-1">
           <CardTitle>{configured ? "Test delivery" : reviewing ? "Review Klaviyo mappings" : "Import Segment mappings"}</CardTitle>
           <CardDescription>
             {configured
@@ -280,8 +281,8 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
         {state?.state === "review" && (
           <>
             {state.projection.source === "segment" && (
-              <div className="space-y-2 rounded-ds-sm border border-ds-line p-3 text-sm">
-                <h3 className="font-semibold">Review field mappings</h3>
+              <div className="space-y-2 text-sm">
+                <h3 className="font-medium">Review field mappings</h3>
                 <p id="mapping-differences" className="text-ds-muted">
                   Only trigger settings carry over. Archway uses the user ID as Klaviyo’s external ID, maps product details to item fields and uses its own event ID for retries.
                 </p>
@@ -306,10 +307,12 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
             </div>
           </>
         )}
+      </CardContent>
+    </Card>
         {state?.state === "preview" && <Comparison result={state.result} />}
         {configured && (
           <div className="flex flex-wrap gap-2">
-            <Button variant={state.state === "preview" ? "secondary" : "primary"} disabled={busy} onClick={() => void request("preview", { to })}>
+            <Button variant="secondary" disabled={busy} onClick={() => void request("preview", { to })}>
               {direct ? "Preview rollback" : "Preview switch"}
             </Button>
             {state.state === "preview" && (
@@ -319,8 +322,7 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
             )}
           </div>
         )}
-      </CardContent>
-    </Card>
+    </>
   );
 }
 
@@ -343,10 +345,10 @@ export default function MigrationPage() {
   }, [fetchJson]);
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-5">
+    <div className="flex w-full min-w-0 max-w-3xl flex-col gap-5">
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>Website → Klaviyo</CardTitle>
             <Badge tone="warn">Test only</Badge>
           </div>
@@ -355,7 +357,7 @@ export default function MigrationPage() {
         <CardContent>
           {failed ? <p role="alert">Couldn’t load website sources. Reload this page to retry.</p>
             : sources === null ? <p>Loading sources…</p>
-            : !sources.length ? <p className="text-sm"><Link href="/sources" className="underline">Add a test Pixel</Link> with default consent set to Unknown.</p>
+            : !sources.length ? <p className="text-sm">No test Pixel is available. <Link href="/sources" className="underline">Add a test Pixel</Link> with default consent set to Unknown.</p>
             : <SelectField aria-label="Website source" value={selected} onValueChange={setSelected} options={sources.map(s => ({ value: s.id, label: s.name }))} className="w-full" />}
           {!canWrite && <p className="mt-2 text-xs text-ds-muted">You need an operator role to review and switch test routes.</p>}
         </CardContent>

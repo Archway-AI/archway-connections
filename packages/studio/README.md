@@ -1,6 +1,6 @@
 # @archwayai/connections-studio
 
-Zero-dependency Apache-2.0 operator Studio for Archway Connections. It is one self-contained HTML document with a fresh CSP nonce per response, and it talks only to the Connections Admin API on the same origin.
+Self-contained Apache-2.0 operator Studio for Archway Connections. It is one self-contained HTML document with a fresh CSP nonce per response, and it talks only to the Connections Admin API on the same origin.
 
 Five surfaces: live event inspector and order trace; destinations, money and replay; governance (tracking plans, violations, consent audit, erasures); the visual AudienceIR builder with lists and cohort sync; and the journey canvas with the 30-day virtual-clock simulator.
 

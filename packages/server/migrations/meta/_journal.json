@@ -307,7 +307,7 @@
       "idx": 43,
       "version": "7",
       "when": 1800072000000,
-      "tag": "0049_retire_legacy_scope_readers",
+      "tag": "0049_retire_legacy_guc_readers",
       "breakpoints": true
     }
   ]

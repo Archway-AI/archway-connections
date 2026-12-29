@@ -1,7 +1,7 @@
 {
   "name": "@archwayai/connections-studio",
   "version": "0.1.0",
-  "description": "Standalone, zero-dependency operator Studio for Archway Connections: live event inspector, order trace, destinations and money, governance, audiences and journeys, served as one CSP-nonce document.",
+  "description": "Standalone, self-contained operator Studio for Archway Connections: live event inspector, order trace, destinations and money, governance, audiences and journeys, served as one CSP-nonce document.",
   "keywords": [
     "archway",
     "connections",
@@ -29,6 +29,10 @@
     "LICENSE",
     "NOTICE"
   ],
+  "dependencies": {
+    "@archwayai/connections-links": "workspace:^",
+    "@archwayai/connections-spec": "workspace:^"
+  },
   "publishConfig": {
     "access": "public",
     "main": "./dist/index.js",

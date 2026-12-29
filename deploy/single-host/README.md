@@ -104,7 +104,7 @@ PostgreSQL 18 Row Level Security is enabled and forced across all workspace-scop
 3. **Migration `0026_compliance_certificates.sql`:** Enables and forces RLS on `compliance_erasure_certificates` and `compliance_erasure_fanout` and updates `public.archway_force_workspace_rls()` dynamically across every RLS-enabled `public` table.
 4. **Migration `0047_rls_helpers_and_worker_role.sql`:** Installs conflict-rejecting dual-GUC helpers `public.archway_workspace_id()` and `public.archway_is_system_scope()` (database-role gated to `connections_worker`, owner, or superuser — denying `connections_runtime`), narrow `SECURITY DEFINER` pre-auth lookup helpers, and upgrades all workspace policies to `(SELECT public.archway_workspace_id())` / `(SELECT public.archway_is_system_scope())`.
 5. **Migration `0048_canonical_scope_writers.sql`:** Replaces the nine pre-auth routines. They reject active legacy scope, including `archway.system_scope=0`.
-6. **Migration `0049_retire_legacy_scope_readers.sql`:** Replaces both primary readers with canonical-only readers and removes the legacy guards from the nine pre-auth routines.
+6. **Migration `0049_retire_legacy_guc_readers.sql`:** Replaces both primary readers with canonical-only readers and removes the legacy guards from the nine pre-auth routines.
 
 Before applying `0048`, follow the [deployment and rollback order](../../docs/database.md#deployment-and-rollback). Upgrade each warehouse to C0 and drain dual writers first. Before deploying this release or applying `0049`, obtain separate Step 6 approval and wait for the Step 5 writer rollback window to close. Pending migrations apply automatically.
 
@@ -113,6 +113,8 @@ Before applying `0048`, follow the [deployment and rollback order](../../docs/da
 - **Workspace scope:** `runWithWorkspaceScope` and `withWorkspaceScope` set only `app.workspace_id` to the workspace UUID and `app.system_scope` to `0` in the transaction. Use a clean connection. The scope writers reject nonblank legacy scope.
 - **System scope:** Authorized workers set `app.workspace_id` to an empty string and `app.system_scope` to `1` in the transaction. PostgreSQL denies system scope to `connections_runtime` even with the flag set.
 - **Role separation:** Keep schema ownership and migrations on the `connections` owner role, run HTTP API traffic as `connections_runtime`, and run background workers as `connections_worker` (both provisioned by `deploy/single-host/setup-app-role.sql` with DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+- **Database TEMP:** Role setup revokes `TEMP` on the database from `PUBLIC` and both Connections logins. The `PUBLIC` revocation affects every role using a shared database; other applications that need temporary tables require explicit grants to their own roles.
+- **Deferred CDP:** Run role setup again after applying CDP migrations to reconcile new views to `SELECT` only. PostgreSQL applies the future-table defaults to newly created views too, so the rerun removes their inherited write grants while retaining defaults for future tables.
 
 ## Backup and restore
 
