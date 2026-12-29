@@ -490,7 +490,7 @@ test("Overview retries a failed destination list without hiding loaded figures",
       route.fulfill({ json: [dest] }),
   );
   await go(p, "/");
-  await p.getByText("Could not load destinations.", { exact: false }).first().waitFor();
+  await p.getByText("Could not load destinations", { exact: false }).first().waitFor();
   await visible(p, "Events received");
   const numbers = p.locator("details").filter({hasText:"More numbers"}).first();
   await numbers.locator("summary").first().click();
@@ -499,7 +499,7 @@ test("Overview retries a failed destination list without hiding loaded figures",
   fail = false;
   await button(p, "Try again").click();
   await p.getByRole("link", { name: /Order journal/ }).waitFor();
-  assert.equal(await p.getByText("Could not load destinations.", { exact: false }).count(), 0);
+  assert.equal(await p.getByText("Could not load destinations", { exact: false }).count(), 0);
   await visible(p, "Events received");
   await p.close();
 });
@@ -900,7 +900,6 @@ test("Warehouse sync confirms the selected run and order paging follows the serv
   });
 
   await go(p, "/syncs");
-  await button(p, "More").click();
   await button(p, "New Klaviyo sync").click();
   await visible(p, "Test mode");
   await button(p, "Cancel").click();
@@ -954,13 +953,14 @@ test("Contact blocks search loaded rows and apply the selected channel and filte
   await visible(p, contact.email);
   const count = reads.length;
   await p.getByLabel("Search loaded contacts", { exact: true }).fill("other");
-  await visible(p, "No loaded contacts match your search.");
+  await visible(p, "No matching contacts");
+  await visible(p, "Search covers the contacts already loaded.");
   assert.equal(reads.length, count);
   await p.getByLabel("Search loaded contacts", { exact: true }).fill("");
   await button(p, "Email").click();
   const filter = button(p, "Filter");
   await filter.click();
-  await p.getByRole("dialog", { name: "Filter" }).getByLabel("Source").fill("support");
+  await p.getByRole("region", { name: "Filter contacts" }).getByLabel("Source").fill("support");
   await button(p, "Apply filters").click();
   await visible(p, contact.email);
   assert.equal(reads.at(-1).get("channel"), "email");
@@ -1863,7 +1863,8 @@ test("Saving an invalid order total focuses the threshold without writing", asyn
   assert.deepEqual(writes, []);
 });
 
-test("Host-bound destinations stay read only without a role header", async (t) => {
+for (const role of [undefined, "owner", "admin"]) {
+test("Host-bound destinations stay read only " + (role ?? "without a role header"), async (t) => {
   const { renderStudioHtml } = await import("../../../packages/studio/src/render.ts");
   const p = await browser.newPage();
   t.after(() => p.close());
@@ -1884,7 +1885,7 @@ test("Host-bound destinations stay read only without a role header", async (t) =
       })</script><iframe src="${origin}/studio"></iframe>` });
     if (url.origin !== origin) return route.abort();
     if (url.pathname === "/studio") return route.fulfill({ headers: studio.headers, body: studio.html });
-    if (url.pathname.endsWith("/destinations")) return route.fulfill({ json: [{ ...dest, event_filter: { source_ids: ["missing"] } }] });
+    if (url.pathname.endsWith("/destinations")) return route.fulfill({ headers: role ? { "X-Connections-Role": role } : {}, json: [{ ...dest, event_filter: { source_ids: ["missing"] } }] });
     if (url.pathname.endsWith("/sources")) return route.fulfill({ json: [] });
     if (url.pathname.endsWith("/analytics/overview")) return route.fulfill({ json: { destinations: [], consent: [] } });
     if (url.pathname.endsWith("/health")) return route.fulfill({ json: {
@@ -1908,6 +1909,8 @@ test("Host-bound destinations stay read only without a role header", async (t) =
   await frame.getByText("Delivery, last 24 hours").waitFor();
   assert.deepEqual(writes, []);
 });
+
+}
 
 test("A standalone group accepts custom events and keeps its threshold when comparing", async t => {
   const { renderStudioHtml } = await import("../../../packages/studio/src/render.ts");
@@ -1946,7 +1949,7 @@ test("A standalone group accepts custom events and keeps its threshold when comp
   assert.equal(await editor.getByLabel("Condition", { exact: true }).last().inputValue(), "consent");
   await p.locator("summary").filter({ hasText: /^More$/ }).first().click();
   await button(p, "Check membership").click();
-  await p.getByLabel("Person", { exact: true }).waitFor();
+  await p.getByLabel("Person (profile ID required)", { exact: true }).waitFor();
 });
 
 test("Save reveals an unfinished mapping even after the disclosure closes", async t => {
@@ -2224,4 +2227,145 @@ test("The Activity title spans the event panel on desktop", async (t) => {
   const panel = await p.getByRole("dialog").boundingBox();
   const heading = await p.getByRole("heading", { name: "Activity", exact: true }).boundingBox();
   assert.ok(panel.y >= heading.y + heading.height);
+});
+
+for (const tab of ["queue", "log"]) {
+  test("Phone shows the failure and recovery link in " + tab, async t => {
+    const p = await open(browser, 390);
+    t.after(() => p.close());
+    const failed = { id: 1, destination_id: dest.id, destination_name: dest.name, event_name: "purchase",
+      status: "dead", outcome: "dead", error: "Missing amount", last_error: "Missing amount",
+      attempts: 3, updated_at: now, created_at: now };
+    await p.route("**/api/studio/deliveries?*", route => route.fulfill({ json: { deliveries: [failed] } }));
+    await p.route("**/api/studio/log?*", route => route.fulfill({ json: { entries: [failed] } }));
+    await go(p, "/destinations?tab=" + tab);
+    const row = p.getByRole("row").filter({ hasText: "Failed" }).first();
+    await row.waitFor();
+    assert.match(await row.innerText(), /Missing amount/);
+    if (tab === "queue") assert.match(await row.innerText(), /Tries\s*3/);
+    const review = row.getByRole("link", { name: "Review connection" });
+    assert.ok(await review.isVisible());
+    assert.equal(await review.getAttribute("href"), "/destinations/d1?tab=settings");
+    assert.equal(await p.locator("details[open]").count(), 0);
+  });
+}
+
+test("Draft list retry and refresh after an unconfirmed approval only read drafts", async (t) => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const draft = {
+    id: "draft-1", sync_id: "sync-1", status: "pending", is_author: false, can_approve: true,
+    draft_version: "a".repeat(64), resource_version: "b".repeat(64), created_at: now,
+    before_schedule_minutes: null, proposed_schedule_minutes: 60,
+  };
+  const syncs = Array.from({ length: 4 }, (_, index) => ({
+    id: `sync-${index + 1}`, name: `Profile updates ${index + 1}`, driver: "bigquery", enabled: true,
+    klaviyo_test_revision: "b".repeat(64), event_type: "identify", event_name: "identify",
+    primary_key_column: "user_id", sync_mode: "upsert", schedule_minutes: 60, default_consent_scope: "analytics",
+    query_sql: "SELECT user_id FROM profiles", last_run_at: null, last_run_status: null,
+  }));
+  let reads = 0;
+  let approvals = 0;
+  await p.route("**/api/studio/csrf", route => route.fulfill({
+    json: { canWrite: true, csrfToken: "offline", role: { local_role: "operator" } },
+  }));
+  await p.route("**/api/studio/syncs", route => route.fulfill({
+    json: { syncs, order_attribution: { rows: [], next_cursor: null }, data_graph: null },
+  }));
+  await p.route("**/api/studio/syncs/drafts?*", route => route.fulfill(++reads === 1
+    ? { status: 503, json: { error: "unavailable" } }
+    : { json: { drafts: [draft], next_cursor: null } }));
+  await p.route("**/api/studio/syncs/sync-1/drafts/draft-1", route => route.fulfill({ json: draft }));
+  await p.route("**/api/studio/syncs/sync-1/drafts/draft-1/approve", route => {
+    approvals++;
+    return route.fulfill({ status: 500, json: { error: "unavailable" } });
+  });
+  await go(p, "/syncs");
+  await p.route("**/api/studio/syncs/sync-1/drafts?*", route =>
+    route.fulfill({ status: 503, json: { error: "unavailable" } }));
+  await button(p, "Draft history").press("Enter");
+  const history = p.getByRole("region", { name: "Sync drafts for Profile updates 1" });
+  const retry = button(history, "Try again");
+  await retry.waitFor();
+  assert.ok(await history.evaluate(node => node === globalThis.document.activeElement));
+  assert.ok(await history.getByRole("alert").evaluate(node => node.getBoundingClientRect().top >= 0));
+  assert.ok(await retry.evaluate(node => node.getBoundingClientRect().bottom <= globalThis.innerHeight));
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Tab");
+  assert.ok(await retry.evaluate(node => node === globalThis.document.activeElement));
+  await retry.press("Enter");
+  await history.getByRole("alert").waitFor();
+  assert.ok(await history.evaluate(node => node === globalThis.document.activeElement));
+  await p.setViewportSize({ width: 1440, height: 940 });
+  await button(p, "Sync drafts").click();
+  const panel = p.getByRole("region", { name: "Sync drafts", exact: true });
+  await button(panel, "Try again").waitFor();
+  assert.ok(await panel.evaluate(node => node === globalThis.document.activeElement));
+  assert.ok(await button(panel, "Try again").evaluate(node => node.getBoundingClientRect().bottom <= globalThis.innerHeight));
+  await button(p, "Try again").click();
+  await button(p, "Review draft").click();
+  await button(p, "Approve change").click();
+  await button(p, "Confirm approval").click();
+  await p.getByText("Could not confirm this change. Refresh drafts to check the result.").waitFor();
+  assert.equal(await button(p, "Try again").count(), 0);
+  await button(p, "Refresh drafts").click();
+  await button(p, "Review draft").waitFor();
+  assert.equal(reads, 3);
+  assert.equal(approvals, 1);
+});
+
+test("Sensitive fields summarize server classifications outside developer details", async t => {
+  const { readDataGraphRow } = await import("../../../packages/server/src/cdp/data-graph.ts");
+  const field = (name, sensitivity) => ({ name, sensitivity, valueType: "string", allowed_uses: [] });
+  const custom = readDataGraphRow({ version: 3, graph_json: {
+    parentModel: "customers",
+    models: { customers: {
+      name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+      columns: {
+        profile_id: { ...field("profile_id", "internal"), valueType: "uuid" },
+        mailbox: field("mailbox", "pii"), private_note: field("private_note", "secret"), city: field("city", "public"),
+      },
+    } },
+  } });
+  const p = await open(browser);
+  t.after(() => p.close());
+  let graph = custom;
+  await p.route("**/api/studio/syncs", route => route.fulfill({ json: {
+    syncs: [], order_attribution: { rows: [], next_cursor: null }, data_graph: graph,
+  } }));
+  await go(p, "/settings?section=safety");
+  const value = p.getByText("Sensitive fields", { exact: true }).locator("..").locator("dd");
+  await value.waitFor();
+  assert.equal(await value.innerText(), "2 of 4 are personal or secret");
+  graph = readDataGraphRow(undefined);
+  await go(p, "/settings?section=safety");
+  await value.waitFor();
+  assert.equal(await value.innerText(), "40 unknown · 0 of 2 are personal or secret");
+  graph = { ...custom, graph: { models: {} } };
+  await go(p, "/settings?section=safety");
+  await value.waitFor();
+  assert.equal(await value.innerText(), "Not known");
+});
+
+test("Failed contact filter clears previous results and retries the selected channel", async t => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  let attempts = 0;
+  await p.route("**/api/studio/suppressions?*", route => {
+    const filtered = new URL(route.request().url()).searchParams.get("channel") === "email";
+    if (filtered && ++attempts === 1) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: { suppressions: [{
+      profile_id: "00000000-0000-4000-8000-000000000007", phone: null, source: "support",
+      email: filtered ? "filtered@example.invalid" : "previous@example.invalid",
+      channel: "email", reason: "Customer request", since: now,
+    }], next_cursor: null } });
+  });
+  await go(p, "/suppressions");
+  await visible(p, "previous@example.invalid");
+  await button(p, "Email").click();
+  await button(p, "Try again").waitFor();
+  assert.equal(await p.getByText("previous@example.invalid").count(), 0);
+  await button(p, "Try again").click();
+  await visible(p, "filtered@example.invalid");
+  assert.equal(attempts, 2);
 });

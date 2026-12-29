@@ -84,7 +84,7 @@ const peopleColumns = [
     </span>;
   } },
   { id: "known", label: "Known by", width: "14%", phone: "secondary", cell: (row: ProfileSummary) => knownBy(row.identity_count) },
-  { id: "groups", label: "In groups", width: "11%", phone: "state", cell: (row: ProfileSummary) =>
+  { id: "groups", label: "In groups", width: "11%", phone: "extra", cell: (row: ProfileSummary) =>
     formatCount(Object.values(row.audiences).filter((member) => member === true).length) },
   { id: "updated", label: "Updated", phone: "value", align: "right", cell: (row: ProfileSummary) =>
     updatedDate(row.updated_at) },
@@ -256,7 +256,7 @@ function ProfilesInner() {
       <TabsContent value="directory" className="m-0 space-y-5">
         <InventoryControls
           label="Search profiles"
-          placeholder="Email, customer number, external ID, profile ID or name"
+          placeholder="Search people" title="Email, customer number, external ID, profile ID or name"
           query={searchInput}
           onSearch={(value) => {
             setSearchInput(value);
@@ -282,7 +282,7 @@ function ProfilesInner() {
             </form>
           }
         />
-        <div className="overflow-hidden rounded-ds-md border border-ds-line [&>[data-slot=data-table]]:border-0! [&>[data-slot=data-table]]:rounded-none!">
+        <div className="overflow-hidden rounded-ds-md border border-ds-line [&_[data-slot=table-open]]:max-w-full [&>[data-slot=data-table]]:border-0! [&>[data-slot=data-table]]:rounded-none!">
         <DataTable<ProfileSummary>
           label="People" rows={profiles} rowId={(row) => row.profile_id} rowLabel={personName}
           onOpen={(row) => void loadDetail(row.profile_id)} currentId={selectedProfileId ?? undefined}
@@ -362,9 +362,9 @@ function ProfilesInner() {
               <dt className="text-ds-muted">Last order</dt>
               <dd className="text-right">{detail?.orders[0] ? formatCurrencyMinor(detail.orders[0].total_minor, detail.orders[0].currency) : "Not known"}</dd>
               <dt className="text-ds-muted">Groups</dt>
-              <dd className="text-right">{detail ? formatCount(Object.values(detail.audiences).filter((member) => member === true).length) : "Not known"}</dd>
+              <dd className="text-right text-sm">{detail ? formatCount(Object.values(detail.audiences).filter((member) => member === true).length) : "Not known"}</dd>
               <dt className="text-ds-muted">Profiles joined</dt>
-              <dd className="text-right">{detail ? formatCount(detail.merges.length) : "Not known"}</dd>
+              <dd className="text-right text-sm">{detail ? formatCount(detail.merges.length) : "Not known"}</dd>
             </dl>
           </SidePanel>
         )}

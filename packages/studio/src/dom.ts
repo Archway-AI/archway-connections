@@ -127,7 +127,7 @@ export function table(headers: readonly string[], rows: readonly { readonly cell
     el("table", undefined,
       el("thead", undefined, el("tr", undefined, headers.map((h) => el("th", { scope: "col" }, h)))),
       el("tbody", undefined, rows.map((r) => {
-        const tr = el("tr", r.onSelect ? { class: "clickable", tabindex: 0, "aria-selected": r.selected ? "true" : "false" } : undefined, r.cells.map((c) => el("td", undefined, c)));
+        const tr = el("tr", r.onSelect ? { class: "clickable", tabindex: 0, "aria-selected": r.selected ? "true" : "false" } : undefined, r.cells.map((c, i) => el("td", { "data-label": headers[i] ?? "" }, c)));
         if (r.onSelect) {
           const pick = r.onSelect;
           tr.addEventListener("click", pick);

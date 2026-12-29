@@ -120,7 +120,7 @@ export default function MetricsPage() {
               ...METRIC_WINDOWS.map((window) => ({
                 id: window,
                 width: "8.5rem",
-                phone: window === "24h" ? "value" as const : "secondary" as const,
+                phone: "extra" as const,
                 label: { "24h": "24 h sample", "7d": "7 days", "30d": "30 days" }[window],
                 align: "right" as const,
                 cell: (metric: MetricEntry) => formatMetricCount(metric.volume[window]),

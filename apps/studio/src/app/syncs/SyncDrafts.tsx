@@ -73,7 +73,7 @@ function MappingProposal({ sync, disabled, submit }: ProposalProps) {
 
   return (
     <form onSubmit={propose} className="min-w-0 space-y-3">
-      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+      <div className="grid min-w-0 max-w-md gap-2">
         <label className="min-w-0 space-y-1 font-medium text-ds-foreground">
           <span>Profile field</span>
           <select className={selectStyle} value={field} disabled={disabled}
@@ -140,9 +140,9 @@ function ScheduleProposal({ sync, disabled, submit }: ProposalProps) {
               value={custom} onChange={event => setCustom(event.target.value)} />
           </label>
         )}
-        <Button size="sm" variant="ink" type="submit" disabled={disabled || !changed}>Submit for review</Button>
       </div>
       <p>Current schedule · {scheduleLabel(sync.schedule_minutes)}. Another operator must approve the change.</p>
+      <Button size="sm" variant="ink" type="submit" disabled={disabled || !changed}>Submit for review</Button>
     </form>
   );
 }
@@ -177,7 +177,7 @@ function confirmation(draft: Draft, decision: Decision) {
       ? `Remove the mapping for ${label} from future runs? Values already sent to Klaviyo will remain.`
       : `Use “${after}” for ${label} from the next run? Changed profiles may be sent to the test destination.`;
   }
-  if (decision === "reject") return "Reject this draft and leave the current schedule unchanged?";
+  if (decision === "reject") return "Reject this draft? The current schedule stays unchanged.";
   return draft.proposed_schedule_minutes === null
     ? "Stop scheduled runs? This test sync will only run manually."
     : `Change the test schedule to “${scheduleLabel(draft.proposed_schedule_minutes)}”? An overdue run may start immediately.`;
@@ -205,7 +205,7 @@ function DraftReview({ review, disabled, choose, decide, download, inspectQuery,
         inspect={canWrite ? inspectQuery : undefined} sql={canWrite ? review.sql : undefined}
         restore={draft.status === "approved" ? restore : undefined} />}
       {"mapping_change" in draft && <p className="font-semibold text-ds-foreground">{values?.label} · Warehouse column</p>}
-      {values && <dl className="grid gap-2 sm:grid-cols-3">
+      {values && <dl className="grid gap-2 [&_div]:flex [&_div]:justify-between [&_div]:gap-3 [&_dd]:text-right">
         {[
           ["At submission", values.before],
           ["Proposed", values.after],
@@ -228,7 +228,7 @@ function DraftReview({ review, disabled, choose, decide, download, inspectQuery,
           <Button size="sm" variant="secondary" disabled={disabled} onClick={download}>Export change</Button>
         </div>
       )}
-      {pending && draft.stale && <p className="font-medium text-ds-foreground">This draft is out of date.</p>}
+      {pending && draft.stale && <p className="font-medium text-ds-foreground">This draft is out of date. The sync changed since submission. Refresh drafts before deciding.</p>}
       {pending && draft.review_policy === "owners" && <p>Only a Console owner other than the author can approve or reject this draft.</p>}
       {pending && draft.is_author && !draft.review_policy && <p>Another operator must review your draft.</p>}
       {actions.reject && !actions.approve && !draft.stale && <p>Approval is unavailable. Refresh drafts to check again.</p>}
@@ -244,7 +244,7 @@ function DraftReview({ review, disabled, choose, decide, download, inspectQuery,
       )}
       {decision && actions[decision] && (
         <>
-          <p className="break-words text-ds-foreground">{confirmation(draft, decision)}</p>
+          <p className="whitespace-pre-line break-words text-ds-foreground">{confirmation(draft, decision).replace("? ", "?\n")}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant={decision === "approve" ? "ink" : "danger"} disabled={disabled}
               onClick={() => decide(decision)}>
@@ -274,6 +274,12 @@ export function SyncDrafts({ sync, syncs, refresh }: {
   const [receipt, setReceipt] = useState<string | null>(null);
   const latest = useRef(0);
   const syncId = sync?.id;
+  const panel = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: "center" });
+  }, [syncId]);
 
   const load = useCallback(async (filter: Filter, cursors: string[], previous?: { revision: string; sql: string }) => {
     const request = ++latest.current;
@@ -283,6 +289,7 @@ export function SyncDrafts({ sync, syncs, refresh }: {
     setError(null);
     setPage(null);
     setStatus(filter);
+    setTrail(cursors);
     const path = syncId ? draftPath(syncId) : "/api/studio/syncs/drafts";
     const params = new URLSearchParams({ limit: "10" });
     if (filter) params.set("status", filter);
@@ -295,14 +302,13 @@ export function SyncDrafts({ sync, syncs, refresh }: {
         throw new Error("Invalid draft list");
       }
       setPage(result);
-      setTrail(cursors);
       if (previous) {
         if (result.drafts.some(draft => draft.status === "pending")) {
           setError("Resolve the pending draft before proposing the previous SQL.");
         } else setRestore(previous);
       }
     } catch {
-      if (request === latest.current) setError("Could not load sync drafts. Refresh drafts to try again.");
+      if (request === latest.current) setError("Could not load sync drafts.");
     } finally {
       if (request === latest.current) setBusy(false);
     }
@@ -448,22 +454,17 @@ export function SyncDrafts({ sync, syncs, refresh }: {
     }
   }
 
+  const loadFailed = page === null && error !== null;
   const next = page?.next_cursor;
   const canPropose = page && trail.length === 0 && (status === "" || status === "pending") &&
     !page.drafts.some(draft => draft.status === "pending");
   return (
-    <section aria-label={sync ? `Sync drafts for ${sync.name}` : "Sync drafts"}
-      className="my-3 min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-subtle/40 p-3 text-xs text-ds-muted">
+    <section ref={panel} tabIndex={-1} aria-label={sync ? `Sync drafts for ${sync.name}` : "Sync drafts"}
+      className="my-3 min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4 text-[13px] text-ds-muted">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-ds-foreground">
+        <h3 className="text-[13px] font-medium text-ds-foreground">
           {sync ? "Schedule, profile and SQL changes" : "Sync drafts for this workspace"}
         </h3>
-        <Button size="sm" variant="ghost" disabled={busy}
-          onClick={() => {
-            setReceipt(null);
-            void refresh();
-            void load(status, []);
-          }}>Refresh drafts</Button>
       </div>
       {sync?.enabled && canWrite && canPropose && (
         <div onChange={() => { if (error && typeof error !== "string") setError(null); }}>
@@ -484,6 +485,9 @@ export function SyncDrafts({ sync, syncs, refresh }: {
       {error && <p role="alert" className="text-ds-danger">{typeof error === "string" ? error : error.field}</p>}
       {busy && <p role="status">Updating drafts…</p>}
       {page?.drafts.length === 0 && <p>No matching drafts.</p>}
+      {!sync && !!page?.drafts.length && <div aria-hidden="true" className="hidden grid-cols-[2fr_1fr_2fr_1fr_8rem] gap-2 border-b border-ds-line py-2 text-xs text-ds-dim sm:grid">
+        <span>Sync</span><span>Status</span><span>Change</span><span>Submitted</span>
+      </div>}
       <ol className="divide-y divide-ds-line">
         {page?.drafts.map(draft => {
           const open = review?.draft.id === draft.id;
@@ -491,8 +495,8 @@ export function SyncDrafts({ sync, syncs, refresh }: {
           const values = "query_change" in draft ? null : draftValues(draft);
           return (
             <li key={draft.id} className="min-w-0 space-y-2 py-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div className={sync ? "flex flex-wrap items-center justify-between gap-2" : "flex flex-wrap items-center gap-2 sm:grid sm:grid-cols-[2fr_1fr_2fr_1fr_8rem]"}>
+                <div className="contents">
                   {!sync && <strong className="break-all text-ds-foreground">
                     {syncs.find(item => item.id === draft.sync_id)?.name ?? draft.sync_id}
                   </strong>}
@@ -500,7 +504,7 @@ export function SyncDrafts({ sync, syncs, refresh }: {
                   <span className="aui-num min-w-0 break-words">{values
                     ? `${values.label} · ${values.before} → ${values.after}`
                     : "Model SQL"}</span>
-                  <time className="aui-num" dateTime={draft.created_at}>{formatTimestamp(draft.created_at)}</time>
+                  <time className="aui-num" dateTime={draft.created_at}><span className={sync ? "" : "sm:sr-only"}>Submitted </span>{formatTimestamp(draft.created_at)}</time>
                 </div>
                 <Button variant="secondary" size="sm" aria-expanded={open} disabled={busy}
                   onClick={() => open ? setReview(null) : void inspect(draft)}>
@@ -520,6 +524,13 @@ export function SyncDrafts({ sync, syncs, refresh }: {
           );
         })}
       </ol>
+      <Button size="sm" variant={loadFailed ? "primary" : "secondary"} disabled={busy}
+        onClick={() => {
+          setReceipt(null);
+          if (loadFailed) panel.current?.focus();
+          else void refresh();
+          void load(status, loadFailed ? trail : []);
+        }}>{loadFailed ? "Try again" : "Refresh drafts"}</Button>
       {page && (next || trail.length > 0) && (
         <div className="flex flex-wrap gap-2">
           {trail.length > 0 && <Button variant="secondary" size="sm" disabled={busy}

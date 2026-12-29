@@ -746,7 +746,7 @@ function SchemasInner() {
               />
             ) : (
               <div className="relative overflow-x-auto rounded-ds-md border border-ds-line">
-                <table className="w-full min-w-[44rem] text-left text-sm [&_td]:h-12 [&_td]:px-2 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4">
+                <table className="event-catalog w-full sm:min-w-[44rem] text-left text-sm [&_td]:h-12 [&_td]:px-2 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4">
                   <thead className="text-xs text-ds-dim [&_th]:h-9 [&_th]:px-2 [&_th]:font-normal">
                     <tr className="border-b border-ds-line">
                       <th className="w-[25%] pl-4!">Event</th>
@@ -765,12 +765,12 @@ function SchemasInner() {
                           <Link href={`/debugger?event=${encodeURIComponent(row.name)}`} className="hover:underline"
                             aria-label={`Open ${eventLabel(row.name)} in Activity`}>{eventLabel(row.name)}</Link>
                         </td>
-                        <td className="aui-num py-1 text-right">{formatCount(row.count)}</td>
+                        <td className="aui-num py-1 text-right"><span className="sm:hidden">Seen </span>{formatCount(row.count)}</td>
                         <td className="py-1">
-                          {row.sourceIds.map((id) => sourceNames.get(id) ?? "Not known").join(", ")}
+                          <span className="sm:hidden">Sources </span>{row.sourceIds.map((id) => sourceNames.get(id) ?? "Not known").join(", ")}
                         </td>
                         <td className="aui-num py-1 text-right">
-                          {row.properties.length === 0 && "0"}
+                          <span className="sm:hidden">Fields </span>{row.properties.length === 0 && "0"}
                           {row.properties.length > 0 && <Disclosure className="[&_summary]:text-sm! [&_summary]:text-ds-foreground! [&_summary]:justify-end [&_summary_svg]:hidden" summary={String(row.properties.length)}>
                             {row.properties.slice(0, 10).map((p) => (
                               <p className="break-all" key={p.key}>{p.key}: {p.types.join(" | ")}</p>
@@ -896,7 +896,7 @@ function SchemasInner() {
           columns={[
             { id: "request", label: "Request", phone: "primary", cell: (row) => row.reference ?? row.id },
             { id: "keys", label: "For", phone: "extra", cell: (row) => row.key_count === 1 ? "One key" : `${formatCount(row.key_count)} keys` },
-            { id: "events", label: "Events deleted", align: "right", phone: "value", cell: (row) => formatCount(row.events_deleted) },
+            { id: "events", label: "Events deleted", align: "right", phone: "extra", cell: (row) => formatCount(row.events_deleted) },
             { id: "deliveries", label: "Sends stopped", align: "right", phone: "extra", cell: (row) => formatCount(row.deliveries_cancelled) },
             { id: "time", label: "Asked", phone: "secondary", cell: (row) => formatTimestamp(row.requested_at) },
             { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "completed" ? "Done" : eventLabel(row.status)} /> },
@@ -1055,7 +1055,7 @@ function TrackingPlanEditor({
       const parsed = readRaw();
       if (!parsed) return;
       if (needsRawEditor(parsed)) {
-        setFormError("Keep editing in Raw rules JSON to preserve source bindings, versions and advanced property rules.");
+        setFormError("Cannot switch editors. Keep editing in Raw rules JSON to preserve source bindings, versions and advanced property rules.");
         return;
       }
       setDraft({ ...draft, ...rulesToEventDrafts(parsed) });
@@ -1084,7 +1084,8 @@ function TrackingPlanEditor({
       const saved = await onSave(raw ? { ...checked.payload, rules: raw } : checked.payload);
       onSaved(saved, checked.payload.name);
     } catch (err) {
-      setFormError(describeSaveError(err));
+      const refused = err instanceof StudioApiError && err.status >= 400 && err.status < 500;
+      setFormError((refused ? "Rules were not saved. " : "Save could not be confirmed. ") + describeSaveError(err));
     } finally {
       pending.current = false;
       setSaving(false);
@@ -1109,7 +1110,7 @@ function TrackingPlanEditor({
           else onClose();
         }}>Cancel</Button>
         <Button variant="primary" size="sm" disabled={saving || !canWrite} onClick={() => void save()}>
-          {saving ? "Saving…" : "Save rules"}
+          {saving ? "Saving…" : formError?.startsWith("Rules were not saved.") ? "Try again" : "Save rules"}
         </Button>
       </PageActions>
       <DraftGuard guard={guard} dirty={dirty && !saving} discard={() => {}} />
@@ -1117,6 +1118,7 @@ function TrackingPlanEditor({
       {mode === "visual" && formError && <p role="alert" className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft p-3 text-sm text-ds-danger">{formError}</p>}
       <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_min(33%,360px)]">
         <fieldset className="grid min-w-0 gap-3" disabled={saving || mode === "raw"}>
+          {mode === "raw" && <p className="text-[13px] text-ds-muted">The field editor is read-only while you edit rules as JSON.</p>}
           {draft.events.length === 0 ? (
             <p className="text-xs text-ds-muted">No event rules yet. Add one to start the contract.</p>
           ) : null}
@@ -1272,7 +1274,7 @@ function TrackingPlanEditor({
             Add event rule
           </Button>
         </fieldset>
-        <div className={mode === "raw" ? "contents" : "grid min-w-0 gap-3"}>
+        <div className={mode === "raw" ? "contents" : "grid min-w-0 gap-3 max-lg:order-first"}>
           <Card>
             <CardContent className="grid gap-4 p-4 [&_legend]:text-[13px]!">
               <div className="grid gap-1.5">
@@ -1303,11 +1305,15 @@ function TrackingPlanEditor({
               <Button variant="secondary" size="sm" onClick={() => switchMode("raw")}>Edit rules JSON</Button>
             ) : (
               <div className="grid gap-2 pt-4">
-                <p className="text-[13px] text-ds-muted">The field editor is read-only while you edit rules as JSON.</p>
                 <Label htmlFor="raw-rules">Rules JSON</Label>
                 <textarea id="raw-rules" aria-label="Raw rules JSON" value={rawText} aria-invalid={!!formError} aria-describedby={formError ? "raw-rule-error" : undefined} onChange={(e) => { setRawText(e.target.value); setFormError(null); }}
                   spellCheck={false} className={textareaClass + (formError ? " border-ds-danger!" : "")} />
-                {formError && <p id="raw-rule-error" role="alert" className="text-[13px] text-ds-danger">{formError}</p>}
+                {formError && <p id="raw-rule-error" role="alert" className="text-[13px] text-ds-danger">
+                  {formError.startsWith("Cannot switch editors.") ? <>
+                    <strong className="block">Cannot switch editors</strong>
+                    {formError.slice("Cannot switch editors. ".length)}
+                  </> : formError}
+                </p>}
                 <Button variant="secondary" size="sm" className="justify-self-start" onClick={() => switchMode("visual")}>Use field editor</Button>
               </div>
             )}
@@ -1315,7 +1321,7 @@ function TrackingPlanEditor({
         </div>
       </div>
       <Dialog open={confirmDrop} onOpenChange={setConfirmDrop}>
-        <DialogContent>
+        <DialogContent className="sm:max-w-[480px]! gap-3">
           <DialogHeader>
             <DialogTitle>Drop events that break these rules?</DialogTitle>
             <DialogDescription>Events that break this active rule set will be dropped and will never be sent to destinations.</DialogDescription>

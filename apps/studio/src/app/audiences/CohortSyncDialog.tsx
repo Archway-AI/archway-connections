@@ -263,7 +263,7 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
                 />
               </Field>
             ))}
-            {!edit && <p className="text-[13px]! leading-[18px] text-ds-dim!">Stored keys are never shown again.</p>}
+            {!edit && <p className="text-[13px]! leading-[18px] text-ds-dim!">Use one line per key, up to 2,048 characters. Stored keys are never shown again.</p>}
           </fieldset>
         ) : null}
 
@@ -280,7 +280,7 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
         </div>
 
         <ErrorAlert code={formError ? null : action.code} message={formError ?? action.error} />
-        <DialogFooter>
+        <DialogFooter className="max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:bg-ds-card">
           <Button variant="secondary" size="sm" type="button" onClick={onClose} disabled={action.pending}>
             Cancel
           </Button>

@@ -167,7 +167,7 @@ export function ProfileControls(props: ControlProps) {
                     row.state === "not_subscribed" ? "Not subscribed" : row.state ? eventLabel(row.state) : "Not known"}
                 </Badge>
               ) },
-              { id: "since", label: "Since", cell: (row) => row.since },
+              { id: "since", label: "Since", phone: "extra", cell: (row) => row.since },
             ]}
             rowActions={({ channel, label, blocked, address }) => {
               if (blocked !== true && channel !== "all" && !address) {

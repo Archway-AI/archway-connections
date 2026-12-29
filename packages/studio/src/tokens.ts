@@ -332,6 +332,7 @@ textarea.compact-input { min-height: 4rem }
 .confirm-dialog label { font-size: 13px; font-weight: 500; gap:6px }
 .confirm-dialog label + .muted { font-size:13px; color:light-dark(#78716c,#a8a29e) }
 .confirm-dialog input { min-height: 36px; font: 14px/1.5 var(--sans); border-radius: 6px; border-color: GrayText; padding: 6px 10px }
+.confirm-dialog:has(.allow-again) { width:480px }
 .confirm-dialog input:focus-visible { outline-offset: 0 }
 .confirm-dialog .status:empty { display: none }
 .confirm-dialog > .stack > dl.kv { padding: 10px 16px; gap: 10px 16px; font-size: 14px }
@@ -466,6 +467,8 @@ nav.tabs button[aria-selected=true] { font-weight:500 }
 .record-batch { font:14px/1.5 var(--sans) }
 details.record-details > summary { font-size:14px; color:var(--ink); padding:12px 16px; border-bottom:1px solid var(--hairline); font-weight:500 }
 details.record-details > summary::before { float:right; margin-top:6px }
+details.record-details[open] > summary::before { transform:rotate(225deg) }
+td:has(button[aria-label^="Export "][aria-label$=" as CSV"]) { text-align:right }
 .record-details > p { margin:8px 16px }
 .confirm-dialog label:has(.record-batch) + .muted { color:var(--muted) }
 .editor-dialog .warning { background:var(--surface); padding:12px; border:1px solid var(--hairline); border-radius:6px }
@@ -487,7 +490,7 @@ details.record-details > summary::before { float:right; margin-top:6px }
 .inventory-filter .date-display > span { font:400 14px/1.4 var(--sans) }
 .inventory-filter .split input { padding-block:6px; border-radius:6px }
 .condition-actions .primary { margin-left:auto }
-.condition-hint { justify-content:space-between; padding:12px 16px 0; border-top:1px solid var(--hairline); font-size:13px }
+.condition-hint { justify-content:space-between; padding:12px 16px 0; font-size:13px }
 .group-card .threshold { display:grid; gap:4px; flex:1 1 43%; font-size:13px }
 .group-card .builder-cond .threshold select { font-size:13px; padding:0; min-height:20px; height:20px; border:none; background:transparent; appearance:none; cursor:pointer; font-weight:500 }
 :is(.membership-check,.group-card,.inventory-filter) :is(input,select,textarea), .confirm-dialog textarea { border-color:GrayText; font-size:14px; line-height:18px; min-height:36px }
@@ -535,6 +538,17 @@ body:has(dialog:modal) { overflow:hidden }
 @media (max-width:520px) { .group-card .builder-cond > label, .group-card .row > label, .group-card .threshold { flex-basis:100% } }
 .embed header.chrome { display: none }
 .embed main { padding-top: 12px }
+@media (max-width: 520px) {
+  .journey-workspace .metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  :is(.reader-list,.rule-misses) .inventory-frame > .scroll {
+    table, tbody { display:block; width:100%; min-width:0 }
+    thead { position:absolute; clip-path:inset(50%) }
+    tr { display:grid; padding:10px 0; border-bottom:1px solid var(--hairline) }
+    td { display:flex; gap:12px; justify-content:space-between; width:auto; height:auto; min-width:0; padding:5px 12px; border:0; overflow-wrap:anywhere; text-align:right }
+    td:not([data-label=""])::before { content:attr(data-label); color:var(--muted); font-weight:400; flex:none }
+    td[data-label=""] { justify-content:flex-end }
+  }
+}
 @media (max-width: 520px) { body { font-size: 14px } .wrap { width: calc(100% - 20px) } .card { padding: 12px } }
 @media (prefers-reduced-motion: no-preference) { button, nav.tabs button { transition: background .12s, border-color .12s } }
 `;

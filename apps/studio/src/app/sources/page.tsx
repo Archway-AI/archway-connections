@@ -205,7 +205,7 @@ function SourcesInventory() {
     void refreshOverview();
   };
   if (error && !sources && !loading) {
-    return <EmptyState icon={<TriangleAlert aria-hidden="true" />}
+    return <EmptyState className="[&>div:last-child]:mt-2.5" icon={<TriangleAlert aria-hidden="true" />}
       title="Could not load sources" description={["unavailable", "The request failed. Try again.", "Failed to load sources."].includes(error) ? "The sources list could not be retrieved." : error} role="alert"
       primaryLabel="Try again" onPrimary={reload} secondaryLabel="See status" secondaryHref="/" />;
   }
@@ -353,14 +353,14 @@ function SourcesInventory() {
         </div>
       )}
       {emptyList ? (
-        <EmptyState
+        <EmptyState className="[&>div:last-child]:mt-2.5"
           icon={<AppIcon slug="connections" size="sm" />}
           title="No sources yet"
           description={<>Connect your store or website. <Link href="/debugger" className="hover:underline focus-visible:underline">Open Activity</Link> to check that events arrive.</>}
           {...(canWrite ? { primaryLabel: "Add source", onPrimary: () => setAddOpen(true) } : {})}
         />
       ) : !loading && !error && !filtered.length ? (
-        <EmptyState icon={<Search />} title="No sources match this search"
+        <EmptyState className="[&>div:last-child]:mt-3.5" icon={<Search />} title="No sources match this search"
           description="Try a shorter name."
           secondaryLabel={search.trim() ? "Clear search" : "Clear filters"}
           onSecondary={search.trim() ? () => setSearch("") : resetFilters} />
@@ -371,9 +371,9 @@ function SourcesInventory() {
             <Link href={"/sources/" + encodeURIComponent(row.id)} aria-label={"Open " + name(row)}
               className="flex justify-between gap-3 px-4 py-3 text-sm hover:bg-ds-hover">
               <span className="min-w-0 break-words">
-                <span className="block font-medium">{name(row)}</span>
+                <span className="block font-medium">{row.kind === "reverse_etl" ? sourceCategoryLabel(row.kind) : name(row)}</span>
                 <span className="text-[13px] text-ds-muted">{known(row) && row.kind !== "reverse_etl"
-                  ? formatCount(row.events_24h) + " events in 24 h" : humanizeSourceKind(row.kind)}</span>
+                  ? formatCount(row.events_24h) + " events in 24 h" : row.kind === "reverse_etl" ? name(row) : humanizeSourceKind(row.kind)}</span>
               </span>
               <span className="grid shrink-0 justify-items-end text-[13px]">
                 {known(row) ? row.last_event_at ? formatRelativeTime(row.last_event_at) : "Never" : "—"}
@@ -384,7 +384,7 @@ function SourcesInventory() {
           </li>
         ))}
       </ul>}
-      <div className={loading || error ? "" : "hidden min-[460px]:block"}>
+      <div className={loading ? "source-placeholders" : error ? "" : "hidden min-[460px]:block"}>
       <DataTable
         label="Sources"
         rows={filtered}

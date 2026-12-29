@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { ListFilter, Search, X } from "lucide-react";
 import { Button, Input, Popover, PopoverContent, PopoverTrigger } from "@archwayai/ui/ui";
 
@@ -24,7 +24,7 @@ export function FilterPopover({ title, children, onClear }: {
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" aria-label={title}
-        className="grid w-80 max-w-[calc(100vw-2rem)] gap-3 p-4 text-sm">
+        className="grid w-80 max-w-[calc(100vw-2rem)] gap-3 p-4 text-sm sm:aria-[label='Filter_sources']:w-72">
         <h2 className="font-medium">{title}</h2>
         {children}
         {onClear && (
@@ -37,9 +37,11 @@ export function FilterPopover({ title, children, onClear }: {
   );
 }
 
-export function InventoryControls({ phoneActions, compact, label, placeholder, query, onSearch, onSubmit, filterTitle,
+export function InventoryControls({ title, inlineFilters, phoneActions, compact, label, placeholder, query, onSearch, onSubmit, filterTitle,
   filters, onClearFilters, appliedFilters, children }: {
   readonly label: string;
+  readonly title?: string;
+  readonly inlineFilters?: boolean;
   readonly compact?: boolean;
   readonly phoneActions?: ReactNode;
   readonly placeholder: string;
@@ -52,6 +54,7 @@ export function InventoryControls({ phoneActions, compact, label, placeholder, q
   readonly appliedFilters?: readonly AppliedFilter[];
   readonly children?: ReactNode;
 }) {
+  const [showFilters, setShowFilters] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
@@ -61,11 +64,17 @@ export function InventoryControls({ phoneActions, compact, label, placeholder, q
         <form role="search" className="relative min-w-0 flex-1"
           onSubmit={(event) => { event.preventDefault(); onSubmit?.(); }}>
           <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-dim" aria-hidden="true" />
-          <Input ref={search} type="search" aria-label={label} className={compact ? "w-full border-ds-line pl-9 text-[13px] [&:not(:focus)::-webkit-search-cancel-button]:hidden" : "w-full pl-9"}
+          <Input ref={search} type="search" title={title} aria-label={label} className={compact ? "w-full border-ds-line pl-9 text-sm sm:text-[13px] [&:not(:focus)::-webkit-search-cancel-button]:hidden" : "w-full pl-9"}
             placeholder={placeholder} value={query} onChange={(event) => onSearch(event.currentTarget.value)} />
         </form>
-        <div className={phoneActions ? "hidden sm:block" : undefined}><FilterPopover title={filterTitle} onClear={onClearFilters}>{filters}</FilterPopover></div>
+        {inlineFilters ? <Button variant="secondary" size="sm" aria-expanded={showFilters}
+          onClick={() => setShowFilters(!showFilters)}>Filter</Button> :
+        <div className={phoneActions ? "hidden sm:block" : undefined}><FilterPopover title={filterTitle} onClear={onClearFilters}>{filters}</FilterPopover></div>}
       </div>
+      {inlineFilters && showFilters && <section aria-label={filterTitle} className="w-full rounded-ds-md border border-ds-line p-4">
+        <h2 className="mb-3 text-sm font-medium">{filterTitle}</h2>
+        {filters}
+      </section>}
       {appliedFilters?.length ? (
         <div role="group" aria-label="Applied filters" className="flex w-full flex-wrap gap-2">
           {appliedFilters.map((filter) => (

@@ -446,6 +446,7 @@ function DebuggerInner() {
         )}
         <InventoryControls compact
           phoneActions={<>
+            {!streaming && <span className="self-center text-[13px] text-ds-muted">Paused</span>}
             <Button variant={streaming ? "secondary" : "primary"} size="sm" onClick={() => setStreaming(!streaming)}>{streaming ? "Pause" : "Resume"}</Button>
             <Button variant="secondary" size="sm" disabled={eventsLoading} onClick={() => void loadEvents()}>Refresh</Button>
           </>}
@@ -474,6 +475,7 @@ function DebuggerInner() {
                 }))} />
               </label>
               <div className="sm:hidden">
+                <p className="mb-1 text-[13px] font-medium">Delivery result</p>
                 <SelectField aria-label="Delivery result" value={deliveryFilter}
                   options={DELIVERY_FILTERS.map((item) => ({ value: item.key, label: item.label }))}
                   onValueChange={(value) => {

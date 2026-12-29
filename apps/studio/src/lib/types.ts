@@ -671,12 +671,16 @@ export interface OrderAttributionRow {
   readonly received_at: string;
 }
 
+type GraphFields = Readonly<Record<string, { readonly sensitivity?: string | undefined }>>;
+
 export interface DataGraphSnapshot {
   readonly version: number;
   readonly isDefault: boolean;
   readonly graph: {
     readonly parentModel?: string | undefined;
-    readonly models?: Readonly<Record<string, unknown>> | undefined;
+    readonly models?: Readonly<Record<string, { readonly columns?: GraphFields }>> | undefined;
+    readonly traits?: GraphFields | undefined;
+    readonly eventProperties?: GraphFields | undefined;
     readonly relations?: readonly unknown[] | undefined;
   };
 }

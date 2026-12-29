@@ -1361,12 +1361,22 @@ function DeliveryTab({
       </Card>
       {!!funnel?.dryRun && <p>{formatCount(funnel.dryRun)} dry run</p>}
       {health && (funnel?.maybeDelivered || count("blocked_consent") > 0 || count("skipped") > 0 || health.last_error) ? (
-        <p className="break-words text-[13px] leading-[18px] text-ds-muted">
-          {funnel?.maybeDelivered ? <span role="status">Unconfirmed, may have been sent twice · {formatCount(funnel.maybeDelivered)}</span> : null}{" "}
-          {count("blocked_consent") > 0 && <>No consent · {formatCount(count("blocked_consent"))} </>}
-          {count("skipped") > 0 && <><span>Skipped</span> · {formatCount(count("skipped"))} </>}
-          {health.last_error && <span role="alert">{health.last_error.message ?? "Delivery error recorded"}</span>}
-        </p>
+        <ul className="space-y-1 wrap-anywhere text-[13px] leading-[18px]">
+          {funnel?.maybeDelivered ? <li>
+            <span role="status">
+              <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
+              Unconfirmed, may have been sent twice · {formatCount(funnel.maybeDelivered)}
+            </span>
+          </li> : null}
+          {count("blocked_consent") > 0 && <li>No consent · {formatCount(count("blocked_consent"))}</li>}
+          {count("skipped") > 0 && <li><span>Skipped</span> · {formatCount(count("skipped"))}</li>}
+          {health.last_error && <li>
+            <span role="alert">
+              <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
+              {health.last_error.message ?? "Delivery error recorded"}
+            </span>
+          </li>}
+        </ul>
       ) : null}
 
       <Disclosure summary="For developers">

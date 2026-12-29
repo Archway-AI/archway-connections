@@ -97,8 +97,8 @@ export default function ObjectsPage() {
         onRetry={() => void load()}
         columns={[
           { id: "type", label: "Record type", width: "46%", phone: "primary", cell: (type) => <span className="block wrap-anywhere py-1 font-medium">{type.name}<small className="block text-[13px] leading-[18px] font-normal text-ds-muted">{type.slug}</small></span> },
-          { id: "fields", label: "Fields", phone: "value", align: "right", cell: (type) => formatCount(Object.keys(type.fields).length) },
-          { id: "schema", label: "Can change fields", phone: "state", cell: (type) => {
+          { id: "fields", label: "Fields", phone: "extra", align: "right", cell: (type) => formatCount(Object.keys(type.fields).length) },
+          { id: "schema", label: "Can change fields", phone: "extra", cell: (type) => {
             const locked = lockedSlugs.get(type.slug);
             return locked === undefined ? "Not known" : locked ? <Badge tone="idle">Locked, has records</Badge> : <Badge tone="ok">Yes</Badge>;
           } },

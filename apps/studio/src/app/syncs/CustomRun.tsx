@@ -154,7 +154,6 @@ export function CustomRun({ sync }: { sync: RetlSyncRecord }) {
       className="my-3 min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-subtle/40 p-3 text-xs text-ds-muted">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-ds-foreground">Custom run</h3>
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void checkStatus()}>Check status</Button>
       </div>
       {error && <p role="alert" className="text-ds-danger">{error}</p>}
       {busy && !view && <p role="status">Checking run status…</p>}
@@ -189,16 +188,16 @@ export function CustomRun({ sync }: { sync: RetlSyncRecord }) {
                     {Object.entries(modes).map(([value, option]) => <option key={value} value={value}>{option.label}</option>)}
                   </select>
                 </label>
-                {!review && <Button size="sm" variant="ink" disabled={busy} onClick={() => setReview(true)}>Queue run</Button>}
               </div>
               <p>{modes[mode].effect}</p>
+              {!review && <Button size="sm" variant="ink" disabled={busy} onClick={() => setReview(true)}>Queue run</Button>}
               {review && (
                 <div className="space-y-2 rounded-ds-sm border border-ds-line bg-ds-card p-3">
                   <p className="font-medium text-ds-foreground">Queue {modes[mode].label} for {sync.name}?</p>
                   <p>The warehouse worker picks this up on its next poll after any active run finishes. Your schedule stays unchanged.</p>
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="secondary" onClick={() => setReview(false)}>Go back</Button>
                     <Button size="sm" variant="ink" disabled={busy} onClick={() => void confirmQueue()}>Confirm queue</Button>
+                    <Button size="sm" variant="secondary" onClick={() => setReview(false)}>Go back</Button>
                   </div>
                 </div>
               )}
@@ -206,6 +205,7 @@ export function CustomRun({ sync }: { sync: RetlSyncRecord }) {
           )}
         </>
       )}
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void checkStatus()}>Check status</Button>
     </section>
   );
 }

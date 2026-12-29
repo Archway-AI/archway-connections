@@ -588,7 +588,7 @@ export function DestinationEventTester({
                   <ChevronDown className="size-4" aria-hidden />
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="max-h-80 w-[min(35rem,85vw)] overflow-auto p-2">
+              <PopoverContent align="start" side="top" className="max-h-80 w-[min(35rem,85vw)] overflow-auto p-2">
                 <h3 className="px-3 py-1 text-sm font-medium">Recent events</h3>
                 {recent?.map(({ event, name, when }) => {
                   const duplicate = recent.some(other => other.event.id !== event.id && other.name === name && other.when === when);

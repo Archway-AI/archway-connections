@@ -803,7 +803,7 @@ export function AddDestinationModal({
           >
             <span className="flex w-full min-w-0 items-center gap-1.5">
               <ProviderMark kind={item.type} compact />
-              <span className="truncate text-sm font-medium text-ds-foreground" title={catalogName(item)}>{catalogName(item)}</span>
+              <span className={`truncate text-sm text-ds-foreground ${["meta", "google_ads", "tiktok"].includes(item.type) ? "font-semibold" : "font-medium"}`} title={catalogName(item)}>{catalogName(item)}</span>
             </span>
             {CATALOG_NAMES[item.type]?.[1] && <span className="text-[13px] text-ds-muted">{CATALOG_NAMES[item.type]?.[1]}</span>}
           </button>
