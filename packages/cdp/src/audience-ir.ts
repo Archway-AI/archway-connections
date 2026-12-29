@@ -593,7 +593,11 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
         ` WHERE b.born IS NOT NULL AND ${anniversary} BETWEEN b.today AND b.today + ${push(days)}::int)`;
     };
 
-    const compileAttrFilter = (expr: string, op: FilterOp, value: unknown, kind: FilterValueKind, isJsonText: boolean, json?: string): string => {
+    const compileAttrFilter = (field: string, op: FilterOp, value: unknown, kind: FilterValueKind, isJsonText: boolean, json?: string): string => {
+      // PostgreSQL's ->> also serializes whole objects. A scalar comparison must not search their unclassified children.
+      const expr = json && !governed && op !== "exists" && op !== "not_exists"
+        ? `(CASE WHEN jsonb_typeof(${json}) NOT IN ('object','array') THEN (${field}) END)`
+        : field;
       const text = isJsonText ? expr : `(${expr})::text`;
       const like = (pattern: string) => `${text} ILIKE ${push(pattern)} ESCAPE '\\'`;
       if ((op === "in_last_hours" || op === "more_than_days_ago" || op === "birthday_in_next_days") && !isJsonText && kind !== "timestamp") {

@@ -28,6 +28,7 @@ type Input = {
   credentials: Record<string, string>;
   action: "add" | "remove";
   members: CohortMember[];
+  onTikTokEmailAccepted?: () => void;
   loopbackOrigin?: string;
   shadowFence?: ShadowFenceConfig;
   /** Sends the shadow-sink summary only. Platform requests never use it. */
@@ -225,9 +226,9 @@ export async function sendCohortBatch(input: Input): Promise<void> {
     if (!input.members.length || input.members.length > 1000 || !["add", "remove"].includes(input.action)) throw new Error();
     if (!input.members.every((member) => validCohortMember(input.destination, member))) throw new Error();
     const { config, credentials, action, members } = input;
-    const batchKey = createHash("sha256").update(JSON.stringify([input.destination, action, members.map((m) => m.idempotency_key)])).digest(
-      "hex",
-    );
+    const keyFor = (group: CohortMember[]) =>
+      createHash("sha256").update(JSON.stringify([input.destination, action, group.map((m) => m.idempotency_key)])).digest("hex");
+    const batchKey = keyFor(members);
     const fence = resolveShadowFence(input.shadowFence);
     if (fence.dryRunAll) {
       if (fence.shadowSinkUrl) {
@@ -342,9 +343,10 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         const advertiser = id(config, "advertiser_id");
         const extra = { "access-token": credentials.token!, authorization: "" };
         for (const [field, identifierType] of [["email_hash", "EMAIL_SHA256"], ["phone_hash", "PHONE_SHA256"]] as const) {
-          const identifiers = members.flatMap((m) => m[field] ? [m[field]] : []);
-          if (!identifiers.length) continue;
-          const contents = identifiers.join("\n") + "\n";
+          const segment = members.filter((m) => m[field]);
+          if (!segment.length) continue;
+          const segmentKey = keyFor(segment);
+          const contents = segment.map((m) => m[field]).join("\n") + "\n";
           const form = new FormData();
           form.set("advertiser_id", advertiser);
           form.set("file", new Blob([contents], { type: "text/plain" }), "customer-file.txt");
@@ -352,7 +354,7 @@ export async function sendCohortBatch(input: Input): Promise<void> {
           form.set("calculate_type", identifierType);
           const upload = await request(`${base}/file/upload/`, "POST", form, {
             ...extra,
-            "idempotency-key": createHash("sha256").update(`${batchKey}:${identifierType}:upload`).digest("hex"),
+            "idempotency-key": createHash("sha256").update(`${segmentKey}:${identifierType}:upload`).digest("hex"),
           });
           const data = upload.data;
           if (
@@ -366,9 +368,10 @@ export async function sendCohortBatch(input: Input): Promise<void> {
             file_paths: [data.file_path],
           }, {
             ...extra,
-            "idempotency-key": createHash("sha256").update(`${batchKey}:${identifierType}:update`).digest("hex"),
+            "idempotency-key": createHash("sha256").update(`${segmentKey}:${identifierType}:update`).digest("hex"),
           });
           if (result.code !== 0) throw new Error();
+          if (field === "email_hash") input.onTikTokEmailAccepted?.();
         }
         break;
       }
