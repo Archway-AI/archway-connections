@@ -657,7 +657,7 @@ export function splitSqlStatements(sqlText: string): string[] {
 type CdpMigrationPrefix = "0011" | "0012" | "0013" | "0014" | "0027" | "0028" | "0029" | "0031" | "0038";
 
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */
-export async function runCdpMigrations(db: Db, options: { through?: CdpMigrationPrefix } = {}): Promise<void> {
+export async function runCdpMigrations(db: Db | DbTx, options: { through?: CdpMigrationPrefix } = {}): Promise<void> {
   await runWithSystemScope(() =>
     db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('connections:cdp:migrate', 0))`);
