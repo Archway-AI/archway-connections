@@ -181,6 +181,13 @@ export function filterRowByPrivacy(
 ): { readonly row: Record<string, unknown>; readonly stripped: readonly string[] } {
   const out: Record<string, unknown> = {};
   const stripped: string[] = [];
+  const external = useForContext[context] === "external_destination" || useForContext[context] === "warehouse_export";
+  const blockedStructure = (value: unknown, column?: SchemaColumn) => {
+    if (value === null || typeof value !== "object") return false;
+    if (column?.sensitivity !== undefined) return true;
+    const timestamp = column?.valueType === "timestamp" && value instanceof Date && Number.isFinite(value.getTime());
+    return external && !timestamp;
+  };
   for (const [key, value] of Object.entries(row)) {
     const verdict = evaluateColumnAccess(graph, modelName, key, context);
     if (!verdict.allowed) {
@@ -210,7 +217,7 @@ export function filterRowByPrivacy(
       const nestedOut: Record<string, unknown> = {};
       for (const [propKey, propVal] of Object.entries(parsedObj)) {
         const propVerdict = evaluateEventPropertyAccess(graph, propKey, context);
-        if (propVerdict.allowed && (graph.eventProperties?.[propKey]?.sensitivity === undefined || propVal === null || typeof propVal !== "object")) {
+        if (propVerdict.allowed && !blockedStructure(propVal, graph.eventProperties?.[propKey])) {
           Object.defineProperty(nestedOut, propKey, { value: propVal, enumerable: true });
         }
         else stripped.push(`properties.${propKey}`);
@@ -218,7 +225,7 @@ export function filterRowByPrivacy(
       out[key] = wasString ? JSON.stringify(nestedOut) : nestedOut;
     } else {
       const col = graph.models[modelName]?.columns[key];
-      if (col?.sensitivity !== undefined && value !== null && typeof value === "object") stripped.push(key);
+      if (blockedStructure(value, col)) stripped.push(key);
       else Object.defineProperty(out, key, { value, enumerable: true });
     }
   }
