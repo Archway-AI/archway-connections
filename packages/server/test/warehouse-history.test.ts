@@ -5,6 +5,115 @@ import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { readWarehouseHistory, syncWarehouseHistory, WAREHOUSE_HISTORY_V1_SQL } from "../src/cdp/warehouse-history.ts";
 import { createTestApp, createTestDb, seedWorkspace, type TestApp } from "./helpers.ts";
 
+const tables = ["snapshots", "profiles", "identifiers", "memberships", "merges", "erasures"];
+const schema = "connections_history_v1";
+
+for (const upgrade of [false, true]) {
+  it(`enforces workspace-only history on PG18 after ${upgrade ? "a populated legacy upgrade" : "a fresh install"}`, async t => {
+    const warehouse = await createTestDb();
+    const client = await warehouse.runtimePool.connect();
+    t.after(async () => {
+      client.release();
+      await warehouse.drop();
+    });
+    const { rows: [role] } = await client.query(`
+      SELECT current_setting('server_version_num')::int BETWEEN 180000 AND 189999 AS pg18,
+        rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`);
+    assert.deepEqual(role, { pg18: true, rolcanlogin: true, rolsuper: false, rolbypassrls: false });
+    const a = randomUUID();
+    const b = randomUUID();
+    const scope = async (canonical = "", legacy = "", system = "", oldSystem = "") => {
+      await client.query(`SELECT set_config('app.workspace_id', $1, false), set_config('archway.workspace_id', $2, false),
+        set_config('app.system_scope', $3, false), set_config('archway.system_scope', $4, false)`,
+      [canonical, legacy, system, oldSystem]);
+    };
+    const insert = (id: string) => client.query(`INSERT INTO ${schema}.snapshots VALUES ($1, clock_timestamp(), 0, 'digest')`, [id]);
+    const visible = async (id?: string) => {
+      const { rows } = await client.query(`SELECT ${schema}.current_workspace_id() AS id`);
+      assert.equal(rows[0].id, id ?? null);
+      for (const table of [...tables, "traits"]) {
+        const result = await client.query(`SELECT workspace_id FROM ${schema}.${table}`);
+        assert.deepEqual(result.rows, id ? [{ workspace_id: id }] : [], table);
+      }
+    };
+    await client.query(WAREHOUSE_HISTORY_V1_SQL);
+    if (upgrade) {
+      // Restore the pre-C0 policies on the shared v1 table layout.
+      for (const table of tables) {
+        await client.query(`DROP POLICY workspace ON ${schema}.${table};
+          CREATE POLICY workspace ON ${schema}.${table}
+            USING (workspace_id::text = current_setting('archway.workspace_id', true))`);
+      }
+      await client.query(`DROP FUNCTION ${schema}.current_workspace_id()`);
+      await scope(a);
+      await assert.rejects(insert(a), { code: "42501" });
+    } else {
+      await visible();
+      await assert.rejects(insert(a), { code: "42501" });
+    }
+
+    for (const id of [a, b]) {
+      await scope("", id);
+      await client.query(`INSERT INTO ${schema}.snapshots VALUES ($1, '2026-01-01', 0, 'digest')`, [id]);
+      await client.query(`INSERT INTO ${schema}.profiles VALUES ($1, '2026-01-01', 'p', '{}', '{"vip":true}')`, [id]);
+      await client.query(`INSERT INTO ${schema}.identifiers VALUES ($1, '2026-01-01', 'p', 'customer_id', 'key')`, [id]);
+      await client.query(`INSERT INTO ${schema}.memberships VALUES ($1, '2026-01-01', 'p', gen_random_uuid())`, [id]);
+      await client.query(`INSERT INTO ${schema}.merges VALUES ($1, '2026-01-01', 'q', 'p', now(), 'merge')`, [id]);
+      await client.query(`INSERT INTO ${schema}.erasures VALUES ($1, 'marker', now())`, [id]);
+    }
+    const policies = async () => (await client.query(`
+      SELECT tablename, policyname, cmd, qual, with_check, row_security_active(c.oid) AS active,
+        c.relrowsecurity, c.relforcerowsecurity
+      FROM pg_policies JOIN pg_class c ON c.relname = tablename AND c.relnamespace = schemaname::regnamespace
+      WHERE schemaname = '${schema}' ORDER BY tablename`)).rows;
+    const before = await policies();
+    await client.query(WAREHOUSE_HISTORY_V1_SQL);
+    const { rows: [helper] } = await client.query(`
+      SELECT provolatile, prosecdef, proparallel, proconfig, has_function_privilege(oid, 'EXECUTE') AS executable
+      FROM pg_proc WHERE oid = '${schema}.current_workspace_id()'::regprocedure`);
+    assert.deepEqual(helper, {
+      provolatile: "s", prosecdef: false, proparallel: "r", proconfig: ["search_path=pg_catalog, pg_temp"], executable: true,
+    });
+    const installed = await policies();
+    if (!upgrade) assert.deepEqual(installed, before);
+    assert.deepEqual(installed.map(row => row.tablename), [...tables].sort());
+    for (const row of installed) {
+      assert.ok(row.active && row.relrowsecurity && row.relforcerowsecurity);
+      assert.equal(row.policyname, "workspace");
+      assert.equal(row.cmd, "ALL");
+      assert.match(row.qual, /^\(workspace_id = \( SELECT connections_history_v1\.current_workspace_id\(\)/);
+      assert.equal(row.with_check, row.qual);
+    }
+    assert.equal((await client.query(`SELECT 'security_invoker=true' = ANY(reloptions) AS invoker
+      FROM pg_class WHERE oid = '${schema}.traits'::regclass`)).rows[0].invoker, true);
+    await client.query(WAREHOUSE_HISTORY_V1_SQL);
+    assert.deepEqual(await policies(), installed);
+
+    for (const [canonical, legacy, system, oldSystem] of [
+      ["", "", "", ""], [" ", "\t", "", ""], ["", "", "1", ""], ["", "", "", "1"], ["", "", "1", "1"],
+    ] as const) {
+      await scope(canonical, legacy, system, oldSystem);
+      await visible();
+      await assert.rejects(insert(a), { code: "42501" });
+    }
+    for (const [canonical, legacy, id, other] of [[a, "", a, b], ["", b, b, a], [` ${a} `, a.toUpperCase(), a, b]] as const) {
+      await scope(canonical, legacy);
+      await visible(id);
+      await assert.rejects(insert(other), { code: "42501" });
+      await client.query("BEGIN");
+      await insert(id);
+      await client.query("ROLLBACK");
+    }
+    for (const [canonical, legacy, code] of [
+      [a, b, "22023"], ["bad", "", "22P02"], ["", "bad", "22P02"], ["bad", b, "22P02"], [a, "bad", "22P02"],
+    ] as const) {
+      await scope(canonical, legacy);
+      await assert.rejects(client.query(`SELECT * FROM ${schema}.snapshots`), { code });
+      await assert.rejects(insert(a), { code });
+    }
+  });
+}
+
 async function restoredWorkspace(t: TestContext, app: TestApp, workspaceId: string, now: () => Date) {
   const restored = await createTestApp({ cdpEnabled: true, now });
   t.after(() => restored.drop());
