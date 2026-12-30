@@ -494,19 +494,30 @@ function DestinationsInner() {
             options={[
               { label: "All", value: "all", count: showCounts ? visibleDestinations.length : undefined },
               { label: "Waiting to send", value: "pending", count: showDeliveryCounts ? deliveryMatches.pending : undefined },
-              { label: "Sent, 24h", value: "sent", count: showDeliveryCounts ? deliveryMatches.sent : undefined },
+              { label: "Sent, 24 h", value: "sent", count: showDeliveryCounts ? deliveryMatches.sent : undefined },
             ]}
           />
         </InventoryControls>
-        {delivery === "sent" && <p>Sent includes deliveries created in the last 24 hours that have reached their destination.</p>}
+        {showCounts && enrichedDestinations.length > 0 && (
+          <p className="text-[13px] text-ds-muted">
+            Filter counts show destinations.
+            {delivery === "sent" && " Sent includes deliveries created in the last 24 hours that reached their destination."}
+          </p>
+        )}
         {showCounts && visibleDestinations.length > 0 && (
           <>
-            {overviewLoading && <p role="status" className={shown.length ? "sr-only" : undefined}>Loading delivery data...</p>}
-            {overviewError && <p role="status">Delivery figures may be out of date.</p>}
+            {overviewLoading ? (
+              <p role="status">Updating delivery data…{deliveryMatches.missing < visibleDestinations.length && " Previous figures may be out of date."}</p>
+            ) : overviewError && deliveryMatches.missing < visibleDestinations.length ? (
+              <p role="status">Delivery figures reflect the last successful update.</p>
+            ) : null}
             {!overviewLoading && deliveryMatches.missing > 0 && (
-              <p role="status">{delivery === "all"
-                ? "Some destinations have no delivery data. Delivery filter counts are unavailable."
-                : "Some destinations have no delivery data. Choose All to see them."}</p>
+              <p role="status">
+                {deliveryMatches.missing === visibleDestinations.length
+                  ? "No delivery data is available for these destinations."
+                  : "Some destinations have no delivery data."}
+                {delivery === "all" ? " Delivery filter counts are unavailable." : " Choose All to see them."}
+              </p>
             )}
           </>
         )}
