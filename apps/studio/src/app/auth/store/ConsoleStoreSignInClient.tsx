@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { OpeningConnections } from "../../../components/OpeningConnections.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import { Button } from "@archwayai/ui/ui";
 import Link from "next/link";
@@ -67,6 +68,8 @@ export function ConsoleStoreSignInClient({
     );
   }, [oidcConfig, unconfigured]);
 
+  if (!unconfigured && !invalidStore && !failed) return <OpeningConnections />;
+
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
       <section className="grid w-full max-w-md justify-items-center gap-3 text-center" aria-labelledby="console-store-title">
@@ -74,7 +77,7 @@ export function ConsoleStoreSignInClient({
           <ArchwayMark size={24} />
         </span>
         <h1 className="text-lg font-semibold tracking-tight text-ds-foreground" id="console-store-title">
-          {unconfigured ? "Console sign-in is unavailable" : invalidStore ? "This store link is invalid" : failed ? "Console did not answer" : "Opening your workspace"}
+          {unconfigured ? "Console sign-in is unavailable" : invalidStore ? "This store link is invalid" : "Console did not answer"}
         </h1>
         {unconfigured ? (
           <div className="space-y-3">
@@ -94,7 +97,7 @@ export function ConsoleStoreSignInClient({
               Back to Connections
             </Link>
           </div>
-        ) : failed ? (
+        ) : (
           <div className="space-y-3">
             <p role="alert" className="text-sm text-ds-muted">
               Try opening your workspace again.
@@ -112,10 +115,6 @@ export function ConsoleStoreSignInClient({
               </Link>
             </div>
           </div>
-        ) : (
-          <p role="status" className="text-sm text-ds-muted">
-            Connecting this store to Console…<span className="mx-auto mt-3 block h-1.5 w-[180px] max-w-full rounded-full bg-ds-line motion-safe:animate-pulse" />
-          </p>
         )}
       </section>
     </main>

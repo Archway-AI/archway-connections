@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { OpeningConnections } from "../../../components/OpeningConnections.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import Link from "next/link";
 import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
@@ -99,6 +100,8 @@ export function ConsoleAuthCallbackClient({
     );
   }
 
+  if (error === null) return <OpeningConnections />;
+
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
       <section className="grid w-full max-w-md justify-items-center gap-3 text-center" aria-labelledby="console-callback-title">
@@ -106,24 +109,18 @@ export function ConsoleAuthCallbackClient({
           <ArchwayMark size={24} />
         </span>
         <h1 className="text-lg font-semibold tracking-tight text-ds-foreground" id="console-callback-title">
-          {error ? "Sign-in did not finish" : "Finishing sign-in"}
+          Sign-in did not finish
         </h1>
-        {error ? (
-          <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-muted">
-              {error}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-4">
-              <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
-                Back to Connections
-              </Link>
-            </div>
-          </div>
-        ) : (
-          <p role="status" className="text-sm text-ds-muted">
-            Waiting for Console…<span className="mx-auto mt-3 block h-1.5 w-[180px] max-w-full rounded-full bg-ds-line motion-safe:animate-pulse" />
+        <div className="space-y-3">
+          <p role="alert" className="text-sm text-ds-muted">
+            {error}
           </p>
-        )}
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
+              Back to Connections
+            </Link>
+          </div>
+        </div>
       </section>
     </main>
   );

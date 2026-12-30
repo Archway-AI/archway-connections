@@ -28,6 +28,7 @@ import {
   resolveShadowBadge,
 } from "../lib/shell-chrome.ts";
 import { StudioProvider, useStudio } from "./StudioProvider.tsx";
+import { OpeningConnections } from "./OpeningConnections.tsx";
 import { OverviewLoading, OverviewRange } from "./OverviewLoading.tsx";
 
 const THEME_STORAGE_KEY = "archway_connections_theme";
@@ -295,8 +296,9 @@ function StudioWorkspaceFrame({
         }
       : undefined;
 
-  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting" ||
-    (authStatus === "authenticated" && !workspaceReady && !overviewError);
+  if (authStatus === "hydrating" || authStatus === "redirecting") {
+    return <OpeningConnections redirecting={authStatus === "redirecting"} />;
+  }
 
   if (authStatus === "sign_in_required" || authStatus === "unconfigured") {
     const unavailable = authStatus === "unconfigured";
@@ -440,8 +442,8 @@ function StudioWorkspaceFrame({
 
         {canUseDefaultWorkspace && <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>Use default workspace</Button>}
         </div>}
-        {isLoadingShell ? (
-          <OverviewLoading waiting={authStatus === "redirecting"} message={authStatus === "redirecting" ? "Waiting for Console" : "Loading Connections…"} />
+        {!workspaceReady && !overviewError ? (
+          <OverviewLoading message="Loading Connections…" />
         ) : workspaceReady ? (
           <Fragment key={activeWorkspaceId}>{children}</Fragment>
         ) : null}
