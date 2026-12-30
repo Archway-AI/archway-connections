@@ -1,22 +1,31 @@
 import { useEffect, useState } from "react";
 
-export function OpeningConnections({ redirecting = false }: { readonly redirecting?: boolean }) {
+export function OpeningConnections({ recovery }: { readonly recovery?: "sign-in" | "connections" | undefined }) {
   const [showReturn, setShowReturn] = useState(false);
 
-  // Avoid flashing the recovery action during a normal trip to Console.
+  // Give automatic entry time to finish before offering a way back.
   useEffect(() => {
-    if (!redirecting) return;
+    if (!recovery) return;
     const timer = window.setTimeout(() => setShowReturn(true), 2000);
     return () => window.clearTimeout(timer);
-  }, [redirecting]);
+  }, [recovery]);
+
+  const canReturn = recovery && showReturn;
+  const label = recovery === "sign-in" ? "Back to sign-in" : "Back to Connections";
 
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5">
       <div className="grid justify-items-center gap-4">
-        <p role="status" className="text-sm text-ds-muted">Opening Connections…</p>
-        {redirecting && showReturn && (
-          <a className="rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm font-medium" href="/?signed_out=1">
-            Back to sign-in
+        <div role="status" aria-atomic="true">
+          <h1 className="text-sm font-normal text-ds-muted">Opening Connections…</h1>
+          {canReturn && <span className="sr-only">{label} is now available.</span>}
+        </div>
+        {canReturn && (
+          <a
+            className="rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm font-medium"
+            href={recovery === "sign-in" ? "/?signed_out=1" : "/?auth_error=1"}
+          >
+            {label}
           </a>
         )}
       </div>

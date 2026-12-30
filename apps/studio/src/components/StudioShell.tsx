@@ -297,7 +297,7 @@ function StudioWorkspaceFrame({
       : undefined;
 
   if (authStatus === "hydrating" || authStatus === "redirecting") {
-    return <OpeningConnections redirecting={authStatus === "redirecting"} />;
+    return <OpeningConnections recovery={authStatus === "redirecting" ? "sign-in" : undefined} />;
   }
 
   if (authStatus === "sign_in_required" || authStatus === "unconfigured") {

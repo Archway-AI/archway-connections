@@ -62,7 +62,7 @@ export function ConsoleAuthCallbackClient({
       },
       (failure: unknown) => {
         if (!active) return;
-        setError(failure instanceof Error ? failure.message : "Console sign-in failed.");
+        setError(failure instanceof Error && failure.message.trim() ? failure.message : "Console sign-in failed.");
         if (failure instanceof StoreRefusedError) setStoreRefused(true);
         if (failure instanceof StoreRefusedError && issuerUrl) {
           try {
@@ -100,7 +100,7 @@ export function ConsoleAuthCallbackClient({
     );
   }
 
-  if (error === null) return <OpeningConnections />;
+  if (error === null) return <OpeningConnections recovery="connections" />;
 
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">

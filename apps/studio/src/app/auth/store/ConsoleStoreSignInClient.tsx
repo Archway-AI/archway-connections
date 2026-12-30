@@ -68,7 +68,7 @@ export function ConsoleStoreSignInClient({
     );
   }, [oidcConfig, unconfigured]);
 
-  if (!unconfigured && !invalidStore && !failed) return <OpeningConnections />;
+  if (!unconfigured && !invalidStore && !failed) return <OpeningConnections recovery="connections" />;
 
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
