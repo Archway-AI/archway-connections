@@ -314,11 +314,13 @@ function StudioWorkspaceFrame({
           <h1 className="text-lg font-semibold">
             {unavailable
               ? "Sign-in is unavailable"
-              : error
-                ? expired ? "Your session expired" : "Sign-in did not finish"
-                : authReason === "signed_out"
-                  ? "You are signed out of Connections"
-                  : "Sign in to Connections"}
+              : authReason === "organization_mismatch"
+                ? "Console did not open the requested workspace"
+                : error
+                  ? expired ? "Your session expired" : "Sign-in did not finish"
+                  : authReason === "signed_out"
+                    ? "You are signed out of Connections"
+                    : "Sign in to Connections"}
           </h1>
           {unavailable ? (
             <>

@@ -15,6 +15,7 @@ import {
   clearAutoStartConsoleLaunch,
   clearOidcSession,
   clearOidcSignedOut,
+  consoleSignInReturnTo,
   getActiveOidcSession,
   isOidcSignedOut,
   isStandaloneOidcContext,
@@ -136,7 +137,7 @@ export function StudioProvider({
       clearOidcSignedOut();
       const returnTo =
         returnToOverride ??
-        stripConsoleAuthParams(window.location.pathname, window.location.search);
+        consoleSignInReturnTo(window.location.pathname, window.location.search);
       const url = await buildConsoleSignInUrl({
         oidcConfig: resolvedOidcConfig,
         returnTo,
