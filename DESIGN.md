@@ -53,3 +53,7 @@ Studio needs Console OIDC for sign-in. For workspace data, point `CONNECTIONS_AP
 In another terminal, run `pnpm --dir apps/studio dev` from the repo root. Open `http://localhost:4450`.
 
 Change this file in the same pull request as the screens.
+
+## Reviewing sources and destinations
+
+Source settings keep Before and After next to each value on a phone. Delivery filters count destinations within the current search and filters. A destination may have both waiting deliveries and completed deliveries created in the last 24 hours. Missing summaries leave those counts blank. The list explains how to see destinations without measurements.

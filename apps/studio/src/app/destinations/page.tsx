@@ -2,6 +2,7 @@
 
 import { LoadingList } from "../../components/LoadingList.tsx";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { deliveryFilter } from "./delivery-filter.ts";
 import { InventoryControls } from "../../components/InventoryControls.tsx";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -137,7 +138,7 @@ function DestinationsInner() {
   const searchParams = useSearchParams();
   const initialSelected = searchParams.get("selected");
 
-  const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
+  const { overview, overviewLoading, overviewError, fetchJson, refreshOverview, canWrite } = useStudio();
   const requestedTab = searchParams.get("tab");
   const tabFromQuery = requestedTab === "dlq" || requestedTab === "queue"
     ? "dlq" : requestedTab === "log" ? "log" : "connected";
@@ -236,10 +237,10 @@ function DestinationsInner() {
     void refreshOverview();
   };
 
+  const summaryMap = useMemo(() => new Map(
+    (overview?.destinations_summary ?? []).map((item) => [item.id, item] as const),
+  ), [overview?.destinations_summary]);
   const enrichedDestinations: readonly StudioDestinationSummary[] = useMemo(() => {
-    const summaryMap = new Map(
-      (overview?.destinations_summary ?? []).map((item) => [item.id, item] as const),
-    );
     const list = dests ?? overview?.destinations_summary ?? [];
     return list.map((d) => {
       const s = summaryMap.get(d.id);
@@ -262,7 +263,7 @@ function DestinationsInner() {
         last_delivered_at: s?.last_delivered_at ?? null,
       };
     });
-  }, [dests, overview?.destinations_summary]);
+  }, [dests, overview?.destinations_summary, summaryMap]);
 
   useEffect(() => {
     if (!selectedDestId && enrichedDestinations.length > 0) {
@@ -380,7 +381,7 @@ function DestinationsInner() {
   const selectedDest = enrichedDestinations.find((d) => d.id === selectedDestId) ?? null;
 
   const [delivery, setDelivery] = useState("all");
-  const measured = (d: StudioDestinationSummary) => overview?.destinations_summary.find((r) => r.id === d.id);
+  const measured = (d: StudioDestinationSummary) => summaryMap.has(d.id);
   const visibleDestinations = useMemo(() => {
     const q = search.trim().toLowerCase();
     const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
@@ -396,11 +397,14 @@ function DestinationsInner() {
     );
   }, [enrichedDestinations, connectionTab, search, statusFilter]);
 
-  const shown = visibleDestinations.filter(
-    (d) => delivery === "all" || (delivery === "pending" ? d.pending : d.delivered_24h) > 0,
-  );
+  const deliveryMatches = deliveryFilter(visibleDestinations, summaryMap, delivery);
+  const shown = deliveryMatches.rows;
+  const incomplete = delivery !== "all" && visibleDestinations.length > 0 &&
+    (deliveryMatches.missing > 0 || Boolean(overviewError));
+  const loadingDeliveryData = delivery !== "all" && visibleDestinations.length > 0 && overviewLoading;
   const locked = !canWrite || destsLoading;
   const showCounts = !destsLoading && !destsError;
+  const showDeliveryCounts = showCounts && !overviewLoading && !overviewError;
   const primaryAdd = !locked && !destsError && (activeTab !== "connected" || shown.length > 0 || !enrichedDestinations.length);
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
@@ -484,16 +488,28 @@ function DestinationsInner() {
           ]}
         >
           <FilterChips
-            label="Deliveries"
+            label="Destinations by delivery status"
             value={delivery}
             onValueChange={setDelivery}
             options={[
-              { label: "All", value: "all", count: showCounts ? enrichedDestinations.length : undefined },
-              { label: "Waiting to send", value: "pending", count: showCounts ? overview?.counts.deliveries_pending : undefined },
-              { label: "Sent", value: "sent" },
+              { label: "All", value: "all", count: showCounts ? visibleDestinations.length : undefined },
+              { label: "Waiting to send", value: "pending", count: showDeliveryCounts ? deliveryMatches.pending : undefined },
+              { label: "Sent, 24h", value: "sent", count: showDeliveryCounts ? deliveryMatches.sent : undefined },
             ]}
           />
         </InventoryControls>
+        {delivery === "sent" && <p>Sent includes deliveries created in the last 24 hours that have reached their destination.</p>}
+        {showCounts && visibleDestinations.length > 0 && (
+          <>
+            {overviewLoading && <p role="status" className={shown.length ? "sr-only" : undefined}>Loading delivery data...</p>}
+            {overviewError && <p role="status">Delivery figures may be out of date.</p>}
+            {!overviewLoading && deliveryMatches.missing > 0 && (
+              <p role="status">{delivery === "all"
+                ? "Some destinations have no delivery data. Delivery filter counts are unavailable."
+                : "Some destinations have no delivery data. Choose All to see them."}</p>
+            )}
+          </>
+        )}
         {destsError ? (
           <EmptyState icon={<TriangleAlert className="text-ds-warning" />} title="Could not load destinations"
             description={["unavailable", "The request failed. Try again.", "Failed to load destinations."].includes(destsError) ? "Try loading the destinations list again." : destsError}
@@ -504,9 +520,11 @@ function DestinationsInner() {
             title="No destinations yet"
             description="Add a destination to send events."
           />
+        ) : loadingDeliveryData && !shown.length ? (
+          <LoadingList label="Destinations" />
         ) : !destsLoading && !shown.length ? (
-          <EmptyState icon={<Search />} title="No matching destinations"
-            description="Check the spelling or clear a filter." primaryLabel="Clear filters"
+          <EmptyState icon={<Search />} title={incomplete ? "Delivery data incomplete" : "No matching destinations"}
+            description={incomplete ? "No known matches. Clear filters to see all destinations." : "Check the spelling or clear a filter."} primaryLabel="Clear filters"
             onPrimary={() => { setSearch(""); setDelivery("all"); setStatusFilter("all"); setConnectionTab("all"); }} />
         ) : destsLoading ? <LoadingList label="Destinations" /> : <DataTable
           label="Destinations"
