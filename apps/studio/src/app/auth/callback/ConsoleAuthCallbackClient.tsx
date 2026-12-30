@@ -8,6 +8,7 @@ import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
 import {
   clearAutoStartConsoleLaunch,
   clearOidcSignedOut,
+  consoleAppsUrl,
   type ClientOidcConfig,
 } from "../../../lib/oidc-session.ts";
 import { StoreRefusedError, completeOidcCallback, isStandaloneOidcContext } from "../../../lib/oidc-sso.ts";
@@ -19,6 +20,7 @@ export function ConsoleAuthCallbackClient({
 }) {
   const callback = useRef<ReturnType<typeof completeOidcCallback> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [appsUrl, setAppsUrl] = useState<string | null>(null);
   const [storesUrl, setStoresUrl] = useState<string | null>(null);
   const [storeRefused, setStoreRefused] = useState(false);
 
@@ -62,6 +64,7 @@ export function ConsoleAuthCallbackClient({
       },
       (failure: unknown) => {
         if (!active) return;
+        setAppsUrl(consoleAppsUrl(issuerUrl));
         setError(failure instanceof Error && failure.message.trim() ? failure.message : "Console sign-in failed.");
         if (failure instanceof StoreRefusedError) setStoreRefused(true);
         if (failure instanceof StoreRefusedError && issuerUrl) {
@@ -93,7 +96,11 @@ export function ConsoleAuthCallbackClient({
           <p className="text-sm text-ds-muted" role="alert">{error}</p>
           <div className="flex flex-wrap justify-center gap-2">
             {storesUrl && <a href={storesUrl} className={LINK_BUTTON.primary}>Choose another store in Console</a>}
-            <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            {appsUrl ? (
+              <a href={appsUrl} className={LINK_BUTTON.secondary}>Back to Console</a>
+            ) : (
+              <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            )}
           </div>
         </section>
       </main>
@@ -116,9 +123,11 @@ export function ConsoleAuthCallbackClient({
             {error}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-4">
-            <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
-              Back to Connections
-            </Link>
+            {appsUrl ? (
+              <a href={appsUrl} className={LINK_BUTTON.primary}>Back to Console</a>
+            ) : (
+              <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>Back to Connections</Link>
+            )}
           </div>
         </div>
       </section>

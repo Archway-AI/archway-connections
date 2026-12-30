@@ -170,6 +170,7 @@ function StudioWorkspaceFrame({
   const {
     authStatus,
     authReason,
+    appsUrl,
     authError,
     launchStoreId,
     consoleSession,
@@ -315,7 +316,7 @@ function StudioWorkspaceFrame({
             {unavailable
               ? "Sign-in is unavailable"
               : authReason === "organization_mismatch"
-                ? "Console did not open the requested workspace"
+                ? launchStoreId ? "Console opened a different organization or store" : "Console opened a different organization"
                 : error
                   ? expired ? "Your session expired" : "Sign-in did not finish"
                   : authReason === "signed_out"
@@ -336,6 +337,9 @@ function StudioWorkspaceFrame({
           ) : (
             <>
               {error ? <p role="alert" className="text-sm text-ds-muted">{expired ? "Sign in again to continue." : error}</p> : <p className="text-sm text-ds-muted">Sign in to go on.</p>}
+              {authReason === "organization_mismatch" && appsUrl && (
+                <a className="text-sm font-medium underline underline-offset-4" href={appsUrl}>Back to Console</a>
+              )}
               <Button
                 variant="primary"
                 disabled={signInBusy}

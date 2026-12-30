@@ -115,6 +115,15 @@ export function validHttpUrl(
   return url;
 }
 
+export function consoleAppsUrl(issuerUrl: string | undefined): string | null {
+  if (!issuerUrl) return null;
+  try {
+    return new URL("/apps", validHttpUrl(issuerUrl)).href;
+  } catch {
+    return null;
+  }
+}
+
 export function asOidcRecord(raw: unknown): Record<string, unknown> {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw)
     ? (raw as Record<string, unknown>)
@@ -494,7 +503,9 @@ export function planConsoleLaunch({
         action: "sign_in_required",
         storeId: hint.storeId,
         reason: "organization_mismatch",
-        message: "Choose the organization and store for this link in Archway Console, then try again.",
+        message: hint.storeId
+          ? "Choose the organization and store for this link in Console, then open Connections again."
+          : "Choose the organization for this link in Console, then open Connections again.",
       };
     }
     const targetStoreId = hint.storeId ?? undefined;

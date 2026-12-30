@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
+  consoleAppsUrl,
   consoleSignInReturnTo,
   planConsoleLaunch,
   withSignedOutParam,
@@ -45,6 +46,7 @@ it("checks the organization again after Console returns, even with the cooldown 
     const result = plan(returned, session(orgId));
     assert.equal(result.action, "sign_in_required");
     assert.equal(result.reason, "organization_mismatch");
+    assert.doesNotMatch(result.message ?? "", /store/);
   }
   assert.deepEqual(plan(returned, session("fieldwork")), { action: "reuse_session", cleanUrl: "/" });
 });
@@ -59,6 +61,7 @@ it("keeps the store and page filters through manual retry without accumulating l
   const mismatch = plan(retry, session("other"));
   assert.equal(mismatch.action, "sign_in_required");
   assert.equal(mismatch.storeId, storeId);
+  assert.match(mismatch.message ?? "", /organization and store/);
   assert.deepEqual(plan(retry, session("fieldwork")), {
     action: "reuse_session",
     cleanUrl: "/profiles?kind=known",
@@ -82,4 +85,10 @@ it("offers manual recovery when no session arrives and honors existing pauses", 
 it("leaves store-only and ordinary return addresses unchanged", () => {
   assert.equal(consoleSignInReturnTo("/sources", `?store_id=${storeId}&kind=http`), "/sources?kind=http");
   assert.equal(consoleSignInReturnTo("/debugger", "?event=purchase"), "/debugger?event=purchase");
+});
+
+it("returns to the configured Console app list for a new choice", () => {
+  assert.equal(consoleAppsUrl("https://console.example/issuer"), "https://console.example/apps");
+  assert.equal(consoleAppsUrl(undefined), null);
+  assert.equal(consoleAppsUrl("invalid"), null);
 });
