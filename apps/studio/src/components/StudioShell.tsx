@@ -29,6 +29,7 @@ import {
 } from "../lib/shell-chrome.ts";
 import { StudioProvider, useStudio } from "./StudioProvider.tsx";
 import { OpeningConnections } from "./OpeningConnections.tsx";
+import { LoadingList } from "./LoadingList.tsx";
 import { OverviewLoading, OverviewRange } from "./OverviewLoading.tsx";
 
 const THEME_STORAGE_KEY = "archway_connections_theme";
@@ -443,7 +444,11 @@ function StudioWorkspaceFrame({
         {canUseDefaultWorkspace && <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>Use default workspace</Button>}
         </div>}
         {!workspaceReady && !overviewError ? (
-          <OverviewLoading message="Loading Connections…" />
+          pathname === "/" ? (
+            <OverviewLoading message="Loading Connections…" />
+          ) : (
+            <LoadingList label={`Loading ${currentSettings?.label ?? current.label}…`} />
+          )
         ) : workspaceReady ? (
           <Fragment key={activeWorkspaceId}>{children}</Fragment>
         ) : null}
