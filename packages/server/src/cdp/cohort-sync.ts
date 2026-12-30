@@ -8,7 +8,7 @@ import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Pool } from "pg";
 import { z } from "zod";
-import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
+import { currentRlsScope, rlsScopeSql, runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
@@ -39,6 +39,7 @@ type Entry = {
   id: string;
   profile_id: string;
   sealed_payload: string;
+  tiktok_email_accepted: boolean;
   idempotency_key: string;
   action: "add" | "remove";
   attempts: number;
@@ -59,6 +60,7 @@ const create = settings.extend({
   credentials,
 });
 const crm = new Set(["hubspot_list", "salesforce_campaign", "klaviyo_list"]);
+const nonAdDestinations = [...crm, "signed_webhook"];
 const aad = (ws: string, id: string) => "cohort:" + ws + ":" + id;
 const memberAad = (sync: Sync, profile: string) => aad(sync.workspace_id, sync.id) + ":member:" + profile;
 const publicSync = (s: Sync) => ({
@@ -104,6 +106,65 @@ function openSettings(deps: Deps, sync: Sync) {
   })) as { config: Record<string, unknown>; credentials: Record<string, string> };
 }
 
+function consentedCandidates(args: string) {
+  return `SELECT c.profile_id, permitted.member, c.in_audience, c.digest AS candidate_digest,
+      CASE WHEN permitted.member = c.member THEN c.digest
+        ELSE encode(sha256(convert_to(c.digest || permitted.member::text, 'UTF8')), 'hex') END AS digest
+    FROM (VALUES (${args})) AS cfg(ws,audience,as_of,email,phone,external_field,sid,requires_ads)
+    CROSS JOIN LATERAL cdp_sync_candidates(cfg.ws,cfg.audience,cfg.as_of,cfg.email,cfg.phone,cfg.external_field,cfg.sid) c
+    CROSS JOIN LATERAL (
+      SELECT c.member WHERE NOT cfg.requires_ads
+      UNION ALL
+      SELECT jsonb_object_agg(field.key,ep.address_hash)
+      FROM (VALUES ('email_hash','email'),('phone_hash','sms')) field(key,channel)
+      JOIN cdp_channel_endpoints ep ON ep.workspace_id=cfg.ws AND ep.profile_id=c.profile_id
+        AND ep.channel=field.channel AND ep.address_hash=c.member->>field.key AND ep.status='active'
+      CROSS JOIN LATERAL (
+        SELECT l.status,l.effective_at FROM cdp_effective_consent l
+        WHERE l.workspace_id=cfg.ws AND l.profile_id=c.profile_id AND l.channel='ads'
+          AND l.purpose='marketing' AND l.effective_at<=cfg.as_of
+          AND (l.endpoint_id IS NULL OR l.endpoint_id=ep.endpoint_id)
+        ORDER BY l.effective_at DESC,(l.status='subscribed') LIMIT 1
+      ) ad
+      WHERE cfg.requires_ads AND ad.status='subscribed' AND NOT EXISTS (
+          SELECT 1 FROM consent_withdrawal_times w
+          WHERE w.workspace_id=cfg.ws AND w.scope<>'marketing' AND w.effective_at BETWEEN ad.effective_at AND cfg.as_of
+            AND ((left(w.person_key,4)='uid:' AND lower(btrim(substr(w.person_key,5)))=c.profile_id::text) OR EXISTS (
+              SELECT 1 FROM cdp_identities i WHERE i.workspace_id=cfg.ws AND i.profile_id=c.profile_id
+                AND CASE i.id_type
+                  WHEN 'email_hash' THEN w.person_key='em:'||i.id_value_norm
+                  WHEN 'phone_hash' THEN w.person_key='ph:'||i.id_value_norm
+                  WHEN 'instance_id' THEN left(w.person_key,4)='iid:' AND btrim(substr(w.person_key,5))=i.id_value_norm
+                  ELSE left(w.person_key,4)='uid:' AND (btrim(substr(w.person_key,5))=i.id_value_norm OR
+                    (i.id_value_norm ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                      AND lower(btrim(substr(w.person_key,5)))=lower(i.id_value_norm)))
+                END
+            ))
+        )
+    ) permitted WHERE permitted.member IS NOT NULL`;
+}
+
+const boundCandidates = consentedCandidates("$1::uuid,$2::uuid,$3::timestamptz,$4::boolean,$5::boolean,$6::text,$7::uuid,$8::boolean");
+const scheduledCandidates = consentedCandidates(`s.workspace_id,s.audience_id,$1::timestamptz,
+  (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
+  s.config_json->>'external_id_field',s.id,s.destination_type <> ALL($2::text[])`);
+
+// cdp_recheck_member compares the original candidate digest. The add receipt tracks
+// the actual identifiers sealed for delivery, which an endpoint grant can narrow.
+function priorMembers(workspace: string, sync: string, requiresAds: string) {
+  return `SELECT m.profile_id, CASE WHEN ${requiresAds} THEN coalesce(a.payload_digest,'') ELSE m.payload_digest END AS payload_digest
+    FROM cdp_sync_members m
+    LEFT JOIN (
+      SELECT DISTINCT ON (profile_id) profile_id,payload_digest FROM cdp_cohort_outbox
+      WHERE ${requiresAds} AND workspace_id=${workspace} AND sync_id=${sync} AND action='add'
+      ORDER BY profile_id,generation DESC
+    ) a USING(profile_id)
+    WHERE m.workspace_id=${workspace} AND m.sync_id=${sync}`;
+}
+
+const boundMembers = priorMembers("$1", "$7", "$8::boolean");
+const scheduledMembers = priorMembers("s.workspace_id", "s.id", "s.destination_type <> ALL($2::text[])");
+
 /** Run in the materializer's transaction, including when router events are disabled. */
 export async function reconcileCohorts(client: Client, deps: Deps, ws: string, graph: SchemaGraph, now: string) {
   const syncs = await client.query<Sync>(
@@ -131,14 +192,15 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
         [ws, sync.id, JSON.stringify({ allow_email, allow_phone })],
       );
     }
-    const diff = await client.query<{ profile_id: string; member: CohortMember | null; digest: string; existed: boolean; urgent: boolean }>(
-      `WITH desired AS (SELECT * FROM cdp_sync_candidates($1,$2,$3,$4,$5,$6,$7)),
-       prior AS (SELECT profile_id,payload_digest FROM cdp_sync_members WHERE workspace_id=$1 AND sync_id=$7)
-       SELECT profile_id, CASE WHEN d.in_audience THEN d.member END AS member, d.digest,
+    const diff = await client.query<{
+      profile_id: string; member: CohortMember | null; candidate_digest: string; digest: string; existed: boolean; urgent: boolean;
+    }>(
+      `WITH desired AS (${boundCandidates}), prior AS (${boundMembers})
+       SELECT profile_id, CASE WHEN d.in_audience THEN d.member END AS member, d.candidate_digest, d.digest,
          p.payload_digest IS NOT NULL AS existed, d.digest IS NULL OR d.digest <> p.payload_digest AS urgent
        FROM desired d FULL JOIN prior p USING(profile_id)
        WHERE (CASE WHEN d.in_audience THEN d.digest END) IS DISTINCT FROM p.payload_digest ORDER BY profile_id`,
-      [ws, sync.audience_id, now, ...identifiers, sync.id],
+      [ws, sync.audience_id, now, ...identifiers, sync.id, !nonAdDestinations.includes(sync.destination_type)],
     );
     for (const urgent of [true, false]) {
       const removals = diff.rows.filter((r) => r.existed && r.urgent === urgent).map((r) => r.profile_id);
@@ -146,6 +208,7 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
     }
     const adds = diff.rows.filter((r) => r.member).map((r) => ({
       pid: r.profile_id,
+      candidate_digest: r.candidate_digest,
       digest: r.digest,
       sealed: seal(JSON.stringify(r.member), deps.secretKey, { aad: memberAad(sync, r.profile_id) }),
     }));
@@ -154,16 +217,18 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
       `WITH generation AS (
          UPDATE cdp_audience_syncs SET last_generation=last_generation+1 WHERE workspace_id=$1 AND id=$2
          RETURNING last_generation AS gen
+       ), additions AS (
+         SELECT * FROM jsonb_to_recordset($4::jsonb) AS a(pid uuid,sealed text,candidate_digest text,digest text)
        ), members AS (
          INSERT INTO cdp_sync_members(workspace_id,sync_id,audience_id,profile_id,sealed_payload,payload_digest)
-         SELECT $1,$2,$3,pid,sealed,digest FROM jsonb_to_recordset($4::jsonb) AS m(pid uuid,sealed text,digest text) RETURNING *
+         SELECT $1,$2,$3,pid,sealed,candidate_digest FROM additions RETURNING *
        ), delta AS (
-         SELECT m.*,gen,concat_ws(':',workspace_id,sync_id,audience_id,profile_id,gen,'add') AS k
-         FROM members m CROSS JOIN generation
+         SELECT m.*,a.digest,gen,concat_ws(':',workspace_id,sync_id,audience_id,profile_id,gen,'add') AS k
+         FROM members m JOIN additions a ON m.profile_id=a.pid CROSS JOIN generation
        )
        INSERT INTO cdp_cohort_outbox(workspace_id,event_id,payload_json,sync_id,audience_id,profile_id,
          generation,action,idempotency_key,priority,status,next_attempt_at,sealed_payload,payload_digest,created_at,updated_at)
-       SELECT workspace_id,k,'{}',sync_id,audience_id,profile_id,gen,'add',k,'normal','pending',$5,sealed_payload,payload_digest,$5,$5 FROM delta`,
+       SELECT workspace_id,k,'{}',sync_id,audience_id,profile_id,gen,'add',k,'normal','pending',$5,sealed_payload,digest,$5,$5 FROM delta`,
       [ws, sync.id, sync.audience_id, JSON.stringify(adds), now],
     );
   }
@@ -188,10 +253,10 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     ? columns(graph, sync.destination_type, sync.config_json)
     : [false, false, null];
   const invalid = await client.query<{ profile_id: string }>(
-    `SELECT m.profile_id FROM cdp_sync_members m
-     LEFT JOIN cdp_sync_candidates($1,$2,$3,$4,$5,$6,$7) c USING(profile_id)
-     WHERE m.workspace_id=$1 AND m.sync_id=$7 AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)`,
-    [ws, sync.audience_id, now, ...identifiers, sync.id],
+    `SELECT m.profile_id FROM (${boundMembers}) m
+     LEFT JOIN (${boundCandidates}) c USING(profile_id)
+     WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest`,
+    [ws, sync.audience_id, now, ...identifiers, sync.id, !nonAdDestinations.includes(sync.destination_type)],
   );
   if (invalid.rows.length) {
     await client.query("SELECT cdp_remove_members($1,$2,$3,true,$4)", [
@@ -214,7 +279,8 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     ), first_due AS (SELECT action,generation,attempts FROM due ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1)
     UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
     FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
-    RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts`,
+    RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts,
+      o.payload_json @> '{"tiktok_email_accepted":true}'::jsonb AS tiktok_email_accepted`,
     [ws, sync.id, now, sync.enabled, regularDue],
   );
   if (!rows.length) return null;
@@ -222,8 +288,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
   const first = rows[0]!;
   // Isolate invalid bindings inside a generation. A malformed contact must
   // never prevent an unrelated member's opt-out from reaching its destination.
-  const members: CohortMember[] = [];
-  const accepted: string[] = [];
+  const batch: { id: string; member: CohortMember }[] = [];
   for (const row of rows) {
     try {
       const member = {
@@ -233,14 +298,17 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
         })) as CohortMember,
         idempotency_key: sha256Hex(row.idempotency_key),
       };
+      if (sync.destination_type === "tiktok_custom_audience" && row.tiktok_email_accepted) delete member.email_hash;
       if (!validCohortMember(sync.destination_type, member)) continue;
-      members.push(member);
-      accepted.push(row.id);
+      batch.push({ id: row.id, member });
     } catch {
       // Unreadable ciphertext takes the same bounded retry path as an invalid binding.
     }
   }
-  if (members.length) {
+  const accepted: string[] = [];
+  const pendingPhoneIds: string[] = [];
+  if (batch.length) {
+    let emailAccepted = false;
     try {
       const settings = openSettings(deps, sync);
       if (crm.has(sync.destination_type) && settings.config.external_id_field !== sync.config_json.external_id_field) {
@@ -250,13 +318,21 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
         ...settings,
         destination: sync.destination_type,
         action: first.action,
-        members,
+        members: batch.map(({ member }) => member),
+        onTikTokEmailAccepted: () => { emailAccepted = true; },
         loopbackOrigin: deps.cohortLoopbackOrigin,
         shadowFence: deps.shadowFence,
         fetch: deps.fetch,
       });
+      accepted.push(...batch.map(({ id }) => id));
     } catch {
-      accepted.length = 0;
+      if (emailAccepted) {
+        for (const { id, member } of batch) {
+          if (!member.email_hash) continue;
+          if (member.phone_hash) pendingPhoneIds.push(id);
+          else accepted.push(id);
+        }
+      }
     }
   }
   const failed: "dead_letter" | "pending" = first.attempts >= 5 ? "dead_letter" : "pending";
@@ -266,9 +342,11 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
       next_attempt_at=$3, updated_at=$4,
       delivered_at=CASE WHEN id=ANY($1::uuid[]) THEN $4::timestamptz END,
       sealed_payload=CASE WHEN id=ANY($1::uuid[]) THEN NULL ELSE sealed_payload END,
+      payload_json=CASE WHEN id=ANY($8::uuid[]) THEN payload_json || '{"tiktok_email_accepted":true}'::jsonb
+        WHEN id=ANY($1::uuid[]) THEN payload_json - 'tiktok_email_accepted' ELSE payload_json END,
       last_error=CASE WHEN id=ANY($1::uuid[]) THEN NULL ELSE 'delivery_failed' END
       WHERE workspace_id=$5 AND sync_id=$6 AND id=ANY($7::uuid[])`,
-    [accepted, failed, next, now, ws, sync.id, rows.map((r) => r.id)],
+    [accepted, failed, next, now, ws, sync.id, rows.map((r) => r.id), pendingPhoneIds],
   );
   return { delivered: accepted.length, failureStatus: failed, failures: rows.length - accepted.length } as const;
 }
@@ -333,29 +411,27 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 
 export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
-  const due = await runWithSystemScope(() =>
-    deps.db.execute<{ workspace_id: string; id: string }>(sql`
+  const due = await withScopedClient(deps.db, { kind: "system" }, client =>
+    client.query<{ workspace_id: string; id: string }>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
-        WHERE o.status='pending' AND o.next_attempt_at<=${now}
+        WHERE o.status='pending' AND o.next_attempt_at<=$1
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
-            OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=${now})
+            OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
         UNION ALL
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
-        SELECT s.workspace_id,s.id,'urgent',${now}::timestamptz FROM cdp_audience_syncs s
+        SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
         WHERE EXISTS (
-          SELECT 1 FROM cdp_sync_members m
-          LEFT JOIN cdp_sync_candidates(s.workspace_id,s.audience_id,${now},
-            (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
-            s.config_json->>'external_id_field',s.id) c USING(profile_id)
-          WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
-            AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)
+          SELECT 1 FROM (${scheduledMembers}) m
+          LEFT JOIN (${scheduledCandidates}) c USING(profile_id)
+          WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest
         )
       )
       SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`),
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations]),
+    { setupSql: ["SET LOCAL jit = off"] },
   );
   let failed = 0;
   for (const sync of due.rows) {
