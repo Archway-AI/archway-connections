@@ -11,6 +11,7 @@ import {
   MAX_TRACKING_PLAN_PER_MINUTE,
   parseTrackingPlanRateLimit,
   sanitizeConfigRecord,
+  shouldShowReadOnlyBanner,
   type VisualTriggerRow,
 } from "../src/lib/studio-ui-helpers.ts";
 import {
@@ -362,4 +363,21 @@ it("preserves strict order total thresholds when reopening a destination filter"
   const result = hydrateVisualTriggerFromAst(rule);
   assert.equal(result.kind, "hydrated");
   if (result.kind === "hydrated") assert.deepEqual(buildAstFromTriggerRows(result.combinator, result.rows), rule);
+});
+
+describe("Write-access banner gating", () => {
+  it("hides the read-only role banner when write access failed due to a CSRF/server error", () => {
+    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: false, error: null }), true);
+    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: false, error: undefined }), true);
+    assert.equal(
+      shouldShowReadOnlyBanner({
+        canWrite: false,
+        loading: false,
+        error: "Write protection is not configured. Ask an administrator to enable it.",
+      }),
+      false,
+    );
+    assert.equal(shouldShowReadOnlyBanner({ canWrite: true, loading: false, error: null }), false);
+    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: true, error: null }), false);
+  });
 });

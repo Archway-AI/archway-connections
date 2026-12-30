@@ -267,7 +267,7 @@ function ProfileRecord({ profileId }: { readonly profileId: string }) {
   return (
     <div className={activeTab === "events" ? "profile-events grid min-w-0 gap-4" : "grid min-w-0 gap-5"}>
       <ErrorAlert message={access.error} />
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
       {detail.suppressed && <div><Badge tone="bad">All channels blocked</Badge></div>}
       <MetricStrip className={activeTab === "events" ? "grid-cols-2 [&>div]:gap-0 [&>div]:py-3.5 [&_.aui-num]:text-[23px]" : "grid-cols-2 lg:grid-cols-4"} label="Recent order activity" items={[
         { label: "Spent", value: [...spent].map(([code, amount]) => formatCurrencyMinor(amount, code)).join(", ") || null },
