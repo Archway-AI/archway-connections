@@ -43,7 +43,7 @@ function Records({ slug }: { readonly slug: string }) {
     return (
       <>
         <ErrorAlert message={access.error} />
-        <ObjectRecordsPanel type={state.type} canWrite={access.canWrite} accessLoading={access.loading} />
+        <ObjectRecordsPanel type={state.type} canWrite={access.canWrite} accessLoading={access.loading} accessError={access.error} />
       </>
     );
   }

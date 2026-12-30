@@ -272,7 +272,7 @@ function WorkspaceSyncs() {
           </p>
         )}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-medium">Warehouse syncs</h2>
+          <h2 className="text-sm font-medium">Configured syncs</h2>
           <div className="flex flex-wrap gap-2">
             {canWrite && !setupOpen && <Button size="sm" variant="secondary" onClick={() => setSetupOpen(true)}>New Klaviyo sync</Button>}
             <Button size="sm" variant="secondary" aria-expanded={draftScope === "workspace"}

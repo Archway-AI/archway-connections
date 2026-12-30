@@ -58,7 +58,7 @@ export default function MetricsPage() {
     <div className="grid min-w-0 gap-5">
       <PageActions><MoreActions onRefresh={() => void load()} refreshing={loading} /></PageActions>
       {activeWorkspaceId && <JourneyLift key={activeWorkspaceId} />}
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
       <ErrorAlert message={access.error ?? (data ? error : null)} />
       <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_340px] [--aui-table-actions-width:8rem]">
         <DataTable<MetricEntry>
