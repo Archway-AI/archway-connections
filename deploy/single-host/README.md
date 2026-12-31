@@ -40,16 +40,35 @@ ss -ltn | grep -E ':(8123|9000)\b'          # both must show 127.0.0.1, not 0.0.
 clickhouse-client --query "CREATE DATABASE IF NOT EXISTS connections"
 # CLICKHOUSE_URL=http://127.0.0.1:8123  CLICKHOUSE_DATABASE=connections
 
-# 5. env file: copy the template and fill the values (names only in git)
+# 5. env files: copy the separated role templates and fill values on the host (names only in git)
 sudo cp deploy/single-host/connections.env.example /etc/connections/connections.env
-sudo chown root:connections /etc/connections/connections.env && sudo chmod 0640 /etc/connections/connections.env
-sudoedit /etc/connections/connections.env     # set HOST to this host's Tailscale address
+sudo cp deploy/single-host/worker.env.example /etc/connections/worker.env
+sudo cp deploy/single-host/studio.env.example /etc/connections/studio.env
+sudo cp deploy/single-host/migrations.env.example /etc/connections/migrations.env
+sudo chown root:connections /etc/connections/connections.env /etc/connections/worker.env /etc/connections/studio.env
+sudo chmod 0640 /etc/connections/connections.env /etc/connections/worker.env /etc/connections/studio.env
+sudo chown root:root /etc/connections/migrations.env && sudo chmod 0600 /etc/connections/migrations.env
+sudoedit /etc/connections/connections.env     # set HOST to this host's Tailscale address and connections_runtime DATABASE_URL
+sudoedit /etc/connections/worker.env          # set connections_worker DATABASE_URL
+sudoedit /etc/connections/migrations.env      # set owner DATABASE_OWNER_URL (and optional superuser DATABASE_ADMIN_URL)
+sudoedit /etc/connections/studio.env          # set APP_ORIGIN, CONNECTIONS_API_URL, CONSOLE_OIDC_*, STUDIO_CSRF_SECRET (never NEXT_PUBLIC_*)
+
+# Validate env separation, run owner migrations + setup-app-role.sql, and stage Studio standalone assets:
+sudo /opt/connections/deploy/single-host/deploy-release.sh \
+  --check-env \
+  --migrations-env /etc/connections/migrations.env \
+  --api-env /etc/connections/connections.env \
+  --worker-env /etc/connections/worker.env \
+  --studio-env /etc/connections/studio.env \
+  --migrate
+sudo -u connections /opt/connections/deploy/single-host/deploy-release.sh --stage-studio
 
 # 6. units
-sudo cp deploy/single-host/connections-api.service deploy/single-host/connections-worker@.service deploy/single-host/connections-backup.service deploy/single-host/connections-backup.timer /etc/systemd/system/
+sudo cp deploy/single-host/connections-api.service deploy/single-host/connections-worker@.service deploy/single-host/connections-studio.service deploy/single-host/connections-backup.service deploy/single-host/connections-backup.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now connections-api
 sudo systemctl enable --now connections-worker@1 connections-worker@2
+sudo systemctl enable --now connections-studio
 sudo systemctl enable --now connections-backup.timer
 ```
 
@@ -58,10 +77,14 @@ Tailscale only: bind the API to the Tailscale address with `HOST` and keep the f
 ## Start, stop, logs
 
 ```sh
-# Apply migrations once using the `connections` owner DSN, then restart runtime services running as `connections_runtime` with CONNECTIONS_MIGRATE=0:
+# Release upgrade: always use deploy-release.sh so owner migrations, setup-app-role.sql re-assertion,
+# and Studio standalone `.next/static` staging never drift across releases:
+sudo /opt/connections/deploy/single-host/deploy-release.sh --migrate --migrations-env /etc/connections/migrations.env --verify-privileges
+sudo -u connections /opt/connections/deploy/single-host/deploy-release.sh --stage-studio
 sudo systemctl restart connections-api
 sudo systemctl restart connections-worker@{1,2}         # graceful: sends in flight finish, up to WORKER_SHUTDOWN_GRACE_MS
-sudo systemctl stop connections-worker@{1,2} connections-api
+sudo systemctl restart connections-studio
+sudo systemctl stop connections-studio connections-worker@{1,2} connections-api
 journalctl -u connections-api -f
 journalctl -u 'connections-worker@*' -f                 # one JSON line per event; no secrets or request bodies
 ```

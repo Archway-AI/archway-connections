@@ -1,0 +1,28 @@
+[Unit]
+Description=Archway Connections Studio (Next.js standalone)
+After=network-online.target connections-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=connections
+Group=connections
+WorkingDirectory=/opt/connections/apps/studio/.next/standalone
+EnvironmentFile=/etc/connections/studio.env
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+# Build and stage standalone static assets via deploy/single-host/deploy-release.sh --stage-studio before restarting.
+ExecStart=/usr/bin/node apps/studio/server.js
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

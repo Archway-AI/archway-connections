@@ -9,7 +9,11 @@ User=connections
 Group=connections
 WorkingDirectory=/opt/connections
 EnvironmentFile=/etc/connections/connections.env
-# Migrations run when the first process starts. The worker units set CONNECTIONS_MIGRATE=0 so only this one migrates.
+EnvironmentFile=-/etc/connections/api.env
+# Migrations run out-of-band as the database owner via deploy/single-host/deploy-release.sh --migrate.
+# API runs strictly as least-privilege connections_runtime with migrations and in-process worker disabled.
+Environment=CONNECTIONS_MIGRATE=0
+Environment=RUN_WORKER=0
 ExecStart=/usr/bin/node packages/server/src/main.ts
 Restart=always
 RestartSec=3
