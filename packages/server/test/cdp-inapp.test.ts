@@ -16,10 +16,40 @@ import {
 } from "@archwayai/connections-cdp";
 import { parseEvent } from "@archwayai/connections-spec";
 import { eq, sql } from "drizzle-orm";
+import pg from "pg";
 import { consentWithdrawals, deliveries, destinations, events } from "../src/db/schema.ts";
 import { erasePerson, profileLockKey } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
+
+it("rejects a pinned journey claim before the caller's BEGIN reply arrives", async () => {
+  const client = new pg.Client();
+  const sent: string[] = [];
+  const caller = "BEGIN; INSERT INTO pending_write VALUES (42); SET LOCAL archway.system_scope = '0'";
+  // Let pg manage its own queue and transaction status. Simulate only the wire replies.
+  const wire = Object.assign(client.connection, { connect() {}, query(text: string) { sent.push(text); } });
+  const connected = client.connect();
+  wire.emit("readyForQuery", { status: "I" });
+  await connected;
+  const runner = new PostgresJourneyRunner({
+    sql: client,
+    channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+  });
+  const pending = client.query(caller);
+  const claim = runner.claimDueBatch("busy-worker");
+  const nextTurn = new Promise<void>((resolve) => setImmediate(resolve));
+  await assert.rejects(Promise.race([claim, nextTurn]), /requires an idle PostgreSQL client/);
+  assert.equal(client.getTransactionStatus(), "I");
+  for (const text of ["BEGIN", "INSERT 0 1", "SET"]) wire.emit("commandComplete", { text });
+  wire.emit("readyForQuery", { status: "T" });
+  await pending;
+  assert.equal(client.getTransactionStatus(), "T");
+  const commit = client.query("COMMIT");
+  wire.emit("commandComplete", { text: "COMMIT" });
+  wire.emit("readyForQuery", { status: "I" });
+  await commit;
+  assert.deepEqual(sent, [caller, "COMMIT"]);
+});
 
 describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
   let t: TestApp;
@@ -243,6 +273,91 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.equal(Number((remainingMsgs.rows[0] as { c: number }).c), 0);
   });
 
+  it("discards a rejected journey backend before the next unscoped read", async () => {
+    const pool = new pg.Pool({ connectionString: t.runtimeUrl, max: 1 });
+    const runner = new PostgresJourneyRunner({
+      sql: pool,
+      channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+    });
+    const read = "SELECT id FROM workspaces";
+    try {
+      const poisoned = await pool.query(
+        "SELECT pg_backend_pid() AS pid, set_config('archway.workspace_id', $1, false)",
+        [wsA.workspaceId],
+      );
+      assert.deepEqual((await pool.query(read)).rows, [{ id: wsA.workspaceId }]);
+      await assert.rejects(runner.claimDueBatch("mixed-worker"), { code: "22023" });
+      assert.notEqual((await pool.query("SELECT pg_backend_pid() AS pid")).rows[0].pid, poisoned.rows[0].pid);
+      assert.deepEqual((await pool.query(read)).rows, []);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("preserves pending caller writes when a pinned journey client is in a transaction", async () => {
+    const client = await t.runtimePool.connect();
+    const runner = new PostgresJourneyRunner({
+      sql: client,
+      channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+    });
+    try {
+      const pending = client.query("BEGIN");
+      await assert.rejects(runner.claimDueBatch("busy-worker"), /requires an idle PostgreSQL client/);
+      await pending;
+      await client.query("CREATE TEMP TABLE pending_write (id int) ON COMMIT DROP");
+      await client.query("INSERT INTO pending_write VALUES (42)");
+      await client.query("SET LOCAL archway.system_scope = '0'");
+      await assert.rejects(runner.claimDueBatch("busy-worker"), /requires an idle PostgreSQL client/);
+      assert.deepEqual((await client.query("SELECT id FROM pending_write")).rows, [{ id: 42 }]);
+      await client.query("COMMIT");
+    } finally {
+      client.release(true);
+    }
+  });
+
+  it("rejects mixed journey scopes and clears both canonical settings on a pinned connection", async () => {
+    const client = await t.runtimePool.connect();
+    const readScope = async () => (await client.query(`
+      SELECT current_setting('app.workspace_id', true) AS ws,
+             current_setting('app.system_scope', true) AS sys,
+             nullif(current_setting('archway.workspace_id', true), '') AS legacy_ws,
+             nullif(current_setting('archway.system_scope', true), '') AS legacy_sys
+    `)).rows[0];
+    const bound: unknown[] = [];
+    const runner = new PostgresJourneyRunner({
+      sql: new Proxy(client, {
+        get(target, key) {
+          if (key !== "query") return Reflect.get(target, key);
+          return async (text: string, values?: readonly unknown[]) => {
+            const result = await client.query(text, values?.slice());
+            if (text.startsWith("BEGIN")) bound.push(await readScope());
+            return result;
+          };
+        },
+      }),
+      now: () => new Date("1970-01-01T00:00:00Z"),
+      channelPort: { send: async () => ({ sendId: "unused", status: "sent" }), retract: async () => {} },
+    });
+    try {
+      await client.query("SET archway.system_scope = '0'");
+      await assert.rejects(runner.claimDueBatch("mixed-worker"), { code: "22023" });
+      await assert.rejects(runner.retryPendingRetractions(wsA.workspaceId), { code: "22023" });
+      const outer = await readScope();
+      assert.ok(!outer.ws && !outer.sys && !outer.legacy_ws);
+      assert.equal(outer.legacy_sys, "0");
+      await client.query("RESET archway.system_scope");
+      await runner.retryPendingRetractions(wsA.workspaceId);
+      await runner.claimDueBatch("canonical-worker");
+      assert.deepEqual(bound, [
+        { ws: wsA.workspaceId, sys: "0", legacy_ws: null, legacy_sys: null },
+        { ws: "", sys: "1", legacy_ws: null, legacy_sys: null },
+      ]);
+      assert.deepEqual(await readScope(), { ws: "", sys: "", legacy_ws: null, legacy_sys: null });
+    } finally {
+      client.release(true);
+    }
+  });
+
   it("executes 3-step PG AudienceIR sequences, LIKE escaping, and PostgresJourneyRunner atomic enroll/reclaim/exit on real Postgres 18", async () => {
     const pMatch = randomUUID();
     const pNoMatch = randomUUID();
@@ -292,7 +407,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const retractedLog: string[] = [];
     let currentClock = new Date("2026-12-11T12:00:00Z");
     const runner = new PostgresJourneyRunner({
-      sql: pool,
+      sql: t.runtimePool,
       now: () => currentClock,
       channelPort: {
         send: async () => ({ sendId: "s1", status: "sent" }),

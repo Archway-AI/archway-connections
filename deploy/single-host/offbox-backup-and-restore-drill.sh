@@ -194,12 +194,23 @@ parse_pg_dsn() {
   case "$p_suffix" in
     *\?*)
       p_query="${p_suffix#*\?}"
-      case "&${p_query}&" in
-        *"&password="*|*"&PASSWORD="*|*"&Password="*)
-          printf 'offbox-backup: DSN for %s must not pass password in query parameters (use user:pass@host or ~/.pgpass)\n' "$p_label" >&2
-          return 1
-          ;;
-      esac
+      while [ -n "$p_query" ]; do
+        p_pair="${p_query%%&*}"
+        case "$p_query" in
+          *'&'*) p_query="${p_query#*&}" ;;
+          *) p_query="" ;;
+        esac
+        case "$(uri_decode "${p_pair%%=*}" | tr '[:upper:]' '[:lower:]')" in
+          password)
+            printf 'offbox-backup: DSN for %s must not pass password in query parameters (use user:pass@host or ~/.pgpass)\n' "$p_label" >&2
+            return 1
+            ;;
+          options|service)
+            printf 'offbox-backup: DSN for %s must not override dump options\n' "$p_label" >&2
+            return 1
+            ;;
+        esac
+      done
       ;;
   esac
 
@@ -376,6 +387,20 @@ else
   REMOTE_BASE="$OFFBOX_S3_BASE"
 fi
 
+# A libpq service can replace PGOPTIONS, including our system scope.
+if [ -n "${PGSERVICE:-}" ] || [ -n "${PGSERVICEFILE:-}" ]; then
+  echo "backup: unset PGSERVICE and PGSERVICEFILE before backing up" >&2
+  exit 1
+fi
+
+# A URI or inherited option that narrows scope can silently produce a partial dump.
+case "$(printf '%s' "${PGOPTIONS:-}" | tr -d '\\' | tr '[:upper:]-' '[:lower:]_')" in
+  *app.system_scope=*|*archway.system_scope=*|*app.workspace_id=*|*archway.workspace_id=*)
+    echo "backup: PGOPTIONS must not set workspace or system scope" >&2
+    exit 1
+    ;;
+esac
+
 # Validate optional RESTORE_TEST_DATABASE_URL upfront when --verify-restore is enabled.
 VERIFY_DB_DSN=""
 VERIFY_DB_PASS=""
@@ -487,13 +512,11 @@ require_cmd() {
 }
 
 require_cmd pg_dump
+require_cmd psql
 require_cmd age
 require_cmd "$RESOLVED_UPLOADER"
 if [ "$VERIFY_RESTORE" -eq 1 ]; then
   require_cmd pg_restore
-  if [ -n "$VERIFY_DB_DSN" ]; then
-    require_cmd psql
-  fi
 fi
 
 sha256_file() {
@@ -630,8 +653,40 @@ while IFS="$(printf '\t')" read -r db_name db_dsn; do
   if [ "$PARSED_PG_HAS_PASS" -eq 1 ]; then
     export PGPASSWORD="$PARSED_PG_PASS"
   fi
+  dump_options="${PGOPTIONS:+${PGOPTIONS} }-c app.system_scope=1"
+  # The helper can survive a stale CDP replay. Check both 0047 policy shapes.
+  # The catalog-only search path forces pg_get_expr to qualify public helpers.
+  if ! scope="$(PGOPTIONS="$dump_options" psql -XqAtw -v ON_ERROR_STOP=1 --dbname "$PARSED_PG_DSN" \
+    -c 'SET search_path = pg_catalog' \
+    -c "SELECT pg_catalog.current_setting('app.system_scope', true) = '1' AND public.archway_is_system_scope()
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          LEFT JOIN pg_catalog.pg_policy p ON p.polrelid = c.oid
+          WHERE c.relrowsecurity
+            AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+            AND (p.polcmd IS DISTINCT FROM '*' OR NOT p.polpermissive
+              OR 0 <> ALL(p.polroles)
+              OR NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_depend d
+                WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid
+                  AND d.refclassid = 'pg_proc'::regclass
+                  AND d.refobjid = 'public.archway_is_system_scope()'::regprocedure
+              )
+              OR EXISTS (
+                SELECT 1 FROM (VALUES (pg_catalog.pg_get_expr(p.polqual, c.oid)),
+                                      (pg_catalog.pg_get_expr(p.polwithcheck, c.oid))) AS predicates(expr)
+                WHERE expr IS NULL OR expr LIKE '%current_setting(%'
+                  OR NOT (starts_with(expr, '(( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR ')
+                       OR expr LIKE '% OR ( SELECT public.archway_is_system_scope() AS archway_is_system_scope))')
+              ))
+        )")" || [ "$scope" != t ]; then
+    echo "offbox-backup: database $db_name requires 0047 or later and effective system scope in every RLS policy" >&2
+    exit 1
+  fi
   dump_rc=0
-  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" pg_dump --enable-row-security --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
+  PGOPTIONS="$dump_options" pg_dump --enable-row-security --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
   unset PGPASSWORD || true
   if [ "$dump_rc" -ne 0 ]; then
     printf 'offbox-backup: pg_dump failed for database "%s"\n' "$db_name" >&2

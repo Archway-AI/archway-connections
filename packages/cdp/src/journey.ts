@@ -861,25 +861,26 @@ type JourneyRlsScope =
   | { readonly kind: "workspace"; readonly workspaceId: string }
   | { readonly kind: "system" };
 
-function journeyRlsScopeSql(scope: JourneyRlsScope): string {
-  if (scope.kind === "system") {
-    return (
-      "set_config('app.workspace_id', '', true), " +
-      "set_config('archway.workspace_id', '', true), " +
-      "set_config('app.system_scope', '1', true), " +
-      "set_config('archway.system_scope', '1', true)"
-    );
-  }
-  const normalized = scope.workspaceId.trim().toLowerCase();
-  if (!JOURNEY_UUID_RE.test(normalized)) {
+// The server and the standalone journey runner share this transaction preamble.
+// Until the dual readers retire, even a legacy zero can conflict with a canonical scope.
+export const LEGACY_SCOPE_EMPTY_SQL = `
+  NULLIF(pg_catalog.btrim(pg_catalog.current_setting('archway.workspace_id', true)), '') IS NULL
+  AND NULLIF(pg_catalog.btrim(pg_catalog.current_setting('archway.system_scope', true)), '') IS NULL`;
+
+export function journeyRlsScopeSql(scope: JourneyRlsScope): string {
+  const workspace = scope.kind === "workspace" ? scope.workspaceId.trim().toLowerCase() : "";
+  if (scope.kind === "workspace" && !JOURNEY_UUID_RE.test(workspace)) {
     throw new Error("PostgresJourneyRunner: workspaceId must be a valid UUID");
   }
-  return (
-    "set_config('app.system_scope', '0', true), " +
-    "set_config('archway.system_scope', '0', true), " +
-    `set_config('app.workspace_id', '${normalized}', true), ` +
-    `set_config('archway.workspace_id', '${normalized}', true)`
-  );
+  return `DO $rls$
+  BEGIN
+    IF NOT (${LEGACY_SCOPE_EMPTY_SQL}) THEN
+      RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_catalog.set_config('app.workspace_id', '${workspace}', true),
+            pg_catalog.set_config('app.system_scope', '${scope.kind === "system" ? "1" : "0"}', true);
+  END
+  $rls$`;
 }
 
 /** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */
@@ -890,11 +891,33 @@ export interface JourneyQueryExecutor {
   ): Promise<{ readonly rows: readonly R[]; readonly rowCount: number | null }>;
 }
 
-/** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
-export interface JourneySqlClient extends JourneyQueryExecutor {
-  /** Optional pool checkout for pinning multi-statement transactions (present on `pg.Pool`). */
-  connect?(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }>;
+// pg@8 exposes these fields at runtime but omits them from its TypeScript declarations.
+// Wrappers must forward live state. Missing readiness or queue information fails closed.
+interface PinnedJourneyClient {
+  getTransactionStatus(): string | null;
+  readonly readyForQuery?: boolean;
+  readonly activeQuery?: unknown;
+  readonly queryQueue?: readonly unknown[];
+  readonly pipeline?: boolean;
+  readonly _sentQueryQueue?: readonly unknown[];
 }
+
+function isIdleJourneyClient(client: PinnedJourneyClient): boolean {
+  // Status describes the last ReadyForQuery, even while a new BEGIN is in flight.
+  if (client.getTransactionStatus() !== "I" || client.readyForQuery !== true) return false;
+  // pg@8.23 deprecates its getters. The active slot is undefined on a fresh connection.
+  const active = "_activeQuery" in client ? client._activeQuery : client.activeQuery;
+  const queued = "_queryQueue" in client ? client._queryQueue : client.queryQueue;
+  return ("activeQuery" in client || "_activeQuery" in client) && active == null
+    && Array.isArray(queued) && queued.length === 0
+    && (!client.pipeline || client._sentQueryQueue?.length === 0);
+}
+
+/** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
+export type JourneySqlClient = JourneyQueryExecutor & (
+  | { connect(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }> }
+  | PinnedJourneyClient
+);
 
 /** Postgres 18 SKIP LOCKED runtime for live journey runs, exit-rule retraction, and version-pinned wakeups. */
 export class PostgresJourneyRunner {
@@ -910,26 +933,26 @@ export class PostgresJourneyRunner {
 
   private async withScopedTx<T>(scope: JourneyRlsScope, fn: (client: JourneyQueryExecutor) => Promise<T>): Promise<T> {
     const scopeSql = journeyRlsScopeSql(scope);
-    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
-    const pooledClient = isPool ? await this.sql.connect!() : null;
+    // pg.Client also exposes connect(). Only take ownership of an idle pinned client.
+    const pinned = "getTransactionStatus" in this.sql;
+    if (pinned && !isIdleJourneyClient(this.sql)) {
+      throw new Error("PostgresJourneyRunner requires an idle PostgreSQL client");
+    }
+    const pooledClient = pinned ? null : await this.sql.connect();
     const client: JourneyQueryExecutor = pooledClient ?? this.sql;
-    let began = false;
-    let broken = false;
+    // Rollback restores session-level legacy settings, so discard rejected checkouts.
+    let broken = true;
     try {
-      await client.query(`BEGIN; SELECT ${scopeSql}`);
-      began = true;
+      await client.query(`BEGIN; ${scopeSql}`);
+      broken = false;
       const result = await fn(client);
       await client.query("COMMIT");
-      began = false;
       return result;
     } catch (err) {
-      if (began) {
-        try {
-          await client.query("ROLLBACK");
-        } catch {
-          broken = true;
-        }
-      } else {
+      // BEGIN may have succeeded even when the scope guard rejected the preamble.
+      try {
+        await client.query("ROLLBACK");
+      } catch {
         broken = true;
       }
       throw err;

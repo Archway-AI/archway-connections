@@ -623,7 +623,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       }
     });
 
-    it("fails closed when archway.workspace_id is unset (0 rows on SELECT, 42501 on INSERT)", async () => {
+    it("fails closed when both workspace settings are unset (0 rows on SELECT, 42501 on INSERT)", async () => {
       await runtimeConn.db.transaction(async (tx) => {
         for (const table of [
           "workspaces",
@@ -1031,11 +1031,11 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         );
         await client.query("ROLLBACK TO SAVEPOINT owner_unscoped_insert");
 
-        await client.query("SELECT set_config('archway.workspace_id', $1, true)", [wsA]);
+        await client.query("SELECT set_config('app.workspace_id', $1, true)", [wsA]);
         const step2OwnerScoped = await client.query<{ id: string }>("SELECT id FROM public.sources");
         assert.deepEqual(step2OwnerScoped.rows.map((r) => r.id), [srcA]);
 
-        await client.query("SELECT set_config('archway.workspace_id', '', true), set_config('archway.system_scope', '1', true)");
+        await client.query("SELECT set_config('app.workspace_id', '', true), set_config('app.system_scope', '1', true)");
         const step2OwnerSystem = await client.query<{ id: string }>("SELECT id FROM public.sources ORDER BY name");
         assert.deepEqual(step2OwnerSystem.rows.map((r) => r.id), [srcA, srcB]);
         await client.query("RESET ROLE");

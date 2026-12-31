@@ -10,7 +10,7 @@ import {
   type ConsoleOidcConfig,
   type ConsoleOidcVerifierOptions,
 } from "./console-oidc.ts";
-import { createDb, runCdpMigrations, runMigrations } from "./db/client.ts";
+import { createDb, runStartupMigrations } from "./db/client.ts";
 import { parseDraftReviewers, type Deps, type ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
 import { ingressGuardFromEnv } from "./ingress-guard.ts";
@@ -138,8 +138,7 @@ export async function depsFromEnv(
   const { db, pool } = createDb(databaseUrl, { max: dbPoolMax });
   try {
     if (env.CONNECTIONS_MIGRATE !== "0") {
-      await runMigrations(db);
-      if (cdpEnabled) await runCdpMigrations(db);
+      await runStartupMigrations(db, cdpEnabled);
     }
   } catch (err) {
     await pool.end().catch(() => {});

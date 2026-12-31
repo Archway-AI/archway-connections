@@ -15,9 +15,9 @@ assert.ok(admin?.hostname === "127.0.0.1" && !admin.password && !admin.search &&
 const roots = process.argv.slice(2);
 assert.equal(roots.length, 3, "Pass the private, upstream and proposed checkouts, in that order.");
 const [previous, upstream, next] = roots.map(root => file => import(resolve(root, "packages/server", file)));
-const { createTestApp } = await next("test/helpers.ts");
+const { createTestApp, createTestDb } = await next("test/helpers.ts");
 const { createApp } = await next("src/app.ts");
-const { createDb, runCdpMigrations, runMigrations } = await next("src/db/client.ts");
+const { createDb, runCdpMigrations, runStartupMigrations } = await next("src/db/client.ts");
 const command = promisify(execFile);
 const folder = resolve(roots[2], "packages/server/migrations");
 const journal = JSON.parse(await readFile(resolve(folder, "meta/_journal.json"), "utf8"));
@@ -76,8 +76,28 @@ async function copyBusinessData(source, target) {
   await restore;
 }
 
+async function scopeDefinitions(pool) {
+  const { rows } = await pool.query(`
+    SELECT proname, pg_get_functiondef(oid) AS definition FROM pg_proc
+    WHERE pronamespace = 'public'::regnamespace AND (proname LIKE 'archway_lookup_%'
+      OR proname IN ('archway_workspace_id','archway_is_system_scope','archway_list_workspaces','archway_create_workspace'))
+    ORDER BY proname
+  `);
+  assert.equal(rows.length, 11);
+  return rows;
+}
+
+const reference = await createTestDb();
+let expectedDefinitions;
+try {
+  expectedDefinitions = await scopeDefinitions(reference.pool);
+} finally {
+  await reference.drop();
+}
+
 async function verify(pool, cdp) {
   assert.deepEqual(await history(pool), expected);
+  assert.deepEqual(await scopeDefinitions(pool), expectedDefinitions);
   const index = await pool.query(`
     SELECT indisvalid, indisready, pg_get_indexdef(indexrelid) AS definition
     FROM pg_index WHERE indexrelid = 'public.attribution_links_key_ix'::regclass
@@ -103,8 +123,7 @@ async function restart(url, cdp) {
   try {
     const roles = await client.pool.query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user");
     assert.deepEqual(roles.rows, [{ rolsuper: false, rolbypassrls: false }]);
-    await runMigrations(client.db);
-    if (cdp) await runCdpMigrations(client.db);
+    await runStartupMigrations(client.db, cdp);
     await verify(client.pool, cdp);
   } finally {
     await client.pool.end();
@@ -201,15 +220,17 @@ for (const cdp of [false, true]) {
     await erasePerson(source.deps, workspaceId, { user_id: "erased" });
     const target = await createTestApp({ adapters: ADAPTERS });
     ctx.after(() => target.drop());
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     if (cdp) {
-      await oldDb.runCdpMigrations(source.runtimeDb);
-      // Install the source version first. The new release must backfill links from the restored records.
-      const compatible = oldDb.createDb(target.runtimeUrl);
+      const sourceClient = createDb(source.runtimeUrl);
       try {
-        await oldDb.runCdpMigrations(compatible.db);
+        await runCdpMigrations(sourceClient.db, { through: "0029" });
       } finally {
-        await compatible.pool.end();
+        await sourceClient.pool.end();
       }
+      // Recreate the pre-feed shape with the target runner. An old runner
+      // could reinstall its core scope functions on the upgraded target.
+      await runCdpMigrations(target.runtimeDb, { through: "0029" });
       const person = randomUUID();
       await source.pool.query("insert into cdp_profiles(workspace_id,profile_id) values ($1,$2)", [workspaceId, person]);
       await source.pool.query("insert into cdp_custom_object_types(workspace_id,slug,name) values ($1,'visits','Visits'), ($1,'times','Times')", [workspaceId]);
@@ -218,13 +239,17 @@ for (const cdp of [false, true]) {
         from cdp_custom_object_types where workspace_id=$1 and slug in ('visits','times')`, [workspaceId, person]);
     }
     const original = await history(source.pool);
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     const canonical = await history(target.pool);
     assert.deepEqual(canonical, expected);
-    assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when) &&
-      (hasReceipts || row.created_at !== String(stop.when)) && (hasMappings || row.created_at !== String(mappings.when)) &&
-      (hasWithdrawal || row.created_at !== String(withdrawal.when)) && (hasQueries || row.created_at !== String(queries.when))));
+    // Check each source claim against the target's immutable SQL, including
+    // builds that already installed the attribution index or the dual readers.
+    const sourceVersions = sourceJournal.entries.map(entry => String(entry.when));
+    assert.deepEqual(original, canonical.filter(row => sourceVersions.includes(row.created_at)));
+    assert.equal(original.length, sourceVersions.length);
     const before = await state(source.pool);
     await copyBusinessData(source, target);
+    assert.deepEqual(await scopeDefinitions(target.pool), expectedDefinitions);
     assert.deepEqual(await state(target.pool), before);
     await restart(target.runtimeUrl, cdp);
     const restored = await state(target.pool);

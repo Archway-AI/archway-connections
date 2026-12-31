@@ -295,6 +295,13 @@
       "when": 1799899200000,
       "tag": "0047_rls_helpers_and_worker_role",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1799985600000,
+      "tag": "0048_canonical_scope_writers",
+      "breakpoints": true
     }
   ]
 }
