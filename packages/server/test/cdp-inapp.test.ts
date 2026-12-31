@@ -285,7 +285,9 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
         "SELECT pg_backend_pid() AS pid, set_config('archway.workspace_id', $1, false)",
         [wsA.workspaceId],
       );
-      assert.deepEqual((await pool.query(read)).rows, [{ id: wsA.workspaceId }]);
+      assert.deepEqual((await pool.query(read)).rows, []);
+      await pool.query("SELECT set_config('app.workspace_id', $1, false)", [wsB.workspaceId]);
+      assert.deepEqual((await pool.query(read)).rows, [{ id: wsB.workspaceId }]);
       await assert.rejects(runner.claimDueBatch("mixed-worker"), { code: "22023" });
       assert.notEqual((await pool.query("SELECT pg_backend_pid() AS pid")).rows[0].pid, poisoned.rows[0].pid);
       assert.deepEqual((await pool.query(read)).rows, []);

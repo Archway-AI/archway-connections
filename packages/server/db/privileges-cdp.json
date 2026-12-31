@@ -28845,7 +28845,7 @@
       "owner": "<owner>",
       "definer": false,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29203,7 +29203,7 @@
       "owner": "<owner>",
       "definer": false,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [

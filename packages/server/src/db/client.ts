@@ -16,9 +16,9 @@ export type DbTransactionConfig = Parameters<Db["transaction"]>[1];
 
 export const WORKSPACE_ID_GUC = "app.workspace_id" as const;
 export const SYSTEM_SCOPE_GUC = "app.system_scope" as const;
-/** @deprecated Legacy reader compatibility only. Use the app.* setting for new scopes. */
+/** @deprecated Historical key ignored by 0049 readers. Use the app.* setting for new scopes. */
 export const LEGACY_WORKSPACE_ID_GUC = "archway.workspace_id" as const;
-/** @deprecated Legacy reader compatibility only. Use the app.* setting for new scopes. */
+/** @deprecated Historical key ignored by 0049 readers. Use the app.* setting for new scopes. */
 export const LEGACY_SYSTEM_SCOPE_GUC = "archway.system_scope" as const;
 
 /**

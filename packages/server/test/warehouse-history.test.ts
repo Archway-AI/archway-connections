@@ -4,12 +4,14 @@ import { it, type TestContext } from "node:test";
 import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { readWarehouseHistory, syncWarehouseHistory, WAREHOUSE_HISTORY_V1_SQL } from "../src/cdp/warehouse-history.ts";
 import { createTestApp, createTestDb, seedWorkspace, type TestApp } from "./helpers.ts";
+import { assertNoLegacy } from "./scope-catalog.ts";
 
 const tables = ["snapshots", "profiles", "identifiers", "memberships", "merges", "erasures"];
 const schema = "connections_history_v1";
 
-for (const upgrade of [false, true]) {
-  it(`enforces workspace-only history on PG18 after ${upgrade ? "a populated legacy upgrade" : "a fresh install"}`, async t => {
+for (const installation of ["fresh", "legacy", "C0"]) {
+  const scenario = installation === "fresh" ? "a fresh install" : `a populated ${installation} upgrade`;
+  it(`enforces workspace-only history on PG18 after ${scenario}`, async t => {
     const warehouse = await createTestDb();
     const client = await warehouse.runtimePool.connect();
     t.after(async () => {
@@ -37,8 +39,7 @@ for (const upgrade of [false, true]) {
       }
     };
     await client.query(WAREHOUSE_HISTORY_V1_SQL);
-    if (upgrade) {
-      // Restore the pre-C0 policies on the shared v1 table layout.
+    if (installation === "legacy") {
       for (const table of tables) {
         await client.query(`DROP POLICY workspace ON ${schema}.${table};
           CREATE POLICY workspace ON ${schema}.${table}
@@ -47,13 +48,31 @@ for (const upgrade of [false, true]) {
       await client.query(`DROP FUNCTION ${schema}.current_workspace_id()`);
       await scope(a);
       await assert.rejects(insert(a), { code: "42501" });
+    } else if (installation === "C0") {
+      // C0 used the same policies with a dual reader.
+      await client.query(`CREATE OR REPLACE FUNCTION ${schema}.current_workspace_id()
+        RETURNS uuid LANGUAGE plpgsql STABLE SECURITY INVOKER PARALLEL RESTRICTED
+        SET search_path = pg_catalog, pg_temp AS $$
+        DECLARE
+          canonical uuid := nullif(btrim(current_setting('app.workspace_id', true)), '')::uuid;
+          legacy uuid := nullif(btrim(current_setting('archway.workspace_id', true)), '')::uuid;
+        BEGIN
+          IF canonical <> legacy THEN
+            RAISE EXCEPTION 'Conflicting warehouse workspace settings' USING ERRCODE = '22023';
+          END IF;
+          RETURN coalesce(canonical, legacy);
+        END;
+        $$`);
+      await scope(a, b);
+      await assert.rejects(insert(a), { code: "22023" });
     } else {
       await visible();
       await assert.rejects(insert(a), { code: "42501" });
     }
 
     for (const id of [a, b]) {
-      await scope("", id);
+      if (installation === "fresh") await scope(id);
+      else await scope("", id);
       await client.query(`INSERT INTO ${schema}.snapshots VALUES ($1, '2026-01-01', 0, 'digest')`, [id]);
       await client.query(`INSERT INTO ${schema}.profiles VALUES ($1, '2026-01-01', 'p', '{}', '{"vip":true}')`, [id]);
       await client.query(`INSERT INTO ${schema}.identifiers VALUES ($1, '2026-01-01', 'p', 'customer_id', 'key')`, [id]);
@@ -68,6 +87,7 @@ for (const upgrade of [false, true]) {
       WHERE schemaname = '${schema}' ORDER BY tablename`)).rows;
     const before = await policies();
     await client.query(WAREHOUSE_HISTORY_V1_SQL);
+    await assertNoLegacy(client);
     const { rows: [helper] } = await client.query(`
       SELECT provolatile, prosecdef, proparallel, proconfig, has_function_privilege(oid, 'EXECUTE') AS executable
       FROM pg_proc WHERE oid = '${schema}.current_workspace_id()'::regprocedure`);
@@ -75,7 +95,7 @@ for (const upgrade of [false, true]) {
       provolatile: "s", prosecdef: false, proparallel: "r", proconfig: ["search_path=pg_catalog, pg_temp"], executable: true,
     });
     const installed = await policies();
-    if (!upgrade) assert.deepEqual(installed, before);
+    if (installation !== "legacy") assert.deepEqual(installed, before);
     assert.deepEqual(installed.map(row => row.tablename), [...tables].sort());
     for (const row of installed) {
       assert.ok(row.active && row.relrowsecurity && row.relforcerowsecurity);
@@ -87,16 +107,20 @@ for (const upgrade of [false, true]) {
     assert.equal((await client.query(`SELECT 'security_invoker=true' = ANY(reloptions) AS invoker
       FROM pg_class WHERE oid = '${schema}.traits'::regclass`)).rows[0].invoker, true);
     await client.query(WAREHOUSE_HISTORY_V1_SQL);
+    await assertNoLegacy(client);
     assert.deepEqual(await policies(), installed);
 
     for (const [canonical, legacy, system, oldSystem] of [
       ["", "", "", ""], [" ", "\t", "", ""], ["", "", "1", ""], ["", "", "", "1"], ["", "", "1", "1"],
+      ["", b, "", ""], ["", "bad", "", ""], ["", b, "1", "1"],
     ] as const) {
       await scope(canonical, legacy, system, oldSystem);
       await visible();
       await assert.rejects(insert(a), { code: "42501" });
     }
-    for (const [canonical, legacy, id, other] of [[a, "", a, b], ["", b, b, a], [` ${a} `, a.toUpperCase(), a, b]] as const) {
+    for (const [canonical, legacy, id, other] of [
+      [a, "", a, b], [a, b, a, b], [b, a, b, a], [` ${a} `, "bad", a, b],
+    ] as const) {
       await scope(canonical, legacy);
       await visible(id);
       await assert.rejects(insert(other), { code: "42501" });
@@ -104,12 +128,13 @@ for (const upgrade of [false, true]) {
       await insert(id);
       await client.query("ROLLBACK");
     }
-    for (const [canonical, legacy, code] of [
-      [a, b, "22023"], ["bad", "", "22P02"], ["", "bad", "22P02"], ["bad", b, "22P02"], [a, "bad", "22P02"],
-    ] as const) {
-      await scope(canonical, legacy);
-      await assert.rejects(client.query(`SELECT * FROM ${schema}.snapshots`), { code });
-      await assert.rejects(insert(a), { code });
+    await scope(a, b, "1", "bogus");
+    await visible(a);
+    await assert.rejects(insert(b), { code: "42501" });
+    for (const legacy of ["", b]) {
+      await scope("bad", legacy);
+      await assert.rejects(client.query(`SELECT * FROM ${schema}.snapshots`), { code: "22P02" });
+      await assert.rejects(insert(a), { code: "22P02" });
     }
   });
 }

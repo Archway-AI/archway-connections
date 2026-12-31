@@ -452,10 +452,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -518,46 +514,17 @@ $$;
 
 CREATE FUNCTION public.archway_is_system_scope() RETURNS boolean
     LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.system_scope', true), ''));
-  v_legacy text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), ''));
-  b_app boolean;
-  b_legacy boolean;
-  requested boolean := false;
   authorized boolean := false;
 BEGIN
-  IF v_app <> '' THEN
-    IF v_app = '1' THEN
-      b_app := true;
-    ELSIF v_app = '0' THEN
-      b_app := false;
-    ELSE
-      RAISE EXCEPTION 'invalid app.system_scope value'
-        USING ERRCODE = '22023';
-    END IF;
-  END IF;
-
-  IF v_legacy <> '' THEN
-    IF v_legacy = '1' THEN
-      b_legacy := true;
-    ELSIF v_legacy = '0' THEN
-      b_legacy := false;
-    ELSE
-      RAISE EXCEPTION 'invalid archway.system_scope value'
-        USING ERRCODE = '22023';
-    END IF;
-  END IF;
-
-  IF b_app IS NOT NULL AND b_legacy IS NOT NULL AND b_app <> b_legacy THEN
-    RAISE EXCEPTION 'conflicting system scope GUCs (app.system_scope vs archway.system_scope)'
-      USING ERRCODE = '22023';
-  END IF;
-
-  requested := COALESCE(b_app, b_legacy, false);
-  IF NOT requested THEN
+  IF v_app IN ('', '0') THEN
     RETURN false;
+  ELSIF v_app <> '1' THEN
+    RAISE EXCEPTION 'invalid app.system_scope value'
+      USING ERRCODE = '22023';
   END IF;
 
   SELECT EXISTS (
@@ -604,10 +571,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -637,10 +600,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -687,10 +646,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -747,10 +702,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -782,10 +733,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -839,10 +786,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -887,10 +830,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   PERFORM pg_catalog.set_config('app.workspace_id', '', true);
   PERFORM pg_catalog.set_config('app.system_scope', '1', true);
   BEGIN
@@ -943,10 +882,6 @@ DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
   prev_app_sys text := COALESCE(pg_catalog.current_setting('app.system_scope', true), '');
 BEGIN
-  IF pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), '')) <> ''
-     OR pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.system_scope', true), '')) <> '' THEN
-    RAISE EXCEPTION 'incompatible legacy RLS scope' USING ERRCODE = '22023';
-  END IF;
   IF p_ref IS NULL THEN
     RETURN;
   END IF;
@@ -996,25 +931,10 @@ $$;
 
 CREATE FUNCTION public.archway_workspace_id() RETURNS uuid
     LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
-DECLARE
-  v_app text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('app.workspace_id', true), ''));
-  v_legacy text := pg_catalog.btrim(COALESCE(pg_catalog.current_setting('archway.workspace_id', true), ''));
-  u_app uuid;
-  u_legacy uuid;
 BEGIN
-  IF v_app <> '' THEN
-    u_app := v_app::uuid;
-  END IF;
-  IF v_legacy <> '' THEN
-    u_legacy := v_legacy::uuid;
-  END IF;
-  IF u_app IS NOT NULL AND u_legacy IS NOT NULL AND u_app <> u_legacy THEN
-    RAISE EXCEPTION 'conflicting workspace scope GUCs (app.workspace_id vs archway.workspace_id)'
-      USING ERRCODE = '22023';
-  END IF;
-  RETURN COALESCE(u_app, u_legacy);
+  RETURN NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.workspace_id', true)), '')::uuid;
 END;
 $$;
 
