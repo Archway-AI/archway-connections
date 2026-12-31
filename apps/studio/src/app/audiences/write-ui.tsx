@@ -19,8 +19,8 @@ import {
   StudioWriteError,
   READ_ONLY_NOTE,
   validateAuditReason,
+  type StudioWriteAccess,
 } from "../../lib/cdp-write-client.ts";
-import { shouldShowReadOnlyBanner } from "../../lib/studio-ui-helpers.ts";
 
 /** Shared form pieces for the Studio write pages. */
 
@@ -87,16 +87,8 @@ export function NativeSelect({ className, ...props }: ComponentProps<"select">) 
   );
 }
 
-export function ReadOnlyBanner({
-  canWrite,
-  loading,
-  error,
-}: {
-  readonly canWrite: boolean;
-  readonly loading: boolean;
-  readonly error?: string | null;
-}) {
-  if (!shouldShowReadOnlyBanner({ canWrite, loading, error })) return null;
+export function ReadOnlyBanner({ access }: { readonly access: Pick<StudioWriteAccess, "status"> }) {
+  if (access.status !== "read_only") return null;
   return (
     <p
       role="status"

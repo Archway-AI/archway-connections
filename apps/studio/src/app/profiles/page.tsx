@@ -248,7 +248,7 @@ function ProfilesInner() {
           May be the same person
         </TabsTrigger>
       </TabsList>
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
+      <ReadOnlyBanner access={access} />
       <ErrorAlert message={access.error} />
       {importOpen && (
         <ImportCsvDialog workspaceId={activeWorkspaceId} onClose={() => setImportOpen(false)}

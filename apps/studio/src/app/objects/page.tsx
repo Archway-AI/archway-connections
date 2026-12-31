@@ -84,7 +84,7 @@ export default function ObjectsPage() {
           New record type
         </WriteButton>
       </PageActions>
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
+      <ReadOnlyBanner access={access} />
       <ErrorAlert message={access.error} />
       {error && types.length > 0 && <div className="flex flex-wrap items-center gap-2">
         <ErrorAlert message={error} />
