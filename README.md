@@ -112,7 +112,7 @@ Connections ships TypeScript browser and Node.js packages in `packages/` alongsi
 
 | Runtime | Package / artifact | Path | Highlights |
 | --- | --- | --- | --- |
-| TypeScript (Browser) | `@archwayai/connections-web` | [`packages/web`](packages/web) | Under 8 KB gzipped, ITP-resilient first-party storage, CMP adapters, edge proxy handler |
+| TypeScript (Browser) | `@archwayai/connections-web` (workspace package, not yet on npm) | [`packages/web`](packages/web) | Under 8 KB gzipped, ITP-resilient first-party storage, CMP adapters, edge proxy handler |
 | TypeScript (Node.js) | `@archwayai/connections-node` | [`packages/node`](packages/node) | Zero-dependency server client, batching, `Retry-After` backoff, HMAC webhook verification |
 | Rust (Server) | `archway-connections-sdk` | [`crates/archway-connections-sdk`](crates/archway-connections-sdk) | Rust 2024 client, typed events, SHA-256 idempotency keys, bounded queue and custom transport |
 | Python (Server) | `archway-connections` | [`sdks/python`](sdks/python) | Python 3.11+, zero runtime dependencies, per-request socket deadlines, bounded retries |
@@ -123,17 +123,17 @@ Connections ships TypeScript browser and Node.js packages in `packages/` alongsi
 
 ## Public packages
 
-| Package | Path | Role |
-| --- | --- | --- |
-| `@archwayai/connections-spec` | `packages/spec` | Event envelope (`zod` + `./schema.json`), consent gate, Shopify/Pixel/Segment normalizer, person keys, 5-level `ColumnPrivacy` |
-| `@archwayai/connections-sdk` | `packages/sdk` | Destination adapter contract (`map`, `send`, `classify`), declarative Actions, Filter AST/DSL, read-only SQL guard, SSRF guard, credential sources, bounded HTTP helper, contract-test kit (`./testing`) |
-| `@archwayai/connections-destinations` | `packages/destinations` | All 26 first-party destination adapters, recorded vendor fixtures, ClickHouse DDL, and Parquet/Iceberg/Delta encoders |
-| `@archwayai/connections-node` | `packages/node` | Zero-dependency server-side Node.js SDK (`ConnectionsClient`, batching, retries, HMAC webhook verification) |
-| `@archwayai/connections-web` | `packages/web` | Zero-dependency browser SDK, CMP adapters (OneTrust, Cookiebot, Consent Mode v2, Shopify), and first-party edge proxy |
-| `@archwayai/connections-mcp` | `packages/mcp` | Zero-dependency 133-tool MCP stdio server (`io.github.Archway-AI/connections-mcp`) and operator CLI with two-key Decision Card write gates |
-| `@archwayai/connections-cdp` | `packages/cdp` | Optional Composable CDP core: dual Postgres 18 / ClickHouse `WarehouseDriver`, `AudienceIR`, 5-level Privacy Firewall, Profiles/IDR, Unified `JourneyEngine`, Rust/WASM scoring, and Bell Inbox |
-| `@archwayai/connections-links` | `packages/links` | Owned Universal Links (AASA), Android App Links, branded short URLs, SVG QR codes, and deterministic deferred deep links |
-| `@archwayai/connections-studio` | `packages/studio` | Self-contained operator Studio served as one CSP-nonce HTML document for inspection, replay, governance, audiences, and journeys |
+| Package | Path | Distribution | Role |
+| --- | --- | --- | --- |
+| `@archwayai/connections-spec` | `packages/spec` | Published on npm | Event envelope (`zod` + `./schema.json`), consent gate, Shopify/Pixel/Segment normalizer, person keys, 5-level `ColumnPrivacy` |
+| `@archwayai/connections-sdk` | `packages/sdk` | Published on npm | Destination adapter contract (`map`, `send`, `classify`), declarative Actions, Filter AST/DSL, read-only SQL guard, SSRF guard, credential sources, bounded HTTP helper, contract-test kit (`./testing`) |
+| `@archwayai/connections-destinations` | `packages/destinations` | Published on npm | All 26 first-party destination adapters, recorded vendor fixtures, ClickHouse DDL, and Parquet/Iceberg/Delta encoders |
+| `@archwayai/connections-node` | `packages/node` | Published on npm | Zero-dependency server-side Node.js SDK (`ConnectionsClient`, batching, retries, HMAC webhook verification) |
+| `@archwayai/connections-web` | `packages/web` | Workspace package (not yet on npm) | Zero-dependency browser SDK, CMP adapters (OneTrust, Cookiebot, Consent Mode v2, Shopify), and first-party edge proxy |
+| `@archwayai/connections-mcp` | `packages/mcp` | Published on npm | Zero-dependency 133-tool MCP stdio server (`io.github.Archway-AI/connections-mcp`) and operator CLI with two-key Decision Card write gates |
+| `@archwayai/connections-cdp` | `packages/cdp` | Published on npm | Optional Composable CDP core: dual Postgres 18 / ClickHouse `WarehouseDriver`, `AudienceIR`, 5-level Privacy Firewall, Profiles/IDR, Unified `JourneyEngine`, Rust/WASM scoring, and Bell Inbox |
+| `@archwayai/connections-links` | `packages/links` | Published on npm | Owned Universal Links (AASA), Android App Links, branded short URLs, SVG QR codes, and deterministic deferred deep links |
+| `@archwayai/connections-studio` | `packages/studio` | Workspace package (not yet on npm) | Self-contained operator Studio served as one CSP-nonce HTML document for inspection, replay, governance, audiences, and journeys |
 
 - `packages/spec`: the event envelope (`zod`; JSON Schema generated by `pnpm spec:schema`), the consent gate, and the Shopify/Segment normalizer. Differences from other specs live in `docs/spec-alignment.md`.
 - `packages/sdk`: the destination adapter contract (`map`, `send`, `classify`), credential sources, HTTP helper, and contract-test kit.

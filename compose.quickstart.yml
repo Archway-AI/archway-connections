@@ -35,6 +35,7 @@ services:
       retries: 20
 
   db-init:
+    image: archway-connections:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -50,6 +51,7 @@ services:
       CONNECTIONS_WORKER_PASSWORD: ${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}
 
   connections:
+    image: archway-connections:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -80,6 +82,7 @@ services:
       retries: 20
 
   worker:
+    image: archway-connections:local
     build:
       context: .
       dockerfile: Dockerfile

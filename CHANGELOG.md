@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to `@archwayai/connections-spec`, `@archwayai/connections-sdk`, `@archwayai/connections-destinations`, `@archwayai/connections-node`, `@archwayai/connections-web`, `@archwayai/connections-mcp`, `@archwayai/connections-cdp`, `@archwayai/connections-links`, and `@archwayai/connections-studio` are documented here.
+All notable changes to the published npm packages (`@archwayai/connections-spec`, `@archwayai/connections-sdk`, `@archwayai/connections-destinations`, `@archwayai/connections-node`, `@archwayai/connections-mcp`, `@archwayai/connections-cdp`, and `@archwayai/connections-links`) and workspace packages not yet published to npm (`@archwayai/connections-web` and `@archwayai/connections-studio`) are documented here.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all published packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published packages follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 

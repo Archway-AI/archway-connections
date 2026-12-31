@@ -123,9 +123,9 @@ A failed upstream alerts on the failed sync. Blocked descendants have no new fai
 PostgreSQL 18 Row Level Security is enabled and forced across all workspace-scoped core, optional CDP, and compliance tables:
 
 1. **Migration `0024_workspace_force_rls.sql` (Step 1):** Installs `public.archway_apply_workspace_rls()`, enables RLS with fail-closed `USING`/`WITH CHECK` policies on core and optional CDP tables, and sets `security_invoker = true` on security-sensitive views.
-2. **Migration `0025_enable_force_rls.sql` (Step 2 — active automatically):** Invokes `public.archway_apply_workspace_rls()` and `public.archway_force_workspace_rls()`, enforcing `FORCE ROW LEVEL SECURITY` on all core and optional CDP tables (including table-owner connections) now that runtime HTTP routes, workers, CLIs, and backup scripts establish explicit transaction-local RLS scope. `runCdpMigrations()` automatically forces RLS on newly migrated CDP tables whenever `workspaces` is forced.
+2. **Migration `0025_enable_force_rls.sql` (Step 2, active automatically):** Invokes `public.archway_apply_workspace_rls()` and `public.archway_force_workspace_rls()`, enforcing `FORCE ROW LEVEL SECURITY` on all core and optional CDP tables (including table-owner connections) now that runtime HTTP routes, workers, CLIs, and backup scripts establish explicit transaction-local RLS scope. `runCdpMigrations()` automatically forces RLS on newly migrated CDP tables whenever `workspaces` is forced.
 3. **Migration `0026_compliance_certificates.sql`:** Enables and forces RLS on `compliance_erasure_certificates` and `compliance_erasure_fanout` and updates `public.archway_force_workspace_rls()` dynamically across every RLS-enabled `public` table.
-4. **Migration `0047_rls_helpers_and_worker_role.sql`:** Installs conflict-rejecting dual-GUC helpers `public.archway_workspace_id()` and `public.archway_is_system_scope()` (database-role gated to `connections_worker`, owner, or superuser — denying `connections_runtime`), narrow `SECURITY DEFINER` pre-auth lookup helpers, and upgrades all workspace policies to `(SELECT public.archway_workspace_id())` / `(SELECT public.archway_is_system_scope())`.
+4. **Migration `0047_rls_helpers_and_worker_role.sql`:** Installs conflict-rejecting dual-GUC helpers `public.archway_workspace_id()` and `public.archway_is_system_scope()` (database-role gated to `connections_worker`, owner, or superuser, denying `connections_runtime`), narrow `SECURITY DEFINER` pre-auth lookup helpers, and upgrades all workspace policies to `(SELECT public.archway_workspace_id())` / `(SELECT public.archway_is_system_scope())`.
 5. **Migration `0048_canonical_scope_writers.sql`:** Replaces the nine pre-auth routines. They reject active legacy scope, including `archway.system_scope=0`.
 6. **Migration `0049_retire_legacy_guc_readers.sql`:** Replaces both primary readers with canonical-only readers and removes the legacy guards from the nine pre-auth routines.
 
@@ -151,7 +151,7 @@ Because `connections_runtime` intentionally has no access to migration metadata 
 
 For encrypted off-box PostgreSQL backups with automated restore checks, install `offbox-backup.service` and `offbox-backup.timer`, which invoke `deploy/single-host/offbox-backup-and-restore-drill.sh --verify-restore`:
 
-1. **Generate an `age` keypair off-box** (on a workstation or secrets vault — never store the private key on the database host):
+1. **Generate an `age` keypair off-box** (on a workstation or secrets vault; never store the private key on the database host):
    ```sh
    age-keygen -o connections-backup.key
    # Keep connections-backup.key strictly off-box; copy ONLY the `age1...` public key to the host.
