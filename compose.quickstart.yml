@@ -7,14 +7,16 @@
 #     explicitly authorized for `public.archway_is_system_scope()`).
 #
 # Usage:
-#   - Default (Postgres 18 + db-init + API + Worker):
+#   - 1-command local quickstart (generates .env secrets with mode 0600 + starts Postgres 18, db-init, API, Worker):
+#       ./scripts/quickstart.sh
+#   - Enable optional CDP, Unified JourneyEngine & Bell Inbox (same DB, zero data loss):
+#       ./scripts/quickstart.sh --cdp
+#   - Add optional ClickHouse OSS analytics acceleration:
+#       ./scripts/quickstart.sh --clickhouse
+#   - Or run Docker Compose directly with .env or exported secrets:
 #       CONNECTIONS_SECRET_KEY="$(openssl rand -base64 32)" \
 #       CONNECTIONS_ADMIN_KEY="$(openssl rand -hex 24)" \
 #       docker compose -f compose.quickstart.yml up --build
-#   - Enable optional CDP, Unified JourneyEngine & Bell Inbox (same DB, zero data loss):
-#       CONNECTIONS_CDP_ENABLED=1 ... docker compose -f compose.quickstart.yml up
-#   - Add optional ClickHouse OSS analytics acceleration:
-#       CLICKHOUSE_URL=http://clickhouse:8123 CONNECTIONS_CDP_ENABLED=1 ... docker compose -f compose.quickstart.yml --profile clickhouse up
 services:
   postgres:
     image: postgres:18-alpine
@@ -62,8 +64,8 @@ services:
       RUN_WORKER: "0"
       CONNECTIONS_MIGRATE: "0"
       DATABASE_URL: postgresql://connections_runtime:${CONNECTIONS_RUNTIME_PASSWORD:-connections_runtime_dev}@postgres:5432/connections
-      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
-      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
       CRON_SECRET: ${CRON_SECRET:-}
       CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
       TRUST_PROXY: ${TRUST_PROXY:-0}
@@ -89,8 +91,8 @@ services:
       CONNECTIONS_MIGRATE: "0"
       WORKER_METRICS_PORT: "9464"
       DATABASE_URL: postgresql://connections_worker:${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}@postgres:5432/connections
-      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
-      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
       CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
       CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
