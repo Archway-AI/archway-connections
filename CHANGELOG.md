@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to `@archwayai/connections-spec`, `@archwayai/connections-sdk`, `@archwayai/connections-destinations`, `@archwayai/connections-node`, and `@archwayai/connections-mcp` are documented here.
+All notable changes to the published npm packages (`@archwayai/connections-spec`, `@archwayai/connections-sdk`, `@archwayai/connections-destinations`, `@archwayai/connections-node`, `@archwayai/connections-mcp`, `@archwayai/connections-cdp`, and `@archwayai/connections-links`) and workspace packages not yet published to npm (`@archwayai/connections-web` and `@archwayai/connections-studio`) are documented here.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and all published packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and published packages follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
@@ -44,6 +44,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Phones in order attribution (server):** a phone is looked up by the hash of its number with the country code, the hash of that number behind `00`, and the hash of its national form for a US or Canadian number, in every place that names it. Copies of an order are compared by phone, whichever of these hashes each holds. The rows are not rewritten.
 - **Source connectors and order attribution (server):** a webhook or a live replay of a source connector runs the attribution step before its events are stored. When the step fails the answer is `503`, nothing is stored, and the provider sends the webhook again.
 - **Ad ids in the page address of the Shopify pixel (server):** `ad_id`, `fbadid`, `tw_adid`, `adset_id`, `campaign_id` and `placement` were removed from the addresses of a store's pixel at every consent. They now follow the rule of every other source: kept at `analytics` and `marketing`, removed below. `@archwayai/connections-spec` exports the list as `AD_ID_QUERY_PARAMS`.
+
+## [0.3.0] - 2026-12-16 (`spec`, `sdk`, `destinations` `0.3.0`; `node`, `mcp` `0.2.0`; `cdp` `0.1.1`; `links`, `react-native`, `sdks/go` `0.1.0`)
+
+### Added
+- **Optional Composable CDP (`@archwayai/connections-cdp@0.1.1`):** Shipped Data Graph, Tracking Plans, multi-graph identity resolution and profile splits, SQL computed traits, Rust/WASM scoring engine, cohort sync outbox, unified `JourneyEngine`, and signed-token In-App / Bell Inbox enabled via `CONNECTIONS_CDP_ENABLED=1` on the same PostgreSQL 18 database.
+- **Owned deep linking and short URLs (`@archwayai/connections-links@0.1.0`):** Added Universal Links (`apple-app-site-association`), Android App Links (`assetlinks.json`), branded short links, zero-dependency SVG QR codes, and deterministic deferred deep links.
+- **Six standalone polyglot SDKs and 8 signed webhook sources:** Added Rust (`crates/archway-connections-sdk`), Python (`sdks/python`), Go (`sdks/go`), React Native (`@archwayai/connections-react-native`), iOS Swift (`sdks/ios`), and Android Kotlin (`sdks/android`) clients with wire, money, consent, webhook, and link attribution parity, plus signed webhook sources for Shopify, Stripe, Zendesk, Gorgias, and mobile attribution postbacks.
+- **Declarative Config-as-Code (`sdk`, `server`, `mcp`):** Added workspace configuration `export`, `validate`, `diff`, and `apply` across `@archwayai/connections-sdk`, the Admin API, CLI, and `@archwayai/connections-mcp@0.2.0`.
+- **Segment SDK collection, temporary relay, and destination money selection:** Added drop-in Segment SDK collection (`docs/migrate-from-segment.md`), temporary Segment cloud forwarding with transactional handoff, and per-destination purchase/refund amount selection (`docs/destination-money.md`).
+- **Turnkey quickstart and smoke verification:** Added `compose.quickstart.yml`, `pnpm dogfood:smoke`, and `@archwayai/pixel` paid-order deduplication and held pre-consent promotion.
+
+### Changed
+- **PostgreSQL 18 runtime performance:** Batched event ingestion and Reverse ETL writes, replaced correlated consent withdrawal subqueries with set-based CTEs, batched journey worker cycle state with concurrent run execution, decoupled short-link redirect analytics from `GET /l/:code`, consolidated SSRF guards into `@archwayai/connections-sdk`, and retired the unused `cdp-kernel` WASM crate.
 
 ## [0.2.0] - 2026-12-13 (`spec`, `sdk`, `destinations` `0.2.0`; `node`, `mcp` `0.1.0`)
 

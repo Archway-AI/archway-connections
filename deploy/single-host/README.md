@@ -2,7 +2,7 @@
 
 Postgres 18 (database `connections`), ClickHouse OSS as a native service on 127.0.0.1, and systemd units for the API and N workers, under a dedicated user, reachable only over Tailscale. Nothing here is installed by the repo: the coordinator runs these steps. The code has no host paths: `DATABASE_URL` and `CLICKHOUSE_URL` are the only places a database lives, so a move to managed Postgres changes one line of the env file.
 
-Needs Node 26 or later (the code runs TypeScript directly) and pnpm.
+Needs Node 24 LTS or later (the code runs TypeScript directly) and pnpm.
 
 ## Install (once)
 
@@ -123,13 +123,13 @@ A failed upstream alerts on the failed sync. Blocked descendants have no new fai
 PostgreSQL 18 Row Level Security is enabled and forced across all workspace-scoped core, optional CDP, and compliance tables:
 
 1. **Migration `0024_workspace_force_rls.sql` (Step 1):** Installs `public.archway_apply_workspace_rls()`, enables RLS with fail-closed `USING`/`WITH CHECK` policies on core and optional CDP tables, and sets `security_invoker = true` on security-sensitive views.
-2. **Migration `0025_enable_force_rls.sql` (Step 2 — active automatically):** Invokes `public.archway_apply_workspace_rls()` and `public.archway_force_workspace_rls()`, enforcing `FORCE ROW LEVEL SECURITY` on all core and optional CDP tables (including table-owner connections) now that runtime HTTP routes, workers, CLIs, and backup scripts establish explicit transaction-local RLS scope. `runCdpMigrations()` automatically forces RLS on newly migrated CDP tables whenever `workspaces` is forced.
+2. **Migration `0025_enable_force_rls.sql` (Step 2, active automatically):** Invokes `public.archway_apply_workspace_rls()` and `public.archway_force_workspace_rls()`, enforcing `FORCE ROW LEVEL SECURITY` on all core and optional CDP tables (including table-owner connections) now that runtime HTTP routes, workers, CLIs, and backup scripts establish explicit transaction-local RLS scope. `runCdpMigrations()` automatically forces RLS on newly migrated CDP tables whenever `workspaces` is forced.
 3. **Migration `0026_compliance_certificates.sql`:** Enables and forces RLS on `compliance_erasure_certificates` and `compliance_erasure_fanout` and updates `public.archway_force_workspace_rls()` dynamically across every RLS-enabled `public` table.
-4. **Migration `0047_rls_helpers_and_worker_role.sql`:** Installs conflict-rejecting dual-GUC helpers `public.archway_workspace_id()` and `public.archway_is_system_scope()` (database-role gated to `connections_worker`, owner, or superuser — denying `connections_runtime`), narrow `SECURITY DEFINER` pre-auth lookup helpers, and upgrades all workspace policies to `(SELECT public.archway_workspace_id())` / `(SELECT public.archway_is_system_scope())`.
+4. **Migration `0047_rls_helpers_and_worker_role.sql`:** Installs conflict-rejecting dual-GUC helpers `public.archway_workspace_id()` and `public.archway_is_system_scope()` (database-role gated to `connections_worker`, owner, or superuser, denying `connections_runtime`), narrow `SECURITY DEFINER` pre-auth lookup helpers, and upgrades all workspace policies to `(SELECT public.archway_workspace_id())` / `(SELECT public.archway_is_system_scope())`.
 5. **Migration `0048_canonical_scope_writers.sql`:** Replaces the nine pre-auth routines. They reject active legacy scope, including `archway.system_scope=0`.
 6. **Migration `0049_retire_legacy_guc_readers.sql`:** Replaces both primary readers with canonical-only readers and removes the legacy guards from the nine pre-auth routines.
 
-Before applying `0048`, follow the [deployment and rollback order](../../docs/database.md#deployment-and-rollback). Upgrade each warehouse to C0 and drain dual writers first. Before deploying this release or applying `0049`, obtain separate Step 6 approval and wait for the Step 5 writer rollback window to close. Pending migrations apply automatically.
+Pending migrations apply automatically. When upgrading an existing deployment with remote PostgreSQL warehouse history destinations, follow the [deployment and rollback notes](../../docs/database.md#deployment-and-rollback) and update warehouse policies with `WAREHOUSE_HISTORY_V1_SQL`.
 
 - **Deployment order:** Apply migrations using the `connections` table-owner DSN first (or a one-shot migration job), then run `connections-api` as `connections_runtime` and `connections-worker@*` as `connections_worker` (both `NOBYPASSRLS`) with `CONNECTIONS_MIGRATE=0`. Before switching `/etc/connections/connections.env` off the owner role, put the owner-role `DATABASE_URL` in `/etc/connections/backup.env` (`root:root`, mode `0600`) so `connections-backup.service` can dump `drizzle.*` and `public.cdp_schema_migrations` while keeping owner credentials unreadable by the `connections` runtime user (systemd loads `EnvironmentFile=` as root before dropping privileges to `User=connections`).
 - **Fail-closed default:** When `connections_runtime`, `connections_worker`, or the table owner connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
@@ -141,7 +141,7 @@ Before applying `0048`, follow the [deployment and rollback order](../../docs/da
 
 ## Backup and restore
 
-Check every dump source, including each entry in `BACKUP_DATABASE_URLS`. Use the C5 scripts only for sources at `0047` or later with canonical policies. Older policies can silently filter all rows. Use the matching historical backup job for older sources. Both scripts set `-c app.system_scope=1` for each `pg_dump --enable-row-security` process. Keep both `app.*` and `archway.*` scope settings out of `PGOPTIONS` and connection defaults. URI `options` can override that process setting and the scripts reject them. After a restore drill, compare per-workspace row counts and content against the source.
+Check every dump source, including each entry in `BACKUP_DATABASE_URLS`. Use these backup scripts only for sources at `0047` or later with canonical policies. Older policies can silently filter all rows. Use the matching historical backup job for older sources. Both scripts set `-c app.system_scope=1` for each `pg_dump --enable-row-security` process. Keep both `app.*` and `archway.*` scope settings out of `PGOPTIONS` and connection defaults. URI `options` can override that process setting and the scripts reject them. After a restore drill, compare per-workspace row counts and content against the source.
 
 `connections-backup.timer` runs `backup.sh` nightly: a custom-format `pg_dump` into `/var/backups/connections` (files readable by their owner only) and a ClickHouse `BACKUP DATABASE` into `/var/backups/clickhouse`, 14 days kept. Copy both directories off the host: a backup on the same disk is not a backup.
 
@@ -151,7 +151,7 @@ Because `connections_runtime` intentionally has no access to migration metadata 
 
 For encrypted off-box PostgreSQL backups with automated restore checks, install `offbox-backup.service` and `offbox-backup.timer`, which invoke `deploy/single-host/offbox-backup-and-restore-drill.sh --verify-restore`:
 
-1. **Generate an `age` keypair off-box** (on a workstation or secrets vault — never store the private key on the database host):
+1. **Generate an `age` keypair off-box** (on a workstation or secrets vault; never store the private key on the database host):
    ```sh
    age-keygen -o connections-backup.key
    # Keep connections-backup.key strictly off-box; copy ONLY the `age1...` public key to the host.

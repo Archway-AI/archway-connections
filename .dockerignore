@@ -3,6 +3,12 @@
 node_modules
 **/node_modules
 **/dist
+.next
+apps/studio/.next
+target
+crates
+sdks
+coverage
 .env
 .env.*
 !.env.example

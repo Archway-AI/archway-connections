@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 FROM node:24-bookworm-slim
 
 LABEL org.opencontainers.image.title="Archway Connections API" \
@@ -9,29 +10,29 @@ LABEL org.opencontainers.image.title="Archway Connections API" \
 ENV NODE_ENV=production
 WORKDIR /app
 
-RUN corepack enable
+RUN corepack enable && chown node:node /app
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
-COPY packages/spec/package.json packages/spec/package.json
-COPY packages/sdk/package.json packages/sdk/package.json
-COPY packages/destinations/package.json packages/destinations/package.json
-COPY packages/node/package.json packages/node/package.json
-COPY packages/mcp/package.json packages/mcp/package.json
-COPY packages/cdp/package.json packages/cdp/package.json
-COPY packages/links/package.json packages/links/package.json
-COPY packages/studio/package.json packages/studio/package.json
-COPY packages/web/package.json packages/web/package.json
-COPY packages/server/package.json packages/server/package.json
-COPY apps/studio/package.json apps/studio/package.json
+COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
+COPY --chown=node:node packages/spec/package.json packages/spec/package.json
+COPY --chown=node:node packages/sdk/package.json packages/sdk/package.json
+COPY --chown=node:node packages/destinations/package.json packages/destinations/package.json
+COPY --chown=node:node packages/node/package.json packages/node/package.json
+COPY --chown=node:node packages/mcp/package.json packages/mcp/package.json
+COPY --chown=node:node packages/cdp/package.json packages/cdp/package.json
+COPY --chown=node:node packages/links/package.json packages/links/package.json
+COPY --chown=node:node packages/studio/package.json packages/studio/package.json
+COPY --chown=node:node packages/web/package.json packages/web/package.json
+COPY --chown=node:node packages/server/package.json packages/server/package.json
+COPY --chown=node:node apps/studio/package.json apps/studio/package.json
 
-RUN pnpm install --frozen-lockfile --prod=false
+RUN --mount=type=cache,id=connections-pnpm-store,target=/pnpm/store \
+  pnpm install --frozen-lockfile --prod=false --store-dir=/pnpm/store
 
-COPY packages packages
-COPY clickhouse clickhouse
-COPY scripts scripts
-COPY deploy/single-host/setup-app-role.sql deploy/single-host/setup-app-role.sql
+COPY --chown=node:node packages packages
+COPY --chown=node:node clickhouse clickhouse
+COPY --chown=node:node scripts scripts
+COPY --chown=node:node deploy/single-host/setup-app-role.sql deploy/single-host/setup-app-role.sql
 
-RUN chown -R node:node /app
 USER node
 
 EXPOSE 8787
