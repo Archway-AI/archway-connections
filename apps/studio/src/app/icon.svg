@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Archway Connections">
+  <style>
+    .tile { fill: #1c1917; }
+    .mark { fill: #fafaf9; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #fafaf9; }
+      .mark { fill: #1c1917; }
+    }
+  </style>
+  <rect class="tile" width="1024" height="1024" rx="114" ry="114"/>
+  <g transform="translate(512 512) scale(1.11) translate(-512 -512)">
+    <path class="mark" d="M 404 153 L 325 390 L 361 499 L 440 262 L 643 870 L 815 870 L 576 153 Z"/>
+    <path class="mark" d="M 294 350 L 467 870 L 295 870 L 208 609 Z"/>
+  </g>
+</svg>

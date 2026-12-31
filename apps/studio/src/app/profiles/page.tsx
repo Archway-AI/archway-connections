@@ -30,7 +30,7 @@ import {
   profileDisplayName,
 } from "../../lib/format.ts";
 import { useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
-import { ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
+import { ErrorAlert, ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
 import { ImportCsvDialog } from "./ImportCsvDialog.tsx";
 import type {
   IdrConflict,
@@ -248,7 +248,8 @@ function ProfilesInner() {
           May be the same person
         </TabsTrigger>
       </TabsList>
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
+      <ErrorAlert message={access.error} />
       {importOpen && (
         <ImportCsvDialog workspaceId={activeWorkspaceId} onClose={() => setImportOpen(false)}
           onImported={() => readPage(0)} />

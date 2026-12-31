@@ -160,7 +160,7 @@ export default function SuppressionsPage() {
           onClick={() => void exportCsv()}>{exporting ? "Exporting…" : "Export CSV"}</WriteButton>
         {!empty && addContacts}
       </PageActions>
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
       <ErrorAlert message={access.error} />
       <ErrorAlert message={exportError} />
       {error && rows.length > 0 && <div className="flex flex-wrap items-center gap-2">

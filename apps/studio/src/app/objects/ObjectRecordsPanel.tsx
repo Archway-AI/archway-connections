@@ -44,10 +44,12 @@ export function ObjectRecordsPanel({
   type,
   canWrite,
   accessLoading,
+  accessError,
 }: {
   readonly type: ObjectTypeRecord;
   readonly canWrite: boolean;
   readonly accessLoading: boolean;
+  readonly accessError?: string | null;
 }) {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -113,7 +115,7 @@ export function ObjectRecordsPanel({
           <span>Add records</span>
         </WriteButton>
       </PageActions>
-      <ReadOnlyBanner canWrite={canWrite} loading={accessLoading} />
+      <ReadOnlyBanner canWrite={canWrite} loading={accessLoading} error={accessError} />
       <form
         className="flex flex-wrap items-center gap-2"
         onSubmit={(e) => {
