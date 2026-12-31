@@ -165,7 +165,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           New sync
         </WriteButton>
       </PageActions>
-      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} error={access.error} />
+      <ReadOnlyBanner access={access} />
       <ErrorAlert message={access.error ?? (data ? error : null)} />
       {!loading && noGroups && !syncs.length && !error ? (
         <EmptyState icon={<Users aria-hidden="true" />} title="No groups to sync"

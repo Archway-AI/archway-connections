@@ -11,6 +11,16 @@ import {
 } from "./cdp-types.ts";
 import { requestFailure } from "./studio-client.ts";
 import { getActiveOidcSession } from "./oidc-session.ts";
+import {
+  LOADING_WRITE_ACCESS,
+  SIGNED_OUT_WRITE_ACCESS,
+  writeAccessFromCsrf,
+  writeAccessFromError,
+  type StudioWriteAccess,
+} from "./write-access-state.ts";
+
+export type { StudioWriteAccess };
+export { LOADING_WRITE_ACCESS, SIGNED_OUT_WRITE_ACCESS, writeAccessFromCsrf, writeAccessFromError };
 
 export const READ_ONLY_NOTE = "Your role is read-only (owner or admin required).";
 
@@ -93,41 +103,26 @@ export async function fetchStudioCsrf(workspaceId: string | null, force = false)
   }
 }
 
-export interface StudioWriteAccess {
-  readonly canWrite: boolean;
-  readonly csrfToken: string | null;
-  readonly role: StudioCsrfResponse["role"] | null;
-  readonly loading: boolean;
-  readonly error: string | null;
-}
-
-/** Loads the CSRF token once per access token and workspace. Until it answers, `canWrite` is false. */
 export function useStudioWriteAccess(): StudioWriteAccess {
   const { activeWorkspaceId, consoleSession } = useStudio();
   const sessionKey = consoleSession?.expiresAt ?? null;
-  const [state, setState] = useState<StudioWriteAccess>({
-    canWrite: false,
-    csrfToken: null,
-    role: null,
-    loading: true,
-    error: null,
-  });
+  const [state, setState] = useState<StudioWriteAccess>(LOADING_WRITE_ACCESS);
 
   useEffect(() => {
     if (!getActiveOidcSession()) {
-      setState({ canWrite: false, csrfToken: null, role: null, loading: false, error: null });
+      setState(SIGNED_OUT_WRITE_ACCESS);
       return;
     }
     let cancelled = false;
-    setState((prev) => ({ ...prev, loading: true, error: null }));
+    setState(LOADING_WRITE_ACCESS);
     fetchStudioCsrf(activeWorkspaceId)
       .then((res) => {
         if (cancelled) return;
-        setState({ canWrite: res.canWrite, csrfToken: res.csrfToken, role: res.role, loading: false, error: null });
+        setState(writeAccessFromCsrf(res));
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        setState({ canWrite: false, csrfToken: null, role: null, loading: false, error: errorText(err, "Could not check your write access.") });
+        setState(writeAccessFromError(errorText(err, "Could not check your write access.")));
       });
     return () => {
       cancelled = true;
