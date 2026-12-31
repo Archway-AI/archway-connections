@@ -10,7 +10,6 @@ import {
   Card,
   CardContent,
   CardHeader,
-  CardTitle,
   Chart,
   Disclosure,
   Facts,
@@ -200,7 +199,7 @@ export default function StudioOverviewPage() {
       <div className="grid min-w-0 items-start gap-5 md:grid-cols-2">
         <Card>
           <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>From</CardTitle>
+            <h2 data-slot="card-title" className="m-0 text-sm leading-5 font-medium text-ds-foreground">From</h2>
             <Link className="text-[13px] font-medium text-ds-muted" href="/sources">
               All sources
             </Link>
@@ -218,7 +217,7 @@ export default function StudioOverviewPage() {
         </Card>
         <Card>
           <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>To</CardTitle>
+            <h2 data-slot="card-title" className="m-0 text-sm leading-5 font-medium text-ds-foreground">To</h2>
             <Link className="text-[13px] font-medium text-ds-muted" href="/destinations">
               All destinations
             </Link>
@@ -250,7 +249,7 @@ export default function StudioOverviewPage() {
       <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <Card>
           <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>Events a day</CardTitle>
+            <h2 data-slot="card-title" className="m-0 text-sm leading-5 font-medium text-ds-foreground">Events a day</h2>
             <span className="text-[13px] text-ds-muted">Last 14 days</span>
           </CardHeader>
           <CardContent>
@@ -271,7 +270,7 @@ export default function StudioOverviewPage() {
         </Card>
         <Card>
           <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>Consent on events</CardTitle>
+            <h2 data-slot="card-title" className="m-0 text-sm leading-5 font-medium text-ds-foreground">Consent on events</h2>
             <span className="text-[13px] text-ds-muted">Last 30 days</span>
           </CardHeader>
           {total ? <ul aria-label="Consent" className="divide-y divide-ds-line text-sm">
