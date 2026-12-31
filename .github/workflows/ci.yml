@@ -73,6 +73,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm lint
+      - name: Check single-host deploy contract
+        run: pnpm deploy:check && node --test scripts/check-single-host-deploy.test.mjs
       - name: Check source-grep test ratchet
         shell: bash
         env:
@@ -206,6 +208,8 @@ jobs:
       - run: pnpm --dir apps/studio typecheck
       - run: pnpm --dir apps/studio test
       - run: pnpm --dir apps/studio build
+      - name: Verify Studio standalone staging contract
+        run: node scripts/check-single-host-deploy.mjs --verify-studio-stage
 
   privileges:
     name: PostgreSQL privilege manifests
