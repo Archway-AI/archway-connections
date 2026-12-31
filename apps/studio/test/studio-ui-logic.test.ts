@@ -11,9 +11,13 @@ import {
   MAX_TRACKING_PLAN_PER_MINUTE,
   parseTrackingPlanRateLimit,
   sanitizeConfigRecord,
-  shouldShowReadOnlyBanner,
   type VisualTriggerRow,
 } from "../src/lib/studio-ui-helpers.ts";
+import {
+  LOADING_WRITE_ACCESS,
+  writeAccessFromCsrf,
+  writeAccessFromError,
+} from "../src/lib/write-access-state.ts";
 import {
   SAMPLE_PREVIEW_EVENT,
   TRANSFORM_SPEC_VERSION,
@@ -365,19 +369,31 @@ it("preserves strict order total thresholds when reopening a destination filter"
   if (result.kind === "hydrated") assert.deepEqual(buildAstFromTriggerRows(result.combinator, result.rows), rule);
 });
 
-describe("Write-access banner gating", () => {
-  it("hides the read-only role banner when write access failed due to a CSRF/server error", () => {
-    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: false, error: null }), true);
-    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: false, error: undefined }), true);
-    assert.equal(
-      shouldShowReadOnlyBanner({
-        canWrite: false,
-        loading: false,
-        error: "Write protection is not configured. Ask an administrator to enable it.",
-      }),
-      false,
-    );
-    assert.equal(shouldShowReadOnlyBanner({ canWrite: true, loading: false, error: null }), false);
-    assert.equal(shouldShowReadOnlyBanner({ canWrite: false, loading: true, error: null }), false);
+describe("Write-access discriminated state", () => {
+  it("separates loading, error, read_only, and writable states so CSRF errors never read as read-only", () => {
+    assert.equal(LOADING_WRITE_ACCESS.status, "loading");
+    assert.equal(LOADING_WRITE_ACCESS.canWrite, false);
+
+    const errored = writeAccessFromError("Write protection is not configured. Ask an administrator to enable it.");
+    assert.equal(errored.status, "error");
+    assert.equal(errored.canWrite, false);
+    assert.match(errored.error, /Write protection/);
+
+    const readOnly = writeAccessFromCsrf({
+      canWrite: false,
+      csrfToken: "",
+      role: { org_role: "member", local_role: "viewer", actor_kind: "person" },
+    });
+    assert.equal(readOnly.status, "read_only");
+    assert.equal(readOnly.canWrite, false);
+
+    const writable = writeAccessFromCsrf({
+      canWrite: true,
+      csrfToken: "tok_1",
+      role: { org_role: "owner", local_role: "operator", actor_kind: "person" },
+    });
+    assert.equal(writable.status, "writable");
+    assert.equal(writable.canWrite, true);
+    assert.equal(writable.csrfToken, "tok_1");
   });
 });

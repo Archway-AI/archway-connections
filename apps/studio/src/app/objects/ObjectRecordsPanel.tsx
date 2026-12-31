@@ -24,7 +24,7 @@ import type {
   ObjectRecordsUpsertResponse,
   ObjectTypeRecord,
 } from "../../lib/cdp-types.ts";
-import { cdpWrite, errorText, newIdempotencyKey, StudioWriteError } from "../../lib/cdp-write-client.ts";
+import { cdpWrite, errorText, newIdempotencyKey, StudioWriteError, type StudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import {
   bodyRowIssues,
   ErrorAlert,
@@ -42,14 +42,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export function ObjectRecordsPanel({
   type,
-  canWrite,
-  accessLoading,
-  accessError,
+  access,
 }: {
   readonly type: ObjectTypeRecord;
-  readonly canWrite: boolean;
-  readonly accessLoading: boolean;
-  readonly accessError?: string | null;
+  readonly access: StudioWriteAccess;
 }) {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -111,11 +107,11 @@ export function ObjectRecordsPanel({
         <MoreActions actions={records.length ? [
           { label: "For developers", onSelect: () => setDetailsOpen(true), disabled: false },
         ] : []} onRefresh={() => void load(pages)} refreshing={loading} />
-        <WriteButton canWrite={canWrite} variant="primary" size="sm" className="gap-1.5" onClick={() => setUpsertOpen(true)}>
+        <WriteButton canWrite={access.canWrite} variant="primary" size="sm" className="gap-1.5" onClick={() => setUpsertOpen(true)}>
           <span>Add records</span>
         </WriteButton>
       </PageActions>
-      <ReadOnlyBanner canWrite={canWrite} loading={accessLoading} error={accessError} />
+      <ReadOnlyBanner access={access} />
       <form
         className="flex flex-wrap items-center gap-2"
         onSubmit={(e) => {
