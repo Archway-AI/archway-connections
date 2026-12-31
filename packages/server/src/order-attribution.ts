@@ -1408,7 +1408,7 @@ async function readWithoutJit<T>(deps: Deps, workspaceId: string, read: (db: Pic
   const pool = (deps.db as { $client?: Pool }).$client;
   if (typeof pool?.connect !== "function") {
     if (!currentRlsScope()) {
-      await deps.db.execute(sql.raw(`SELECT ${rlsScopeSql({ kind: "workspace", workspaceId })}`));
+      await deps.db.execute(sql.raw(rlsScopeSql({ kind: "workspace", workspaceId })));
     }
     await deps.db.execute(sql`SET LOCAL jit = off`);
     return read(deps.db);

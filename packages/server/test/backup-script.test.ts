@@ -5,32 +5,15 @@ import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
+import { assertServiceRejected, assertStalePolicyRejected, drillCli, drillConnection, findPg18BinDir } from "./backup-drill.ts";
 import { createTestDb } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/backup.sh", import.meta.url).pathname;
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 const PASSWORD = 'p@ss"w\\ord-SECRET-8841';
-
-function findPg18BinDir(): string | null {
-  const candidates = [
-    process.env.PG18_BIN_DIR,
-    "/opt/homebrew/opt/postgresql@18/bin",
-    "/usr/local/opt/postgresql@18/bin",
-    "/usr/lib/postgresql/18/bin",
-    ...(process.env.PATH ?? "").split(delimiter),
-  ].filter((d): d is string => Boolean(d));
-  for (const dir of candidates) {
-    const pgDump = join(dir, "pg_dump");
-    const pgRestore = join(dir, "pg_restore");
-    if (!existsSync(pgDump) || !existsSync(pgRestore)) continue;
-    const ver = spawnSync(pgDump, ["--version"], { encoding: "utf8" });
-    if (ver.status === 0 && /\(PostgreSQL\) (1[89]|[2-9]\d)\./.test(ver.stdout)) return dir;
-  }
-  return null;
-}
 
 let root: string;
 before(() => { root = mkdtempSync(join(tmpdir(), "backup-script-")); });
@@ -45,6 +28,7 @@ function run(
   const dir = join(root, name);
   const stubs = join(dir, "stubs");
   mkdirSync(stubs, { recursive: true });
+  writeFileSync(join(stubs, "psql"), `#!/bin/sh\necho "${env.STUB_SCOPE ?? "t"}"\n`, { mode: 0o755 });
   writeFileSync(
     join(stubs, "pg_dump"),
     `#!/bin/sh
@@ -197,6 +181,7 @@ describe("backup.sh", () => {
       ["query-encoded-password", "postgresql://connections@127.0.0.1:5432/connections?%70assword=SECRET"],
       ["query-oauth-secret", "postgresql://connections@127.0.0.1:5432/connections?oauth_client_secret=SECRET"],
       ["query-sslpassword", "postgresql://connections@127.0.0.1:5432/connections?sslpassword=SECRET"],
+      ["query-canonical-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20app.system_scope%3D0"],
       ["query-options-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20archway.system_scope=0"],
       ["fragment-password", "postgresql://connections:pw@127.0.0.1:5432/connections#?password=SECRET"],
       ["fragment-bare", "postgresql://connections@127.0.0.1:5432/connections#frag"],
@@ -296,11 +281,28 @@ esac
     assert.deepEqual(readdirSync(failedList.backups), ["postgres-20200101T000000Z.dump"], "failed pg_restore --list must leave no unverified dump or temp file and must not prune");
   });
 
-  it("passes --enable-row-security and -c archway.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
+  it("fails before pg_dump when the source denies system scope", () => {
+    const r = run("denied-scope", { STUB_SCOPE: "f" });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /effective system scope/);
+    assert.equal(r.pgArgv, "");
+    assert.deepEqual(readdirSync(r.backups), []);
+  });
+
+  it("rejects caller scope in PGOPTIONS before starting a dump", () => {
+    for (const key of ["archway.system_scope", "app.system_scope", "archway.workspace_id", "app.workspace_id"]) {
+      const r = run(`reject-${key}`, { PGOPTIONS: `-c ${key}=0` });
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /PGOPTIONS/);
+      assert.equal(r.pgArgv, "");
+    }
+  });
+
+  it("passes --enable-row-security and -c app.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
     const plain = run("rls-plain", { CLICKHOUSE_URL: "" });
     assert.equal(plain.status, 0, plain.stderr);
     assert.ok(plain.pgArgv.split("\n").includes("--enable-row-security"), plain.pgArgv);
-    assert.equal(plain.pgOptions, "-c archway.system_scope=1");
+    assert.equal(plain.pgOptions, "-c app.system_scope=1");
 
     const preserved = run("rls-preserve-pgoptions", {
       CLICKHOUSE_URL: "",
@@ -308,13 +310,13 @@ esac
     });
     assert.equal(preserved.status, 0, preserved.stderr);
     assert.ok(preserved.pgArgv.split("\n").includes("--enable-row-security"), preserved.pgArgv);
-    assert.equal(preserved.pgOptions, "-c statement_timeout=30000 -c archway.system_scope=1");
+    assert.equal(preserved.pgOptions, "-c statement_timeout=30000 -c app.system_scope=1");
   });
 
   it("dumps ALL rows across multiple workspaces from a real PG18 FORCE-RLS DB as non-superuser NOBYPASSRLS table owner and restores cleanly", async (ctx) => {
     const pgBin = findPg18BinDir();
     if (!pgBin) {
-      ctx.skip("PostgreSQL 18+ pg_dump/pg_restore binaries not available on host");
+      ctx.skip("PostgreSQL 18+ pg_dump/pg_restore/psql binaries not available on host");
       return;
     }
 
@@ -323,15 +325,14 @@ esac
     const restoreDbName = `connections_backup_restore_${restoreSuffix}`;
     const restoreOwnerRole = `connections_restore_owner_${restoreSuffix}`;
     const restoreOwnerPass = randomBytes(16).toString("hex");
-    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    const source = drillConnection(srcDb.runtimeUrl);
+    const adminConfig = drillConnection(ADMIN_URL).config;
+    const admin = new pg.Client(adminConfig);
     await admin.connect();
     await admin.query(`CREATE ROLE ${restoreOwnerRole} LOGIN PASSWORD '${restoreOwnerPass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
     await admin.query(`CREATE DATABASE ${restoreDbName} OWNER ${restoreOwnerRole}`);
-    const restoreUrl = new URL(ADMIN_URL);
-    restoreUrl.pathname = `/${restoreDbName}`;
-    const restoreOwnerUrl = new URL(ADMIN_URL);
+    const restoreOwnerUrl = new URL(source.url);
     restoreOwnerUrl.username = restoreOwnerRole;
-    restoreOwnerUrl.password = restoreOwnerPass;
     restoreOwnerUrl.pathname = `/${restoreDbName}`;
 
     try {
@@ -418,15 +419,18 @@ esac
 
       // Execute deploy/single-host/backup.sh using srcDb.runtimeUrl (non-superuser NOBYPASSRLS table owner!).
       const backupsDir = join(root, "live-pg18-backup");
+      const dumpEnv = {
+        ...drillCli(root, pgBin, source),
+        BACKUP_DIR: backupsDir,
+        CLICKHOUSE_URL: "",
+        PGOPTIONS: "-c application_name=backup_rls_test",
+      };
+      assertServiceRejected(SCRIPT, root, dumpEnv);
+      await assertStalePolicyRejected(srcDb.pool, SCRIPT, dumpEnv);
+      assert.deepEqual(readdirSync(backupsDir), []);
       const dumpRun = spawnSync("/bin/sh", [SCRIPT], {
         encoding: "utf8",
-        env: {
-          PATH: `${pgBin}:/usr/bin:/bin`,
-          BACKUP_DIR: backupsDir,
-          DATABASE_URL: srcDb.runtimeUrl,
-          CLICKHOUSE_URL: "",
-          PGOPTIONS: "-c application_name=backup_rls_test",
-        },
+        env: dumpEnv,
       });
       assert.equal(dumpRun.status, 0, `backup.sh failed:\nstdout: ${dumpRun.stdout}\nstderr: ${dumpRun.stderr}`);
       const dumpFile = join(backupsDir, onlyFile(backupsDir, /^postgres-.*\.dump$/));
@@ -435,21 +439,29 @@ esac
       const restoreRun = spawnSync(
         join(pgBin, "pg_restore"),
         ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restoreOwnerUrl.toString(), dumpFile],
-        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGOPTIONS: "-c archway.system_scope=1" } },
+        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGPASSWORD: restoreOwnerPass, PGOPTIONS: "-c app.system_scope=1" } },
       );
       assert.equal(restoreRun.status, 0, `pg_restore failed:\n${restoreRun.stderr}`);
 
       // Verify restored DB enforces FORCE RLS even on the non-superuser DB owner when unscoped.
-      const ownerCheck = new pg.Client({ connectionString: restoreOwnerUrl.toString() });
+      const ownerCheck = new pg.Client({ ...adminConfig, database: restoreDbName, user: restoreOwnerRole, password: restoreOwnerPass });
       await ownerCheck.connect();
       try {
         const unscoped = await ownerCheck.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
         assert.equal(unscoped.rows[0]?.n, 0, "restored DB owner must fail closed when unscoped under FORCE RLS");
+        await ownerCheck.query("BEGIN");
+        await ownerCheck.query("SET LOCAL app.system_scope = '1'");
+        const byWorkspace = `SELECT workspace_id, count(*)::int AS n, jsonb_agg(e ORDER BY event_id) AS events
+                             FROM events e GROUP BY workspace_id ORDER BY workspace_id`;
+        const seeded = await srcDb.pool.query(byWorkspace);
+        assert.deepEqual(seeded.rows.map(r => r.n).sort(), [1, 2]);
+        assert.deepEqual((await ownerCheck.query(byWorkspace)).rows, seeded.rows);
+        await ownerCheck.query("COMMIT");
       } finally {
         await ownerCheck.end();
       }
 
-      const restored = new pg.Client({ connectionString: restoreUrl.toString() });
+      const restored = new pg.Client({ ...adminConfig, database: restoreDbName });
       await restored.connect();
       try {
         const wsRows = await restored.query<{ id: string }>("SELECT id FROM workspaces ORDER BY slug");

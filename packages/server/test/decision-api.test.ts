@@ -810,7 +810,7 @@ describe("Profile & Decisioning API", () => {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        await client.query("SELECT set_config('archway.workspace_id', $1, true)", [scopeWorkspace]);
+        await client.query("SELECT set_config('app.workspace_id', $1, true)", [scopeWorkspace]);
         await client.query("SET LOCAL enable_seqscan = off");
         const explain = await client.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${lookup}`, [a.workspaceId, uuidCustomer.toUpperCase()]);
         const found = await client.query<{ profile_id: string }>(lookup, [a.workspaceId, uuidCustomer.toUpperCase()]);
@@ -841,7 +841,7 @@ describe("Profile & Decisioning API", () => {
     const resolveClient = await runtime.pool.connect();
     try {
       await resolveClient.query("BEGIN");
-      await resolveClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await resolveClient.query("SELECT set_config('app.workspace_id', $1, true)", [a.workspaceId]);
       await resolveClient.query("SET LOCAL enable_seqscan = off");
       const explainResolve = await resolveClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
         `EXPLAIN (ANALYZE, FORMAT JSON) ${PROFILE_RESOLVE_SQL}`,
@@ -877,7 +877,7 @@ describe("Profile & Decisioning API", () => {
     const importClient = await runtime.pool.connect();
     try {
       await importClient.query("BEGIN");
-      await importClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await importClient.query("SELECT set_config('app.workspace_id', $1, true)", [a.workspaceId]);
       await importClient.query("SET LOCAL enable_seqscan = off");
       const explainImport = await importClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
         `EXPLAIN (FORMAT JSON) ${importFallbackSql}`,
@@ -903,7 +903,7 @@ describe("Profile & Decisioning API", () => {
     const holdoutClient = await runtime.pool.connect();
     try {
       await holdoutClient.query("BEGIN");
-      await holdoutClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await holdoutClient.query("SELECT set_config('app.workspace_id', $1, true)", [a.workspaceId]);
       await holdoutClient.query("SET LOCAL enable_seqscan = off");
       const explainHoldout = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${HOLDOUTS_SQL}`, [a.workspaceId, profileA]);
       const explainRunsByProfile = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(

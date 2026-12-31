@@ -56,7 +56,7 @@ describe("order attribution: the read, the just-in-time compiler and the connect
   const named = () =>
     rec.seen.map((x) => {
       if (x.text.startsWith("SELECT order_id")) return "the read";
-      if (/^BEGIN; SELECT set_config\([^;]+\); SET LOCAL jit = off$/i.test(x.text)) return "BEGIN+RLS+SET_LOCAL_JIT_OFF";
+      if (/^BEGIN; DO \$rls\$ .*\$rls\$; SET LOCAL jit = off$/i.test(x.text)) return "BEGIN+RLS+SET_LOCAL_JIT_OFF";
       return x.text;
     });
 

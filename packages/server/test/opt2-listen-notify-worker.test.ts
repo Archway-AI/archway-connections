@@ -244,7 +244,7 @@ it("allows connections_runtime to enqueue under FORCE RLS and sends nothing on r
              relforcerowsecurity and row_security_active(oid) as enforced
       from pg_class where oid = 'deliveries'::regclass`);
     assert.deepEqual(permissions.rows, [{ allowed: true, enforced: true }]);
-    await client.query("select set_config('archway.workspace_id', $1, true)", [workspace.workspaceId]);
+    await client.query("select set_config('app.workspace_id', $1, true)", [workspace.workspaceId]);
     const insert = await client.query(batch, [workspace.dests.good, ids[0]]);
     assert.equal(insert.rowCount, 50);
   } finally {

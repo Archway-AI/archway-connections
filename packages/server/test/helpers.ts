@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { LEGACY_SCOPE_EMPTY_SQL } from "@archwayai/connections-cdp";
 import { cleanup } from "../../../scripts/privilege-fixture.mjs";
 import { EnvCredentialSource, classifyByStatus, httpError, request } from "@archwayai/connections-sdk";
 import type { CredentialSource, DestinationAdapter, MappedItem } from "@archwayai/connections-sdk";
@@ -45,7 +46,7 @@ function ensureTestOwnerRole(): Promise<void> {
   return ownerRoleReady;
 }
 
-export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
+export async function createTestDb(opts: { cdpEnabled?: boolean; migrationsFolder?: string } = {}) {
   await ensureTestOwnerRole();
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
@@ -70,7 +71,7 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
     actions.unshift(() => pool.end());
     const { db: runtimeDb, pool: runtimePool } = createDb(runtimeUrl, { max: 12 });
     actions.unshift(() => runtimePool.end());
-    await runMigrations(runtimeDb);
+    await runMigrations(runtimeDb, opts.migrationsFolder);
     if (opts.cdpEnabled) await runCdpMigrations(runtimeDb);
     return {
       db, pool, url,
@@ -189,8 +190,12 @@ export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: strin
 const CONTROL_STMT_RE = /^(?:begin(?:\s+[^;]*)?|commit|rollback|savepoint\s+\S+|release\s+savepoint\s+\S+|set\s+local\s+[^;]+|select\s+set_config\([^;]+\))$/i;
 
 function isTxOrScopeControlSql(text: string): boolean {
-  const parts = text.split(";").map((s) => s.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every((part) => CONTROL_STMT_RE.test(part));
+  // The guarded preamble is one DO statement with internal semicolons.
+  const parts = text.replace(/DO \$rls\$.*?\$rls\$/gis, "").split(";").map((s) => s.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((part) =>
+    CONTROL_STMT_RE.test(part) ||
+    (part.startsWith("SELECT pg_catalog.set_config('app.workspace_id',") && part.endsWith(`WHERE ${LEGACY_SCOPE_EMPTY_SQL}`)),
+  );
 }
 
 /** Counts the statements sent through the pool. `count` is all matching wire queries; `dataCount` excludes pure transaction / RLS-scope control frames. */

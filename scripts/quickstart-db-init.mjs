@@ -8,7 +8,7 @@
  * configured login passwords safely via `format('%L', ...)`, and verifies role posture before exiting.
  */
 import { readFileSync } from "node:fs";
-import { createDb, runCdpMigrations, runMigrations } from "../packages/server/src/db/client.ts";
+import { createDb, runStartupMigrations } from "../packages/server/src/db/client.ts";
 
 const SETUP_APP_ROLE_SQL = readFileSync(
   new URL("../deploy/single-host/setup-app-role.sql", import.meta.url),
@@ -32,10 +32,7 @@ const cdpEnabled = flag(process.env.CONNECTIONS_CDP_ENABLED);
 
 const { db, pool } = createDb(databaseUrl, { max: 2 });
 try {
-  await runMigrations(db);
-  if (cdpEnabled) {
-    await runCdpMigrations(db);
-  }
+  await runStartupMigrations(db, cdpEnabled);
 
   const client = await pool.connect();
   try {

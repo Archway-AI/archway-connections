@@ -110,7 +110,7 @@ async function deniedInsert(pool: pg.Pool, workspace: string, scope?: string) {
   let original;
   try {
     await client.query("BEGIN");
-    if (scope) await client.query(`SELECT ${rlsScopeSql({ kind: "workspace", workspaceId: scope })}`);
+    if (scope) await client.query(rlsScopeSql({ kind: "workspace", workspaceId: scope }));
     await assert.rejects(client.query(
       "INSERT INTO public.sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'denied')",
       [id, workspace],
