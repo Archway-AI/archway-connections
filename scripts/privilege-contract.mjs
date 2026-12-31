@@ -13,16 +13,18 @@ const sequenceRights = 'USAGE SELECT UPDATE';
 const crud = 'SELECT INSERT UPDATE DELETE';
 const columnRights = 'SELECT INSERT UPDATE REFERENCES';
 
-const definers = [
+export const PRIVILEGE_DEFINERS = [
   'archway_create_workspace', 'archway_list_workspaces', 'archway_lookup_engine_source_by_shop',
   'archway_lookup_link_domain_config', 'archway_lookup_shopify_shop_workspace', 'archway_lookup_short_link',
   'archway_lookup_source_by_id', 'archway_lookup_source_by_key_hash', 'archway_lookup_workspace',
 ];
-const administrators = ['archway_apply_table_comments', 'archway_apply_workspace_rls', 'archway_force_workspace_rls'];
+export const PRIVILEGE_ADMINISTRATORS = ['archway_apply_table_comments', 'archway_apply_workspace_rls', 'archway_force_workspace_rls'];
+const definers = PRIVILEGE_DEFINERS;
+const administrators = PRIVILEGE_ADMINISTRATORS;
 const helpers = ['archway_workspace_id', 'archway_is_system_scope', 'attribution_reach'];
 
 // The dump includes CDP, excludes Drizzle and omits view column declarations.
-const views = {
+export const PRIVILEGE_VIEWS = {
   'public.consent_withdrawal_times': 'effective_at person_key scope workspace_id',
   'public.order_attribution_readable': 'click_ids consent_scope order_id ordered_at received_at touches visitor_id workspace_id',
   'public.cdp_consent_transitions': 'can_grant consent_scope occurred_at person_keys workspace_id',
@@ -30,6 +32,7 @@ const views = {
   'cdp_related.account': 'account_id external_id profile_id workspace_id',
   'cdp_related.household': 'external_id household_id profile_id workspace_id',
 };
+const views = PRIVILEGE_VIEWS;
 
 function grants(grantor, grantees, rights) {
   if (!rights) return [];
@@ -54,12 +57,12 @@ function access(owner, all, allowed, publicRights = '', acl_null = false) {
   };
 }
 
-function policy(relation) {
+function policy(relation, schemaSql = ddl) {
   // Only a permissive FOR ALL TO PUBLIC policy has this pg_dump form.
   const prefix = 'CREATE POLICY archway_workspace_isolation ON public.' + relation + ' USING (';
-  const start = ddl.indexOf(prefix);
+  const start = schemaSql.indexOf(prefix);
   if (start < 0) throw new Error(`Missing canonical workspace policy for ${relation}`);
-  const expression = ddl.slice(start + prefix.length, ddl.indexOf(');', start))
+  const expression = schemaSql.slice(start + prefix.length, schemaSql.indexOf(');', start))
     .replaceAll('public.archway_', 'archway_').replaceAll('FROM public.', 'FROM ');
   const [using, check] = expression.split(') WITH CHECK (');
   if (!using || using !== check) throw new Error(`Unexpected policy predicates for ${relation}`);
@@ -69,7 +72,7 @@ function policy(relation) {
   };
 }
 
-export function expectedPrivilegeContract(profile, distinct = false) {
+export function expectedPrivilegeContract(profile, distinct = false, schemaSql = ddl) {
   if (!['core', 'cdp'].includes(profile)) throw new Error('Unknown privilege profile');
   const cdp = profile === 'cdp';
   const include = name => cdp || !/^(cdp_|commerce_|in_app_|journey)/.test(name);
@@ -106,7 +109,7 @@ export function expectedPrivilegeContract(profile, distinct = false) {
       options: kind === 'v' ? ['security_invoker=true'] : null,
       ...access(owner, kind === 'S' ? sequenceRights : tableRights, allowed, '', schema === 'drizzle'),
     });
-    if (protectedTable) result.policies.push(policy(name));
+    if (protectedTable) result.policies.push(policy(name, schemaSql));
     for (const column of fields) {
       result.columns.push({
         schema, relation: name, column, acl_null: true, acl: [],
@@ -117,7 +120,7 @@ export function expectedPrivilegeContract(profile, distinct = false) {
 
   relation('drizzle', '__drizzle_migrations', 'r', ['id', 'hash', 'created_at']);
   relation('drizzle', '__drizzle_migrations_id_seq', 'S');
-  for (const [, name, body] of ddl.matchAll(/^CREATE TABLE public\.(\w+) \(\n(.*?)\n\);/gms)) {
+  for (const [, name, body] of schemaSql.matchAll(/^CREATE TABLE public\.(\w+) \(\n(.*?)\n\);/gms)) {
     if (!include(name)) continue;
     const columns = [...body.matchAll(/^ {4}(?!CONSTRAINT )"?(\w+)"? [a-z]/gm)].map(match => match[1]);
     relation('public', name, 'r', columns);
@@ -126,11 +129,11 @@ export function expectedPrivilegeContract(profile, distinct = false) {
     const [schema, name] = key.split('.');
     if (include(schema) && include(name)) relation(schema, name, 'v', columns.split(' '));
   }
-  for (const [, name] of ddl.matchAll(/(?:CREATE SEQUENCE|SEQUENCE NAME) public\.(\w+)/g)) {
+  for (const [, name] of schemaSql.matchAll(/(?:CREATE SEQUENCE|SEQUENCE NAME) public\.(\w+)/g)) {
     if (include(name)) relation('public', name, 'S');
   }
 
-  for (const [, name, args] of ddl.matchAll(/^CREATE FUNCTION public\.(\w+)\((.*)\) RETURNS/gm)) {
+  for (const [, name, args] of schemaSql.matchAll(/^CREATE FUNCTION public\.(\w+)\((.*)\) RETURNS/gm)) {
     if (!include(name)) continue;
     const definer = definers.includes(name);
     const admin = administrators.includes(name);
@@ -157,8 +160,8 @@ export function expectedPrivilegeContract(profile, distinct = false) {
   return sortManifest(result);
 }
 
-export function assertPrivilegeContract(manifest, profile, distinct = false) {
-  const expected = expectedPrivilegeContract(profile, distinct);
+export function assertPrivilegeContract(manifest, profile, distinct = false, schemaSql = ddl) {
+  const expected = expectedPrivilegeContract(profile, distinct, schemaSql);
   if (!isDeepStrictEqual(manifest, expected)) {
     const field = Object.keys(expected).find(key => !isDeepStrictEqual(manifest?.[key], expected[key]));
     throw new Error(`Privilege contract: unexpected ${field ?? 'manifest shape'} for ${profile}`);

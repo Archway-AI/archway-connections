@@ -25,6 +25,7 @@
     "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
     "db:schema:dump": "node scripts/db-schema.mjs --write",
     "db:schema:check": "node scripts/db-schema.mjs --check",
+    "db:static:check": "node scripts/check-db-contracts.mjs",
     "spec:schema": "node packages/spec/scripts/emit-json-schema.ts",
     "dev": "node --watch packages/server/src/main.ts",
     "start": "node packages/server/src/main.ts",
