@@ -72,8 +72,8 @@ importers:
         specifier: workspace:*
         version: link:../../packages/spec
       '@archwayai/console-kit':
-        specifier: 0.1.1
-        version: 0.1.1
+        specifier: 0.2.1
+        version: 0.2.1
       '@archwayai/ui':
         specifier: ^0.15.0
         version: 0.15.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
@@ -249,8 +249,8 @@ packages:
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
     engines: {node: '>=10'}
 
-  '@archwayai/console-kit@0.1.1':
-    resolution: {integrity: sha512-yrY/cBrk76cdUeuRdVUt2xDtq6kdl2O3SWZ+7oEU/TggD41CenlUV4QCADIEPYgBhVCIDwN5k8ujvPZfc6UvcA==}
+  '@archwayai/console-kit@0.2.1':
+    resolution: {integrity: sha512-Dh660AbO8kvPCxdgohLbIck8sZdK0v6sCW4h1AxXi4MELrq0AIzS7VghrwpE8+a5dlACwfFQc0XwE+HmVNkdLA==}
     engines: {node: '>=24.11.0'}
 
   '@archwayai/ui@0.15.0':
@@ -2771,7 +2771,7 @@ snapshots:
 
   '@alloc/quick-lru@5.3.0': {}
 
-  '@archwayai/console-kit@0.1.1': {}
+  '@archwayai/console-kit@0.2.1': {}
 
   '@archwayai/ui@0.15.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
