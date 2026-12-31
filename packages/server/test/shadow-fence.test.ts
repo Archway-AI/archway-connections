@@ -167,11 +167,11 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
       key: w.writeKey,
       body: purchaseEvt(orderId, {
         occurred_at: clock.toISOString(),
-        traits: { email: "buyer@magicstory.example", phone: "+14165550199" },
+        traits: { email: "buyer@merchant.example", phone: "+14165550199" },
         context: {
           ip: "198.51.100.7",
           user_agent: "Mozilla/5.0 ShadowTest",
-          page_url: "https://magicstory.example/checkout/thanks?fbclid=fb.click.1&rdt_cid=rdt.click.1",
+          page_url: "https://merchant.example/checkout/thanks?fbclid=fb.click.1&rdt_cid=rdt.click.1",
           click_ids: { ga: "GA1.1.123456789.1700000000", gclid: "gclid_shadow_1", fbp: "fb.1.1700000000.99999" },
         },
         consent: { scope: "marketing", ad_storage: "granted", analytics_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" },
@@ -223,7 +223,7 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
         assert.ok(!raw.includes("EAAG_LIVE_META_TOKEN"));
         assert.ok(!raw.includes("GA4_LIVE_SECRET"));
         assert.ok(!raw.includes("REDDIT_LIVE_TOKEN"));
-        assert.ok(!raw.includes("buyer@magicstory.example"), "shadow summary must not leak raw email");
+        assert.ok(!raw.includes("buyer@merchant.example"), "shadow summary must not leak raw email");
       }
 
       // Verify delivery_log recorded outcome='dry_run' for fenced destinations and status='delivered' in deliveries.
@@ -401,8 +401,8 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
           live: true,
           event: purchaseEvt("test_send_1", {
             occurred_at: clock.toISOString(),
-            traits: { email: "buyer@magicstory.example" },
-            context: { ip: "198.51.100.7", user_agent: "Mozilla/5.0", page_url: "https://magicstory.example/" },
+            traits: { email: "buyer@merchant.example" },
+            context: { ip: "198.51.100.7", user_agent: "Mozilla/5.0", page_url: "https://merchant.example/" },
             consent: { scope: "marketing" },
           }),
         },
