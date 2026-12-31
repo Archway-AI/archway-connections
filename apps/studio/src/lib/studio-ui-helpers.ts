@@ -261,19 +261,6 @@ export function parseTrackingPlanRateLimit(
   return { ok: true, value: n };
 }
 
-/**
- * Shows the read-only role notice only when the write-access check succeeded and denied writes.
- * When the check failed (e.g. 503 csrf_unconfigured), ErrorAlert renders the failure instead
- * so owners and admins are never falsely told their role is read-only.
- */
-export function shouldShowReadOnlyBanner(access: {
-  readonly canWrite: boolean;
-  readonly loading: boolean;
-  readonly error?: string | null;
-}): boolean {
-  return !access.canWrite && !access.loading && !(access.error && access.error.trim().length > 0);
-}
-
 /** Copies a plain config object while excluding managed and prototype-polluting keys. */
 export function sanitizeConfigRecord(
   source: Readonly<Record<string, unknown>>,
