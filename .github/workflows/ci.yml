@@ -77,6 +77,8 @@ jobs:
         run: pnpm deploy:check && node --test scripts/check-single-host-deploy.test.mjs
       - name: Check static DB contracts
         run: pnpm db:static:check && node --test scripts/check-db-contracts.test.mjs
+      - name: Run cross-engine erasure order-match parity unit tests
+        run: node --test packages/server/src/erasure-order-match.test.ts
       - name: Check source-grep test ratchet
         shell: bash
         env:

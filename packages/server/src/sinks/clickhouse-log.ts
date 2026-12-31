@@ -13,6 +13,7 @@ import { asc, gt } from "drizzle-orm";
 import { runWithSystemScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { deliveryLog } from "../db/schema.ts";
+import { clickHouseOrderMatchClause } from "../erasure-order-match.ts";
 
 export type ExportResult = { exported: number; batches: number; fromId: number; lastId: number };
 
@@ -134,14 +135,11 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   // stamps `received_at` at worker mapping time, which can legitimately land after the redaction cutoff for an in-flight
   // pre-cutoff order.
   const orderCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
-  keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) => {
-    const orderList = list(b);
-    const purchaseIds = list(b.map((id) => `purchase_${id}`));
-    const orderIdExpr = "trimBoth(coalesce(order_id, ''))";
-    const refundIdExpr = "trimBoth(JSONExtractString(properties_json, 'refund_id'))";
-    const refundMatch = `(startsWith(event_id, 'refund_') AND ((notEmpty(${refundIdExpr}) AND endsWith(event_id, concat('_', ${refundIdExpr})) AND length(event_id) > 8 + length(${refundIdExpr}) AND substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(${refundIdExpr})), 0)) IN (${orderList})) OR (empty(${refundIdExpr}) AND arrayStringConcat(arrayPopBack(arrayPopFront(splitByChar('_', event_id))), '_') IN (${orderList}))))`;
-    return `(trust >= 2 AND event_name IN ('purchase', 'refund') AND ((${orderIdExpr} != '' AND ${orderIdExpr} IN (${orderList})) OR (${orderIdExpr} = '' AND (event_id IN (${purchaseIds}) OR ${refundMatch})))${orderCutoff})`;
-  }));
+  keyClauses.push(
+    ...batches([...new Set(o.orderIds ?? [])]).map((b) =>
+      clickHouseOrderMatchClause({ orderIds: b, quoteString: chString, orderCutoffSql: orderCutoff }),
+    ),
+  );
   const idCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
   const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}${idCutoff}`);
   const found = new Set(o.eventIds);
