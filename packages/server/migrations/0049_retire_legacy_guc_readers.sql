@@ -563,3 +563,21 @@ BEGIN
   RETURN v_ws;
 END;
 $$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_list_workspaces(uuid[]) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_create_workspace(text, text, text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_source_by_key_hash(text, boolean) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_engine_source_by_shop(text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_source_by_id(uuid, text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_link_domain_config(text, text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_short_link(text, text, text, timestamptz) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.archway_lookup_shopify_shop_workspace(text) FROM PUBLIC;
