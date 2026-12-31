@@ -7,6 +7,8 @@
 
 Open-source Apache-2.0 alternative to Segment and RudderStack. A source sends an event once. The router validates the event, enforces consent and retroactive consent withdrawal, maps payloads, and delivers them to 26 first-party destinations with a delivery log, event inspector, and replay.
 
+![Archway Connections Operator Studio live event inspector](docs/assets/connections-studio.png)
+
 - **Segment protocol compatible.** Collects traffic from Analytics.js, Analytics-Node, Analytics-Swift, and Analytics-Kotlin on `/v1/t`, `/v1/b`, `/v1/i`, `/v1/p`, `/v1/s`, `/v1/g`, and `/v1/a`, plus a temporary Segment cloud relay for zero-downtime migration ([migration guide](docs/migrate-from-segment.md)).
 - **Forced PostgreSQL 18 tenant isolation.** Every workspace table runs with `ENABLE` and `FORCE ROW LEVEL SECURITY` and separated least-privilege `connections_runtime` (API) and `connections_worker` (delivery worker) database roles ([database architecture](docs/database.md)).
 - **Agent-ready MCP server and CLI.** `@archwayai/connections-mcp` ships 133 tools with read-only and dry-run defaults and two-key Decision Card approval gates for mutations.
