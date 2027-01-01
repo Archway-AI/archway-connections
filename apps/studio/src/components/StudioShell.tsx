@@ -28,6 +28,8 @@ import {
   resolveShadowBadge,
 } from "../lib/shell-chrome.ts";
 import { StudioProvider, useStudio } from "./StudioProvider.tsx";
+import { OpeningConnections } from "./OpeningConnections.tsx";
+import { LoadingList } from "./LoadingList.tsx";
 import { OverviewLoading, OverviewRange } from "./OverviewLoading.tsx";
 
 const THEME_STORAGE_KEY = "archway_connections_theme";
@@ -168,6 +170,7 @@ function StudioWorkspaceFrame({
   const {
     authStatus,
     authReason,
+    appsUrl,
     authError,
     launchStoreId,
     consoleSession,
@@ -295,8 +298,9 @@ function StudioWorkspaceFrame({
         }
       : undefined;
 
-  const isLoadingShell = authStatus === "hydrating" || authStatus === "redirecting" ||
-    (authStatus === "authenticated" && !workspaceReady && !overviewError);
+  if (authStatus === "hydrating" || authStatus === "redirecting") {
+    return <OpeningConnections recovery={authStatus === "redirecting" ? "sign-in" : undefined} />;
+  }
 
   if (authStatus === "sign_in_required" || authStatus === "unconfigured") {
     const unavailable = authStatus === "unconfigured";
@@ -311,11 +315,13 @@ function StudioWorkspaceFrame({
           <h1 className="text-lg font-semibold">
             {unavailable
               ? "Sign-in is unavailable"
-              : error
-                ? expired ? "Your session expired" : "Sign-in did not finish"
-                : authReason === "signed_out"
-                  ? "You are signed out of Connections"
-                  : "Sign in to Connections"}
+              : authReason === "organization_mismatch"
+                ? launchStoreId ? "Console opened a different organization or store" : "Console opened a different organization"
+                : error
+                  ? expired ? "Your session expired" : "Sign-in did not finish"
+                  : authReason === "signed_out"
+                    ? "You are signed out of Connections"
+                    : "Sign in to Connections"}
           </h1>
           {unavailable ? (
             <>
@@ -331,6 +337,9 @@ function StudioWorkspaceFrame({
           ) : (
             <>
               {error ? <p role="alert" className="text-sm text-ds-muted">{expired ? "Sign in again to continue." : error}</p> : <p className="text-sm text-ds-muted">Sign in to go on.</p>}
+              {authReason === "organization_mismatch" && appsUrl && (
+                <a className="text-sm font-medium underline underline-offset-4" href={appsUrl}>Back to Console</a>
+              )}
               <Button
                 variant="primary"
                 disabled={signInBusy}
@@ -440,8 +449,12 @@ function StudioWorkspaceFrame({
 
         {canUseDefaultWorkspace && <Button variant="secondary" size="sm" onClick={() => selectWorkspaceId(null)}>Use default workspace</Button>}
         </div>}
-        {isLoadingShell ? (
-          <OverviewLoading waiting={authStatus === "redirecting"} message={authStatus === "redirecting" ? "Waiting for Console" : "Loading Connections…"} />
+        {!workspaceReady && !overviewError ? (
+          pathname === "/" ? (
+            <OverviewLoading message="Loading Connections…" />
+          ) : (
+            <LoadingList label={`Loading ${currentSettings?.label ?? current.label}…`} />
+          )
         ) : workspaceReady ? (
           <Fragment key={activeWorkspaceId}>{children}</Fragment>
         ) : null}

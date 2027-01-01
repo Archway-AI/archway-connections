@@ -1,12 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { OpeningConnections } from "../../../components/OpeningConnections.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import Link from "next/link";
 import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
 import {
   clearAutoStartConsoleLaunch,
   clearOidcSignedOut,
+  consoleAppsUrl,
   type ClientOidcConfig,
 } from "../../../lib/oidc-session.ts";
 import { StoreRefusedError, completeOidcCallback, isStandaloneOidcContext } from "../../../lib/oidc-sso.ts";
@@ -18,6 +20,7 @@ export function ConsoleAuthCallbackClient({
 }) {
   const callback = useRef<ReturnType<typeof completeOidcCallback> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [appsUrl, setAppsUrl] = useState<string | null>(null);
   const [storesUrl, setStoresUrl] = useState<string | null>(null);
   const [storeRefused, setStoreRefused] = useState(false);
 
@@ -61,7 +64,8 @@ export function ConsoleAuthCallbackClient({
       },
       (failure: unknown) => {
         if (!active) return;
-        setError(failure instanceof Error ? failure.message : "Console sign-in failed.");
+        setAppsUrl(consoleAppsUrl(issuerUrl));
+        setError(failure instanceof Error && failure.message.trim() ? failure.message : "Console sign-in failed.");
         if (failure instanceof StoreRefusedError) setStoreRefused(true);
         if (failure instanceof StoreRefusedError && issuerUrl) {
           try {
@@ -92,12 +96,18 @@ export function ConsoleAuthCallbackClient({
           <p className="text-sm text-ds-muted" role="alert">{error}</p>
           <div className="flex flex-wrap justify-center gap-2">
             {storesUrl && <a href={storesUrl} className={LINK_BUTTON.primary}>Choose another store in Console</a>}
-            <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            {appsUrl ? (
+              <a href={appsUrl} className={LINK_BUTTON.secondary}>Back to Console</a>
+            ) : (
+              <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            )}
           </div>
         </section>
       </main>
     );
   }
+
+  if (error === null) return <OpeningConnections recovery="connections" />;
 
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">
@@ -106,24 +116,20 @@ export function ConsoleAuthCallbackClient({
           <ArchwayMark size={24} />
         </span>
         <h1 className="text-lg font-semibold tracking-tight text-ds-foreground" id="console-callback-title">
-          {error ? "Sign-in did not finish" : "Finishing sign-in"}
+          Sign-in did not finish
         </h1>
-        {error ? (
-          <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-muted">
-              {error}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-4">
-              <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
-                Back to Connections
-              </Link>
-            </div>
-          </div>
-        ) : (
-          <p role="status" className="text-sm text-ds-muted">
-            Waiting for Console…<span className="mx-auto mt-3 block h-1.5 w-[180px] max-w-full rounded-full bg-ds-line motion-safe:animate-pulse" />
+        <div className="space-y-3">
+          <p role="alert" className="text-sm text-ds-muted">
+            {error}
           </p>
-        )}
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            {appsUrl ? (
+              <a href={appsUrl} className={LINK_BUTTON.primary}>Back to Console</a>
+            ) : (
+              <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>Back to Connections</Link>
+            )}
+          </div>
+        </div>
       </section>
     </main>
   );
