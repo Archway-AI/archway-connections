@@ -171,7 +171,7 @@ function reviewRequest(edit: GroupEdit) {
   } as const;
 }
 
-const counts = ["before_count", "after_count", "added", "removed", "entry_journeys", "exit_journeys", "active_syncs"] as const;
+const counts = ["before_count", "after_count", "added", "removed", "entry_journeys", "exit_journeys", "active_syncs", "rebuild_syncs"] as const;
 type GroupImpact = Record<(typeof counts)[number], number> & {
   audience_id: string;
   revision: string;

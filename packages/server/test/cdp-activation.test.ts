@@ -667,6 +667,45 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
   assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
 });
 
+it("reviews workspace-wide removal risk before an unrelated group edit on a saved graph", async (ctx) => {
+  const f = await fixture(ctx);
+  const field = (name: string, valueType = "string") => ({
+    name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
+  });
+  const configured = await f.api("PUT", "/data-graph", {
+    graph: { parentModel: "customers", models: { customers: {
+      name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+    } } },
+  });
+  assert.equal(configured.status, 200, configured.text);
+  await f.profile("existing@example.test");
+  const rule = (value: string) => ({
+    version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
+    root: { kind: "group", op: "and", children: [{ kind: "property", property: "country", op: "eq", value }] },
+  });
+  const saved = await f.api("POST", "/audiences", { name: "Separate", ir: rule("CA") });
+  assert.equal(saved.status, 201, saved.text);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  const path = "/audiences/" + saved.json.audience_id;
+  const current = (await f.api("GET", path)).json;
+  const edit = { editor: "single_rule", expected_revision: current.revision, name: current.name, ir: rule("AU") };
+  const preview = await f.api("PATCH", path, { ...edit, action: "preview" });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json.active_syncs, 0);
+  const applied = await f.api("PATCH", path, { ...edit, action: "apply", preview_id: preview.json.preview_id });
+  assert.equal(applied.status, 200, applied.text);
+  // Run before the next rebuild, then verify membership returns after it.
+  assert.equal((await f.run()).delivered, 1);
+  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove", "add"]);
+  assert.equal(preview.json.rebuild_syncs, 1);
+  assert.equal(applied.json.rebuild_syncs, 1);
+});
+
 it("honors the schedule after the Data Graph narrows sync identifiers", async (ctx) => {
   const f = await fixture(ctx);
   const profile = await f.api("POST", "/profiles", {

@@ -22,7 +22,7 @@ const draft: GroupEdit = {
 const impact = {
   audience_id: group.audience_id, revision: group.revision, preview_id: "b".repeat(64),
   before_count: 1, after_count: 1, added: 1, removed: 1,
-  entry_journeys: 2, exit_journeys: 0, active_syncs: 1,
+  entry_journeys: 2, exit_journeys: 0, active_syncs: 1, rebuild_syncs: 0,
 };
 
 describe("Group review", () => {
@@ -298,7 +298,7 @@ describe("Group review", () => {
   }
 
   it("never shows a guessed count or offers to save an unrelated preview", async () => {
-    for (const response of [null, {}, { ...impact, added: undefined }, { ...impact, removed: -1 },
+    for (const response of [null, {}, { ...impact, rebuild_syncs: undefined }, { ...impact, added: undefined }, { ...impact, removed: -1 },
       { ...impact, added: 3 }, { ...impact, audience_id: "other" }, { ...impact, revision: "e".repeat(64) }]) {
       const result = await advanceGroupEdit({ stage: "edit" }, draft, async () => response);
       assert.equal(result.stage, "edit");

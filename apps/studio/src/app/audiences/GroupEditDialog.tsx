@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Button, DialogFooter, Input } from "@archwayai/ui/ui";
+import { Button, Checkbox, DialogFooter, Input } from "@archwayai/ui/ui";
 import { cdpWrite } from "../../lib/cdp-write-client.ts";
 import { eventLabel, formatCount } from "../../lib/format.ts";
 import { advanceGroupEdit, ambiguousNames, eventRuleLabel, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
@@ -30,14 +30,17 @@ export function GroupEditDialog({ original, label, onClose, onReload, onSaved }:
   const rule: GroupEdit["rule"] = selectedList ? { kind: "list_ref", listId: selectedList, member: true } : draftRule;
   const [step, setStep] = useState<GroupStep>({ stage: "edit" });
   const [pending, setPending] = useState(false);
+  const [acknowledged, setAcknowledged] = useState(false);
   const busy = useRef(false);
   const labels = catalogLabels(lists, list => list.list_id);
   const current = describe(original.rule, labels);
   const proposed = describe(rule, labels);
   const unchanged = sameGroupRule(rule, original.rule);
 
+  const needsConfirmation = step.stage === "review" && step.impact.rebuild_syncs > 0 && !acknowledged;
   async function advance() {
-    if (busy.current || step.stage === "reload") return;
+    if (busy.current || step.stage === "reload" || needsConfirmation) return;
+    setAcknowledged(false);
     busy.current = true;
     setPending(true);
     const next = await advanceGroupEdit(step, { ...original, rule }, json =>
@@ -72,16 +75,27 @@ export function GroupEditDialog({ original, label, onClose, onReload, onSaved }:
                 <div key={key}><dt className="text-ds-muted">{label}</dt><dd className="text-lg tabular-nums">{formatCount(step.impact[key])}</dd></div>
               ))}
             </dl>
-            <p>Direct journeys · {formatCount(step.impact.entry_journeys)} on entry · {formatCount(step.impact.exit_journeys)} on exit<br />Active syncs · {formatCount(step.impact.active_syncs)}</p>
+            <p>Direct journeys · {formatCount(step.impact.entry_journeys)} on entry · {formatCount(step.impact.exit_journeys)} on exit<br />Linked active syncs · {formatCount(step.impact.active_syncs)}</p>
             <p>Journeys linked through other groups can also run. They aren’t counted here.</p>
             {original.rule.kind !== "list_ref" && rule.kind === "list_ref" && (
               <p>After saving, this editor can only switch lists. It cannot restore the current rule.</p>
             )}
-            <p>Saving changes the rule. Syncs can act on membership changes. CSV exports can still include people who no longer match.</p>
+            <p>Syncs can act on membership changes. CSV exports can still include people who no longer match.</p>
+            {step.impact.rebuild_syncs > 0 && (
+              <div className="grid gap-2 rounded-ds-sm border border-ds-line p-3">
+                <strong>Active syncs across this workspace · {formatCount(step.impact.rebuild_syncs)}</strong>
+                <p id="rebuild-risk">Until groups finish rebuilding, any of these syncs can remove people from destinations, even for groups you didn’t change.</p>
+                <div className="flex items-start gap-2">
+                  <Checkbox id="allow-removals" aria-describedby="rebuild-risk" checked={acknowledged} disabled={pending}
+                    onCheckedChange={value => setAcknowledged(value === true)} />
+                  <label htmlFor="allow-removals">I accept the risk of these removals</label>
+                </div>
+              </div>
+            )}
           </section>
           <DialogFooter>
             <Button variant="secondary" disabled={pending} onClick={() => setStep({ stage: "edit" })}>Back to edit</Button>
-            <Button variant="primary" disabled={pending} onClick={() => void advance()}>{pending ? "Saving…" : "Save group"}</Button>
+            <Button variant="primary" disabled={pending || needsConfirmation} onClick={() => void advance()}>{pending ? "Saving…" : "Save group"}</Button>
           </DialogFooter>
         </>
       ) : (

@@ -1146,6 +1146,12 @@ export function mountAdminCdpCrudRoutes(
         const linked = consumers.rows.filter(sync => affected.has(sync.audience_id));
         if (linked.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
         const syncs = linked.filter(sync => sync.enabled).map(({ id }) => ({ id }));
+        // A saved graph becomes unready on apply. Until the next rebuild the
+        // candidate function excludes every audience, so an unrelated destination
+        // can also receive removals. Bind the enabled set, not just its size.
+        const rebuildSyncs = version > 0 ? (await client.query<{ id: string }>(
+          "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled ORDER BY id", [w.id],
+        )).rows : [];
         // Both compilers start bind parameters at $1. Keep all values bound.
         const shifted = after.sql.replace(/\$(\d+)/g, (_, n) => "$" + (Number(n) + before.params.length));
         const delta = await client.query(`
@@ -1163,6 +1169,7 @@ export function mountAdminCdpCrudRoutes(
           entry_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_enter").length,
           exit_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_exit").length,
           active_syncs: syncs.length,
+          rebuild_syncs: rebuildSyncs.length,
         };
         // Bind the review to the proposal and its impact, including same-sized
         // changes in membership. Return counts only, never profile identifiers.
@@ -1170,7 +1177,7 @@ export function mountAdminCdpCrudRoutes(
         const journeyVersions = journeys.map(({ graph }) => graph.versionId).sort();
         const preview_id = sha256Hex(canonicalJson({
           id, version, revision: row.revision, name: input.name, ir, counts, usage,
-          prior_set, proposed_set, journeyVersions, syncs,
+          prior_set, proposed_set, journeyVersions, syncs, rebuildSyncs,
           ...(input.editor && { editor: input.editor }),
           ...(expectedNames && { expected_lists: expectedNames }),
         }));
