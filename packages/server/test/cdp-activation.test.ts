@@ -315,7 +315,7 @@ it("rechecks scheduled withdrawals for delivered members without waiting for new
   assert.equal((await f.rows())[1].priority, "urgent");
 });
 
-it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
   const f = await fixture(ctx);
   const { workspaceId, slug } = f.other;
   const healthy = await f.profile("healthy@example.test");
@@ -334,16 +334,20 @@ it("delivers scheduled withdrawals in healthy workspaces while a legacy graph aw
   };
   const active = await audience("US", "US");
   const unused = await audience("Unused", "CA");
-  const sync = await f.api("POST", "/audience-syncs", {
-    audience_id: active, name: "legacy", destination_type: "signed_webhook",
-    config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
-  }, slug);
-  assert.equal(sync.status, 201, sync.text);
+  const syncIds: string[] = [];
+  for (let i = 0; i < syncCount; i++) {
+    const sync = await f.api("POST", "/audience-syncs", {
+      audience_id: active, name: "legacy-" + i, destination_type: "signed_webhook",
+      config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+    }, slug);
+    assert.equal(sync.status, 201, sync.text);
+    syncIds.push(sync.json.sync_id);
+  }
   const legacy = await f.profile("legacy@example.test", slug);
   const built = await f.api("POST", "/materialize", {}, slug);
   assert.equal(built.status, 200, built.text);
   const cron = () => runDueCohortSyncs(f.t.deps);
-  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: syncCount, failed: 0 });
   for (const [id, workspace] of [[healthy, f.w.slug], [legacy, slug]] as const) {
     const consent = await f.api("POST", "/profiles/" + id + "/consent", {
       channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
@@ -364,24 +368,47 @@ it("delivers scheduled withdrawals in healthy workspaces while a legacy graph aw
     name: "products", kind: "related", tableName: "commerce_products", primaryKey: "product_id",
     columns: { product_id: field("product_id") },
   };
-  await f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
+  const restoreGraph = () => f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
     workspaceId, JSON.stringify({ parentModel: "customers", models: { customers, products } }),
   ]);
-  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
-  assert.equal(deleted.status, 200, deleted.text);
-  f.tick();
-  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
   const actions = (email: string) => {
     const hash = createHash("sha256").update(email).digest("hex");
     return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
   };
+  return { f, cron, actions, restoreGraph, syncIds, unused };
+}
+
+it("delivers scheduled withdrawals past a full batch on an invalid ready graph", async ctx => {
+  const { f, cron, actions, restoreGraph } = await scheduledWithdrawals(ctx, 25);
+  // Older adds give these 25 urgent rechecks precedence over the healthy
+  // workspace regardless of UUID order. Neither withdrawal is queued yet.
+  await f.profile("pending@example.test", f.other.slug);
+  const built = await f.api("POST", "/materialize", {}, f.other.slug);
+  assert.equal(built.status, 200, built.text);
+  await restoreGraph();
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), Array(25).fill("add"));
+  assert.deepEqual(actions("pending@example.test"), []);
+});
+
+it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+  const { f, cron, actions, restoreGraph, syncIds, unused } = await scheduledWithdrawals(ctx, 1);
+  const { workspaceId, slug } = f.other;
+  await restoreGraph();
+  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
+  assert.equal(deleted.status, 200, deleted.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
   assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
   assert.deepEqual(actions("legacy@example.test"), ["add"]);
   assert.equal((await f.rows())[1].priority, "urgent");
 
   // Disabling clears the final member and leaves an urgent outbox entry.
   // A failed claim here must not keep taking a scheduler slot on every tick.
-  const paused = await f.api("PATCH", "/audience-syncs/" + sync.json.sync_id, { enabled: false }, slug);
+  const paused = await f.api("PATCH", "/audience-syncs/" + syncIds[0], { enabled: false }, slug);
   assert.equal(paused.status, 200, paused.text);
   const warnings: unknown[] = [];
   const held = await runDueCohortSyncs({ ...f.t.deps, log: record => warnings.push(record) });

@@ -18,7 +18,7 @@ import {
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
-import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph } from "./data-graph.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 
 type Client = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
@@ -447,17 +447,12 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 // the cached membership or the consent digest. Replan once per rebuilding
 // workspace with prior members. Only revoked syncs need a delivery slot.
 async function checkSyncPolicies(client: Client, now: string) {
-  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string; audiences_ready: boolean }>(`
-    SELECT s.workspace_id, s.id, s.audience_id, g.audiences_ready
+  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string }>(`
+    SELECT s.workspace_id, s.id, s.audience_id
     FROM cdp_data_graphs g JOIN cdp_audience_syncs s USING (workspace_id)
-    WHERE (NOT g.audiences_ready AND EXISTS (
+    WHERE NOT g.audiences_ready AND EXISTS (
       SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
-    )) OR EXISTS (
-      -- An explicit removal can outlive the last member. Check its workspace
-      -- before LIMIT so failed claims cannot crowd out healthy withdrawals.
-      SELECT 1 FROM cdp_cohort_outbox o WHERE o.workspace_id=s.workspace_id AND o.sync_id=s.id
-        AND o.action='remove' AND o.status='pending' AND o.next_attempt_at<=$1
-    )`, [now]);
+    )`);
   const revoked: { workspace_id: string; id: string }[] = [];
   const invalidGraphs: string[] = [];
   for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
@@ -471,7 +466,6 @@ async function checkSyncPolicies(client: Client, now: string) {
       invalidGraphs.push(ws);
       continue;
     }
-    if (syncs[0]!.audiences_ready) continue;
     const allowed = await activationPolicy(client, graph, ws, now);
     for (const sync of syncs) {
       if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
@@ -484,7 +478,8 @@ export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
   const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
     const { revoked, invalidGraphs } = await checkSyncPolicies(client, now);
-    const { rows } = await client.query<{ workspace_id: string; id: string }>(`
+    const limit = 25;
+    const pick = () => client.query<{ workspace_id: string; id: string }>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -502,7 +497,25 @@ export async function runDueCohortSyncs(deps: Deps) {
         WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
       )
       SELECT workspace_id,id FROM candidates WHERE workspace_id <> ALL($4::uuid[]) GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT $5`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs, limit]);
+    // An upgrade can invalidate even a published graph. Check only selected
+    // workspaces, including removals that outlived their last member. Refill
+    // a full batch before delivery so no failed claim can monopolize a slot.
+    let { rows } = await pick();
+    while (rows.length) {
+      const graphs = await client.query<{ workspace_id: string; graph_json: unknown }>(
+        "SELECT workspace_id, graph_json FROM cdp_data_graphs WHERE workspace_id=ANY($1::uuid[])",
+        [rows.map(row => row.workspace_id)],
+      );
+      const invalid = graphs.rows.filter(g => !validateDataGraph(g.graph_json).success);
+      if (!invalid.length) break;
+      invalidGraphs.push(...invalid.map(g => g.workspace_id));
+      if (rows.length < limit) {
+        rows = rows.filter(row => !invalidGraphs.includes(row.workspace_id));
+        break;
+      }
+      ({ rows } = await pick());
+    }
     return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
   let failed = 0;
