@@ -9,7 +9,7 @@ Studio is a Next.js 16.5 app. Its workspace screens use `AppFrame` from `@archwa
 - Overview is at `/`. Follow events in `/debugger` and review a website migration in `/migration`.
 - The lists at `/sources`, `/destinations` and `/profiles` open detail pages at `/sources/[id]`, `/destinations/[id]` and `/profiles/[id]`.
 - In Destinations → Queue, Waiting includes pending and in-progress deliveries. A single destination also has a narrower Pending only filter. Both views of that destination label pending rows Pending and share one retry under Recent deliveries. The lists warn when they reach the latest 100 matches across destinations or 50 on the detail page. They hide previous results while loading and offer a retry on a failed or incomplete read.
-- In Destinations → Log, changing the destination, result or event ID immediately hides the previous rows and links. Refreshing the same filters keeps the last successful rows with a notice. Review connection returns after a successful refresh.
+- In Destinations → Log, changing the destination, result or event ID immediately hides the previous rows and links. Refreshing the same filters keeps the last successful rows with a notice. Review connection returns after a successful refresh. The most recent read wins in both Log and the recent log for one destination. A failed first read offers a retry and never counts as an empty result.
 - The other workspace screens are `/schemas`, `/audiences`, `/objects`, `/suppressions`, `/metrics`, `/settings` and `/syncs` (warehouse syncs).
 - Opening workspace sync drafts or a sync’s draft history focuses that panel. Returning to Syncs from Ad clicks on orders keeps focus on the tab.
 - Health checks live at `/healthz` and `/ready`.

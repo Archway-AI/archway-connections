@@ -24,6 +24,7 @@ import { MoreActions } from "../../components/MoreActions.tsx";
 import { ProviderName } from "../../components/ProviderMark.tsx";
 import { DestinationStatus, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
+import { currentLog, readDeliveryLog, type DeliveryLog } from "../../lib/delivery-log.ts";
 import { currentQueue, deliveryQueueQuery, queueLimitNotice, queueRows, type QueueSelection } from "../../lib/delivery-queue.ts";
 import {
   eventLabel,
@@ -34,7 +35,6 @@ import {
   humanizeSourceName,
 } from "../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
   DeliveryLogResponse,
   DestinationHealthResponse,
   DestinationRecord,
@@ -179,12 +179,7 @@ function DestinationsInner() {
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [logEventFilter, setLogEventFilter] = useState("");
   const [logEventSearch, setLogEventSearch] = useState("");
-  const [logResult, setLogResult] = useState<{
-    key: string;
-    entries: readonly DeliveryLogEntry[];
-    loading: boolean;
-    error?: string;
-  } | null>(null);
+  const [logResult, setLogResult] = useState<DeliveryLog<string> | null>(null);
   const logRead = useRef(0);
   const logQuery = useMemo(() => {
     const params = new URLSearchParams({ limit: "100" });
@@ -194,9 +189,7 @@ function DestinationsInner() {
     return params.toString();
   }, [logDestFilter, logStatusFilter, logEventFilter]);
   const logKey = JSON.stringify([activeWorkspaceId, logQuery]);
-  // The input changes before its debounced filter and before the next read starts.
-  const searchPending = logEventSearch.trim() !== logEventFilter.trim();
-  const log = !searchPending && logResult?.key === logKey ? logResult : null;
+  const log = currentLog(logResult, logKey, logEventSearch, logEventFilter);
   const logEntries = log?.entries ?? [];
   const logLoading = !log || log.loading;
   const logError = log?.error;
@@ -357,24 +350,12 @@ function DestinationsInner() {
     return () => { dlqRead.current++; };
   }, [activeTab, loadDeliveries]);
 
-  const loadLog = useCallback(async () => {
-    const read = ++logRead.current;
-    setLogResult(previous => ({
-      key: logKey,
-      entries: previous?.key === logKey ? previous.entries : [],
-      loading: true,
-    }));
-    try {
-      const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?${logQuery}`);
-      if (logRead.current !== read) return;
-      if (!Array.isArray(data?.entries)) throw new Error("The delivery log response was incomplete. Try again.");
-      setLogResult({ key: logKey, entries: data.entries, loading: false });
-    } catch (err) {
-      if (logRead.current !== read) return;
-      const error = err instanceof Error && err.message ? err.message : "Failed to load delivery log.";
-      setLogResult(previous => previous?.key === logKey ? { ...previous, loading: false, error } : previous);
-    }
-  }, [fetchJson, logKey, logQuery]);
+  const loadLog = useCallback(() => readDeliveryLog<string>(
+    logKey, logRead,
+    () => fetchJson<DeliveryLogResponse>(`/api/studio/log?${logQuery}`),
+    setLogResult,
+    err => err instanceof Error && err.message ? err.message : "Failed to load delivery log.",
+  ), [fetchJson, logKey, logQuery]);
 
   useEffect(() => {
     const apply = setTimeout(() => setLogEventFilter(logEventSearch), 250);
@@ -834,7 +815,10 @@ function DestinationsInner() {
           Updating the delivery log. Showing the last successful results.
         </p>}
         {logError && logEntries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
-          <p className="text-sm text-ds-danger">{logError} Showing the last successful results.</p>
+          <div className="min-w-0 text-sm">
+            <p className="wrap-anywhere text-ds-danger">{logError}</p>
+            <p className="text-ds-muted">Showing the last successful results.</p>
+          </div>
           <Button variant="secondary" size="sm" onClick={() => void loadLog()}>Try again</Button>
         </div>}
         <Card>

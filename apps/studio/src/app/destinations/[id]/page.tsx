@@ -79,6 +79,7 @@ import { DestinationReplayDrawer } from "../../../components/DestinationReplayDr
 import { SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
+import { currentLog, readDeliveryLog, type DeliveryLog } from "../../../lib/delivery-log.ts";
 import { currentQueue, queueLimitNotice, queueRows, type QueueSelection } from "../../../lib/delivery-queue.ts";
 import {
   buildAstFromTriggerRows,
@@ -97,7 +98,6 @@ import {
   humanizeConsentScope,
 } from "../../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
   DeliveryLogResponse,
   DestinationCatalogItem,
   DestinationCatalogResponse,
@@ -1258,8 +1258,13 @@ function DeliveryTab({
   const queueError = current?.error;
   const queueRead = useRef(0);
   const limitNotice = queueLimitNotice(queue?.length ?? 0, RECENT_DELIVERIES_LIMIT);
-  const [log, setLog] = useState<readonly DeliveryLogEntry[] | null>(null);
-  const [logError, setLogError] = useState<StudioErrorView | null>(null);
+  const logKey = JSON.stringify([activeWorkspaceId, id]);
+  const logRead = useRef(0);
+  const [logResult, setLogResult] = useState<DeliveryLog<StudioErrorView> | null>(null);
+  const result = currentLog(logResult, logKey);
+  const log = result?.entries ?? [];
+  const logLoading = !result || result.loading;
+  const logError = result?.error;
   const [replayOpen, setReplayOpen] = useState(false);
 
   const loadHealth = useCallback(async () => {
@@ -1288,15 +1293,12 @@ function DeliveryTab({
     }
   }, [fetchJson, id, queueFilter, activeWorkspaceId]);
 
-  const loadLog = useCallback(async () => {
-    setLogError(null);
-    try {
-      const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?destination_id=${id}&limit=50`);
-      setLog(data.entries ?? []);
-    } catch (err) {
-      setLogError(describeStudioError(err, "Failed to load the delivery log."));
-    }
-  }, [fetchJson, id]);
+  const loadLog = useCallback(() => readDeliveryLog<StudioErrorView>(
+    logKey, logRead,
+    () => fetchJson<DeliveryLogResponse>(`/api/studio/log?destination_id=${id}&limit=50`),
+    setLogResult,
+    err => describeStudioError(err, "Failed to load the delivery log."),
+  ), [fetchJson, id, logKey]);
 
   const refresh = useCallback(() => {
     void loadHealth();
@@ -1307,6 +1309,7 @@ function DeliveryTab({
   useEffect(() => {
     void loadHealth();
     void loadLog();
+    return () => { logRead.current++; };
   }, [loadHealth, loadLog]);
 
   useEffect(() => {
@@ -1598,11 +1601,15 @@ function DeliveryTab({
           <CardTitle>Recent delivery log</CardTitle>
           <CardDescription>The last 50 outbound attempts for this destination.</CardDescription>
         </CardHeader>
-          <div className="px-5">
-            <ErrorAlert error={logError} />
-          </div>
-          {log === null ? (
-            <p className="px-5 py-4 text-xs text-ds-muted">Loading delivery log…</p>
+          {log.length > 0 && (logLoading || logError) && (
+            <p role="status" className="px-5 text-sm text-ds-muted">
+              {logLoading ? "Updating the delivery log." : "Could not update the delivery log."} Showing the last successful results.
+            </p>
+          )}
+          {log.length === 0 && logError ? (
+            <p className="px-5 py-4 text-sm text-ds-muted">Delivery log unavailable. Try again above Recent deliveries.</p>
+          ) : log.length === 0 && logLoading ? (
+            <p role="status" className="px-5 py-4 text-xs text-ds-muted">Loading delivery log…</p>
           ) : log.length === 0 ? (
             <p className="px-5 py-4 text-xs text-ds-muted">No delivery attempts logged yet.</p>
           ) : (
