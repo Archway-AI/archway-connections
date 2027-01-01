@@ -263,6 +263,15 @@ export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]
   else await runWithWorkspaceScope(ws, run);
 }
 
+// A changed digest revokes the old identifiers just like a missing profile.
+// Set difference evaluates eligibility once per sync. With stale statistics,
+// a correlated left join can run the whole permission check once per member.
+function invalidMembers(members: string, rechecked: string) {
+  return `SELECT profile_id, payload_digest FROM (${members}) m
+    EXCEPT
+    SELECT profile_id, digest FROM (${rechecked}) c WHERE in_audience`;
+}
+
 // An unpublished graph holds additions, including retries. Let explicit
 // removals drain and preserve the schedule for the next verified snapshot.
 const published = (workspace: string) =>
@@ -280,9 +289,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     ? columns(graph, sync.destination_type, sync.config_json)
     : [false, false, null];
   const invalid = await client.query<{ profile_id: string }>(
-    `SELECT m.profile_id FROM (${boundMembers}) m
-     LEFT JOIN (${recheckedCandidates}) c USING(profile_id)
-     WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest`,
+    invalidMembers(boundMembers, recheckedCandidates),
     [ws, sync.audience_id, now, ...identifiers, sync.id, !nonAdDestinations.includes(sync.destination_type)],
   );
   if (invalid.rows.length) {
@@ -476,11 +483,7 @@ export async function runDueCohortSyncs(deps: Deps) {
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
         SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
-        WHERE EXISTS (
-          SELECT 1 FROM (${scheduledMembers}) m
-          LEFT JOIN (${scheduledCandidates}) c USING(profile_id)
-          WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest
-        )
+        WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
       )
       SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
       ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked)]);
