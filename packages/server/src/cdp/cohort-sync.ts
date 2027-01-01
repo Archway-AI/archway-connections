@@ -436,10 +436,32 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
   });
 }
 
+// A legacy definition edit can revoke export permission without changing
+// the cached membership or the consent digest. Replan once per rebuilding
+// workspace with prior members. Only revoked syncs need a delivery slot.
+async function revokedDuringRebuild(client: Client, now: string) {
+  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string }>(`
+    SELECT s.workspace_id, s.id, s.audience_id
+    FROM cdp_data_graphs g JOIN cdp_audience_syncs s USING (workspace_id)
+    WHERE NOT g.audiences_ready AND EXISTS (
+      SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
+    )`);
+  const revoked: { workspace_id: string; id: string }[] = [];
+  for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
+    const { graph } = await loadDataGraphSnapshot(client, ws);
+    const allowed = await activationPolicy(client, graph, ws, now);
+    for (const sync of syncs) {
+      if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+    }
+  }
+  return revoked;
+}
+
 export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
-  const due = await withScopedClient(deps.db, { kind: "system" }, client =>
-    client.query<{ workspace_id: string; id: string }>(`
+  const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
+    const revoked = await revokedDuringRebuild(client, now);
+    return client.query<{ workspace_id: string; id: string }>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -447,6 +469,9 @@ export async function runDueCohortSyncs(deps: Deps) {
           AND (o.action='remove' OR ${published('s.workspace_id')})
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
             OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
+        UNION ALL
+        SELECT workspace_id,id,'urgent',$1::timestamptz
+        FROM jsonb_to_recordset($3::jsonb) AS revoked(workspace_id uuid, id uuid)
         UNION ALL
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
@@ -458,9 +483,8 @@ export async function runDueCohortSyncs(deps: Deps) {
         )
       )
       SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations]),
-    { setupSql: ["SET LOCAL jit = off"] },
-  );
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked)]);
+  }, { setupSql: ["SET LOCAL jit = off"] });
   let failed = 0;
   for (const sync of due.rows) {
     try {

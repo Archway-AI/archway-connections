@@ -675,7 +675,8 @@ async function editSeparateGroup(ctx: TestContext) {
   const configured = await f.api("PUT", "/data-graph", {
     graph: { parentModel: "customers", models: { customers: {
       name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
-      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash"),
+        first_name: { ...field("first_name"), allowed_uses: ["segmentation", "personalization"] } },
     } } },
   });
   assert.equal(configured.status, 200, configured.text);
@@ -747,6 +748,33 @@ for (const trigger of ["manual", "scheduled"]) {
     assert.deepEqual(seen("suppress"), ["add", "remove"]);
   });
 }
+
+it("wakes an idle sync only when a rule loses export permission during rebuild", async ctx => {
+  const { f } = await editSeparateGroup(ctx);
+  const cron = async () => {
+    const result = await f.t.call("POST", "/internal/cron/cohorts", {
+      headers: { authorization: "Bearer " + f.t.deps.cronSecret },
+    });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.failed, 0);
+    return result.json.attempted;
+  };
+  // A held addition must not take a scheduler slot. No withdrawal or
+  // materialization will wake the sync after this legacy definition change.
+  f.tick(1440);
+  assert.equal(await cron(), 0);
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: current.name,
+    ir: { ...current.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  });
+  assert.equal(saved.status, 201, saved.text);
+  assert.equal(await cron(), 1);
+  const removed = (await f.rows()).filter(r => r.action === "remove");
+  assert.equal(removed.length, 4);
+  assert.ok(removed.every(r => r.status === "delivered" && r.priority === "urgent"));
+  assert.equal(await cron(), 0);
+});
 
 it("retains valid members on a consent recheck without publishing stale candidates", async (ctx) => {
   const { f, keep } = await editSeparateGroup(ctx);
