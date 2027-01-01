@@ -49,7 +49,7 @@ Use UUIDs for IDs. Pages default to 10 items and accept 1 through 25. Pass the r
 Event counts alone cannot confirm delivery to Klaviyo.
 
 Grant only the read tools needed in Connect. The endpoint has no write tools even when the stdio
-mutation flag is set. [Repeat the local interoperability test](../../docs/studio-klaviyo.md#repeat-the-browser-proof)
+mutation flag is set. [Repeat the local interoperability test](https://github.com/Archway-AI/archway-connections/blob/main/docs/studio-klaviyo.md#repeat-the-browser-proof)
 before considering an approved hosted credential exchange.
 
 ## CLI Quick Start
@@ -128,7 +128,7 @@ archway-connections retl trigger my-shop --sync-slug loyalty-profiles --mode inc
 
 Use a new UUID for each intent. The second command proposes the request. Review the effect and pass the same arguments with `--approval-digest "$digest" --confirm` and mutations enabled. The equivalent MCP tool is `connections_trigger_retl_sync`. It takes the same selector plus `revision`, `mode` and `request_id`, then `approval_digest` and `confirm` after review. Preserve the ID and all arguments if the response is lost.
 
-`accepted: true` means a new request entered the queue. A matching retry returns the original request with `accepted: false`. Follow its `run_id` in run history. Check deliveries separately. Read the [mode effects and worker prerequisites](../../docs/studio-klaviyo.md#queue-one-warehouse-run) before using `full_resync` or `reset_cdc`.
+`accepted: true` means a new request entered the queue. A matching retry returns the original request with `accepted: false`. Follow its `run_id` in run history. Check deliveries separately. Read the [mode effects and worker prerequisites](https://github.com/Archway-AI/archway-connections/blob/main/docs/studio-klaviyo.md#queue-one-warehouse-run) before using `full_resync` or `reset_cdc`.
 
 ## Review and cancel a warehouse run
 
@@ -244,7 +244,7 @@ Read the before and proposed values in the preview and use its `preview_version`
 
 ## Rehearse one Klaviyo subscription
 
-Only the [isolated Studio test fixture](../../docs/studio-klaviyo.md#rehearse-email-and-sms-subscriptions) exposes this API. Read both channel states using `cdp_klaviyo_subscriptions` or the first command below. Only a ready channel has an action. Use its revision to preview `cdp_test_klaviyo_subscription`.
+Only the [isolated Studio test fixture](https://github.com/Archway-AI/archway-connections/blob/main/docs/studio-klaviyo.md#rehearse-email-and-sms-subscriptions) exposes this API. Read both channel states using `cdp_klaviyo_subscriptions` or the first command below. Only a ready channel has an action. Use its revision to preview `cdp_test_klaviyo_subscription`.
 
 ```sh
 archway-connections cdp klaviyo-subscriptions "$workspace" "$profile"
