@@ -830,6 +830,29 @@ for (const trigger of ["manual", "scheduled"]) {
   });
 }
 
+it("withdraws on the default graph when a replacement rule prohibits external sync", async ctx => {
+  const f = await fixture(ctx);
+  await f.profile("default@example.test");
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const replace = async (root: unknown) => {
+    const saved = await f.api("POST", "/audiences", {
+      audience_id: f.audience, name: current.name, ir: { ...current.ir_json, root },
+    });
+    assert.equal(saved.status, 201, saved.text);
+  };
+  await replace({ kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" });
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  assert.equal((await f.pool.query("SELECT 1 FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId])).rowCount, 0);
+  f.tick();
+  const tick = () => runDueCohortSyncs(f.t.deps);
+  assert.equal((await tick()).attempted, 0);
+  await replace({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
+  assert.equal((await tick()).attempted, 1);
+  assert.equal((await tick()).attempted, 0);
+  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
+});
+
 it("wakes an idle sync only when a rule loses export permission during rebuild", async ctx => {
   const { f } = await editSeparateGroup(ctx);
   const cron = async () => {

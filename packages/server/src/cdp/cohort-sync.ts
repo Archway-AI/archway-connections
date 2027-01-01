@@ -447,13 +447,14 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 }
 
 // A legacy definition edit can revoke export permission without changing
-// the cached membership or the consent digest. Replan once per rebuilding
-// workspace with prior members. Only revoked syncs need a delivery slot.
+// the cached membership or the consent digest. Default graphs have no saved
+// readiness flag, so include them alongside rebuilds when members exist.
+// Replan once per workspace. Only revoked syncs need a delivery slot.
 async function checkSyncPolicies(client: Client, now: string) {
   const pending = await client.query<{ workspace_id: string; id: string; audience_id: string; audiences_ready: boolean }>(`
-    SELECT s.workspace_id, s.id, s.audience_id, g.audiences_ready
-    FROM cdp_data_graphs g JOIN cdp_audience_syncs s USING (workspace_id)
-    WHERE (NOT g.audiences_ready AND EXISTS (
+    SELECT s.workspace_id, s.id, s.audience_id, g.audiences_ready IS TRUE AS audiences_ready
+    FROM cdp_audience_syncs s LEFT JOIN cdp_data_graphs g USING (workspace_id)
+    WHERE (g.audiences_ready IS NOT TRUE AND EXISTS (
       SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
     )) OR EXISTS (
       -- An explicit removal can outlive the last member. Check its workspace
