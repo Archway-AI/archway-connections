@@ -91,6 +91,12 @@ function permittedAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, ws: st
   return new Set(plan.filter((a) => a.compiled).map((a) => a.audienceId));
 }
 
+async function canActivateAudience(tx: Deps, graph: SchemaGraph, ws: string, audienceId: string) {
+  const definitions = await tx.db.execute<SavedAudienceRow>(sql`
+    SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${ws} AND graph_usable`);
+  return permittedAudiences(definitions.rows, graph, ws, nowOf(tx).toISOString()).has(audienceId.toLowerCase());
+}
+
 async function activationPolicy(client: Client, graph: SchemaGraph, ws: string, now: string) {
   const definitions = await client.query<SavedAudienceRow>(
     "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND graph_usable",
@@ -631,9 +637,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
       const { graph } = await loadDataGraph(tx.db, w.id);
       const [allow_email, allow_phone, external_id_field] = columns(graph, type, config);
       if (!allow_email && !allow_phone && !external_id_field) return c.json({ error: "identifiers_disallowed" }, 400);
-      const definitions = await tx.db.execute<SavedAudienceRow>(sql`
-        SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${w.id} AND graph_usable`);
-      if (!permittedAudiences(definitions.rows, graph, w.id, nowOf(tx).toISOString()).has(body.audience_id.toLowerCase())) {
+      if (!(await canActivateAudience(tx, graph, w.id, body.audience_id))) {
         return c.json({ error: "audience_disallowed" }, 400);
       }
       const publicConfig = { allow_email, allow_phone, external_id_field };
@@ -670,9 +674,16 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!body.success) return c.json({ error: "invalid_sync" }, 400);
     const runPatch = async () => {
       const updated = await inTransaction(deps, async (tx) => {
+        if (body.data.enabled === true) {
+          await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+        }
         const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
         const sync = found.rows[0];
         if (!sync) return null;
+        if (body.data.enabled === true) {
+          const { graph } = await loadDataGraph(tx.db, w.id);
+          if (!(await canActivateAudience(tx, graph, w.id, sync.audience_id))) return "audience_disallowed";
+        }
         let sealed = sync.sealed_credentials;
         if (body.data.credentials) {
           let config: Record<string, unknown>;
@@ -694,6 +705,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
         return result.rows[0]!;
       });
       if (!updated) return c.json({ error: "not_found" }, 404);
+      if (updated === "audience_disallowed") return c.json({ error: updated }, 400);
       if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
       return c.json(publicSync(updated));
     };

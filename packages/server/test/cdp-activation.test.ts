@@ -341,6 +341,36 @@ it("blocks transitive exports and cancels a pending add when the sync is disable
   assert.equal((await f.api("DELETE", f.path)).status, 200);
 });
 
+it("rechecks export permission when resuming a sync after a paused audience edit", async (ctx) => {
+  const f = await fixture(ctx);
+  const path = "/audiences/" + f.audience;
+  const original = (await f.api("GET", path)).json;
+  const revise = async (root: unknown) => {
+    const current = (await f.api("GET", path)).json;
+    const proposal = {
+      action: "preview", expected_revision: current.revision, name: current.name,
+      ir: { ...current.ir_json, root },
+    };
+    const preview = await f.api("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.active_syncs, 0);
+    const applied = await f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+    assert.equal(applied.status, 200, applied.text);
+  };
+  const paused = await f.api("PATCH", f.path, { enabled: false });
+  assert.equal(paused.status, 200, paused.text);
+  await revise({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
+  const refused = await f.api("PATCH", f.path, { enabled: true, name: "Must not change" });
+  assert.equal(refused.status, 400, refused.text);
+  assert.equal(refused.json.error, "audience_disallowed");
+  assert.deepEqual((await f.api("GET", "/audience-syncs")).json, [paused.json]);
+  await revise(original.ir_json.root);
+  const resumed = await f.api("PATCH", f.path, { enabled: true });
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.deepEqual(resumed.json, { ...paused.json, enabled: true });
+  assert.deepEqual(f.calls, []);
+});
+
 it("withdraws cached audience references when a derived trait is deleted and preserves unrelated memberships", async (ctx) => {
   const f = await fixture(ctx);
   const pid = await f.profile("computed@example.test");

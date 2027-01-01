@@ -15,6 +15,12 @@ Store sign-in (`/auth/store`) and the Console callback (`/auth/callback`) run ou
 
 The API server has its own standalone Studio at `/studio` and `/studio/*`. The destination amounts page at `/admin/money` is served without server-side auth and includes its own key field. Depending on configuration, the server accepts either a Console OIDC token or a static `CONNECTIONS_ADMIN_KEY` (mutually exclusive at startup).
 
+## Editing groups
+
+In the Next.js Studio at `/audiences`, operators can edit a group with one supported rule. Keep the saved group name fixed when editing membership. Text equality, membership in an available list and an event count over the last 1–90 days are editable. Protected or more complex definitions stay read-only.
+
+Mark leading, trailing and repeated spaces in exact matches with ␣ and explain the marker. Keep the original text in the request. Show the old and proposed sizes, entries, exits, linked journeys and active syncs before saving. Show list names instead of internal IDs. If an active sync cannot use the proposed rule, explain why the group stayed unchanged. A change in membership requires another review even when the count stays the same. A renamed, missing or ambiguous list, changed revision or uncertain save requires reloading the group.
+
 ## Where it is in the code
 
 | Part                       | Path                                                   |

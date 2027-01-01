@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
@@ -14,6 +15,15 @@ describe("Reviewed changes to saved audience definitions", () => {
     version: "audience-ir/1", parentModel: "customers", workspaceId: "current",
     root: { kind: "group", op: "and", children: [{ kind: "property", property: "profile_id", op: "eq", value: id }] },
   });
+  const listRules = (listId: string) => ({
+    ...rules(listId),
+    root: { kind: "group", op: "and", children: [{ kind: "list_ref", listId, member: true }] },
+  });
+  async function createList(name: string, slug = w.slug) {
+    const result = await api("POST", "/lists", { name }, slug);
+    assert.equal(result.status, 201, result.text);
+    return { list_id: result.json.list_id as string, name };
+  }
   async function save(id: string, extra = {}) {
     const saved = await api("POST", "/audiences", { name: randomUUID(), ir: rules(id), ...extra });
     assert.equal(saved.status, 201, saved.text);
@@ -129,6 +139,236 @@ describe("Reviewed changes to saved audience definitions", () => {
     ctx.diagnostic("Demo: Replay rejected. HTTP 409 revision_conflict prevented a second update.");
   });
 
+  it("requires a new review when a list is renamed and another list takes its name", async () => {
+    const original = await createList("Spring buyers");
+    const proposed = await createList("Summer buyers");
+    const row = await save(randomUUID(), { ir: listRules(original.list_id) });
+    const proposal = {
+      action: "preview", expected_revision: row.revision, name: "Returning buyers",
+      ir: listRules(proposed.list_id), expected_lists: [original, proposed],
+    };
+    const review = await api("PATCH", row.path, proposal);
+    assert.equal(review.status, 200, review.text);
+    const apply = { ...proposal, action: "apply", preview_id: review.json.preview_id };
+    const stripped = await api("PATCH", row.path, { ...apply, expected_lists: undefined });
+    assert.equal(stripped.status, 409);
+    assert.equal(stripped.json.error, "review_changed");
+
+    const renamed = await api("PATCH", "/lists/" + original.list_id, { name: "Winter buyers" });
+    assert.equal(renamed.status, 200, renamed.text);
+    const replacement = await createList(original.name);
+    for (const request of [proposal, apply, { ...proposal, expected_lists: [replacement, proposed] }]) {
+      const stale = await api("PATCH", row.path, request);
+      assert.equal(stale.status, 409);
+      assert.equal(stale.json.error, "list_changed");
+    }
+    const current = (await api("GET", "/lists/" + original.list_id)).json;
+    const reloaded = { list_id: current.list_id, name: current.name };
+    const oldReview = await api("PATCH", row.path, { ...apply, expected_lists: [reloaded, proposed] });
+    assert.equal(oldReview.status, 409);
+    assert.equal(oldReview.json.error, "review_changed");
+    assert.equal((await api("GET", row.path)).json.revision, row.revision);
+
+    const fresh = await api("PATCH", row.path, { ...proposal, expected_lists: [reloaded, proposed] });
+    assert.equal(fresh.status, 200, fresh.text);
+    assert.notEqual(fresh.json.preview_id, review.json.preview_id);
+    const applied = await api("PATCH", row.path, {
+      ...apply, expected_lists: [proposed, reloaded], preview_id: fresh.json.preview_id,
+    });
+    assert.equal(applied.status, 200, applied.text);
+    assert.deepEqual((await api("GET", row.path)).json.ir_json.root, proposal.ir.root);
+  });
+
+  it("checks the exact set of referenced lists and resolves names only in this workspace", async () => {
+    const list = await createList("Local buyers");
+    const foreign = await createList(list.name, other.slug);
+    const row = await save(randomUUID());
+    const proposal = { action: "preview", expected_revision: row.revision, name: "Local", ir: listRules(list.list_id) };
+    for (const expected_lists of [[list, list], [list, foreign, { ...list, list_id: randomUUID() }], [{ ...list, name: " " }]]) {
+      const invalid = await api("PATCH", row.path, { ...proposal, expected_lists });
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.json.error, "invalid_body");
+    }
+    for (const request of [
+      { ...proposal, expected_lists: [] },
+      { ...proposal, expected_lists: [list, foreign] },
+      { ...proposal, expected_lists: [{ ...list, name: "Old name" }] },
+      { ...proposal, ir: listRules(foreign.list_id), expected_lists: [foreign] },
+    ]) {
+      const stale = await api("PATCH", row.path, request);
+      assert.equal(stale.status, 409);
+      assert.equal(stale.json.error, "list_changed");
+    }
+    assert.equal((await api("GET", row.path)).json.revision, row.revision);
+  });
+
+  it("blocks an indistinguishable list beyond the first catalog page on preview and apply", async () => {
+    const chosen = await createList("Autumn  members");
+    const row = await save(randomUUID());
+    const proposal = {
+      action: "preview", expected_revision: row.revision, name: "Autumn",
+      ir: listRules(chosen.list_id), expected_lists: [chosen],
+    };
+    await createList("Autumn members", other.slug);
+    const review = await api("PATCH", row.path, proposal);
+    assert.equal(review.status, 200);
+    await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
+      SELECT $1, gen_random_uuid(), CASE WHEN i=201 THEN 'Autumn members' ELSE 'Filler ' || i END,
+        now(), '2025-12-01'::timestamptz - i * interval '1 second'
+      FROM generate_series(1,201) i`, [w.workspaceId]);
+    const first = (await api("GET", "/lists")).json;
+    assert.equal(first.lists.length, 200);
+    assert.ok(first.lists.some((item: { name: string }) => item.name === chosen.name));
+    assert.ok(!first.lists.some((item: { name: string }) => item.name === "Autumn members"));
+    const second = (await api("GET", "/lists?cursor=" + first.next_cursor)).json;
+    assert.ok(second.lists.some((item: { name: string }) => item.name === "Autumn members"));
+    for (const request of [proposal, { ...proposal, action: "apply", preview_id: review.json.preview_id }]) {
+      const stale = await api("PATCH", row.path, request);
+      assert.equal(stale.status, 409);
+      assert.equal(stale.json.error, "list_changed");
+    }
+    assert.equal((await api("GET", row.path)).json.revision, row.revision);
+  });
+
+  it("protects an enabled sync when a governed list matches exactly the same people as an exportable rule", async () => {
+    const { slug } = await seedWorkspace(t, { slug: "governed" });
+    const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+    const field = (name: string, valueType = "string") => ({
+      name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
+    });
+    const graph = await call("PUT", "/data-graph", { graph: {
+      parentModel: "customers", models: { customers: {
+        name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+        columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+      } },
+    } });
+    assert.equal(graph.status, 200, graph.text);
+    const profile = await call("POST", "/profiles", {
+      email: "buyer@example.test", attributes: { country: "US" },
+      consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+    });
+    assert.equal(profile.status, 201, profile.text);
+    const list = await createList("US buyers", slug);
+    const members = await call("POST", "/lists/" + list.list_id + "/members/add", { profile_ids: [profile.json.profile_id] });
+    assert.equal(members.status, 200, members.text);
+    const ir = { ...rules(profile.json.profile_id), root: {
+      kind: "group", op: "and", children: [{ kind: "property", property: "country", op: "eq", value: "US" }],
+    } };
+    const saved = await call("POST", "/audiences", { name: "Domestic", ir });
+    assert.equal(saved.status, 201, saved.text);
+    const path = "/audiences/" + saved.json.audience_id;
+    const original = (await call("GET", path)).json;
+    const proposal = {
+      action: "preview", expected_revision: original.revision, name: "Domestic",
+      ir: listRules(list.list_id), expected_lists: [list],
+    };
+    const preview = await call("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    const { before_count, after_count, added, removed, active_syncs } = preview.json;
+    assert.deepEqual([before_count, after_count, added, removed, active_syncs], [1, 1, 0, 0, 0]);
+
+    const sync = await call("POST", "/audience-syncs", {
+      audience_id: saved.json.audience_id, name: "Domestic sync", destination_type: "signed_webhook",
+      config: { url: "https://sync.example.test/diff" }, credentials: { secret: randomUUID() },
+    });
+    assert.equal(sync.status, 201, sync.text);
+    const materialized = await call("POST", "/materialize", { emit_cohort_events: true });
+    assert.equal(materialized.status, 200, materialized.text);
+    const outbox = (await call("GET", "/cohort-outbox")).json;
+    assert.equal(outbox.counts.pending, 1);
+    assert.equal(outbox.rows[0].action, "add");
+    const compatible = await call("PATCH", path, { action: "preview", expected_revision: original.revision, name: "US", ir });
+    assert.equal(compatible.status, 200, compatible.text);
+    assert.equal(compatible.json.active_syncs, 1);
+    for (const request of [proposal, { ...proposal, action: "apply", preview_id: preview.json.preview_id }]) {
+      const blocked = await call("PATCH", path, request);
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "sync_incompatible");
+    }
+    assert.deepEqual((await call("GET", path)).json, original);
+    assert.deepEqual((await call("GET", "/cohort-outbox")).json, outbox);
+
+    // Pause and removal take the sync row lock without changing the audience revision.
+    const holder = await t.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      const pending = await holder.query("UPDATE cdp_audience_syncs SET enabled=false WHERE id=$1", [sync.json.sync_id]);
+      assert.equal(pending.rowCount, 1);
+      const blocked = await call("PATCH", path, {
+        action: "apply", name: "US", ir, expected_revision: original.revision, preview_id: compatible.json.preview_id,
+      });
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "revision_conflict");
+    } finally {
+      await holder.query("ROLLBACK");
+      holder.release();
+    }
+    assert.deepEqual((await call("GET", path)).json, original);
+    assert.deepEqual((await call("GET", "/cohort-outbox")).json, outbox);
+  });
+
+  it("binds an enabled sync two references downstream and ignores disabled and unrelated syncs", async () => {
+    const { slug } = await seedWorkspace(t, { slug: "indirect" });
+    const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+    const profile = await call("POST", "/profiles", { attributes: { country: "US", first_name: "Ada" } });
+    assert.equal(profile.status, 201, profile.text);
+    const rule = (property: string, value: string) => ({
+      ...rules(profile.json.profile_id), root: { kind: "property", property, op: "eq", value },
+    });
+    const ir = rule("country", "US");
+    const saveRule = async (name: string, root: unknown) => {
+      const saved = await call("POST", "/audiences", { name, ir: { ...ir, root } });
+      assert.equal(saved.status, 201, saved.text);
+      return saved.json.audience_id as string;
+    };
+    const createSync = async (audience_id: string, enabled: boolean) => {
+      const sync = await call("POST", "/audience-syncs", {
+        audience_id, name: audience_id, destination_type: "signed_webhook", enabled,
+        config: { url: "https://sync.example.test/diff" }, credentials: { secret: randomUUID() },
+      });
+      assert.equal(sync.status, 201, sync.text);
+      return sync.json.sync_id;
+    };
+    const base = await saveRule("Domestic", ir.root);
+    const middle = await saveRule("Reference", { kind: "audience_ref", audienceId: base.toUpperCase(), member: true });
+    const end = await saveRule("Downstream", { kind: "audience_ref", audienceId: middle, member: true });
+    const syncId = await createSync(end, false);
+    await createSync(await saveRule("Independent", ir.root), true);
+    const path = "/audiences/" + base;
+    const original = (await call("GET", path)).json;
+    const safe = { action: "preview", name: "US", expected_revision: original.revision, ir };
+    const proposal = { ...safe, ir: rule("first_name", "Ada") };
+    const preview = await call("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    const { before_count, after_count, added, removed, active_syncs } = preview.json;
+    assert.deepEqual([before_count, after_count, added, removed, active_syncs], [1, 1, 0, 0, 0]);
+    const earlier = await call("PATCH", path, safe);
+    assert.equal(earlier.status, 200, earlier.text);
+    const enabled = await call("PATCH", "/audience-syncs/" + syncId, { enabled: true });
+    assert.equal(enabled.status, 200, enabled.text);
+    for (const request of [proposal, { ...proposal, action: "apply", preview_id: preview.json.preview_id }]) {
+      const blocked = await call("PATCH", path, request);
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "sync_incompatible");
+    }
+    const compatible = await call("PATCH", path, safe);
+    assert.equal(compatible.status, 200, compatible.text);
+    assert.equal(compatible.json.active_syncs, 1);
+    const stale = await call("PATCH", path, { ...safe, action: "apply", preview_id: earlier.json.preview_id });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.json.error, "review_changed");
+    assert.deepEqual((await call("GET", path)).json, original);
+
+    // The reverse change can resume a downstream sync that lost export permission.
+    const suspended = await call("POST", "/audiences", { audience_id: base, name: "Domestic", ir: proposal.ir });
+    assert.equal(suspended.status, 201, suspended.text);
+    const latest = (await call("GET", path)).json;
+    const resume = await call("PATCH", path, { ...safe, expected_revision: latest.revision });
+    assert.equal(resume.status, 200, resume.text);
+    assert.equal(resume.json.active_syncs, 1);
+    assert.deepEqual((await call("GET", path)).json, latest);
+  });
+
   it("preserves an unknown stored policy even when the caller supplies its latest revision", async () => {
     const row = await save(randomUUID());
     await t.db.$client.query(
@@ -143,6 +383,36 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal(review.status, 409);
     assert.equal(review.json.error, "protected_audience");
     assert.equal((await api("GET", row.path)).json.ir_json.futurePolicy, true);
+  });
+
+  it("refuses apply without waiting on another workspace writer and accepts a fresh review after release", async () => {
+    const row = await save(randomUUID());
+    const proposal = { name: "After release", ir: rules(randomUUID()), action: "preview", expected_revision: row.revision };
+    const preview = await api("PATCH", row.path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    const apply = (preview_id: string) => api("PATCH", row.path, { ...proposal, action: "apply", preview_id });
+    const holder = await t.pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(w.workspaceId)]);
+      const started = performance.now();
+      const blocked = await apply(preview.json.preview_id);
+      const elapsed = performance.now() - started;
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "revision_conflict");
+      assert.ok(elapsed < 1_500, `Apply waited ${elapsed.toFixed()} ms for the workspace lock`);
+    } finally {
+      await holder.query("ROLLBACK");
+      holder.release();
+    }
+    const unchanged = await api("GET", row.path);
+    assert.equal(unchanged.json.revision, row.revision);
+    assert.equal(unchanged.json.name, row.name);
+    const fresh = await api("PATCH", row.path, proposal);
+    assert.equal(fresh.status, 200, fresh.text);
+    const applied = await apply(fresh.json.preview_id);
+    assert.equal(applied.status, 200, applied.text);
+    assert.equal((await api("GET", row.path)).json.name, proposal.name);
   });
 
   it("allows one of two concurrent reviewed updates at the same time and refuses the stale writer", async () => {

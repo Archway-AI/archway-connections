@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { POSTGRES_CAPABILITIES } from "../../../packages/cdp/src/audience-ir.ts";
+import { advanceGroupEdit, ambiguousListNames, editableGroup, groupDescription, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
+import type { AudienceRecord } from "../src/lib/types.ts";
+
+const workspaceId = "workspace-a";
+const list = { list_id: "list-a", name: "Participants", description: null, created_at: "", updated_at: "" };
+const property = { kind: "property", property: "tier", op: "eq", value: "gold" };
+const root = { kind: "group", op: "and", children: [property] };
+const ir = { version: "audience-ir/1", parentModel: "customers", workspaceId, root };
+const group: AudienceRecord = {
+  audience_id: "group-a", name: "Customers", revision: "a".repeat(64), ir_json: ir,
+  portability_tier: "shopify_core", graph_usable: true, holdout_pct: 0, holdout_salt: null,
+  created_at: "", updated_at: "",
+};
+const draft: GroupEdit = {
+  ...editableGroup(group, workspaceId, [list])!,
+  rule: { kind: "list_ref", listId: list.list_id, member: true },
+};
+const impact = {
+  audience_id: group.audience_id, revision: group.revision, preview_id: "b".repeat(64),
+  before_count: 1, after_count: 1, added: 1, removed: 1,
+  entry_journeys: 2, exit_journeys: 0, active_syncs: 1,
+};
+
+describe("Group review", () => {
+  it("edits a complete single rule without reducing a complex or protected group to one condition", () => {
+    const edit = (ir_json: unknown) => editableGroup({ ...group, ir_json }, workspaceId, [list]);
+    assert.deepEqual(edit(ir)?.rule, property);
+    const event = { kind: "event", eventName: "purchase", quantifier: { op: ">=", value: 2 }, window: { kind: "last_days", days: 30 } };
+    for (const rule of [draft.rule, event]) {
+      assert.deepEqual(edit({ ...ir, root: { ...root, children: [rule] } })?.rule, rule);
+    }
+    for (const unsupported of [
+      { ...ir, workspaceId: "workspace-b" }, { ...ir, futurePolicy: true },
+      { ...ir, root: { ...root, children: [property, event] } },
+      { ...ir, root: { ...root, negated: true } },
+      { ...ir, root: { ...root, children: [{ ...event, propertyFilters: [{ key: "value", op: "gt", value: 20 }] }] } },
+      { ...ir, root: { ...root, children: [{ kind: "list_ref", listId: "other", member: true }] } },
+    ]) assert.equal(edit(unsupported), null);
+    for (const flags of [{ holdout_pct: 20 }, { priority_rank: 0 }, { graph_usable: false }, { revision: undefined }]) {
+      assert.equal(editableGroup({ ...group, ...flags }, workspaceId, [list]), null);
+    }
+  });
+
+  it("only reviews windows that PostgreSQL evaluates in full", async () => {
+    assert.equal(MAX_GROUP_DAYS, POSTGRES_CAPABILITIES.maxScanDays);
+    const event = (days: number): GroupEdit["rule"] => ({
+      kind: "event", eventName: "purchase", window: { kind: "last_days", days }, quantifier: { op: ">=", value: 1 },
+    });
+    const saved = (days: number) => editableGroup({
+      ...group, ir_json: { ...ir, root: { ...root, children: [event(days)] } },
+    }, workspaceId, []);
+    const atLimit = saved(90)!;
+    assert.ok(atLimit);
+    assert.ok(sameGroupRule(atLimit.rule, {
+      kind: "event", quantifier: { value: 1, op: ">=" }, window: { days: 90, kind: "last_days" }, eventName: "purchase",
+    }));
+    assert.equal(sameGroupRule(atLimit.rule, event(89)), false);
+    for (const days of [0, 91, 1.5, NaN]) {
+      assert.equal(saved(days), null);
+      let calls = 0;
+      const result = await advanceGroupEdit({ stage: "edit" }, { ...atLimit, rule: event(days) }, async () => { calls++; });
+      assert.equal(calls, 0);
+      assert.equal(result.stage, "edit");
+      assert.match(result.message!, /1 to 90/);
+    }
+    const ready = await advanceGroupEdit({ stage: "edit" }, atLimit, async () => impact);
+    assert.equal(ready.stage, "review");
+    assert.equal("expected_lists" in ready.request, false);
+  });
+
+  it("binds just the saved and proposed list names, then reloads if either changes", async () => {
+    const saved = { ...group, ir_json: { ...ir, root: { ...root, children: [draft.rule] } } };
+    const next = { ...list, list_id: "list-b", name: "Waitlist" };
+    const original = editableGroup(saved, workspaceId, [list, next, { ...list, list_id: "list-c", name: "Other" }])!;
+    const sameList = await advanceGroupEdit({ stage: "edit" }, original, async () => impact);
+    assert.equal(sameList.stage, "review");
+    assert.deepEqual(sameList.request.expected_lists, [{ list_id: list.list_id, name: list.name }]);
+    const edit: GroupEdit = { ...original, rule: { kind: "list_ref", listId: next.list_id, member: true } };
+    const review = await advanceGroupEdit({ stage: "edit" }, edit, async () => impact);
+    assert.equal(review.stage, "review");
+    assert.deepEqual(review.request.expected_lists, [
+      { list_id: list.list_id, name: list.name }, { list_id: next.list_id, name: next.name },
+    ]);
+    for (const step of [{ stage: "edit" } as const, review]) {
+      const stale = await advanceGroupEdit(step, edit, async () => { throw { code: "list_changed" }; });
+      assert.equal(stale.stage, "reload");
+      assert.match(stale.message, /reload groups/i);
+    }
+    for (const lists of [[list], [list, next, { ...next, list_id: "duplicate" }]]) {
+      let calls = 0;
+      const missing = await advanceGroupEdit({ stage: "edit" }, { ...edit, lists }, async () => { calls++; });
+      assert.equal(calls, 0);
+      assert.equal(missing.stage, "reload");
+    }
+  });
+
+  it("blocks both sides of a visually ambiguous list choice before preview", async () => {
+    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers"]) {
+      const a = { ...list, name: "Spring buyers" };
+      const b = { ...list, list_id: "list-b", name: lookalike };
+      const lists = [a, b, { ...list, list_id: "other" }];
+      assert.deepEqual(ambiguousListNames(lists), new Set([a.name, b.name]));
+      for (const target of [a, b]) {
+        let calls = 0;
+        const result = await advanceGroupEdit({ stage: "edit" }, {
+          ...draft, lists, rule: { kind: "list_ref", listId: target.list_id, member: true },
+        }, async () => { calls++; });
+        assert.equal(calls, 0);
+        assert.equal(result.stage, "reload");
+        assert.match(result.message, /distinct names/i);
+      }
+    }
+  });
+
+  it("makes significant whitespace visible and preserves the exact value through save", async () => {
+    assert.equal(reviewLiteral("US"), '"US"');
+    assert.equal(reviewLiteral(" US "), '"␣US␣"');
+    assert.equal(reviewLiteral("New York"), '"New York"');
+    assert.equal(reviewLiteral("New  York"), '"New␣␣York"');
+    assert.equal(reviewLiteral("US␣"), '"US\\u2423"');
+    assert.equal(reviewLiteral("US\u200b"), '"US\\u200b"');
+    for (const value of ["US ", "New  York"]) {
+      const ir_json = { ...ir, root: { ...root, children: [{ ...property, value }] } };
+      const edit = editableGroup({ ...group, ir_json }, workspaceId, [])!;
+      assert.equal(groupDescription({ ...group, ir_json }, []), "tier is " + reviewLiteral(value));
+      const review = await advanceGroupEdit({ stage: "edit" }, edit, async () => impact);
+      assert.equal(review.stage, "review");
+      assert.deepEqual(review.request.ir, ir_json);
+      const result = await advanceGroupEdit(review, edit, async body => {
+        assert.deepEqual(body, { ...review.request, action: "apply", preview_id: impact.preview_id });
+        return { ...impact, revision: "c".repeat(64) };
+      });
+      assert.equal(result.stage, "saved");
+    }
+  });
+
+  it("preserves the saved group name through a rule edit even when another group reuses an old name", async () => {
+    assert.equal(editableGroup({ ...group, name: "Spring " }, workspaceId, [list]), null);
+    for (const [audience_id, name] of [["group-a", "Summer"], ["group-b", "Spring"]] as const) {
+      const current = editableGroup({ ...group, audience_id, name }, workspaceId, [list])!;
+      const edit = { ...current, rule: draft.rule };
+      const preview = await advanceGroupEdit({ stage: "edit" }, edit, async () => ({ ...impact, audience_id }));
+      assert.equal(preview.stage, "review");
+      assert.equal(preview.request.name, name);
+      const saved = await advanceGroupEdit(preview, edit, async body => {
+        assert.deepEqual(body, { ...preview.request, name, action: "apply", preview_id: impact.preview_id });
+        return { ...impact, audience_id, revision: "d".repeat(64) };
+      });
+      assert.equal(saved.stage, "saved");
+    }
+  });
+
+  it("uses the list name after saving and never substitutes an ID when it is unavailable", () => {
+    const saved = { ...group, ir_json: { ...ir, root: { ...root, children: [draft.rule] } } };
+    assert.equal(groupDescription(saved, [list]), "On list Participants");
+    assert.equal(groupDescription(saved, []), "List unavailable");
+    assert.equal(groupDescription(group, [list]), "tier is gold");
+  });
+
+  it("requires a fresh preview after a same-size substitution, then saves exactly the reviewed change", async () => {
+    const request = {
+      action: "preview", name: draft.savedName, expected_revision: group.revision,
+      expected_lists: [{ list_id: list.list_id, name: list.name }],
+      ir: { ...ir, root: { ...root, children: [draft.rule] } },
+    };
+    const first = await advanceGroupEdit({ stage: "edit" }, draft, async body => {
+      assert.deepEqual(body, request);
+      return impact;
+    });
+    assert.equal(first.stage, "review");
+    const changed = await advanceGroupEdit(first, draft, async body => {
+      assert.deepEqual(body, { ...request, action: "apply", preview_id: impact.preview_id });
+      throw { code: "review_changed" };
+    });
+    assert.equal(changed.stage, "edit");
+    assert.match(changed.message!, /review again/i);
+    const fresh = { ...impact, preview_id: "c".repeat(64) };
+    const reviewed = await advanceGroupEdit(changed, draft, async body => {
+      assert.deepEqual(body, request);
+      return fresh;
+    });
+    assert.equal(reviewed.stage, "review");
+    const saved = await advanceGroupEdit(reviewed, { ...draft, savedName: "Changed after preview" }, async body => {
+      assert.deepEqual(body, { ...request, action: "apply", preview_id: fresh.preview_id });
+      return { ...fresh, revision: "d".repeat(64) };
+    });
+    assert.equal(saved.stage, "saved");
+  });
+
+  for (const [code, message] of [
+    ["sync_incompatible", /active sync.*unchanged.*reload groups/i],
+    ["revision_conflict", /group changed or the workspace is busy.*reload groups.*review/i],
+  ] as const) {
+    it(`explains ${code} during preview and save without retrying`, async () => {
+      const review = await advanceGroupEdit({ stage: "edit" }, draft, async () => impact);
+      assert.equal(review.stage, "review");
+      for (const step of [{ stage: "edit" } as const, review]) {
+        let calls = 0;
+        const result = await advanceGroupEdit(step, draft, async () => {
+          calls++;
+          throw { code };
+        });
+        assert.equal(calls, 1);
+        assert.equal(result.stage, "reload");
+        assert.match(result.message, message);
+      }
+    });
+  }
+
+  it("never shows a guessed count or offers to save an unrelated preview", async () => {
+    for (const response of [null, {}, { ...impact, added: undefined }, { ...impact, removed: -1 },
+      { ...impact, added: 3 }, { ...impact, audience_id: "other" }, { ...impact, revision: "e".repeat(64) }]) {
+      const result = await advanceGroupEdit({ stage: "edit" }, draft, async () => response);
+      assert.equal(result.stage, "edit");
+      assert.ok(result.message);
+    }
+  });
+
+  it("requires a reload following a lost reply or mismatched confirmation", async () => {
+    const review = await advanceGroupEdit({ stage: "edit" }, draft, async () => impact);
+    assert.equal(review.stage, "review");
+    for (const send of [
+      async () => { throw new Error("network"); },
+      async () => impact,
+      async () => ({ ...impact, revision: "c".repeat(64), preview_id: "d".repeat(64) }),
+    ]) {
+      let calls = 0;
+      const result = await advanceGroupEdit(review, draft, () => { calls++; return send(); });
+      assert.equal(calls, 1);
+      assert.equal(result.stage, "reload");
+      assert.match(result.message, /reload groups/i);
+    }
+  });
+});

@@ -159,6 +159,11 @@ interface Sample {
 }
 
 const SAMPLES: Record<CdpWriteAction, Sample> = {
+  audienceUpdate: {
+    params: { audienceId: SYNC_ID },
+    contentType: "application/json",
+    body: JSON.stringify({ action: "preview", expected_revision: "a".repeat(64), name: "Customers", ir: {} }),
+  },
   syncCreate: { params: {}, contentType: "application/json", body: JSON.stringify({ name: "s", audience_id: SYNC_ID }) },
   syncUpdate: { params: { syncId: SYNC_ID }, contentType: "application/json", body: JSON.stringify({ enabled: false }) },
   syncDelete: { params: { syncId: SYNC_ID } },
@@ -472,6 +477,17 @@ describe("write forwarding", () => {
     });
   }
 
+  it("sends reviewed group changes to the active workspace and relays stale reviews", async () => {
+    const body = JSON.stringify({ action: "apply", preview_id: "b".repeat(64), expected_revision: "a".repeat(64) });
+    const { calls, response } = await run("audienceUpdate", { body }, () => jsonRes({ error: "review_changed" }, 409));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.method, "PATCH");
+    assert.equal(calls[0]!.url, `${API}/admin/v1/workspaces/${WS_A}/cdp/audiences/${SYNC_ID}`);
+    assert.equal(calls[0]!.body, body);
+    assert.equal(response.status, 409);
+    assert.equal(await errorOf(response), "review_changed");
+  });
+
   it("forwards only allow-listed query keys for CSV import", async () => {
     const { calls } = await run("profileImport");
     const url = new URL(calls[0]!.url);
@@ -530,6 +546,7 @@ describe("write forwarding", () => {
 describe("write validation", () => {
   it("rejects invalid path params with 400 after auth", async () => {
     for (const [action, params] of [
+      ["audienceUpdate", { audienceId: "not-a-uuid" }],
       ["syncUpdate", { syncId: "not-a-uuid" }],
       ["profileSplit", { profileId: "nope" }],
       ["klaviyoSubscriptionTest", { profileId: "../other" }],

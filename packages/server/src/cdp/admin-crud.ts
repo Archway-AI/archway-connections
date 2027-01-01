@@ -64,6 +64,10 @@ const revisionDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const revisionRequest = z.strictObject({
   action: z.enum(["preview", "apply"]),
   expected_revision: revisionDigest,
+  expected_lists: z.array(z.strictObject({
+    list_id: z.string().uuid().transform(canonicalUuid),
+    name: CdpListSchema.shape.name,
+  })).max(2).refine(lists => new Set(lists.map(list => list.list_id)).size === lists.length).optional(),
   preview_id: revisionDigest.optional(),
   name: z.string().trim().min(1).max(200),
   ir: AudienceIRSchema,
@@ -72,6 +76,11 @@ const revisionRequest = z.strictObject({
 function editableRules(node: AudienceCondition): boolean {
   if (node.kind === "group") return node.children.every(editableRules);
   return ["object", "event", "property", "trait", "consent", "list_ref"].includes(node.kind);
+}
+
+function referencedListIds(node: AudienceCondition): string[] {
+  if (node.kind === "group") return node.children.flatMap(referencedListIds);
+  return node.kind === "list_ref" ? [canonicalUuid(node.listId)] : [];
 }
 
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
@@ -984,7 +993,12 @@ export function mountAdminCdpCrudRoutes(
     try {
       const response = await withScopedClient(deps.db, { kind: "workspace", workspaceId: w.id }, async (client) => {
         if (apply) {
-          await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(w.id)]);
+          // Avoid waiting behind a materialization. READ COMMITTED gives the following reads
+          // a fresh snapshot if a sync writer committed during the transaction preamble.
+          const lock = await client.query<{ acquired: boolean }>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [materializerLockKey(w.id)],
+          );
+          if (!lock.rows[0]?.acquired) return c.json({ error: "revision_conflict" }, 409);
         }
         const saved = await client.query(
           `SELECT ${AUDIENCE_REVISION_SQL} AS revision, ir_json, priority_list_id, priority_rank, holdout_pct,
@@ -1008,6 +1022,30 @@ export function mountAdminCdpCrudRoutes(
           return c.json({ error: "protected_audience" }, 409);
         }
 
+        // A list can change its name without changing the audience revision or its members.
+        const expectedNames = input.expected_lists &&
+          Object.fromEntries(input.expected_lists.map(({ list_id, name }) => [list_id, name]));
+        if (expectedNames) {
+          const ids = new Set([prior.data.root, ir.root].flatMap(referencedListIds));
+          // A second, visually identical name may be on another catalog page or have appeared since preview.
+          // Check the workspace snapshot, returning at most the two expected rows plus one collision.
+          const hidden = "\u200b\u200c\u200d\u2060\ufeff";
+          const labels = Object.values(expectedNames).map(name =>
+            name.normalize("NFKC").replace(/[\u200b-\u200d\u2060\ufeff]/gu, "").replace(/\s+/gu, " ").trim());
+          if (ids.size !== labels.length || new Set(labels).size !== labels.length || labels.includes("") ||
+              [...ids].some(id => expectedNames[id] === undefined)) {
+            return c.json({ error: "list_changed" }, 409);
+          }
+          const lists = await client.query<{ list_id: string; name: string }>(
+            `SELECT list_id, name FROM cdp_lists WHERE workspace_id=$1 AND
+               btrim(regexp_replace(translate(normalize(name, NFKC), $3, ''), '[[:space:]]+', ' ', 'g')) = ANY($2::text[])
+             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, hidden],
+          );
+          if (lists.rows.length !== ids.size || lists.rows.some(list => expectedNames[list.list_id] !== list.name)) {
+            return c.json({ error: "list_changed" }, 409);
+          }
+        }
+
         const { graph, version } = await loadDataGraphSnapshot(client, w.id);
         const driver = new PostgresWarehouseDriver();
         const nowIso = nowOf(deps).toISOString();
@@ -1017,6 +1055,47 @@ export function mountAdminCdpCrudRoutes(
         });
         const before = compile(prior.data);
         const after = compile(ir);
+        const enabled = await client.query<{ id: string; audience_id: string }>(
+          `SELECT s.id, s.audience_id FROM cdp_audience_syncs s
+           JOIN cdp_audiences a USING (workspace_id, audience_id)
+           WHERE s.workspace_id=$1 AND s.enabled AND
+             (s.audience_id=$2 OR (a.graph_usable AND a.ir_json @? '$.root.** ? (@.kind == "audience_ref")'))
+           ORDER BY s.id`, [w.id, id],
+        );
+        // As editable rules cannot reference other audiences, plan the proposal on its own.
+        const proposal = { audience_id: id, name: input.name, ir_json: ir };
+        const exportable = !enabled.rows.length ||
+          !!planWorkspaceAudiences([proposal], graph, w.id, nowIso, "external_sync")[0]?.compiled;
+        const affected = new Set([id]);
+        if (enabled.rows.some(sync => sync.audience_id !== id)) {
+          // Removing this rule from the export plan identifies its downstream syncs.
+          // Use the proposal to include resumed syncs, or the saved rule to detect losses.
+          const others = await client.query<SavedAudienceRow>(
+            "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND graph_usable AND audience_id<>$2",
+            [w.id, id],
+          );
+          const permitted = (rows: SavedAudienceRow[]) => new Set(
+            planWorkspaceAudiences(rows, graph, w.id, nowIso, "external_sync")
+              .filter(rule => rule.compiled).map(rule => rule.audienceId),
+          );
+          const target = exportable ? proposal : { ...proposal, ir_json: prior.data };
+          const withTarget = permitted([...others.rows, target]);
+          const independent = permitted(others.rows);
+          for (const { audience_id } of enabled.rows) {
+            if (withTarget.has(audience_id) && !independent.has(audience_id)) affected.add(audience_id);
+          }
+        }
+        const syncs = enabled.rows.filter(sync => affected.has(sync.audience_id)).map(({ id }) => ({ id }));
+        if (syncs.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
+        if (apply && syncs.length) {
+          // Sync creation and activation use the workspace lock. Pause and deletion take
+          // row locks, so pin only the affected syncs until the reviewed write commits.
+          const held = await client.query(
+            `SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled AND id=ANY($2::uuid[])
+             ORDER BY id FOR SHARE NOWAIT`, [w.id, syncs.map(sync => sync.id)],
+          );
+          if (held.rowCount !== syncs.length) return c.json({ error: "revision_conflict" }, 409);
+        }
         // Both compilers start bind parameters at $1. Keep all values bound.
         const shifted = after.sql.replace(/\$(\d+)/g, (_, n) => "$" + (Number(n) + before.params.length));
         const delta = await client.query(`
@@ -1030,13 +1109,10 @@ export function mountAdminCdpCrudRoutes(
         // Select live versions and entry nodes exactly as enrollment does.
         const journeys = (await liveJourneysStartingOn(drizzle(client), w.id, ["audience_enter", "audience_exit"]))
           .filter(({ entry }) => entry.audienceId === id);
-        const syncs = await client.query<{ id: string }>(
-          "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND audience_id=$2 AND enabled ORDER BY id", [w.id, id],
-        );
         const usage = {
           entry_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_enter").length,
           exit_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_exit").length,
-          active_syncs: syncs.rows.length,
+          active_syncs: syncs.length,
         };
         // Bind the review to the proposal and its impact, including same-sized
         // changes in membership. Return counts only, never profile identifiers.
@@ -1044,7 +1120,8 @@ export function mountAdminCdpCrudRoutes(
         const journeyVersions = journeys.map(({ graph }) => graph.versionId).sort();
         const preview_id = sha256Hex(canonicalJson({
           id, version, revision: row.revision, name: input.name, ir, counts, usage,
-          prior_set, proposed_set, journeyVersions, syncs: syncs.rows,
+          prior_set, proposed_set, journeyVersions, syncs,
+          ...(expectedNames && { expected_lists: expectedNames }),
         }));
         const impact = { audience_id: id, preview_id, ...counts, ...usage };
         if (!apply) return c.json({ ...impact, revision: row.revision });
@@ -1058,7 +1135,7 @@ export function mountAdminCdpCrudRoutes(
         }
         return c.json({ ...impact, revision: changed.rows[0].revision });
       }, {
-        beginSql: apply ? "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ" : "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        beginSql: apply ? "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED" : "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
         setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
       });
       if (apply && response.ok) invalidateProfileDecisionCache(w.id, { settle: false });

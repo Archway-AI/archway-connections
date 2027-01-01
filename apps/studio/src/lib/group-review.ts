@@ -1,0 +1,195 @@
+import type { AudienceRecord, StaticListRecord } from "./types.ts";
+import { requestFailure } from "../../../../packages/studio/src/model/request-failure.ts";
+import { groupSummary, type AudienceIR } from "../../../../packages/studio/src/model/audience-builder.ts";
+
+// Verified against POSTGRES_CAPABILITIES in the Studio tests. Keep the compiler out of the browser.
+export const MAX_GROUP_DAYS = 90;
+
+function validDays(days: unknown): boolean {
+  return typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= MAX_GROUP_DAYS;
+}
+
+type Rule =
+  | { kind: "property"; property: string; op: "eq"; value: string }
+  | { kind: "list_ref"; listId: string; member: true }
+  | { kind: "event"; eventName: string; quantifier: { op: ">="; value: number }; window: { kind: "last_days"; days: number } };
+
+export type GroupEdit = {
+  id: string;
+  workspaceId: string;
+  revision: string;
+  readonly savedName: string;
+  rule: Rule;
+  lists: readonly StaticListRecord[];
+  savedListId?: string;
+};
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function digest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+// Only present controls for definitions the editor can reproduce in full.
+function supported(rule: unknown, lists: readonly StaticListRecord[]): rule is Rule {
+  if (!record(rule)) return false;
+  if (rule.kind === "property") {
+    return Object.keys(rule).length === 4 && rule.op === "eq" &&
+      typeof rule.property === "string" && typeof rule.value === "string";
+  }
+  if (rule.kind === "list_ref") {
+    return Object.keys(rule).length === 3 && rule.member === true && lists.some(list => list.list_id === rule.listId);
+  }
+  return Object.keys(rule).length === 4 && rule.kind === "event" && typeof rule.eventName === "string" &&
+    record(rule.quantifier) && Object.keys(rule.quantifier).length === 2 &&
+    rule.quantifier.op === ">=" && Number.isInteger(rule.quantifier.value) &&
+    record(rule.window) && Object.keys(rule.window).length === 2 &&
+    rule.window.kind === "last_days" && validDays(rule.window.days);
+}
+
+export function editableGroup(group: AudienceRecord, workspaceId: string | null, lists: readonly StaticListRecord[]): GroupEdit | null {
+  const ir = group.ir_json;
+  if (!workspaceId || !group.name || group.name.trim() !== group.name || !digest(group.revision) || !group.graph_usable || group.priority_list_id != null ||
+      group.priority_rank != null || group.holdout_pct !== 0 || group.holdout_salt != null ||
+      !record(ir) || Object.keys(ir).length !== 4 || ir.version !== "audience-ir/1" ||
+      ir.workspaceId !== workspaceId || ir.parentModel !== "customers") return null;
+  const root = ir.root;
+  if (!record(root) || Object.keys(root).length !== 3 || root.kind !== "group" || root.op !== "and" ||
+      !Array.isArray(root.children) || root.children.length !== 1 || !supported(root.children[0], lists)) return null;
+  const rule = root.children[0];
+  return {
+    id: group.audience_id, savedName: group.name, workspaceId, revision: group.revision, rule, lists,
+    ...(rule.kind === "list_ref" ? { savedListId: rule.listId } : {}),
+  };
+}
+
+export function sameGroupRule(a: Rule, b: Rule): boolean {
+  if (a.kind === "list_ref") return b.kind === "list_ref" && a.listId === b.listId;
+  if (a.kind === "property") return b.kind === "property" && a.property === b.property && a.value === b.value;
+  return b.kind === "event" && a.eventName === b.eventName &&
+    a.quantifier.value === b.quantifier.value && a.window.days === b.window.days;
+}
+
+// Make exact matches legible even where HTML collapses whitespace. Escape the marker itself.
+export function reviewLiteral(value: string): string {
+  const quoted = JSON.stringify(value).replace(/[␣\p{Cf}\p{Zl}\p{Zp}]|[^\S ]/gu, char =>
+    char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
+  return quoted.replace(/ +/g, (spaces: string, offset: number) =>
+    spaces.length > 1 || offset === 1 || offset + spaces.length === quoted.length - 1
+      ? "␣".repeat(spaces.length) : spaces);
+}
+
+export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[]): string {
+  const ir = group.ir_json;
+  if (record(ir) && record(ir.root) && ir.root.kind === "group" && !ir.root.negated &&
+      Array.isArray(ir.root.children) && ir.root.children.length === 1) {
+    const rule: unknown = ir.root.children[0];
+    if (record(rule) && rule.kind === "property" && rule.op === "eq" &&
+        typeof rule.value === "string" && typeof rule.property === "string" && reviewLiteral(rule.value) !== '"' + rule.value + '"') {
+      return `${rule.property} is ${reviewLiteral(rule.value)}`;
+    }
+    if (record(rule) && rule.kind === "list_ref") {
+      const list = lists.find(item => item.list_id === rule.listId);
+      if (!list) return "List unavailable";
+      return rule.member ? `On list ${list.name}` : `Outside list ${list.name}`;
+    }
+  }
+  return groupSummary(ir);
+}
+
+// The native picker and the review text both collapse whitespace.
+export function ambiguousListNames(lists: readonly StaticListRecord[]): Set<string> {
+  const seen = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const { name } of lists) {
+    const label = name.normalize("NFKC").replace(/[\u200b-\u200d\u2060\ufeff]/gu, "").replace(/\s+/gu, " ").trim();
+    const prior = seen.get(label);
+    if (prior !== undefined) {
+      ambiguous.add(prior);
+      ambiguous.add(name);
+    }
+    seen.set(label, name);
+  }
+  return ambiguous;
+}
+
+function reviewRequest(edit: GroupEdit) {
+  const ir: AudienceIR = {
+    version: "audience-ir/1", parentModel: "customers", workspaceId: edit.workspaceId,
+    root: { kind: "group", op: "and", children: [edit.rule] },
+  };
+  const ids = new Set<string>();
+  if (edit.savedListId) ids.add(edit.savedListId);
+  if (edit.rule.kind === "list_ref") ids.add(edit.rule.listId);
+  const ambiguous = ambiguousListNames(edit.lists);
+  const expected = Array.from(ids, list_id => {
+    const matches = edit.lists.filter(list => list.list_id === list_id);
+    const name = matches[0]?.name;
+    if (matches.length !== 1 || !name) {
+      throw { code: "list_changed" };
+    }
+    if (ambiguous.has(name)) throw { code: "ambiguous_list_name" };
+    return { list_id, name };
+  });
+  return {
+    action: "preview", name: edit.savedName, expected_revision: edit.revision, ir,
+    ...(expected.length ? { expected_lists: expected } : {}),
+  } as const;
+}
+
+const counts = ["before_count", "after_count", "added", "removed", "entry_journeys", "exit_journeys", "active_syncs"] as const;
+type GroupImpact = Record<(typeof counts)[number], number> & {
+  audience_id: string;
+  revision: string;
+  preview_id: string;
+};
+
+function matchesReview(value: unknown, edit: GroupEdit): value is GroupImpact {
+  return record(value) && value.audience_id === edit.id && value.revision === edit.revision && digest(value.preview_id) &&
+    counts.every(key => typeof value[key] === "number" && Number.isSafeInteger(value[key]) && value[key] >= 0) &&
+    Number(value.before_count) - Number(value.removed) === Number(value.after_count) - Number(value.added) &&
+    Number(value.before_count) >= Number(value.removed);
+}
+
+function matchesSave(value: unknown, reviewed: GroupImpact): boolean {
+  return record(value) && value.audience_id === reviewed.audience_id && value.preview_id === reviewed.preview_id &&
+    digest(value.revision) && value.revision !== reviewed.revision && counts.every(key => value[key] === reviewed[key]);
+}
+
+export type GroupStep =
+  | { stage: "edit"; message?: string }
+  | { stage: "review"; request: ReturnType<typeof reviewRequest>; impact: GroupImpact }
+  | { stage: "reload"; message: string };
+
+export async function advanceGroupEdit(
+  step: Exclude<GroupStep, { stage: "reload" }>,
+  edit: GroupEdit,
+  send: (payload: unknown) => Promise<unknown>,
+): Promise<GroupStep | { stage: "saved" }> {
+  try {
+    if (step.stage === "edit") {
+      if (edit.rule.kind === "event" && !validDays(edit.rule.window.days)) {
+        return { stage: "edit", message: `Choose a whole number of days from 1 to ${MAX_GROUP_DAYS}.` };
+      }
+      const request = reviewRequest(edit);
+      const impact = await send(request);
+      return matchesReview(impact, edit)
+        ? { stage: "review", request, impact }
+        : { stage: "edit", message: "Could not verify the impact. Review the changes again." };
+    }
+    const result = await send({ ...step.request, action: "apply", preview_id: step.impact.preview_id });
+    if (matchesSave(result, step.impact)) return { stage: "saved" };
+  } catch (error) {
+    const code = record(error) ? error.code : null;
+    if (code === "ambiguous_list_name") return { stage: "reload", message: "Two lists look the same. Give them distinct names, then reload groups." };
+    if (code === "list_changed" || code === "sync_incompatible") return { stage: "reload", message: requestFailure(code) };
+    if (code === "review_changed") return { stage: "edit", message: "Group members or linked journeys and syncs changed. Review again, even if the totals look the same." };
+    if (code === "revision_conflict") return { stage: "reload", message: "The group changed or the workspace is busy. Reload groups and review the rule again." };
+    if (code === "protected_audience") return { stage: "reload", message: "This group is protected. Reload groups to see its current rules." };
+    if (code === "audience_name_exists") return { stage: "reload", message: "The group name is in use. Reload groups to check the latest names." };
+    if (step.stage === "edit") return { stage: "edit", message: error instanceof Error ? error.message : "Could not review the group. Try again." };
+  }
+  return { stage: "reload", message: "Could not confirm the save. Reload groups and check what changed before trying again." };
+}

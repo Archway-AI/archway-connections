@@ -33,11 +33,12 @@ import {
 
 type HttpMethod = "POST" | "PATCH" | "DELETE";
 type BodyKind = "none" | "json" | "csv" | "json_or_csv";
-type ParamName = "syncId" | "profileId" | "slug";
+type ParamName = "audienceId" | "syncId" | "profileId" | "slug";
 
 const OBJECT_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
 
 const PARAM_VALIDATORS: Record<ParamName, (raw: string) => string | null> = {
+  audienceId: normalizeUuidLower,
   syncId: normalizeUuidLower,
   profileId: normalizeUuidLower,
   slug: (raw) => (OBJECT_SLUG_RE.test(raw) ? raw : null),
@@ -78,6 +79,7 @@ function spec(
 }
 
 export const CDP_WRITE_ROUTES = {
+  audienceUpdate: spec("PATCH", (p) => `/cdp/audiences/${p["audienceId"]}`, { params: ["audienceId"] }),
   syncCreate: spec("POST", () => "/cdp/audience-syncs"),
   syncUpdate: spec("PATCH", (p) => `/cdp/audience-syncs/${p["syncId"]}`, { params: ["syncId"] }),
   syncDelete: spec("DELETE", (p) => `/cdp/audience-syncs/${p["syncId"]}`, {
