@@ -70,12 +70,13 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
           <section role="status" className="grid gap-3 text-sm">
             <p className="break-words">Proposed group · <strong>{step.request.name}</strong><br />{proposed}</p>
             <dl className="grid grid-cols-2 gap-3 rounded-ds-sm border border-ds-line p-3">
-              {([["People now", "before_count"], ["After saving", "after_count"], ["Joining", "added"], ["Leaving", "removed"]] as const).map(([label, key]) => (
+              {([["Current matches", "before_count"], ["Projected matches", "after_count"], ["New matches", "added"], ["No longer matching", "removed"]] as const).map(([label, key]) => (
                 <div key={key}><dt className="text-ds-muted">{label}</dt><dd className="text-lg tabular-nums">{formatCount(step.impact[key])}</dd></div>
               ))}
             </dl>
-            <p>Journeys on entry {formatCount(step.impact.entry_journeys)} · Journeys on exit {formatCount(step.impact.exit_journeys)} · Active syncs {formatCount(step.impact.active_syncs)}</p>
-            <p>Saving updates the group rule. Linked journeys and syncs may act on future membership changes.</p>
+            <p>Direct journeys · {formatCount(step.impact.entry_journeys)} on entry · {formatCount(step.impact.exit_journeys)} on exit<br />Active syncs · {formatCount(step.impact.active_syncs)}</p>
+            <p>Journeys linked through other groups can also run. They aren’t counted here.</p>
+            <p>Saving changes the rule. Syncs can act on membership changes. CSV exports can still include people who no longer match.</p>
           </section>
           <DialogFooter>
             <Button variant="secondary" disabled={pending} onClick={() => setStep({ stage: "edit" })}>Back to edit</Button>

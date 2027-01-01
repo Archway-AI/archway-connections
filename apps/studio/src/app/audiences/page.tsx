@@ -25,13 +25,16 @@ import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
 import { editableGroup, groupDescription, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
-import { ErrorAlert, WriteButton } from "./write-ui.tsx";
+import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
 export default function AudiencesPage() {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
   const [editing, setEditing] = useState<{ group: GroupEdit; epoch: number } | null>(null);
   const [saved, setSaved] = useState(false);
+  const [groupExport, setGroupExport] = useState<{
+    id: string; name: string; workspaceId: string | null; epoch: number;
+  } | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("audiences");
@@ -67,6 +70,8 @@ export default function AudiencesPage() {
         activeWorkspaceId,
       );
     } catch (err) {
+      // The group dialog owns its failure so the operator can retry in place.
+      if (kind === "audience_id") throw err;
       setExportError(errorText(err, "Export failed."));
     } finally {
       setExportingId(null);
@@ -79,9 +84,12 @@ export default function AudiencesPage() {
       variant="secondary"
       size="sm"
       className="gap-1"
-      disabled={exportingId === id}
+      disabled={exportingId !== null}
       aria-label={`Export ${name} as CSV`}
-      onClick={() => void exportCsv(kind, id)}
+      onClick={() => {
+        if (kind === "list_id") void exportCsv(kind, id);
+        else setGroupExport({ id, name, workspaceId: activeWorkspaceId, epoch: getOidcSessionEpoch() });
+      }}
     >
       <span>{exportingId === id ? "Exporting…" : "Export CSV"}</span>
     </WriteButton>
@@ -115,7 +123,21 @@ export default function AudiencesPage() {
       </TabsList>
       <ErrorAlert message={exportError ?? (data ? error : null)} />
 
-      {saved && <Toast tone="ok" title="Group saved." onDismiss={() => setSaved(false)} />}
+      {saved && <Toast tone="ok" title="Group rule saved." onDismiss={() => setSaved(false)} />}
+      {groupExport && access.canWrite && groupExport.workspaceId === activeWorkspaceId &&
+        groupExport.epoch === getOidcSessionEpoch() && (
+        <ConfirmDialog key={groupExport.id} open title="Export saved membership?"
+          description={`The CSV uses saved membership for “${groupExport.name}”. It may include people who no longer qualify or omit new matches. Membership can change during download.`}
+          confirmLabel="Download CSV"
+          onClose={() => setGroupExport((current) => current === groupExport ? null : current)}
+          onConfirm={async () => {
+            if (groupExport.epoch !== getOidcSessionEpoch()) {
+              setGroupExport(null);
+              return;
+            }
+            await exportCsv("audience_id", groupExport.id);
+          }} />
+      )}
       {editing && access.canWrite && editing.group.workspaceId === activeWorkspaceId && editing.epoch === getOidcSessionEpoch() && (
         <GroupEditDialog original={editing.group}
           onClose={() => setEditing(null)}
@@ -135,7 +157,7 @@ export default function AudiencesPage() {
             { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{group.name}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists)}</span></> },
             { id: "portability", label: "Data level", width: "17%", phone: "secondary", cell: (group) => eventLabel(group.portability_tier) },
             { id: "graph", label: "State", phone: "state", cell: (group) => (
-              <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Ready" : "Needs rebuild"}</Badge>
+              <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Rule ready" : "Needs rebuild"}</Badge>
             ) },
             { id: "held", label: "Held back", align: "right", cell: (group) => group.holdout_pct ? `${group.holdout_pct}%` : "None" },
             { id: "updated", label: "Updated", phone: "value", cell: (group) => formatCalendarDate(group.updated_at, false) },
