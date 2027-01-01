@@ -6,6 +6,7 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createDb, runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { errorFacts } from "../src/safe-error.ts";
+import { cdpMigrationNames } from "./cdp-migration-catalog.ts";
 import { createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
 
 it("keeps a fresh grant effective after an invalidated scheduled grant's date", async ctx => {
@@ -86,8 +87,8 @@ it("rolls back a failed migration claim and retries the legacy identity backfill
   await pool.query("INSERT INTO workspaces(id,slug,name) VALUES ($1,'legacy','Legacy')", [workspace]);
   await Promise.all([runCdpMigrations(t.db), runCdpMigrations(t.db)]);
   assert.deepEqual((await pool.query("SELECT profile_id FROM cdp_identity_edges")).rows, [{ profile_id: profile }]);
-  assert.deepEqual((await pool.query("SELECT left(name,4) AS version FROM cdp_schema_migrations ORDER BY name")).rows,
-    [{ version: "0011" }, { version: "0012" }, { version: "0013" }, { version: "0014" }, { version: "0027" }, { version: "0028" }, { version: "0029" }, { version: "0031" }, { version: "0038" }]);
+  const claims = await pool.query("SELECT name FROM cdp_schema_migrations ORDER BY name");
+  assert.deepEqual(claims.rows.map(row => row.name), cdpMigrationNames);
 });
 
 it("skips baseline index and companion table DDL on restart with concurrent traffic", async ctx => {
