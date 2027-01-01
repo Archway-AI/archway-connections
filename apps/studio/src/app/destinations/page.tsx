@@ -24,7 +24,8 @@ import { MoreActions } from "../../components/MoreActions.tsx";
 import { ProviderName } from "../../components/ProviderMark.tsx";
 import { DestinationStatus, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import { currentLog, readDeliveryLog, type DeliveryLog } from "../../lib/delivery-log.ts";
+import { DeliveryLogDetails } from "../../components/DeliveryLogDetails.tsx";
+import { currentLog, deliveryLogFacts, readDeliveryLog, type DeliveryLog } from "../../lib/delivery-log.ts";
 import { currentQueue, deliveryQueueQuery, queueLimitNotice, queueRows, type QueueSelection } from "../../lib/delivery-queue.ts";
 import {
   eventLabel,
@@ -190,7 +191,7 @@ function DestinationsInner() {
   }, [logDestFilter, logStatusFilter, logEventFilter]);
   const logKey = JSON.stringify([activeWorkspaceId, logQuery]);
   const log = currentLog(logResult, logKey, logEventSearch, logEventFilter);
-  const logEntries = log?.entries ?? [];
+  const logEntries = useMemo(() => log?.entries.map((entry, index) => ({ ...entry, rowNumber: index + 1 })) ?? [], [log?.entries]);
   const logLoading = !log || log.loading;
   const logError = log?.error;
 
@@ -832,22 +833,15 @@ function DestinationsInner() {
               const name = destNameById.get(entry.destination_id ?? entry.destinationId ?? "") ?? "Unknown destination";
               return <span className="block truncate" title={name} tabIndex={0}>{name}</span>;
             } },
-            { id: "event", label: "Event", width: "28%", phone: "secondary", cell: () => "—" },
+            { id: "event", label: "Event details", width: "28%", phone: "secondary", cell: (entry) =>
+              <DeliveryLogDetails facts={deliveryLogFacts(entry)} rowNumber={entry.rowNumber} showHttp /> },
             { id: "result", label: "Result", phone: "state", cell: (entry) => <StatusPill quiet status={entry.outcome} label={deliveryResult(entry.outcome)} /> },
             { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={logLoading || logError ? undefined : entry.destination_id ?? entry.destinationId} /> },
           ]} />
-        {logEntries.length > 0 && <p className="aui-table__footer">Latest 100 attempts</p>}
+        {logEntries.length > 0 && <p className="aui-table__footer">
+          {logEntries.length === 100 ? "Latest 100 attempts" : logEntries.length === 1 ? "1 attempt shown" : logEntries.length + " attempts shown"}
+        </p>}
         </Card>
-        {logEntries.length > 0 && <>
-          <Disclosure summary="For developers">
-            <ul className="grid gap-2">
-              {logEntries.map((entry) => <li key={entry.id} className="break-all">
-                Attempt {entry.id} · Event {entry.event_id ?? entry.eventId ?? "unavailable"}
-                {(entry.response_status ?? entry.responseStatus) ? ` · HTTP ${entry.response_status ?? entry.responseStatus}` : ""}
-              </li>)}
-            </ul>
-          </Disclosure>
-        </>}
       </TabsContent>
       {/* Portals out of the tab layout. Opens from the header button, the empty state, or ?add=1. */}
       <AddDestinationModal open={addOpen} onOpenChange={closeAdd} onCreated={onCreated} />

@@ -79,7 +79,8 @@ import { DestinationReplayDrawer } from "../../../components/DestinationReplayDr
 import { SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
-import { currentLog, readDeliveryLog, type DeliveryLog } from "../../../lib/delivery-log.ts";
+import { DeliveryLogDetails } from "../../../components/DeliveryLogDetails.tsx";
+import { currentLog, deliveryLogFacts, readDeliveryLog, type DeliveryLog } from "../../../lib/delivery-log.ts";
 import { currentQueue, queueLimitNotice, queueRows, type QueueSelection } from "../../../lib/delivery-queue.ts";
 import {
   buildAstFromTriggerRows,
@@ -1617,7 +1618,7 @@ function DeliveryTab({
               <table className="w-full min-w-[40rem] text-left text-xs">
                 <thead>
                   <tr className="border-b border-ds-line bg-ds-subtle/50 text-ds-muted">
-                    <th className="py-2.5 pl-5 pr-3 font-medium">Event ID</th>
+                    <th className="py-2.5 pl-5 pr-3 font-medium">Event details</th>
                     <th className="py-2.5 pr-3 font-medium">Outcome</th>
                     <th className="py-2.5 pr-3 text-right font-medium">HTTP</th>
                     <th className="py-2.5 pr-3 text-right font-medium">Duration</th>
@@ -1626,20 +1627,18 @@ function DeliveryTab({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-ds-line-soft">
-                  {log.map((entry) => {
-                    const httpStatus = entry.response_status ?? entry.responseStatus ?? null;
+                  {log.map((entry, index) => {
+                    const facts = deliveryLogFacts(entry);
                     const duration = entry.duration_ms ?? entry.durationMs ?? null;
                     return (
                       <tr key={entry.id}>
-                        <td className="aui-mono py-2.5 pl-5 pr-3 text-ds-foreground">
-                          <Disclosure summary="For developers">
-                            {entry.event_id ?? entry.eventId ?? "-"}
-                          </Disclosure>
+                        <td className="py-2.5 pl-5 pr-3 text-ds-foreground">
+                          <DeliveryLogDetails facts={facts} rowNumber={index + 1} />
                         </td>
                         <td className="py-2.5 pr-3">
                           <StatusPill status={entry.outcome} />
                         </td>
-                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">{httpStatus ?? "-"}</td>
+                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">{facts.http ?? "-"}</td>
                         <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
                           {formatElapsed(duration)}
                         </td>
