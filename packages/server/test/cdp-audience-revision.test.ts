@@ -201,22 +201,36 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal(review.status, 200);
     assert.equal(review.json.added, 1);
     assert.equal(review.json.after_count, 1);
-    ctx.diagnostic("Demo: Preview matched one person. Ada is on the Participants list.");
+    assert.ok(review.json.preview_id);
 
-    assert.equal((await api("POST", members + "/remove", { profile_ids: [ada] })).status, 200);
-    assert.equal((await api("POST", members + "/add", { profile_ids: [bea] })).status, 200);
-    assert.deepEqual((await api("GET", members)).json.profile_ids, [bea]);
+    const replaceAda = async (next: string) => {
+      assert.equal((await api("POST", members + "/remove", { profile_ids: [ada] })).status, 200);
+      assert.equal((await api("POST", members + "/add", { profile_ids: [next] })).status, 200);
+      assert.deepEqual((await api("GET", members)).json.profile_ids, [next]);
+    };
+    const compare = (result: typeof review) =>
+      `Matches ${review.json.after_count} → ${result.json.after_count}. Review ID ${result.json.preview_id === review.json.preview_id ? "unchanged" : "changed"}.`;
+
+    await replaceAda(ada);
+    const control = await api("PATCH", row.path, proposal);
+    assert.equal(control.status, 200);
+    assert.equal(control.json.after_count, review.json.after_count);
+    assert.equal(control.json.preview_id, review.json.preview_id);
+    ctx.diagnostic(`Demo: Ada out, Ada back. ${compare(control)}`);
+
+    await replaceAda(bea);
     const stale = await api("PATCH", row.path, { ...proposal, action: "apply", preview_id: review.json.preview_id });
     assert.equal(stale.status, 409);
     assert.equal(stale.json.error, "review_changed");
     assert.equal((await api("GET", row.path)).json.revision, row.revision);
-    ctx.diagnostic("Demo: Bea replaced Ada. The count stayed at one. HTTP 409 review_changed kept the saved audience unchanged.");
 
     const fresh = await api("PATCH", row.path, proposal);
     assert.equal(fresh.status, 200);
     assert.equal(fresh.json.added, 1);
     assert.equal(fresh.json.after_count, 1);
+    assert.ok(fresh.json.preview_id);
     assert.notEqual(fresh.json.preview_id, review.json.preview_id);
+    ctx.diagnostic(`Demo: Ada out, Bea in. ${compare(fresh)} Old review returned HTTP ${stale.status} ${stale.json.error}.`);
     const apply = { ...proposal, action: "apply", preview_id: fresh.json.preview_id };
     const applied = await api("PATCH", row.path, apply);
     assert.equal(applied.status, 200);
@@ -228,13 +242,13 @@ describe("Reviewed changes to saved audience definitions", () => {
     const resolved = await api("POST", "/audiences/resolve", { include_audience_ids: [row.id] });
     assert.equal(resolved.status, 200);
     assert.deepEqual(resolved.json.profile_ids, [bea]);
-    ctx.diagnostic("Demo: Fresh review accepted. HTTP 200 saved a new revision that matches only Bea.");
+    ctx.diagnostic(`Demo: Fresh review returned HTTP ${applied.status}. Only Bea matches the saved revision.`);
 
     const replay = await api("PATCH", row.path, apply);
     assert.equal(replay.status, 409);
     assert.equal(replay.json.error, "revision_conflict");
     assert.deepEqual((await api("GET", row.path)).json, saved.json);
-    ctx.diagnostic("Demo: Replay rejected. HTTP 409 revision_conflict prevented a second update.");
+    ctx.diagnostic(`Demo: Replay returned HTTP ${replay.status} ${replay.json.error}. The saved revision did not change.`);
   });
 
   it("requires a new review when a list is renamed and another list takes its name", async () => {
