@@ -516,7 +516,7 @@ function DestinationsInner() {
           <p className="text-[13px] text-ds-muted">
             Filter counts show destinations. Waiting includes pending and in-progress deliveries of any age.
             The acceptance rate counts only accepted and failed deliveries created in the last 24 hours.
-            {delivery === "sent" && " Sent includes deliveries created in the last 24 hours that reached their destination."}
+            {delivery === "sent" && " Sent shows destinations that accepted a delivery created in the last 24 hours."}
           </p>
         )}
         {showCounts && visibleDestinations.length > 0 && (
@@ -610,16 +610,16 @@ function DestinationsInner() {
               id: "status",
               label: "Status",
               width: "12%",
-              phone: "state",
+              phone: "extra",
               cell: (d) => (
-                <>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <DestinationStatus destination={d} />
-                  {d.last_delivered_at && (
-                    <span className="block whitespace-normal text-[13px] text-ds-muted">
-                      Last accepted <time dateTime={d.last_delivered_at}>{formatTimestamp(d.last_delivered_at)}</time>
-                    </span>
-                  )}
-                </>
+                  <span className="whitespace-normal text-[13px] text-ds-muted">
+                    Last accepted {d.last_delivered_at
+                      ? <time dateTime={d.last_delivered_at}>{formatTimestamp(d.last_delivered_at)}</time>
+                      : "—"}
+                  </span>
+                </div>
               ),
             },
           ]}
