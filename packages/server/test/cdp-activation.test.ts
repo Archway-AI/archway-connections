@@ -5,7 +5,7 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createServer } from "node:http";
 import { it } from "node:test";
 import type { TestContext } from "node:test";
-import { syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
+import { runDueCohortSyncs, syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
@@ -66,12 +66,12 @@ async function fixture(ctx: TestContext) {
   t.deps.cohortLoopbackOrigin = origin;
   const api = (method: string, path: string, body?: unknown, slug = w.slug) =>
     t.call(method, `/admin/v1/workspaces/${slug}/cdp${path}`, { admin: true, body });
-  const profile = async (email: string) => {
+  const profile = async (email: string, slug = w.slug) => {
     const r = await api("POST", "/profiles", {
       email,
       attributes: { country: "US" },
       consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
-    });
+    }, slug);
     assert.equal(r.status, 201, r.text);
     return r.json.profile_id as string;
   };
@@ -313,6 +313,77 @@ it("rechecks scheduled withdrawals for delivered members without waiting for new
   await cron();
   assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove"]);
   assert.equal((await f.rows())[1].priority, "urgent");
+});
+
+it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+  const f = await fixture(ctx);
+  const { workspaceId, slug } = f.other;
+  const healthy = await f.profile("healthy@example.test");
+  await f.materialize();
+  await f.run();
+
+  const audience = async (name: string, value: string) => {
+    const saved = await f.api("POST", "/audiences", {
+      name, ir: {
+        version: "audience-ir/1", workspaceId, parentModel: "customers",
+        root: { kind: "property", property: "country", op: "eq", value },
+      },
+    }, slug);
+    assert.equal(saved.status, 201, saved.text);
+    return saved.json.audience_id as string;
+  };
+  const active = await audience("US", "US");
+  const unused = await audience("Unused", "CA");
+  const sync = await f.api("POST", "/audience-syncs", {
+    audience_id: active, name: "legacy", destination_type: "signed_webhook",
+    config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+  }, slug);
+  assert.equal(sync.status, 201, sync.text);
+  const legacy = await f.profile("legacy@example.test", slug);
+  const built = await f.api("POST", "/materialize", {}, slug);
+  assert.equal(built.status, 200, built.text);
+  const cron = () => runDueCohortSyncs(f.t.deps);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  for (const [id, workspace] of [[healthy, f.w.slug], [legacy, slug]] as const) {
+    const consent = await f.api("POST", "/profiles/" + id + "/consent", {
+      channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
+    }, workspace);
+    assert.equal(consent.status, 201, consent.text);
+  }
+
+  // Before 0027 reserved commerce_products for the catalog, a custom model
+  // could use cdp_related.commerce_products. Restore that saved graph here.
+  const field = (name: string, valueType = "string") => ({
+    name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
+  });
+  const customers = {
+    name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+    columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+  };
+  const products = {
+    name: "products", kind: "related", tableName: "commerce_products", primaryKey: "product_id",
+    columns: { product_id: field("product_id") },
+  };
+  await f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
+    workspaceId, JSON.stringify({ parentModel: "customers", models: { customers, products } }),
+  ]);
+  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
+  assert.equal(deleted.status, 200, deleted.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
+  const actions = (email: string) => {
+    const hash = createHash("sha256").update(email).digest("hex");
+    return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
+  };
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), ["add"]);
+  assert.equal((await f.rows())[1].priority, "urgent");
+
+  await f.pool.query("UPDATE cdp_data_graphs SET graph_json=graph_json #- '{models,products}' WHERE workspace_id=$1", [workspaceId]);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
 });
 
 it("blocks transitive exports and cancels a pending add when the sync is disabled", async (ctx) => {

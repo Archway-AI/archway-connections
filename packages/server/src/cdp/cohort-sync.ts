@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { evaluateColumnAccess } from "@archwayai/connections-cdp";
+import { AudienceCompileError, evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
 import { compareMatchRates } from "@archwayai/connections-sdk";
 import { ConsentBlock } from "@archwayai/connections-spec";
@@ -446,7 +446,7 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 // A legacy definition edit can revoke export permission without changing
 // the cached membership or the consent digest. Replan once per rebuilding
 // workspace with prior members. Only revoked syncs need a delivery slot.
-async function revokedDuringRebuild(client: Client, now: string) {
+async function checkRebuildingWorkspaces(client: Client, now: string) {
   const pending = await client.query<{ workspace_id: string; id: string; audience_id: string }>(`
     SELECT s.workspace_id, s.id, s.audience_id
     FROM cdp_data_graphs g JOIN cdp_audience_syncs s USING (workspace_id)
@@ -454,21 +454,31 @@ async function revokedDuringRebuild(client: Client, now: string) {
       SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
     )`);
   const revoked: { workspace_id: string; id: string }[] = [];
+  const invalidGraphs: string[] = [];
   for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
-    const { graph } = await loadDataGraphSnapshot(client, ws);
+    // A legacy model can become invalid when a new release reserves its table.
+    // Hold this workspace without blocking withdrawals for healthy workspaces.
+    let graph: SchemaGraph;
+    try {
+      graph = (await loadDataGraphSnapshot(client, ws)).graph;
+    } catch (error) {
+      if (!(error instanceof AudienceCompileError)) throw error;
+      invalidGraphs.push(ws);
+      continue;
+    }
     const allowed = await activationPolicy(client, graph, ws, now);
     for (const sync of syncs) {
       if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
     }
   }
-  return revoked;
+  return { revoked, invalidGraphs };
 }
 
 export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
   const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
-    const revoked = await revokedDuringRebuild(client, now);
-    return client.query<{ workspace_id: string; id: string }>(`
+    const { revoked, invalidGraphs } = await checkRebuildingWorkspaces(client, now);
+    const { rows } = await client.query<{ workspace_id: string; id: string }>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -485,8 +495,9 @@ export async function runDueCohortSyncs(deps: Deps) {
         SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
         WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
       )
-      SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked)]);
+      SELECT workspace_id,id FROM candidates WHERE workspace_id <> ALL($4::uuid[]) GROUP BY workspace_id,id
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
+    return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
   let failed = 0;
   for (const sync of due.rows) {
@@ -496,7 +507,8 @@ export async function runDueCohortSyncs(deps: Deps) {
       failed++;
     }
   }
-  return { attempted: due.rows.length, failed };
+  const result = { attempted: due.rows.length, failed };
+  return due.invalidCount ? { ...result, invalid_graph_workspaces: due.invalidCount } : result;
 }
 
 const matchTarget = z.strictObject({
