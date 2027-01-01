@@ -29,6 +29,7 @@ import {
 } from "../src/db/client.ts";
 import { lookupWorkspacesByRef } from "../src/db/preauth-lookups.ts";
 import { createTestDb, TEST_OWNER_PASSWORD, TEST_OWNER_ROLE } from "./helpers.ts";
+import { cdpMigrationNames as migrations, cdpPrefixes as prefixes } from "./cdp-migration-catalog.ts";
 import { assertNoLegacy, assertNoLegacyInTx } from "./scope-catalog.ts";
 import { composeLogins, preflight, smoke } from "./privilege-smoke.ts";
 import { cleanup } from "../../../scripts/privilege-fixture.mjs";
@@ -716,14 +717,6 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
   });
 
   it("preserves the ledger and scope routines across every CDP replay schedule", { timeout: 3_600_000 }, async () => {
-    const migrations = [
-      "0011_cdp_v1_1a_composable_core.sql", "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
-      "0013_cdp_cohort_consent.sql", "0014_cdp_lists.sql", "0027_cdp_campaigns_parity.sql",
-      "0028_cdp_identities_lower_uuid_idx.sql", "0029_frequency_caps_and_stripe_idx.sql",
-      "0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql", "0051_cdp_sync_recheck.sql",
-      "0052_cdp_sync_endpoints.sql",
-    ] as const;
-    const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038", "0051", "0052"] as const;
     const ledger = async (db: Db | DbTx) => (await db.execute<{ name: string; applied_at: Date }>(sql`
       SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name
     `)).rows;
