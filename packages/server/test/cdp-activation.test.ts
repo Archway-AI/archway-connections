@@ -5,7 +5,7 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createServer } from "node:http";
 import { it } from "node:test";
 import type { TestContext } from "node:test";
-import { syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
+import { runDueCohortSyncs, syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
@@ -66,12 +66,12 @@ async function fixture(ctx: TestContext) {
   t.deps.cohortLoopbackOrigin = origin;
   const api = (method: string, path: string, body?: unknown, slug = w.slug) =>
     t.call(method, `/admin/v1/workspaces/${slug}/cdp${path}`, { admin: true, body });
-  const profile = async (email: string) => {
+  const profile = async (email: string, slug = w.slug) => {
     const r = await api("POST", "/profiles", {
       email,
       attributes: { country: "US" },
       consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
-    });
+    }, slug);
     assert.equal(r.status, 201, r.text);
     return r.json.profile_id as string;
   };
@@ -313,6 +313,142 @@ it("rechecks scheduled withdrawals for delivered members without waiting for new
   await cron();
   assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove"]);
   assert.equal((await f.rows())[1].priority, "urgent");
+});
+
+async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
+  const f = await fixture(ctx);
+  const { workspaceId, slug } = f.other;
+  const healthy = await f.profile("healthy@example.test");
+  await f.materialize();
+  await f.run();
+
+  const audience = async (name: string, value: string) => {
+    const saved = await f.api("POST", "/audiences", {
+      name, ir: {
+        version: "audience-ir/1", workspaceId, parentModel: "customers",
+        root: { kind: "property", property: "country", op: "eq", value },
+      },
+    }, slug);
+    assert.equal(saved.status, 201, saved.text);
+    return saved.json.audience_id as string;
+  };
+  const active = await audience("US", "US");
+  const unused = await audience("Unused", "CA");
+  const syncIds: string[] = [];
+  for (let i = 0; i < syncCount; i++) {
+    const sync = await f.api("POST", "/audience-syncs", {
+      audience_id: active, name: "legacy-" + i, destination_type: "signed_webhook",
+      config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+    }, slug);
+    assert.equal(sync.status, 201, sync.text);
+    syncIds.push(sync.json.sync_id);
+  }
+  const legacy = await f.profile("legacy@example.test", slug);
+  const built = await f.api("POST", "/materialize", {}, slug);
+  assert.equal(built.status, 200, built.text);
+  const cron = () => runDueCohortSyncs(f.t.deps);
+  assert.deepEqual(await cron(), { attempted: syncCount, failed: 0 });
+  for (const [id, workspace] of [[healthy, f.w.slug], [legacy, slug]] as const) {
+    const consent = await f.api("POST", "/profiles/" + id + "/consent", {
+      channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
+    }, workspace);
+    assert.equal(consent.status, 201, consent.text);
+  }
+
+  // Before 0027 reserved commerce_products for the catalog, a custom model
+  // could use cdp_related.commerce_products. Restore that saved graph here.
+  const field = (name: string, valueType = "string") => ({
+    name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
+  });
+  const customers = {
+    name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+    columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+  };
+  const products = {
+    name: "products", kind: "related", tableName: "commerce_products", primaryKey: "product_id",
+    columns: { product_id: field("product_id") },
+  };
+  const restoreGraph = () => f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
+    workspaceId, JSON.stringify({ parentModel: "customers", models: { customers, products } }),
+  ]);
+  const actions = (email: string) => {
+    const hash = createHash("sha256").update(email).digest("hex");
+    return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
+  };
+  return { f, cron, actions, restoreGraph, syncIds, unused, active, legacy };
+}
+
+it("leaves 25 normal removals on schedule when a later edit revokes export permission", async ctx => {
+  const { f, cron, actions, active, legacy } = await scheduledWithdrawals(ctx, 25);
+  const { slug, workspaceId } = f.other;
+  const move = await f.api("PATCH", "/profiles/" + legacy, {
+    ops: [{ op: "set", key: "country", value: "CA" }],
+  }, slug);
+  assert.equal(move.status, 200, move.text);
+  const built = await f.api("POST", "/materialize", {}, slug);
+  assert.equal(built.status, 200, built.text);
+  const waiting = await f.pool.query(`SELECT 1 FROM cdp_cohort_outbox WHERE workspace_id=$1
+    AND action='remove' AND priority='normal' AND status='pending'`, [workspaceId]);
+  assert.equal(waiting.rowCount, 25);
+  const current = (await f.api("GET", "/audiences/" + active, undefined, slug)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: active, name: current.name,
+    ir: { ...current.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  }, slug);
+  assert.equal(saved.status, 201, saved.text);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), Array(25).fill("add"));
+  f.tick(1440);
+  await cron();
+  await cron();
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(25).fill("remove")]);
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("delivers scheduled withdrawals past a full batch on an invalid ready graph", async ctx => {
+  const { f, cron, actions, restoreGraph } = await scheduledWithdrawals(ctx, 25);
+  // Older adds give these 25 urgent rechecks precedence over the healthy
+  // workspace regardless of UUID order. Neither withdrawal is queued yet.
+  await f.profile("pending@example.test", f.other.slug);
+  const built = await f.api("POST", "/materialize", {}, f.other.slug);
+  assert.equal(built.status, 200, built.text);
+  await restoreGraph();
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), Array(25).fill("add"));
+  assert.deepEqual(actions("pending@example.test"), []);
+});
+
+it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+  const { f, cron, actions, restoreGraph, syncIds, unused } = await scheduledWithdrawals(ctx, 1);
+  const { workspaceId, slug } = f.other;
+  await restoreGraph();
+  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
+  assert.equal(deleted.status, 200, deleted.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), ["add"]);
+  assert.equal((await f.rows())[1].priority, "urgent");
+
+  // Disabling clears the final member and leaves an urgent outbox entry.
+  // A failed claim here must not keep taking a scheduler slot on every tick.
+  const paused = await f.api("PATCH", "/audience-syncs/" + syncIds[0], { enabled: false }, slug);
+  assert.equal(paused.status, 200, paused.text);
+  const warnings: unknown[] = [];
+  const held = await runDueCohortSyncs({ ...f.t.deps, log: record => warnings.push(record) });
+  assert.deepEqual(held, { attempted: 0, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(warnings, [{ level: "warn", msg: "cohort sync held for invalid data graph", invalid_graph_workspaces: 1 }]);
+  assert.deepEqual(actions("legacy@example.test"), ["add"]);
+
+  await f.pool.query("UPDATE cdp_data_graphs SET graph_json=graph_json #- '{models,products}' WHERE workspace_id=$1", [workspaceId]);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
 });
 
 it("blocks transitive exports and cancels a pending add when the sync is disabled", async (ctx) => {
@@ -667,7 +803,7 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
   assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
 });
 
-it("reviews workspace-wide removal risk before an unrelated group edit on a saved graph", async (ctx) => {
+async function editSeparateGroup(ctx: TestContext) {
   const f = await fixture(ctx);
   const field = (name: string, valueType = "string") => ({
     name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
@@ -675,11 +811,14 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
   const configured = await f.api("PUT", "/data-graph", {
     graph: { parentModel: "customers", models: { customers: {
       name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
-      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash"),
+        first_name: { ...field("first_name"), allowed_uses: ["segmentation", "personalization"] } },
     } } },
   });
   assert.equal(configured.status, 200, configured.text);
-  await f.profile("existing@example.test");
+  const keep = await f.profile("keep@example.test");
+  const withdraw = await f.profile("withdraw@example.test");
+  const suppress = await f.profile("suppress@example.test");
   const rule = (value: string) => ({
     version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
     root: { kind: "group", op: "and", children: [{ kind: "property", property: "country", op: "eq", value }] },
@@ -687,7 +826,9 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
   const saved = await f.api("POST", "/audiences", { name: "Separate", ir: rule("CA") });
   assert.equal(saved.status, 201, saved.text);
   await f.materialize();
-  assert.equal((await f.run()).delivered, 1);
+  assert.equal((await f.run()).delivered, 3);
+  const pending = await f.profile("pending@example.test");
+  await f.materialize();
   const path = "/audiences/" + saved.json.audience_id;
   const current = (await f.api("GET", path)).json;
   const edit = { editor: "single_rule", expected_revision: current.revision, name: current.name, ir: rule("AU") };
@@ -696,14 +837,261 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
   assert.equal(preview.json.active_syncs, 0);
   const applied = await f.api("PATCH", path, { ...edit, action: "apply", preview_id: preview.json.preview_id });
   assert.equal(applied.status, 200, applied.text);
-  // Run before the next rebuild, then verify membership returns after it.
-  assert.equal((await f.run()).delivered, 1);
-  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
-  await f.materialize();
-  assert.equal((await f.run()).delivered, 1);
-  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove", "add"]);
   assert.equal(preview.json.rebuild_syncs, 1);
   assert.equal(applied.json.rebuild_syncs, 1);
+  return { f, keep, withdraw, suppress, pending };
+}
+
+for (const trigger of ["manual", "scheduled"]) {
+  it(`rechecks consent and holds new adds during a separate group rebuild (${trigger})`, async (ctx) => {
+    const { f, keep, withdraw, suppress, pending } = await editSeparateGroup(ctx);
+    const drain = async () => {
+      if (trigger === "manual") return f.run();
+      const result = await f.t.call("POST", "/internal/cron/cohorts", {
+        headers: { authorization: "Bearer " + f.t.deps.cronSecret },
+      });
+      assert.equal(result.status, 200, result.text);
+    };
+    const history = async (id: string) => (await f.rows()).filter(r => r.profile_id === id)
+      .map(r => [r.action, r.status, r.priority]);
+    const added = [["add", "delivered", "normal"]];
+    const removed = [...added, ["remove", "delivered", "urgent"]];
+    const consent = await f.api("POST", "/profiles/" + withdraw + "/consent", {
+      channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
+    });
+    assert.equal(consent.status, 201, consent.text);
+    assert.equal((await f.api("PATCH", "/profiles/" + suppress, { suppressed: true })).status, 200);
+    f.tick(1440);
+    await drain();
+    await drain();
+    assert.deepEqual(await history(keep), added);
+    assert.deepEqual(await history(withdraw), removed);
+    assert.deepEqual(await history(suppress), removed);
+    assert.deepEqual(await history(pending), [["add", "pending", "normal"]]);
+    const seen = (name: string) => {
+      const hash = createHash("sha256").update(name + "@example.test").digest("hex");
+      return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
+    };
+    assert.deepEqual(seen("pending"), []);
+    assert.deepEqual(seen("keep"), ["add"]);
+    await f.materialize();
+    await drain();
+    await drain();
+    assert.deepEqual(await history(pending), added);
+    assert.deepEqual(seen("pending"), ["add"]);
+    assert.deepEqual(seen("keep"), ["add"]);
+    assert.deepEqual(seen("withdraw"), ["add", "remove"]);
+    assert.deepEqual(seen("suppress"), ["add", "remove"]);
+  });
+}
+
+for (const mode of ["default", "newly saved"]) {
+  it(`withdraws on the ${mode} graph when a replacement rule prohibits external sync`, async ctx => {
+    const f = await fixture(ctx);
+    await f.profile("default@example.test");
+    const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+    const replace = async (root: unknown) => {
+      const saved = await f.api("POST", "/audiences", {
+        audience_id: f.audience, name: current.name, ir: { ...current.ir_json, root },
+      });
+      assert.equal(saved.status, 201, saved.text);
+    };
+    await replace({ kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" });
+    await f.materialize();
+    assert.equal((await f.run()).delivered, 1);
+    assert.equal((await f.pool.query("SELECT 1 FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId])).rowCount, 0);
+    f.tick();
+    const tick = () => runDueCohortSyncs(f.t.deps);
+    assert.equal((await tick()).attempted, 0);
+    await replace({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
+    if (mode === "newly saved") {
+      const currentGraph = await f.api("GET", "/data-graph");
+      assert.equal(currentGraph.status, 200, currentGraph.text);
+      const saved = await f.api("PUT", "/data-graph", { graph: currentGraph.json.graph });
+      assert.equal(saved.status, 200, saved.text);
+      const row = await f.pool.query("SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId]);
+      assert.equal(row.rows[0]?.audiences_ready, true);
+    }
+    assert.equal((await tick()).attempted, 1);
+    assert.equal((await tick()).attempted, 0);
+    assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
+  });
+}
+
+it("wakes an idle sync only when a rule loses export permission during rebuild", async ctx => {
+  const { f } = await editSeparateGroup(ctx);
+  const cron = async () => {
+    const result = await f.t.call("POST", "/internal/cron/cohorts", {
+      headers: { authorization: "Bearer " + f.t.deps.cronSecret },
+    });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.failed, 0);
+    return result.json.attempted;
+  };
+  // A held addition must not take a scheduler slot. No withdrawal or
+  // materialization will wake the sync after this legacy definition change.
+  f.tick(1440);
+  assert.equal(await cron(), 0);
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: current.name,
+    ir: { ...current.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  });
+  assert.equal(saved.status, 201, saved.text);
+  assert.equal(await cron(), 1);
+  const removed = (await f.rows()).filter(r => r.action === "remove");
+  assert.equal(removed.length, 4);
+  assert.ok(removed.every(r => r.status === "delivered" && r.priority === "urgent"));
+  assert.equal(await cron(), 0);
+});
+
+for (const trigger of ["manual", "direct"]) {
+  it(`keeps the published consent inputs when a new clause is already satisfied (${trigger})`, async ctx => {
+    const f = await fixture(ctx);
+    const id = await f.profile("eligible@example.test");
+    await f.materialize();
+    assert.equal((await f.run()).delivered, 1);
+    const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+    const saved = await f.api("POST", "/audiences", {
+      audience_id: f.audience, name: current.name,
+      ir: { ...current.ir_json, root: { kind: "group", op: "and", children: [
+        current.ir_json.root, { kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" },
+      ] } },
+    });
+    assert.equal(saved.status, 201, saved.text);
+    f.tick();
+    if (trigger === "direct") {
+      await f.pool.query("SELECT cdp_recheck_member($1,$2,$3)", [f.w.workspaceId, id, "2026-12-11T19:15:00Z"]);
+    } else {
+      await f.run();
+    }
+    assert.deepEqual((await f.rows()).map(r => [r.action, r.status]), [["add", "delivered"]]);
+  });
+}
+
+it("honors withdrawn consent inputs from a reference until its replacement publishes", async ctx => {
+  const f = await fixture(ctx);
+  const id = await f.profile("referenced@example.test");
+  const consent = async (status: string) => {
+    const result = await f.api("POST", "/profiles/" + id + "/consent", { channel: "in_app", purpose: "marketing", status });
+    assert.equal(result.status, 201, result.text);
+  };
+  await consent("subscribed");
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const save = async (audience_id: string | undefined, name: string, root: unknown) => {
+    const result = await f.api("POST", "/audiences", { audience_id, name, ir: { ...current.ir_json, root } });
+    assert.equal(result.status, 201, result.text);
+    return result.json.audience_id;
+  };
+  const source = await save(undefined, "Subscribers", {
+    kind: "consent", channel: "in_app", purpose: "marketing", status: "subscribed",
+  });
+  await save(f.audience, current.name, { kind: "audience_ref", audienceId: source, member: true });
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  await save(source, "Subscribers", current.ir_json.root);
+  f.tick();
+  const actions = () => f.calls.map(c => JSON.parse(c.body).action);
+  await f.run();
+  assert.deepEqual(actions(), ["add"]);
+  // The email address and its grant are unchanged. Only the prior rule required in-app consent.
+  await consent("unsubscribed");
+  await f.run();
+  assert.deepEqual(actions(), ["add", "remove"]);
+  await f.materialize();
+  await f.run();
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+});
+
+it("retains valid members on a consent recheck without publishing stale candidates", async (ctx) => {
+  const { f, keep } = await editSeparateGroup(ctx);
+  const args = [f.w.workspaceId, f.audience, "2026-12-11T19:15:00Z", f.sync];
+  const published = await f.pool.query("SELECT * FROM cdp_sync_candidates($1,$2,$3,true,false,NULL,$4)", args);
+  assert.equal(published.rowCount, 0);
+  await f.pool.query("SELECT cdp_recheck_member($1,$2,$3)", [f.w.workspaceId, keep, args[2]]);
+  assert.deepEqual((await f.rows()).filter(r => r.profile_id === keep).map(r => r.action), ["add"]);
+});
+
+it("never sends a held add for someone who leaves during a rebuild", async (ctx) => {
+  const { f, keep, pending } = await editSeparateGroup(ctx);
+  for (const id of [keep, pending]) {
+    const changed = await f.api("PATCH", "/profiles/" + id, { ops: [{ op: "set", key: "country", value: "CA" }] });
+    assert.equal(changed.status, 200, changed.text);
+  }
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  await f.materialize();
+  await f.run();
+  await f.materialize();
+  await f.run();
+  const sent = (email: string) => f.calls.filter(c =>
+    c.body.includes(createHash("sha256").update(email).digest("hex"))).map(c => JSON.parse(c.body).action);
+  assert.deepEqual(sent("keep@example.test"), ["add", "remove"]);
+  assert.ok(!sent("pending@example.test").includes("add"));
+});
+
+it("holds failed adds through a legacy edit and retries the same delivery once after rebuild", async (ctx) => {
+  const { f, pending } = await editSeparateGroup(ctx);
+  await f.materialize();
+  f.fail(true);
+  assert.equal((await f.run()).pending, 1);
+  const failed = f.calls.at(-1)!;
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: current.name, ir: current.ir_json,
+  });
+  assert.equal(saved.status, 201, saved.text);
+  f.fail(false);
+  f.tick(1440);
+  await f.run();
+  const retry = (await f.rows()).find(r => r.profile_id === pending);
+  assert.equal(retry.attempts, 1);
+  assert.equal(f.calls.length, 2);
+  await f.materialize();
+  await f.run();
+  await f.run();
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1)!.key, failed.key);
+});
+
+it("drains explicit pause removals even while rebuilding and resumes from verified membership", async (ctx) => {
+  const { f } = await editSeparateGroup(ctx);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  await f.run();
+  const removed = (await f.rows()).filter(r => r.action === "remove");
+  assert.equal(removed.length, 4);
+  assert.ok(removed.every(r => r.status === "delivered" && r.priority === "urgent"));
+  assert.equal((await f.api("PATCH", f.path, { enabled: true })).status, 200);
+  await f.run();
+  assert.equal(f.calls.filter(c => JSON.parse(c.body).action === "add").length, 1);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 4);
+  assert.equal((await f.run()).delivered, 0);
+});
+
+it("reconciles a changed destination rule once after overlapping drains", async (ctx) => {
+  const { f, pending } = await editSeparateGroup(ctx);
+  const path = "/audiences/" + f.audience;
+  const current = (await f.api("GET", path)).json;
+  const proposal = {
+    expected_revision: current.revision, name: current.name,
+    ir: { ...current.ir_json, root: { ...current.ir_json.root, value: "CA" } },
+  };
+  const preview = await f.api("PATCH", path, { ...proposal, action: "preview" });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json.active_syncs, 1);
+  const changed = await f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+  assert.equal(changed.status, 200, changed.text);
+  await Promise.all([f.run(), f.run()]);
+  assert.equal(f.calls.length, 1);
+  await f.materialize();
+  await Promise.all([f.run(), f.run()]);
+  await f.materialize();
+  await f.run();
+  const rows = await f.rows();
+  assert.ok(!rows.some(r => r.profile_id === pending && r.action === "add"));
+  assert.equal(rows.filter(r => r.action === "remove" && r.status === "delivered").length, 4);
+  assert.equal(f.calls.filter(c => JSON.parse(c.body).action === "add").length, 1);
 });
 
 it("honors the schedule after the Data Graph narrows sync identifiers", async (ctx) => {
