@@ -554,6 +554,55 @@ test("Profile tabs use the requested record and distinguish missing from failed 
   await p.close();
 });
 
+test("Catalog keyboard paging keeps focus when the last page adds no rows", async (t) => {
+  const p = await open(browser);
+  t.after(() => p.close());
+  const group = (name) => ({
+    audience_id: name, name, portability_tier: "standard",
+    holdout_pct: 0, holdout_salt: null, graph_usable: true, created_at: now, updated_at: now,
+  });
+  const list = { list_id: "list-1", name: "West Coast", updated_at: now };
+  const listsTab = p.getByRole("tab", { name: /^Lists/ });
+  const groups = button(p, "Load more groups");
+  const lists = button(p, "Load more lists");
+  const focused = (locator) => locator.and(p.locator(":focus")).waitFor();
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group("Returning shoppers")], audiences_next_cursor: "second",
+    lists: [list], lists_next_cursor: "second", journeys: [], cohort_outbox: null,
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=second", route => route.fulfill({ json: {
+    audiences: [group("New shoppers"), group("Subscribers")], audiences_next_cursor: "last",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=last", route => route.fulfill({
+    json: { audiences: [group("Subscribers")] },
+  }));
+  await p.route("**/api/studio/audiences?lists_cursor=second", async route => {
+    await listsTab.focus();
+    await route.fulfill({ json: { lists: [{ ...list, list_id: "list-2", name: "East Coast" }], lists_next_cursor: "third" } });
+  });
+  await p.route("**/api/studio/audiences?lists_cursor=third", route => route.fulfill({
+    json: { lists: [], lists_next_cursor: "last" },
+  }));
+  await p.route("**/api/studio/audiences?lists_cursor=last", route => route.fulfill({ json: { lists: [] } }));
+
+  await go(p, "/audiences");
+  await groups.press("Enter");
+  await focused(p.getByText("New shoppers", { exact: true }));
+  await groups.press("Enter");
+  await focused(p.getByText("Subscribers", { exact: true }));
+  assert.equal(await groups.count(), 0);
+
+  await listsTab.click();
+  await lists.press("Enter");
+  await visible(p, "East Coast");
+  await focused(listsTab);
+  await lists.press("Enter");
+  await focused(lists);
+  await lists.press("Enter");
+  await focused(p.getByText("East Coast", { exact: true }));
+  assert.equal(await lists.count(), 0);
+});
+
 test("A partial Groups response retains groups when Journeys is unavailable", async () => {
   const p = await open(browser);
   const group = {

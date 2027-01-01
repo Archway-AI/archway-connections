@@ -170,7 +170,10 @@ function WorkspaceAudiences() {
                 const panel = button.closest('[role="tabpanel"]');
                 if (event.detail === 0 && panel) keyboardPage.current = {
                   section, tab: activeTab, button,
-                  target: () => panel.querySelectorAll<HTMLElement>("[data-catalog-name]")[count ?? 0],
+                  target: () => {
+                    const names = panel.querySelectorAll<HTMLElement>("[data-catalog-name]");
+                    return names[count ?? 0] ?? (button.isConnected ? button : names[names.length - 1]);
+                  },
                 };
                 void more(section);
               }}>
