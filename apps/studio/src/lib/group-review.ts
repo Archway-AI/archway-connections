@@ -155,7 +155,7 @@ export function ambiguousNames(lists: readonly { name: string }[]): Set<string> 
 function reviewRequest(edit: GroupEdit) {
   const ir: AudienceIR = {
     version: "audience-ir/1", parentModel: "customers", workspaceId: edit.workspaceId,
-    root: { kind: "group", op: "and", children: [edit.rule] },
+    root: { kind: "group", op: "and", children: [structuredClone(edit.rule)] },
   };
   const ids = new Set<string>();
   if (edit.savedListId) ids.add(edit.savedListId);
