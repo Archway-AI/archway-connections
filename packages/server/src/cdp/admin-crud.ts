@@ -772,6 +772,17 @@ export function mountAdminCdpCrudRoutes(
     return c.json({ endpoint_id: out.endpointId, profile_id: profileId, channel: body.data.channel, status: body.data.status }, 201);
   });
 
+  // A row lock cannot cover a new list or the future name of an existing one.
+  // Config and asset imports already take the materializer lock used by apply.
+  // Direct writers share a lock on the proposed label. Only apply needs it exclusively.
+  const labelLock = (workspaceId: string, label: string) => `cdp:list-label:${workspaceId}:${label}`;
+  const reserveName = async (tx: Deps, workspaceId: string, name: string) => {
+    const key = labelLock(workspaceId, listLabelKey(name));
+    const lock = await tx.db.execute<{ acquired: boolean }>(sql`
+      SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) AS acquired`);
+    return lock.rows[0]?.acquired === true;
+  };
+
   const listFields = sql`list_id, name, description, created_at, updated_at`;
   // Use the database timestamp at full precision. A JavaScript Date truncates microseconds.
   const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string, editor = false) => {
@@ -836,13 +847,16 @@ export function mountAdminCdpCrudRoutes(
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = CdpListSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body" }, 400);
-    const now = nowOf(deps).toISOString();
-    const { rows } = await deps.db.execute(sql`
-      INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
-      VALUES (${w.id}::uuid, ${body.data.name}, ${body.data.description}, ${now}, ${now})
-      ON CONFLICT (workspace_id, name) DO NOTHING RETURNING ${listFields}`);
-    if (!rows[0]) return c.json({ error: "list_name_exists" }, 409);
-    return c.json(rows[0], 201);
+    return await inTransaction(deps, async (tx) => {
+      if (!await reserveName(tx, w.id, body.data.name)) return c.json({ error: "audiences_busy" }, 409);
+      const now = nowOf(deps).toISOString();
+      const { rows } = await tx.db.execute(sql`
+        INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
+        VALUES (${w.id}::uuid, ${body.data.name}, ${body.data.description}, ${now}, ${now})
+        ON CONFLICT (workspace_id, name) DO NOTHING RETURNING ${listFields}`);
+      if (!rows[0]) return c.json({ error: "list_name_exists" }, 409);
+      return c.json(rows[0], 201);
+    });
   });
 
   admin.get("/workspaces/:ws/cdp/lists/:listId", async (c) => {
@@ -865,13 +879,16 @@ export function mountAdminCdpCrudRoutes(
     if (!body.success || !Object.keys(body.data).length) return c.json({ error: "invalid_body" }, 400);
     const { name, description } = body.data;
     try {
-      const { rows } = await deps.db.execute(sql`
-        UPDATE cdp_lists SET name = ${name ?? sql`name`},
-          description = ${description === undefined ? sql`description` : description},
-          updated_at = ${nowOf(deps).toISOString()}
-        WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid RETURNING ${listFields}`);
-      if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
-      return c.json(rows[0]);
+      return await inTransaction(deps, async (tx) => {
+        if (name !== undefined && !await reserveName(tx, w.id, name)) return c.json({ error: "audiences_busy" }, 409);
+        const { rows } = await tx.db.execute(sql`
+          UPDATE cdp_lists SET name = ${name ?? sql`name`},
+            description = ${description === undefined ? sql`description` : description},
+            updated_at = ${nowOf(deps).toISOString()}
+          WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid RETURNING ${listFields}`);
+        if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
+        return c.json(rows[0]);
+      });
     } catch (err) {
       const facts = errorFacts(err);
       if ((facts.code ?? facts.cause_code) === "23505") return c.json({ error: "list_name_exists" }, 409);
@@ -1086,6 +1103,17 @@ export function mountAdminCdpCrudRoutes(
           if (ids.size !== labels.length || new Set(labels).size !== labels.length || labels.includes("") ||
               [...ids].some(id => expectedNames[id] === undefined)) {
             return c.json({ error: "list_changed" }, 409);
+          }
+          // Take these before the catalog read. A separate READ COMMITTED statement
+          // then sees every name change committed before we acquired the locks.
+          if (apply) {
+            for (const label of labels) {
+              const lock = await client.query<{ acquired: boolean }>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired",
+                [labelLock(w.id, label)],
+              );
+              if (!lock.rows[0]?.acquired) return c.json({ error: "list_changed" }, 409);
+            }
           }
           const lists = await client.query<{ list_id: string; name: string }>(
             `SELECT list_id, name FROM cdp_lists WHERE workspace_id=$1 AND

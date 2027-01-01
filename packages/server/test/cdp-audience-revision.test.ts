@@ -283,6 +283,70 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await api("GET", row.path)).json.revision, row.revision);
   });
 
+  it("keeps a reviewed list unambiguous through commit without blocking unrelated names", async () => {
+    const chosen = await createList("Summer orders");
+    const otherList = await createList("Winter orders");
+    const row = await save(randomUUID());
+    const proposal = {
+      action: "preview", expected_revision: row.revision, ir: listRules(chosen.list_id),
+      name: row.name, expected_lists: [chosen],
+    };
+    const preview = await api("PATCH", row.path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    const apply = () => api("PATCH", row.path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+    const gate = await t.db.$client.connect();
+    const waitForWriter = async () => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const blocked = await gate.query("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))");
+        if (blocked.rowCount) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail("the competing transaction never reached the list row");
+    };
+    const twin = "Summer\u00a0orders";
+    const rename = () => api("PATCH", "/lists/" + otherList.list_id, { name: twin });
+    try {
+      // Hold the existing row so the apply has started validation but cannot yet commit.
+      await gate.query("BEGIN");
+      await gate.query("SELECT list_id FROM cdp_lists WHERE list_id=$1 FOR UPDATE", [chosen.list_id]);
+      const saving = apply();
+      await waitForWriter();
+      const created = await api("POST", "/lists", { name: twin });
+      const renamed = await rename();
+      await createList("Spring orders");
+      await createList(twin, other.slug);
+      await gate.query("COMMIT");
+      const result = await saving;
+      assert.equal(created.status, 409, created.text);
+      assert.equal(created.json.error, "audiences_busy");
+      assert.equal(renamed.status, 409, renamed.text);
+      assert.equal(renamed.json.error, "audiences_busy");
+      assert.equal(result.status, 200, result.text);
+      assert.equal((await api("GET", "/lists/" + otherList.list_id)).json.name, otherList.name);
+
+      // In the opposite order the rename reserves the prospective name first.
+      const next = { ...proposal, expected_revision: result.json.revision };
+      const again = await api("PATCH", row.path, next);
+      assert.equal(again.status, 200, again.text);
+      const retry = () => api("PATCH", row.path, { ...next, action: "apply", preview_id: again.json.preview_id });
+      await gate.query("BEGIN");
+      await gate.query("SELECT list_id FROM cdp_lists WHERE list_id=$1 FOR UPDATE", [otherList.list_id]);
+      const renaming = rename();
+      await waitForWriter();
+      const busy = await retry();
+      await gate.query("COMMIT");
+      assert.equal((await renaming).status, 200);
+      assert.equal(busy.status, 409);
+      assert.equal(busy.json.error, "list_changed");
+      assert.equal((await retry()).json.error, "list_changed");
+      assert.equal((await api("GET", row.path)).json.revision, result.json.revision);
+    } finally {
+      await gate.query("ROLLBACK");
+      gate.release();
+    }
+  });
+
   it("marks both pages of a split group name collision for the editor only", async () => {
     const { workspaceId, slug } = await seedWorkspace(t, { slug: "split-groups" });
     const catalog = async (query: string) => (await api("GET", "/audiences" + query, undefined, slug)).json;
