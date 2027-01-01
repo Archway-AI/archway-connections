@@ -1025,8 +1025,9 @@ export function mountAdminCdpCrudRoutes(
     try {
       const response = await withScopedClient(deps.db, { kind: "workspace", workspaceId: w.id }, async (client) => {
         if (apply) {
-          // Avoid waiting behind a materialization. READ COMMITTED gives the following reads
-          // a fresh snapshot if a sync writer committed during the transaction preamble.
+          // Sync creation, activation, pause and removal share this workspace lock.
+          // Read after acquiring it at READ COMMITTED. Locking the sync rows here
+          // would make the delivery worker skip a batch while a review is saving.
           const lock = await client.query<{ acquired: boolean }>(
             "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [materializerLockKey(w.id)],
           );
@@ -1125,15 +1126,6 @@ export function mountAdminCdpCrudRoutes(
         const linked = consumers.rows.filter(sync => affected.has(sync.audience_id));
         if (linked.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
         const syncs = linked.filter(sync => sync.enabled).map(({ id }) => ({ id }));
-        if (apply && syncs.length) {
-          // Sync creation and activation use the workspace lock. Pause and deletion take
-          // row locks, so pin only the affected syncs until the reviewed write commits.
-          const held = await client.query(
-            `SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled AND id=ANY($2::uuid[])
-             ORDER BY id FOR SHARE NOWAIT`, [w.id, syncs.map(sync => sync.id)],
-          );
-          if (held.rowCount !== syncs.length) return c.json({ error: "revision_conflict" }, 409);
-        }
         // Both compilers start bind parameters at $1. Keep all values bound.
         const shifted = after.sql.replace(/\$(\d+)/g, (_, n) => "$" + (Number(n) + before.params.length));
         const delta = await client.query(`

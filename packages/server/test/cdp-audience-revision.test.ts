@@ -375,10 +375,11 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.deepEqual((await call("GET", path)).json, original);
     assert.deepEqual((await call("GET", "/cohort-outbox")).json, outbox);
 
-    // Pause and removal take the sync row lock without changing the audience revision.
+    // An in-flight pause holds the workspace lock without changing the audience revision.
     const holder = await t.pool.connect();
     try {
       await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(original.ir_json.workspaceId)]);
       const pending = await holder.query("UPDATE cdp_audience_syncs SET enabled=false WHERE id=$1", [sync.json.sync_id]);
       assert.equal(pending.rowCount, 1);
       const blocked = await call("PATCH", path, {

@@ -5,6 +5,7 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createServer } from "node:http";
 import { it } from "node:test";
 import type { TestContext } from "node:test";
+import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
@@ -340,6 +341,82 @@ it("blocks transitive exports and cancels a pending add when the sync is disable
   await f.run();
   assert.equal((await f.api("DELETE", f.path)).status, 200);
 });
+
+it("waits for an audience writer before pausing or removing a sync", async (ctx) => {
+  const f = await fixture(ctx);
+  const gate = await f.t.pool.connect();
+  try {
+    for (const method of ["PATCH", "DELETE"]) {
+      await gate.query("BEGIN");
+      await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(f.w.workspaceId)]);
+      const updating = f.api(method, f.path, method === "PATCH" ? { enabled: false } : undefined);
+      const deadline = Date.now() + 2000;
+      while (!(await gate.query(`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)).rowCount) {
+        assert.ok(Date.now() < deadline, method + " did not wait for the audience writer");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await gate.query("COMMIT");
+      const updated = await updating;
+      assert.equal(updated.status, 200, updated.text);
+    }
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+});
+
+for (const order of ["save first", "delivery first"]) {
+  it("delivers both generations while a reviewed save is in progress: " + order, async (ctx) => {
+    const f = await fixture(ctx);
+    for (const email of ["first@example.test", "next@example.test"]) {
+      await f.profile(email);
+      await f.materialize();
+    }
+    const path = "/audiences/" + f.audience;
+    const current = (await f.api("GET", path)).json;
+    const proposal = { action: "preview", expected_revision: current.revision, name: "Domestic", ir: current.ir_json };
+    const preview = await f.api("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.active_syncs, 1);
+
+    // Hold only the final audience UPDATE. The sync runner must remain free to
+    // acquire its own locks, even after committing the first delivery batch.
+    const gate = await f.t.pool.connect();
+    const first = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    f.pause(() => { first.resolve(); return proceed.promise; });
+    try {
+      await gate.query("BEGIN");
+      await gate.query("LOCK TABLE cdp_audiences IN SHARE MODE");
+      const running = order === "delivery first" ? f.run() : null;
+      if (running) await Promise.race([first.promise, running.then(() => assert.fail("first batch never sent"))]);
+      const saving = f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        const waiting = await gate.query(`SELECT 1 FROM pg_locks WHERE relation='cdp_audiences'::regclass
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+          AND mode='RowExclusiveLock' AND NOT granted`);
+        if (waiting.rowCount) break;
+        assert.ok(Date.now() < deadline, "save did not reach its final update");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      proceed.resolve();
+      const summary = await (running ?? f.run());
+      await gate.query("COMMIT");
+      const saved = await saving;
+      assert.equal(saved.status, 200, saved.text);
+      assert.deepEqual(summary, { delivered: 2, pending: 0, dead_letter: 0 });
+      assert.equal(f.calls.length, 2);
+      assert.equal(new Set(f.calls.map(call => call.key)).size, 2);
+      assert.deepEqual((await f.rows()).map(row => row.status), ["delivered", "delivered"]);
+    } finally {
+      proceed.resolve();
+      await gate.query("ROLLBACK");
+      gate.release();
+    }
+  });
+}
 
 it("rechecks export permission when resuming a sync after a paused audience edit", async (ctx) => {
   const f = await fixture(ctx);

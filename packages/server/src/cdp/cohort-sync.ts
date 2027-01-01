@@ -674,7 +674,8 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!body.success) return c.json({ error: "invalid_sync" }, 400);
     const runPatch = async () => {
       const updated = await inTransaction(deps, async (tx) => {
-        if (body.data.enabled === true) {
+        // Serialize changes to the reviewed sync set, without involving delivery.
+        if (body.data.enabled !== undefined) {
           await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
         }
         const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
@@ -730,6 +731,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     const id = c.req.param("syncId");
     if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
     const result = await inTransaction(deps, async (tx) => {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
       const sync = await tx.db.execute(sql`SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
       if (!sync.rowCount) return 404;
       const active = await tx.db.execute(sql`SELECT 1 FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}
