@@ -12,10 +12,4 @@ app.get("/studio", (c) => studio.fetch(c.req.raw));
 app.get("/studio/*", (c) => studio.fetch(c.req.raw));
 ```
 
-The client code is typed TypeScript in `src/app.ts`, `src/dom.ts`, `src/views/` and `src/model/`. `src/bundle.ts` builds it into `src/client-bundle.generated.ts`. After you change client code, run:
-
-```sh
-node packages/studio/src/bundle.ts --write
-```
-
-The tests fail when the generated bundle is stale. See [docs/studio.md](../../docs/studio.md) for the security model, the route map and the integration steps.
+The npm package includes the compiled page. To edit the client, use a source checkout. The [Studio guide](https://github.com/Archway-AI/archway-connections/blob/main/docs/studio.md) covers the security model, routes, and how to rebuild and test the page.

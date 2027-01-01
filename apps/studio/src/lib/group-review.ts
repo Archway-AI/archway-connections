@@ -115,25 +115,34 @@ export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {
   return `Event ${event} at least ${count} ${count === 1 ? "time" : "times"} in ${days} ${days === 1 ? "day" : "days"}`;
 }
 
-export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[],
-  labels = catalogLabels(lists, list => list.list_id)): string {
-  const ir = group.ir_json;
+function singleRule(ir: unknown): unknown {
   if (record(ir) && record(ir.root) && ir.root.kind === "group" && !ir.root.negated &&
       Array.isArray(ir.root.children) && ir.root.children.length === 1) {
-    const rule: unknown = ir.root.children[0];
-    if (supported(rule, lists) && rule.kind === "event") return eventRuleLabel(rule);
-    if (record(rule) && rule.kind === "property" && rule.op === "eq" &&
-        typeof rule.value === "string" && typeof rule.property === "string" && group.text_equality_field === rule.property &&
-        (rule.value === "" || reviewLiteral(rule.value) !== '"' + rule.value + '"')) {
-      return `${rule.property} is ${reviewLiteral(rule.value)}`;
-    }
-    if (record(rule) && rule.kind === "list_ref") {
-      const list = typeof rule.listId === "string" && labels.get(rule.listId);
-      if (!list) return "List unavailable on this page";
-      return rule.member ? `On list ${list}` : `Outside list ${list}`;
-    }
+    return ir.root.children[0];
   }
-  return groupSummary(ir);
+}
+
+export function canLoadListName(group: AudienceRecord, labels: ReadonlyMap<string, string>, hasMore: boolean): boolean {
+  const rule = singleRule(group.ir_json);
+  return hasMore && record(rule) && rule.kind === "list_ref" && typeof rule.listId === "string" &&
+    rule.listId.length > 0 && !labels.has(rule.listId);
+}
+
+export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[],
+  labels = catalogLabels(lists, list => list.list_id)): string {
+  const rule = singleRule(group.ir_json);
+  if (supported(rule, lists) && rule.kind === "event") return eventRuleLabel(rule);
+  if (record(rule) && rule.kind === "property" && rule.op === "eq" &&
+      typeof rule.value === "string" && typeof rule.property === "string" && group.text_equality_field === rule.property &&
+      (rule.value === "" || reviewLiteral(rule.value) !== '"' + rule.value + '"')) {
+    return `${rule.property} is ${reviewLiteral(rule.value)}`;
+  }
+  if (record(rule) && rule.kind === "list_ref") {
+    const list = typeof rule.listId === "string" && labels.get(rule.listId);
+    if (!list) return "List unavailable on this page";
+    return rule.member ? `On list ${list}` : `Outside list ${list}`;
+  }
+  return groupSummary(group.ir_json);
 }
 
 // The native picker and the review text both collapse whitespace.

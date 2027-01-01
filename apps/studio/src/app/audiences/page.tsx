@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Users, TriangleAlert } from "lucide-react";
 import { PageActions } from "@archwayai/ui/frame";
 import { MoreActions } from "../../components/MoreActions.tsx";
 import {
   Badge,
+  Button,
   DataTable,
   Disclosure,
   EmptyState,
@@ -19,15 +20,21 @@ import {
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { eventLabel, formatCalendarDate, formatCount, formatTimestamp } from "../../lib/format.ts";
-import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../../lib/types.ts";
+import type { AudienceRecord, StaticListRecord } from "../../lib/types.ts";
+import { createAudienceCatalog, initialCatalog } from "../../lib/audience-catalog.ts";
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
-import { editableGroup, groupActionId, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
+import { canLoadListName, editableGroup, groupActionId, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
 import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
 export default function AudiencesPage() {
+  const { activeWorkspaceId } = useStudio();
+  return <WorkspaceAudiences key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} />;
+}
+
+function WorkspaceAudiences() {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
   const [editing, setEditing] = useState<{ group: GroupEdit; label: string; epoch: number } | null>(null);
@@ -40,26 +47,32 @@ export default function AudiencesPage() {
   const [activeTab, setActiveTab] = useState("audiences");
   const syncs = useCohortSyncs();
   const syncCount = syncs.error || syncs.data?.cdpDisabled ? undefined : syncs.data?.syncs.length;
-  const [data, setData] = useState<AudiencesResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadAudiences = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchJson<AudiencesResponse>("/api/studio/audiences");
-      setData(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load audiences.");
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchJson]);
+  const [catalog, setCatalog] = useState(initialCatalog);
+  const { data, loading, error } = catalog;
+  const keyboardPage = useRef<{
+    section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
+  } | null>(null);
+  const { reload: loadAudiences, more, cancel } = useMemo(
+    () => createAudienceCatalog(fetchJson, setCatalog), [fetchJson],
+  );
 
   useEffect(() => {
     void loadAudiences();
-  }, [loadAudiences]);
+    return cancel;
+  }, [loadAudiences, cancel]);
+
+  // Focus the first appended row, or the rule that replaced an inline list button.
+  useEffect(() => {
+    const pending = keyboardPage.current;
+    if (!pending) return;
+    const { section, tab, button, target } = pending;
+    if (tab === activeTab && catalog[section] === "loading") return;
+    keyboardPage.current = null;
+    if (tab !== activeTab || catalog[section] !== "idle" || loading) return;
+    if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) {
+      target()?.focus();
+    }
+  }, [activeTab, catalog, loading]);
 
   const exportCsv = async (kind: "audience_id" | "list_id", id: string) => {
     setExportingId(id);
@@ -111,6 +124,63 @@ export default function AudiencesPage() {
   const listNames = catalogLabels(lists, list => list.list_id);
   const groupLabel = (group: AudienceRecord) => groupNames.get(group.audience_id) ?? group.name;
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
+  const describeGroup = (group: AudienceRecord) => {
+    if (!canLoadListName(group, listNames, !!data?.lists_next_cursor)) return groupDescription(group, lists, listNames);
+    const busy = catalog.lists === "loading";
+    const failed = catalog.lists === "failed";
+    const action = busy ? "Loading more lists…" : failed ? "Try again" : "Load more lists";
+    return (
+      <>
+        {failed ? "Could not load lists. " : "List not loaded. "}
+        <button type="button" className="min-h-6 cursor-pointer font-medium text-ds-foreground underline underline-offset-2"
+          aria-label={`${action} for ${groupLabel(group)}`} disabled={loading} aria-busy={busy} aria-disabled={busy || loading}
+          onClick={event => {
+            if (busy || loading) return;
+            const button = event.currentTarget;
+            const summary = button.parentElement;
+            if (event.detail === 0) keyboardPage.current = {
+              section: "lists", tab: activeTab, button, target: () => button.isConnected ? button : summary,
+            };
+            void more("lists");
+          }}>
+          {action}
+        </button>
+      </>
+    );
+  };
+
+  const loadMore = (section: "audiences" | "lists") => {
+    const label = section === "audiences" ? "groups" : "lists";
+    const busy = catalog[section] === "loading";
+    const count = data?.[section].length;
+    const hasMore = data?.[`${section}_next_cursor`];
+    return (
+      <>
+        <div role="status" className="sr-only">
+          {busy ? `Loading more ${label}…` : count ? `${formatCount(count)} ${label} shown.` : ""}
+        </div>
+        {hasMore && (
+          <div className="mt-4 flex flex-col items-center gap-2">
+            <ErrorAlert message={catalog[section] === "failed" ? `Could not load more ${label}. Try again.` : null} />
+            <Button type="button" variant="secondary" className="w-full sm:w-auto"
+              disabled={loading} aria-busy={busy} aria-disabled={busy || loading}
+              onClick={event => {
+                if (busy || loading) return;
+                const button = event.currentTarget;
+                const panel = button.closest('[role="tabpanel"]');
+                if (event.detail === 0 && panel) keyboardPage.current = {
+                  section, tab: activeTab, button,
+                  target: () => panel.querySelectorAll<HTMLElement>("[data-catalog-name]")[count ?? 0],
+                };
+                void more(section);
+              }}>
+              {busy ? `Loading more ${label}…` : `Load more ${label}`}
+            </Button>
+          </div>
+        )}
+      </>
+    );
+  };
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
@@ -118,8 +188,8 @@ export default function AudiencesPage() {
         <PageActions><MoreActions onRefresh={() => void loadAudiences()} refreshing={loading} /></PageActions>
       )}
       <TabsList variant="page">
-        <TabsTrigger value="audiences" count={data?.audiences.length}>Groups</TabsTrigger>
-        <TabsTrigger value="lists" count={data?.lists.length}>Lists</TabsTrigger>
+        <TabsTrigger value="audiences" count={data?.audiences_next_cursor ? `${data.audiences.length}+` : data?.audiences.length}>Groups</TabsTrigger>
+        <TabsTrigger value="lists" count={data?.lists_next_cursor ? `${data.lists.length}+` : data?.lists.length}>Lists</TabsTrigger>
         <TabsTrigger value="journeys" count={data?.journeysUnavailable ? undefined : data?.journeys.length}>Journeys</TabsTrigger>
         <TabsTrigger value="outbox" count={syncCount}>Syncs</TabsTrigger>
       </TabsList>
@@ -158,8 +228,8 @@ export default function AudiencesPage() {
           columns={[
             { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => (
               <>
-                <span className="font-medium">{groupLabel(group)}</span>
-                <span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists, listNames)}</span>
+                <span data-catalog-name tabIndex={-1} className="font-medium">{groupLabel(group)}</span>
+                <span tabIndex={-1} className="block text-[13px] leading-[18px] font-normal text-ds-muted">{describeGroup(group)}</span>
                 {group.name_conflict_off_page && (
                   <span className="block text-[13px] leading-[18px] font-normal">
                     A group on another page has a similar name. Editing and CSV export are unavailable.
@@ -187,6 +257,7 @@ export default function AudiencesPage() {
             );
           }} : {})}
         />
+        {loadMore("audiences")}
       </TabsContent>
 
       <TabsContent value="lists" className="m-0">
@@ -199,13 +270,16 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(list) => list.list_id}
           columns={[
-            { id: "name", label: "List", phone: "primary", cell: (list) => listNames.get(list.list_id) ?? list.name },
+            { id: "name", label: "List", phone: "primary", cell: (list) => (
+              <span data-catalog-name tabIndex={-1}>{listNames.get(list.list_id) ?? list.name}</span>
+            ) },
             { id: "purpose", label: "What it is for", phone: "secondary", cell: (list) => list.description || "—" },
             { id: "people", label: "People", phone: "secondary", align: "right", cell: () => "—" },
             { id: "updated", label: "Updated", phone: "value", align: "right", cell: (list) => formatCalendarDate(list.updated_at, false) },
           ]}
           {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, listNames.get(list.list_id) ?? list.name) } : {})}
         />
+        {loadMore("lists")}
       </TabsContent>
 
       <TabsContent value="journeys" className="grid min-w-0 gap-5">
