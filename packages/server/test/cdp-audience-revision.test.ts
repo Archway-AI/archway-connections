@@ -230,7 +230,7 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await api("GET", row.path)).json.revision, row.revision);
   });
 
-  it("protects an enabled sync when a governed list matches exactly the same people as an exportable rule", async () => {
+  it("protects active and paused syncs when a governed list matches exactly the same people as an exportable rule", async () => {
     const { slug } = await seedWorkspace(t, { slug: "governed" });
     const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
     const field = (name: string, valueType = "string") => ({
@@ -305,9 +305,25 @@ describe("Reviewed changes to saved audience definitions", () => {
     }
     assert.deepEqual((await call("GET", path)).json, original);
     assert.deepEqual((await call("GET", "/cohort-outbox")).json, outbox);
+
+    // A list-only editor could not restore the country rule after a reload.
+    const syncPath = "/audience-syncs/" + sync.json.sync_id;
+    const paused = await call("PATCH", syncPath, { enabled: false });
+    assert.equal(paused.status, 200, paused.text);
+    const pending = (await call("GET", "/cohort-outbox")).json;
+    for (const request of [proposal, { ...proposal, action: "apply", preview_id: preview.json.preview_id }]) {
+      const blocked = await call("PATCH", path, request);
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "sync_incompatible");
+    }
+    assert.deepEqual((await call("GET", path)).json, original);
+    assert.deepEqual((await call("GET", "/cohort-outbox")).json, pending);
+    const resumed = await call("PATCH", syncPath, { enabled: true });
+    assert.equal(resumed.status, 200, resumed.text);
+    assert.equal(resumed.json.enabled, true);
   });
 
-  it("binds an enabled sync two references downstream and ignores disabled and unrelated syncs", async () => {
+  it("protects a paused sync two references downstream and counts it only after activation", async () => {
     const { slug } = await seedWorkspace(t, { slug: "indirect" });
     const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
     const profile = await call("POST", "/profiles", { attributes: { country: "US", first_name: "Ada" } });
@@ -332,7 +348,6 @@ describe("Reviewed changes to saved audience definitions", () => {
     const base = await saveRule("Domestic", ir.root);
     const middle = await saveRule("Reference", { kind: "audience_ref", audienceId: base.toUpperCase(), member: true });
     const end = await saveRule("Downstream", { kind: "audience_ref", audienceId: middle, member: true });
-    const syncId = await createSync(end, false);
     await createSync(await saveRule("Independent", ir.root), true);
     const path = "/audiences/" + base;
     const original = (await call("GET", path)).json;
@@ -342,8 +357,16 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal(preview.status, 200, preview.text);
     const { before_count, after_count, added, removed, active_syncs } = preview.json;
     assert.deepEqual([before_count, after_count, added, removed, active_syncs], [1, 1, 0, 0, 0]);
+    const syncId = await createSync(end, false);
+    for (const request of [proposal, { ...proposal, action: "apply", preview_id: preview.json.preview_id }]) {
+      const blocked = await call("PATCH", path, request);
+      assert.equal(blocked.status, 409, blocked.text);
+      assert.equal(blocked.json.error, "sync_incompatible");
+    }
+    assert.deepEqual((await call("GET", path)).json, original);
     const earlier = await call("PATCH", path, safe);
     assert.equal(earlier.status, 200, earlier.text);
+    assert.equal(earlier.json.active_syncs, 0);
     const enabled = await call("PATCH", "/audience-syncs/" + syncId, { enabled: true });
     assert.equal(enabled.status, 200, enabled.text);
     for (const request of [proposal, { ...proposal, action: "apply", preview_id: preview.json.preview_id }]) {

@@ -191,7 +191,7 @@ describe("Group review", () => {
   });
 
   for (const [code, message] of [
-    ["sync_incompatible", /active sync.*unchanged.*reload groups/i],
+    ["sync_incompatible", /active or paused sync.*unchanged.*reload groups/i],
     ["revision_conflict", /group changed or the workspace is busy.*reload groups.*review/i],
   ] as const) {
     it(`explains ${code} during preview and save without retrying`, async () => {

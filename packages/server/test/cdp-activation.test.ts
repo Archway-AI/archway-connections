@@ -359,7 +359,12 @@ it("rechecks export permission when resuming a sync after a paused audience edit
   };
   const paused = await f.api("PATCH", f.path, { enabled: false });
   assert.equal(paused.status, 200, paused.text);
-  await revise({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
+  // Simulate a legacy writer that does not use the reviewed editor.
+  const replaced = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: original.name,
+    ir: { ...original.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  });
+  assert.equal(replaced.status, 201, replaced.text);
   const refused = await f.api("PATCH", f.path, { enabled: true, name: "Must not change" });
   assert.equal(refused.status, 400, refused.text);
   assert.equal(refused.json.error, "audience_disallowed");

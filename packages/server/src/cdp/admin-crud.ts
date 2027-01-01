@@ -1055,19 +1055,19 @@ export function mountAdminCdpCrudRoutes(
         });
         const before = compile(prior.data);
         const after = compile(ir);
-        const enabled = await client.query<{ id: string; audience_id: string }>(
-          `SELECT s.id, s.audience_id FROM cdp_audience_syncs s
+        const consumers = await client.query<{ id: string; audience_id: string; enabled: boolean }>(
+          `SELECT s.id, s.audience_id, s.enabled FROM cdp_audience_syncs s
            JOIN cdp_audiences a USING (workspace_id, audience_id)
-           WHERE s.workspace_id=$1 AND s.enabled AND
+           WHERE s.workspace_id=$1 AND
              (s.audience_id=$2 OR (a.graph_usable AND a.ir_json @? '$.root.** ? (@.kind == "audience_ref")'))
            ORDER BY s.id`, [w.id, id],
         );
         // As editable rules cannot reference other audiences, plan the proposal on its own.
         const proposal = { audience_id: id, name: input.name, ir_json: ir };
-        const exportable = !enabled.rows.length ||
+        const exportable = !consumers.rows.length ||
           !!planWorkspaceAudiences([proposal], graph, w.id, nowIso, "external_sync")[0]?.compiled;
         const affected = new Set([id]);
-        if (enabled.rows.some(sync => sync.audience_id !== id)) {
+        if (consumers.rows.some(sync => sync.audience_id !== id)) {
           // Removing this rule from the export plan identifies its downstream syncs.
           // Use the proposal to include resumed syncs, or the saved rule to detect losses.
           const others = await client.query<SavedAudienceRow>(
@@ -1081,12 +1081,15 @@ export function mountAdminCdpCrudRoutes(
           const target = exportable ? proposal : { ...proposal, ir_json: prior.data };
           const withTarget = permitted([...others.rows, target]);
           const independent = permitted(others.rows);
-          for (const { audience_id } of enabled.rows) {
+          for (const { audience_id } of consumers.rows) {
             if (withTarget.has(audience_id) && !independent.has(audience_id)) affected.add(audience_id);
           }
         }
-        const syncs = enabled.rows.filter(sync => affected.has(sync.audience_id)).map(({ id }) => ({ id }));
-        if (syncs.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
+        // Pausing must not allow a rule edit that makes the sync impossible to resume.
+        // Only active syncs can act on this edit and belong in the reviewed count.
+        const linked = consumers.rows.filter(sync => affected.has(sync.audience_id));
+        if (linked.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
+        const syncs = linked.filter(sync => sync.enabled).map(({ id }) => ({ id }));
         if (apply && syncs.length) {
           // Sync creation and activation use the workspace lock. Pause and deletion take
           // row locks, so pin only the affected syncs until the reviewed write commits.

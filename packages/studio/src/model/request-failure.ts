@@ -231,7 +231,7 @@ export function requestFailure(code: string, detail?: string, status?: number): 
     case "journey_changed": return "The saved version or linked data has changed. Refresh and review your edits.";
     case "journey_conflict": return "The saved version or linked data has changed. Refresh and review your edits.";
     case "journey_version_not_found": return "The journey version could not be found. Refresh and check your selection.";
-    case "sync_incompatible": return "An active sync cannot use this rule. Your group is unchanged. Reload groups and choose a rule that can be shared.";
+    case "sync_incompatible": return "An active or paused sync cannot use this rule. Your group is unchanged. Reload groups and choose a rule that can be shared.";
     case "list_changed": return "A list changed, is missing or looks like another list. Check the names and reload groups before editing.";
     case "list_not_found": return "The list could not be found. Refresh and check your selection.";
     case "member_not_found": return "The member could not be found. Refresh and check your selection.";
