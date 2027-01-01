@@ -1088,11 +1088,13 @@ export function mountAdminCdpCrudRoutes(
         });
         const before = compile(prior.data);
         const after = compile(ir);
+        // The next materialization replans every definition, including temporarily
+        // unusable dependents whose referenced group has just been restored.
         const consumers = await client.query<{ id: string; audience_id: string; enabled: boolean }>(
           `SELECT s.id, s.audience_id, s.enabled FROM cdp_audience_syncs s
            JOIN cdp_audiences a USING (workspace_id, audience_id)
            WHERE s.workspace_id=$1 AND
-             (s.audience_id=$2 OR (a.graph_usable AND a.ir_json @? '$.root.** ? (@.kind == "audience_ref")'))
+             (s.audience_id=$2 OR a.ir_json @? '$.root.** ? (@.kind == "audience_ref")')
            ORDER BY s.id`, [w.id, id],
         );
         // As editable rules cannot reference other audiences, plan the proposal on its own.
@@ -1104,7 +1106,7 @@ export function mountAdminCdpCrudRoutes(
           // Removing this rule from the export plan identifies its downstream syncs.
           // Use the proposal to include resumed syncs, or the saved rule to detect losses.
           const others = await client.query<SavedAudienceRow>(
-            "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND graph_usable AND audience_id<>$2",
+            "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND audience_id<>$2",
             [w.id, id],
           );
           const permitted = (rows: SavedAudienceRow[]) => new Set(

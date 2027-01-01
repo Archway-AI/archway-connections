@@ -479,6 +479,53 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.deepEqual((await call("GET", path)).json, latest);
   });
 
+  it("reviews the syncs the next rebuild can restore, including a paused consumer", async () => {
+    const { slug } = await seedWorkspace(t, { slug: "restored-parent" });
+    const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+    const base = randomUUID();
+    const path = "/audiences/" + base;
+    const property = (key: string, value: string) => ({
+      ...rules(""), root: { kind: "group", op: "and", children: [{ kind: "property", property: key, op: "eq", value }] },
+    });
+    const restore = async () => {
+      const r = await call("POST", "/audiences", { audience_id: base, name: "Domestic", ir: property("country", "US") });
+      assert.equal(r.status, 201, r.text);
+    };
+    await restore();
+    const derived = await call("POST", "/audiences", {
+      name: "Derived", ir: { ...rules(""), root: { kind: "audience_ref", audienceId: base, member: true } },
+    });
+    assert.equal(derived.status, 201, derived.text);
+    const consumer = derived.json.audience_id;
+    const sync = await call("POST", "/audience-syncs", {
+      name: "Derived sync", audience_id: consumer, destination_type: "signed_webhook",
+      config: { url: "https://sync.example.test/diff" }, credentials: { secret: randomUUID() },
+    });
+    assert.equal(sync.status, 201, sync.text);
+    assert.equal((await call("DELETE", path)).status, 200);
+    assert.equal((await call("POST", "/materialize", { emit_cohort_events: true })).status, 200);
+    await restore();
+    assert.equal((await call("GET", "/audiences/" + consumer)).json.graph_usable, false);
+    const original = (await call("GET", path)).json;
+    const request = { action: "preview", name: "Domestic", expected_revision: original.revision, ir: property("country", "CA") };
+    const preview = await call("PATCH", path, request);
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.active_syncs, 1);
+    const apply = { ...request, action: "apply", preview_id: preview.json.preview_id };
+    const incompatible = { ...request, ir: property("first_name", "Ada") };
+    assert.equal((await call("PATCH", path, incompatible)).json.error, "sync_incompatible");
+    assert.equal((await call("PATCH", "/audience-syncs/" + sync.json.sync_id, { enabled: false })).status, 200);
+    assert.equal((await call("PATCH", path, apply)).json.error, "review_changed");
+    assert.equal((await call("PATCH", path, incompatible)).json.error, "sync_incompatible");
+    assert.deepEqual((await call("GET", path)).json, original);
+    const fresh = await call("PATCH", path, request);
+    assert.equal(fresh.json.active_syncs, 0);
+    assert.equal((await call("PATCH", path, { ...apply, preview_id: fresh.json.preview_id })).status, 200);
+    assert.equal((await call("POST", "/materialize", { emit_cohort_events: true })).status, 200);
+    assert.equal((await call("GET", "/audiences/" + consumer)).json.graph_usable, true);
+    assert.equal((await call("PATCH", "/audience-syncs/" + sync.json.sync_id, { enabled: true })).status, 200);
+  });
+
   it("preserves an unknown stored policy even when the caller supplies its latest revision", async () => {
     const row = await save(randomUUID());
     await t.db.$client.query(
