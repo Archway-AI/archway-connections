@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { LIST_LABEL_HIDDEN, LIST_LABEL_SPACES } from "../../../packages/cdp/src/list-label.ts";
 import { POSTGRES_CAPABILITIES } from "../../../packages/cdp/src/audience-ir.ts";
 import { advanceGroupEdit, ambiguousNames, editableGroup, groupDescription, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
 import type { AudienceRecord } from "../src/lib/types.ts";
@@ -116,8 +117,34 @@ describe("Group review", () => {
     }
   });
 
+  it("keeps the portable SQL label classes aligned with Unicode", () => {
+    const hidden = new RegExp(LIST_LABEL_HIDDEN, "u");
+    const space = new RegExp(LIST_LABEL_SPACES, "u");
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      const char = String.fromCodePoint(cp);
+      if (hidden.test(char) !== /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(char) ||
+          space.test(char) !== /\p{White_Space}/u.test(char)) {
+        assert.fail("Review the portable label classes at U+" + cp.toString(16));
+      }
+    }
+  });
+
+  it("distinguishes hidden tags and combining sequences in group names and blocks them in lists", () => {
+    for (const [left, right] of [
+      ["Buyers 🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", "Buyers 🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}"],
+      ["Café", "Cafe\u034f\u0301"],
+      ["VIP", "V\u3164IP"],
+      ["VIP Group", "VIP\u0085Group"],
+    ] as const) {
+      const rows = [{ name: left }, { name: right }];
+      assert.deepEqual(ambiguousNames(rows), new Set([left, right]));
+      const labels = catalogLabels(rows, row => row.name);
+      assert.notEqual(labels.get(left)?.normalize(), labels.get(right)?.normalize());
+    }
+  });
+
   it("blocks both sides of a visually ambiguous list choice before preview", async () => {
-    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers", "Spr\u00ading buyers", "Spring bu\u034fyers", "Spring\ufe0f buyers", "Spring\u{e0100} buyers"]) {
+    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers", "Spr\u00ading buyers", "Spring bu\u034fyers", "Spring\ufe0f buyers", "Spring\u{e0100} buyers", "Spring\u{e0067} buyers"]) {
       const a = { ...list, name: "Spring buyers" };
       const b = { ...list, list_id: "list-b", name: lookalike };
       const lists = [a, b, { ...list, list_id: "other" }];

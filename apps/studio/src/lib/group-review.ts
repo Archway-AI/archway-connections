@@ -79,7 +79,7 @@ export function sameGroupRule(a: Rule, b: Rule): boolean {
 export function reviewLiteral(value: string): string {
   const escape = (char: string) =>
     char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join("");
-  let quoted = JSON.stringify(value).replace(/[␣\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/gu, escape);
+  let quoted = JSON.stringify(value).replace(/[␣\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/gu, escape);
   // Different spellings can address different groups. Only mark the affected graphemes.
   if (quoted.normalize("NFKC") !== quoted) {
     const segments = new Intl.Segmenter("und", { granularity: "grapheme" }).segment(quoted);

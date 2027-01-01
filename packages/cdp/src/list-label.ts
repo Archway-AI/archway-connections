@@ -1,14 +1,25 @@
-// Shared by the list picker and PostgreSQL translate(). Keep stored names and IDs intact.
-// Include soft hyphens, format and directional controls, joiners and variation selectors.
-export const LIST_LABEL_IGNORABLES = "\u00ad\u034f\u061c\u180b\u180c\u180d\u180e\u180f" +
-  "\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e" +
-  "\u2060\u2061\u2062\u2063\u2064\u2065\u2066\u2067\u2068\u2069\u206a\u206b\u206c\u206d\u206e\u206f" +
-  "\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff" +
-  // Supplementary variation selectors can be invisible without a supporting font.
-  Array.from({ length: 240 }, (_, index) => String.fromCodePoint(0xe0100 + index)).join("");
-const ignorable = new Set(LIST_LABEL_IGNORABLES);
+// Pin Unicode 17 Format + Default_Ignorable_Code_Point across runtimes. Use
+// literal ranges so PostgreSQL and JS share a compact character class, even
+// for supplementary tags and selectors. Neither expression changes stored names.
+function characterClass(ranges: readonly (number | [number, number])[]) {
+  return "[" + ranges.map(range => typeof range === "number" ? String.fromCodePoint(range)
+    : String.fromCodePoint(range[0]) + "-" + String.fromCodePoint(range[1])).join("") + "]";
+}
+
+export const LIST_LABEL_HIDDEN = characterClass([
+  0xad, 0x34f, [0x600, 0x605], 0x61c, 0x6dd, 0x70f, [0x890, 0x891], 0x8e2,
+  [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f],
+  [0x202a, 0x202e], [0x2060, 0x206f], 0x3164, [0xfe00, 0xfe0f], 0xfeff, 0xffa0,
+  [0xfff0, 0xfffb], 0x110bd, 0x110cd, [0x13430, 0x1343f], [0x1bca0, 0x1bca3],
+  [0x1d173, 0x1d17a], [0xe0000, 0xe0fff],
+]);
+export const LIST_LABEL_SPACES = characterClass([
+  [9, 13], 32, 0x85, 0xa0, 0x1680, [0x2000, 0x200a], 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+]) + "+";
+const hidden = new RegExp(LIST_LABEL_HIDDEN, "gu");
+const spaces = new RegExp(LIST_LABEL_SPACES, "gu");
 
 export function listLabelKey(name: string): string {
-  const visible = Array.from(name.normalize("NFKC")).filter(char => !ignorable.has(char));
-  return visible.join("").replace(/\s+/gu, " ").trim();
+  // Invisible characters can separate a base letter from its combining mark.
+  return name.replace(hidden, "").normalize("NFKC").replace(spaces, " ").trim();
 }

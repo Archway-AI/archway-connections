@@ -306,10 +306,12 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await catalog("")).audiences[0].name_conflict_off_page, undefined);
   });
 
-  for (const [variant, label] of [["spacing", "Autumn  members"], ["soft hyphen", "Autu\u00admn members"], ["selector", "Autu\u{e0100}mn members"]] as const) {
+  for (const [variant, label] of [["spacing", "Autumn  members"], ["soft hyphen", "Autu\u00admn members"], ["selector", "Autu\u{e0100}mn members"],
+    ["tags", "Autu\u{e0067}mn members"], ["composed", "Cafe\u034f\u0301"]] as const) {
     it(`blocks a ${variant} collision beyond the first catalog page on preview and apply`, async () => {
       const { workspaceId, slug } = await seedWorkspace(t, { slug: "later-" + variant.replace(" ", "-") });
       const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+      const twin = variant === "composed" ? "Café" : "Autumn members";
       const chosen = await createList(label, slug);
       const created = await call("POST", "/audiences", { name: "Autumn", ir: rules(randomUUID()) });
       assert.equal(created.status, 201, created.text);
@@ -320,19 +322,19 @@ describe("Reviewed changes to saved audience definitions", () => {
         ir: listRules(chosen.list_id), expected_lists: [chosen],
       };
       const foreign = await seedWorkspace(t, { slug: "foreign-" + variant.replace(" ", "-") });
-      await createList("Autumn members", foreign.slug);
+      await createList(twin, foreign.slug);
       const review = await call("PATCH", row.path, proposal);
       assert.equal(review.status, 200);
       await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
-        SELECT $1, gen_random_uuid(), CASE WHEN i=201 THEN 'Autumn members' ELSE 'Filler ' || i END,
+        SELECT $1, gen_random_uuid(), CASE WHEN i=201 THEN $2 ELSE 'Filler ' || i END,
           now(), '2025-12-01'::timestamptz - i * interval '1 second'
-        FROM generate_series(1,201) i`, [workspaceId]);
+        FROM generate_series(1,201) i`, [workspaceId, twin]);
       const first = (await call("GET", "/lists")).json;
       assert.equal(first.lists.length, 200);
       assert.ok(first.lists.some((item: { name: string }) => item.name === chosen.name));
-      assert.ok(!first.lists.some((item: { name: string }) => item.name === "Autumn members"));
+      assert.ok(!first.lists.some((item: { name: string }) => item.name === twin));
       const second = (await call("GET", "/lists?cursor=" + first.next_cursor)).json;
-      assert.ok(second.lists.some((item: { name: string }) => item.name === "Autumn members"));
+      assert.ok(second.lists.some((item: { name: string }) => item.name === twin));
       for (const request of [proposal, { ...proposal, action: "apply", preview_id: review.json.preview_id }]) {
         const stale = await call("PATCH", row.path, request);
         assert.equal(stale.status, 409);

@@ -12,7 +12,8 @@ import {
   filterRowByPrivacy,
   filterTraitsByPrivacy,
   JourneyGraphSchema,
-  LIST_LABEL_IGNORABLES,
+  LIST_LABEL_HIDDEN,
+  LIST_LABEL_SPACES,
   listLabelKey,
   PostgresJourneyRunner,
   PostgresWarehouseDriver,
@@ -805,8 +806,8 @@ export function mountAdminCdpCrudRoutes(
       const ids = visible.map(row => row.audience_id);
       const matches = await deps.db.execute<{ label: string }>(sql`
         SELECT DISTINCT label FROM (
-          SELECT btrim(regexp_replace(translate(normalize(name, NFKC), ${LIST_LABEL_IGNORABLES}, ''),
-            '[[:space:]]+', ' ', 'g')) AS label
+          SELECT btrim(regexp_replace(normalize(regexp_replace(name COLLATE "C", ${LIST_LABEL_HIDDEN}, '', 'g'), NFKC),
+            ${LIST_LABEL_SPACES}, ' ', 'g')) AS label
           FROM cdp_audiences WHERE workspace_id=${workspaceId}::uuid
             AND NOT (audience_id = ANY(${sql.param(ids)}::uuid[]))
         ) others WHERE label = ANY(${sql.param(keys)}::text[])`);
@@ -1088,8 +1089,8 @@ export function mountAdminCdpCrudRoutes(
           }
           const lists = await client.query<{ list_id: string; name: string }>(
             `SELECT list_id, name FROM cdp_lists WHERE workspace_id=$1 AND
-               btrim(regexp_replace(translate(normalize(name, NFKC), $3, ''), '[[:space:]]+', ' ', 'g')) = ANY($2::text[])
-             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, LIST_LABEL_IGNORABLES],
+               btrim(regexp_replace(normalize(regexp_replace(name COLLATE "C", $3, '', 'g'), NFKC), $4, ' ', 'g')) = ANY($2::text[])
+             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, LIST_LABEL_HIDDEN, LIST_LABEL_SPACES],
           );
           if (lists.rows.length !== ids.size || lists.rows.some(list => expectedNames[list.list_id] !== list.name)) {
             return c.json({ error: "list_changed" }, 409);
