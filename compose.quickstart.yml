@@ -29,7 +29,7 @@ services:
     volumes:
       - quickstart-pg-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U connections -d connections"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U connections -d connections"]
       interval: 3s
       timeout: 3s
       retries: 20
