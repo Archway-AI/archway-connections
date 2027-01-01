@@ -139,7 +139,7 @@ export function expectedPrivilegeContract(profile, distinct = false, schemaSql =
     const admin = administrators.includes(name);
     const direct = definer || helpers.includes(name);
     let config = null;
-    if (definer) config = ['search_path=pg_catalog'];
+    if (definer) config = ['search_path=pg_catalog, pg_temp'];
     if (['archway_workspace_id', 'archway_is_system_scope'].includes(name)) config = ['search_path=pg_catalog, pg_temp'];
     if (admin && name !== 'archway_force_workspace_rls') config = ['search_path=pg_catalog, pg_temp'];
     result.routines.push({

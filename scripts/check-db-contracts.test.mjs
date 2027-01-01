@@ -32,7 +32,7 @@ function writeSyntheticRepo(name, overrides = {}) {
     ].join("\n"),
     "packages/server/migrations/0047_rls.sql": [
       "CREATE OR REPLACE FUNCTION public.archway_lookup_workspace(p_ref text)",
-      "RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RETURN p_ref; END; $$;",
+      "RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ BEGIN RETURN p_ref; END; $$;",
       "REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM PUBLIC;",
     ].join("\n"),
     "packages/server/migrations/meta/_journal.json": JSON.stringify({
@@ -48,7 +48,7 @@ function writeSyntheticRepo(name, overrides = {}) {
     "packages/server/db/schema.sql": [
       "CREATE FUNCTION public.archway_lookup_workspace(p_ref text) RETURNS text",
       "    LANGUAGE plpgsql SECURITY DEFINER",
-      "    SET search_path TO 'pg_catalog'",
+      "    SET search_path TO 'pg_catalog', 'pg_temp'",
       "    AS $$ BEGIN RETURN p_ref; END; $$;",
       "CREATE TABLE public.workspaces (",
       "    id uuid NOT NULL",
@@ -111,7 +111,7 @@ describe("zero-Postgres static DB contract checker", () => {
     assert.match(res.stderr, /Duplicate 4-digit core migration prefix 0047/);
   });
 
-  it("rejects SECURITY DEFINER functions missing search_path=pg_catalog, PUBLIC revoke, or setup-app-role.sql entry", () => {
+  it("rejects SECURITY DEFINER functions missing search_path, PUBLIC revoke, or setup-app-role.sql entry", () => {
     const dir = writeSyntheticRepo("bad-definer", {
       "packages/server/migrations/0047_rls.sql": [
         "CREATE OR REPLACE FUNCTION public.archway_lookup_secret(p_ref text)",
@@ -120,16 +120,132 @@ describe("zero-Postgres static DB contract checker", () => {
     });
     const res = spawnSync(process.execPath, [CHECK_SCRIPT, "--root", dir], { encoding: "utf8" });
     assert.equal(res.status, 1);
-    assert.match(res.stderr, /archway_lookup_secret.*SET search_path = pg_catalog/);
+    assert.match(res.stderr, /archway_lookup_secret.*SET search_path = pg_catalog, pg_temp/);
     assert.match(res.stderr, /archway_lookup_secret.*REVOKE ALL ON FUNCTION/);
     assert.match(res.stderr, /drifted from migrations/);
+  });
+
+  it("rejects SECURITY DEFINER functions that omit pg_temp or do not place pg_temp last", () => {
+    const cases = [
+      {
+        name: "schema-missing-pg-temp",
+        migrationSearchPath: "pg_catalog, pg_temp",
+        schemaSearchPath: "'pg_catalog'",
+      },
+      {
+        name: "schema-pg-temp-first",
+        migrationSearchPath: "pg_catalog, pg_temp",
+        schemaSearchPath: "'pg_temp', 'pg_catalog'",
+      },
+      {
+        name: "schema-single-quoted-list",
+        migrationSearchPath: "pg_catalog, pg_temp",
+        schemaSearchPath: "'pg_catalog, pg_temp'",
+      },
+      {
+        name: "migration-0050-missing-pg-temp",
+        migration0050: [
+          "CREATE OR REPLACE FUNCTION public.archway_lookup_workspace(p_ref text)",
+          "RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RETURN p_ref; END; $$;",
+          "REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM PUBLIC;",
+        ].join("\n"),
+        schemaSearchPath: "'pg_catalog', 'pg_temp'",
+      },
+      {
+        name: "migration-0050-alter-drops-pg-temp",
+        migration0050: "ALTER FUNCTION public.archway_lookup_workspace(text) SET search_path = pg_catalog;\n",
+        schemaSearchPath: "'pg_catalog', 'pg_temp'",
+      },
+      {
+        name: "migration-0050-reset-search-path",
+        migration0050: "ALTER FUNCTION public.archway_lookup_workspace(text) RESET search_path;\n",
+        schemaSearchPath: "'pg_catalog', 'pg_temp'",
+      },
+      {
+        name: "legacy-migration-unhardened",
+        migrationSearchPath: "pg_catalog",
+        schemaSearchPath: "'pg_catalog', 'pg_temp'",
+      },
+    ];
+
+    for (const tc of cases) {
+      const overrides = {
+        "packages/server/migrations/0047_rls.sql": [
+          "CREATE OR REPLACE FUNCTION public.archway_lookup_workspace(p_ref text)",
+          `RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = ${tc.migrationSearchPath ?? "pg_catalog, pg_temp"} AS $$ BEGIN RETURN p_ref; END; $$;`,
+          "REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM PUBLIC;",
+        ].join("\n"),
+        "packages/server/db/schema.sql": [
+          "CREATE FUNCTION public.archway_lookup_workspace(p_ref text) RETURNS text",
+          "    LANGUAGE plpgsql SECURITY DEFINER",
+          `    SET search_path TO ${tc.schemaSearchPath}`,
+          "    AS $$ BEGIN RETURN p_ref; END; $$;",
+          "CREATE TABLE public.workspaces (id uuid NOT NULL);",
+          "COMMENT ON TABLE public.workspaces IS 'Root multi-tenant workspace boundary table.';",
+          "ALTER TABLE public.workspaces ENABLE ROW LEVEL SECURITY;",
+          "ALTER TABLE public.workspaces FORCE ROW LEVEL SECURITY;",
+          "CREATE POLICY archway_workspace_isolation ON public.workspaces USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))));",
+          "CREATE TABLE public.cdp_profiles (id uuid NOT NULL);",
+          "COMMENT ON TABLE public.cdp_profiles IS 'Composable CDP resolved customer profiles.';",
+          "ALTER TABLE public.cdp_profiles ENABLE ROW LEVEL SECURITY;",
+          "ALTER TABLE public.cdp_profiles FORCE ROW LEVEL SECURITY;",
+          "CREATE POLICY archway_workspace_isolation ON public.cdp_profiles USING ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (id = ( SELECT public.archway_workspace_id() AS archway_workspace_id)))) WITH CHECK ((( SELECT public.archway_is_system_scope() AS archway_is_system_scope) OR (id = ( SELECT public.archway_workspace_id() AS archway_workspace_id))));",
+          "CREATE VIEW public.consent_withdrawal_times WITH (security_invoker='true') AS SELECT 1;",
+        ].join("\n"),
+      };
+      if (tc.migration0050) {
+        overrides["packages/server/migrations/0050_change.sql"] = tc.migration0050;
+        overrides["packages/server/migrations/meta/_journal.json"] = JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          entries: [
+            { idx: 0, version: "7", when: 1000, tag: "0000_init", breakpoints: true },
+            { idx: 1, version: "7", when: 2000, tag: "0047_rls", breakpoints: true },
+            { idx: 2, version: "7", when: 3000, tag: "0050_change", breakpoints: true },
+          ],
+        });
+      }
+      const dir = writeSyntheticRepo(tc.name, overrides);
+      const res = spawnSync(process.execPath, [CHECK_SCRIPT, "--root", dir], { encoding: "utf8" });
+      assert.equal(res.status, 1, `${tc.name} must fail closed`);
+      assert.match(res.stderr, /pg_temp/, `${tc.name} stderr must name pg_temp requirement: ${res.stderr}`);
+    }
+  });
+
+  it("accepts a historical pre-0050 definer hardened by a forward 0050 ALTER FUNCTION migration", () => {
+    const dir = writeSyntheticRepo("forward-hardened", {
+      "packages/server/migrations/0047_rls.sql": [
+        "CREATE OR REPLACE FUNCTION public.archway_lookup_workspace(p_ref text)",
+        "RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN RETURN p_ref; END; $$;",
+        "REVOKE ALL ON FUNCTION public.archway_lookup_workspace(text) FROM PUBLIC;",
+      ].join("\n"),
+      "packages/server/migrations/0050_harden.sql":
+        "ALTER FUNCTION public.archway_lookup_workspace(text) SET search_path = pg_catalog, pg_temp;\n",
+      "packages/server/migrations/meta/_journal.json": JSON.stringify({
+        version: "7",
+        dialect: "postgresql",
+        entries: [
+          { idx: 0, version: "7", when: 1000, tag: "0000_init", breakpoints: true },
+          { idx: 1, version: "7", when: 2000, tag: "0047_rls", breakpoints: true },
+          { idx: 2, version: "7", when: 3000, tag: "0050_harden", breakpoints: true },
+        ],
+      }),
+    });
+    const res = spawnSync(process.execPath, [CHECK_SCRIPT, "--root", dir], { encoding: "utf8" });
+    const errors = res.stderr
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("- "));
+    const nonManifestErrors = errors.filter((line) => !line.includes("privileges-"));
+    assert.deepEqual(nonManifestErrors, []);
+    assert.ok(errors.length > 0, "expected synthetic empty privilege manifests to be reached without earlier DB errors");
   });
 
   it("rejects missing table comments, missing FORCE RLS, raw current_setting policy, and non-invoker views in schema.sql", () => {
     const dir = writeSyntheticRepo("bad-schema", {
       "packages/server/db/schema.sql": [
         "CREATE FUNCTION public.archway_lookup_workspace(p_ref text) RETURNS text",
-        "    LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$ BEGIN RETURN p_ref; END; $$;",
+        "    LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog', 'pg_temp' AS $$ BEGIN RETURN p_ref; END; $$;",
         "CREATE TABLE public.workspaces (",
         "    id uuid NOT NULL",
         ");",

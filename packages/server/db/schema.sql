@@ -446,7 +446,7 @@ $$;
 
 CREATE FUNCTION public.archway_create_workspace(p_slug text, p_name text, p_shop_domain text DEFAULT NULL::text) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -565,7 +565,7 @@ $$;
 
 CREATE FUNCTION public.archway_list_workspaces(p_ids uuid[] DEFAULT NULL::uuid[]) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -594,7 +594,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_engine_source_by_shop(p_shop_domain text) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -640,7 +640,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_link_domain_config(p_custom_domain text DEFAULT NULL::text, p_workspace_slug text DEFAULT NULL::text) RETURNS TABLE(workspace_id uuid, custom_domain text, brand_name text, apple_team_id text, apple_bundle_ids text[], apple_app_clip_ids text[], apple_paths text[], ios_app_store_url text, android_package_name text, android_sha256_fingerprints text[], default_fallback_url text, domain_verified_at timestamp with time zone, created_at timestamp with time zone, updated_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $_$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -695,7 +695,7 @@ $_$;
 
 CREATE FUNCTION public.archway_lookup_shopify_shop_workspace(p_shop_id text) RETURNS uuid
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   v_ws uuid;
@@ -727,7 +727,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_short_link(p_code text, p_host text DEFAULT NULL::text, p_shared_host text DEFAULT NULL::text, p_now timestamp with time zone DEFAULT now()) RETURNS TABLE(link_id uuid, link_workspace_id uuid, link_code text, link_target_url text, link_app_route text, link_ios_fallback_url text, link_android_fallback_url text, link_campaign_id text, link_utm_params jsonb, link_metadata jsonb, link_click_count bigint, link_expires_at timestamp with time zone, link_disabled_at timestamp with time zone, link_created_at timestamp with time zone, link_updated_at timestamp with time zone, cfg_workspace_id uuid, cfg_custom_domain text, cfg_brand_name text, cfg_apple_team_id text, cfg_apple_bundle_ids text[], cfg_apple_app_clip_ids text[], cfg_apple_paths text[], cfg_ios_app_store_url text, cfg_android_package_name text, cfg_android_sha256_fingerprints text[], cfg_default_fallback_url text, cfg_domain_verified_at timestamp with time zone, cfg_created_at timestamp with time zone, cfg_updated_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -780,7 +780,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_source_by_id(p_source_id uuid, p_kind text DEFAULT NULL::text) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -824,7 +824,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_source_by_key_hash(p_key_hash text, p_include_active_plan boolean DEFAULT false) RETURNS TABLE(id uuid, workspace_id uuid, kind text, name text, key_prefix text, key_hash text, hmac_secret_sealed text, default_consent_scope text, environment text, rate_limit_per_minute integer, disabled_at timestamp with time zone, created_at timestamp with time zone, plan_id uuid, plan_version integer, plan_mode text, plan_rules jsonb)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
 DECLARE
   prev_app_ws text := COALESCE(pg_catalog.current_setting('app.workspace_id', true), '');
@@ -875,7 +875,7 @@ $$;
 
 CREATE FUNCTION public.archway_lookup_workspace(p_ref text) RETURNS TABLE(id uuid, slug text, name text, shop_domain text, created_at timestamp with time zone)
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog'
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $_$
 DECLARE
   v_ref text;

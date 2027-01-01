@@ -22,6 +22,7 @@ const writers = "0048_canonical_scope_writers.sql";
 const priorSql = readFileSync(new URL("../migrations/0047_rls_helpers_and_worker_role.sql", import.meta.url), "utf8");
 const forwardSql = readFileSync(new URL("../migrations/0048_canonical_scope_writers.sql", import.meta.url), "utf8");
 const retirementSql = readFileSync(new URL("../migrations/0049_retire_legacy_guc_readers.sql", import.meta.url), "utf8");
+const hardenDefinerSql = readFileSync(new URL("../migrations/0050_harden_definer_search_path_pg_temp.sql", import.meta.url), "utf8");
 const snapshot = readFileSync(new URL("../db/schema.sql", import.meta.url), "utf8");
 
 const sqlState = (expected: string) => (error: unknown) =>
@@ -36,7 +37,7 @@ function through(t: TestContext, version: string) {
   return folder;
 }
 
-async function catalog(db: Fixture, retired = false) {
+async function catalog(db: Fixture, stage: "pre-0049" | "0049" | "latest" = "pre-0049") {
   const { rows } = await db.runtimePool.query<{ proname: string; prosrc: string; prosecdef: boolean; owned: boolean; proconfig: string[]; provolatile: string; proparallel: string }>(`
     SELECT proname, prosrc, prosecdef, proowner, proacl, proconfig, provolatile, proparallel, proisstrict, proleakproof,
            proowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS owned,
@@ -50,7 +51,11 @@ async function catalog(db: Fixture, retired = false) {
   assert.equal(rows.filter(r => r.prosecdef).length, 9);
   for (const row of rows) {
     assert.equal(row.owned, true);
-    assert.deepEqual(row.proconfig, [retired && !row.prosecdef ? "search_path=pg_catalog, pg_temp" : "search_path=pg_catalog"]);
+    const expectedSearchPath =
+      stage === "latest" || (stage === "0049" && !row.prosecdef)
+        ? "search_path=pg_catalog, pg_temp"
+        : "search_path=pg_catalog";
+    assert.deepEqual(row.proconfig, [expectedSearchPath]);
     assert.equal(row.provolatile, row.prosecdef ? "v" : "s");
     assert.equal(row.proparallel, row.prosecdef ? "u" : "r");
   }
@@ -59,7 +64,7 @@ async function catalog(db: Fixture, retired = false) {
 
 async function verifyLatest(db: Fixture) {
   await assertNoLegacy(db.runtimePool);
-  const rows = await catalog(db, true);
+  const rows = await catalog(db, "latest");
   for (const { proname, prosrc, prosecdef } of rows) {
     const start = snapshot.indexOf(`CREATE FUNCTION public.${proname}(`);
     assert.ok(start >= 0, proname);
@@ -98,7 +103,7 @@ it("C6 preserves all eleven routines through immediate, deferred and repeated CD
     await runStartupMigrations(db.runtimeDb, true);
     assert.deepEqual((await claims()).rows, before.rows);
     assert.deepEqual(await verifyLatest(db), initial);
-    await db.runtimePool.query(retirementSql);
+    await db.runtimePool.query(hardenDefinerSql);
     assert.deepEqual(await verifyLatest(db), initial);
   }
 });
@@ -176,7 +181,7 @@ it("C6 rolls back failed 0048 and 0049 upgrades and preserves data and scope on 
   await assert.rejects(runMigrations(db.runtimeDb, broken), sqlState("22012"));
   assert.deepEqual(await catalog(db), initial);
   await verifyPreserved();
-  assert.equal((await owner.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows[0].n, journal.entries.length - 2);
+  assert.equal((await owner.query("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations")).rows[0].n, journal.entries.length - 3);
   await runMigrations(db.runtimeDb, through(t, "0048"));
   const c5 = await catalog(db);
   assert.deepEqual(c5.filter(r => !r.prosecdef), initial.filter(r => !r.prosecdef));
@@ -187,13 +192,26 @@ it("C6 rolls back failed 0048 and 0049 upgrades and preserves data and scope on 
   await verifyPreserved();
   const ledger = async () => (await owner.query("SELECT * FROM drizzle.__drizzle_migrations ORDER BY id")).rows;
   const c5Ledger = await ledger();
-  assert.equal(c5Ledger.length, journal.entries.length - 1);
+  assert.equal(c5Ledger.length, journal.entries.length - 2);
   const failedRetirement = through(t, "0049");
   writeFileSync(join(failedRetirement, "0049_retire_legacy_guc_readers.sql"),
     retirementSql + "\n--> statement-breakpoint\nSELECT 1/0;");
   await assert.rejects(runMigrations(db.runtimeDb, failedRetirement), sqlState("22012"));
   assert.deepEqual(await catalog(db), c5);
   assert.deepEqual(await ledger(), c5Ledger);
+  await verifyPreserved();
+  await runMigrations(db.runtimeDb, through(t, "0049"));
+  const c6 = await catalog(db, "0049");
+  await owner.query(retirementSql);
+  assert.deepEqual(await catalog(db, "0049"), c6);
+  const c6Ledger = await ledger();
+  assert.equal(c6Ledger.length, journal.entries.length - 1);
+  const failedHarden = through(t, "0050");
+  writeFileSync(join(failedHarden, "0050_harden_definer_search_path_pg_temp.sql"),
+    hardenDefinerSql + "\n--> statement-breakpoint\nSELECT 1/0;");
+  await assert.rejects(runMigrations(db.runtimeDb, failedHarden), sqlState("22012"));
+  assert.deepEqual(await catalog(db, "0049"), c6);
+  assert.deepEqual(await ledger(), c6Ledger);
   await verifyPreserved();
   await runMigrations(db.runtimeDb);
   const upgraded = await verifyLatest(db);
@@ -209,7 +227,7 @@ it("C6 rolls back failed 0048 and 0049 upgrades and preserves data and scope on 
   assert.deepEqual(upgraded.map(({ prosrc: _, proconfig: _config, ...metadata }) => metadata),
     initial.map(({ prosrc: _, proconfig: _config, ...metadata }) => metadata));
   await verifyPreserved();
-  await owner.query(retirementSql);
+  await owner.query(hardenDefinerSql);
   assert.deepEqual(await verifyLatest(db), upgraded);
   await verifyPreserved();
   await owner.query("CREATE TABLE cdp_klaviyo_test_jobs (bad_shape int)");
