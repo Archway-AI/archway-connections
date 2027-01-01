@@ -126,12 +126,12 @@ function openSettings(deps: Deps, sync: Sync) {
   })) as { config: Record<string, unknown>; credentials: Record<string, string> };
 }
 
-function consentedCandidates(args: string) {
+function consentedCandidates(args: string, recheckOnly: boolean) {
   return `SELECT c.profile_id, permitted.member, c.in_audience, c.digest AS candidate_digest,
       CASE WHEN permitted.member = c.member THEN c.digest
         ELSE encode(sha256(convert_to(c.digest || permitted.member::text, 'UTF8')), 'hex') END AS digest
     FROM (VALUES (${args})) AS cfg(ws,audience,as_of,email,phone,external_field,sid,requires_ads)
-    CROSS JOIN LATERAL cdp_sync_candidates(cfg.ws,cfg.audience,cfg.as_of,cfg.email,cfg.phone,cfg.external_field,cfg.sid) c
+    CROSS JOIN LATERAL cdp_sync_candidates(cfg.ws,cfg.audience,cfg.as_of,cfg.email,cfg.phone,cfg.external_field,cfg.sid,${recheckOnly}) c
     CROSS JOIN LATERAL (
       SELECT c.member WHERE NOT cfg.requires_ads
       UNION ALL
@@ -164,10 +164,12 @@ function consentedCandidates(args: string) {
     ) permitted WHERE permitted.member IS NOT NULL`;
 }
 
-const boundCandidates = consentedCandidates("$1::uuid,$2::uuid,$3::timestamptz,$4::boolean,$5::boolean,$6::text,$7::uuid,$8::boolean");
+const candidateArgs = "$1::uuid,$2::uuid,$3::timestamptz,$4::boolean,$5::boolean,$6::text,$7::uuid,$8::boolean";
+const boundCandidates = consentedCandidates(candidateArgs, false);
+const recheckedCandidates = consentedCandidates(candidateArgs, true);
 const scheduledCandidates = consentedCandidates(`s.workspace_id,s.audience_id,$1::timestamptz,
   (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
-  s.config_json->>'external_id_field',s.id,s.destination_type <> ALL($2::text[])`);
+  s.config_json->>'external_id_field',s.id,s.destination_type <> ALL($2::text[])`, true);
 
 // cdp_recheck_member compares the original candidate digest. The add receipt tracks
 // the actual identifiers sealed for delivery, which an endpoint grant can narrow.
@@ -261,6 +263,11 @@ export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]
   else await runWithWorkspaceScope(ws, run);
 }
 
+// An unpublished graph holds additions, including retries. Let explicit
+// removals drain and preserve the schedule for the next verified snapshot.
+const published = (workspace: string) =>
+  `NOT EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=${workspace} AND NOT g.audiences_ready)`;
+
 // The transaction holds the sync lock through one bounded request. Revocation
 // either wins before the claim or follows this send with an ordered removal.
 // A crash rolls the lease back and replays with the same idempotency key.
@@ -274,7 +281,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     : [false, false, null];
   const invalid = await client.query<{ profile_id: string }>(
     `SELECT m.profile_id FROM (${boundMembers}) m
-     LEFT JOIN (${boundCandidates}) c USING(profile_id)
+     LEFT JOIN (${recheckedCandidates}) c USING(profile_id)
      WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest`,
     [ws, sync.audience_id, now, ...identifiers, sync.id, !nonAdDestinations.includes(sync.destination_type)],
   );
@@ -290,7 +297,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     `WITH due AS (
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
-        AND (o.action='remove' OR $4)
+        AND (o.action='remove' OR ($4 AND ${published('$1')}))
         AND ($5 OR o.priority='urgent' OR o.attempts>0)
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
@@ -403,7 +410,7 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
           sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
         const sent = await sendNext(client, deps, sync, regularDue);
         if (regularDue) {
-          await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+          await client.query(`UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2 AND ${published('$1')}`, [ws, id, checkedAt]);
         }
         await client.query("COMMIT");
         inTx = false;
@@ -437,6 +444,7 @@ export async function runDueCohortSyncs(deps: Deps) {
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
         WHERE o.status='pending' AND o.next_attempt_at<=$1
+          AND (o.action='remove' OR ${published('s.workspace_id')})
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
             OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
         UNION ALL

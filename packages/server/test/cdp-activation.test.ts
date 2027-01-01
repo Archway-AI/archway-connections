@@ -667,7 +667,7 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
   assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
 });
 
-it("reviews workspace-wide removal risk before an unrelated group edit on a saved graph", async (ctx) => {
+async function editSeparateGroup(ctx: TestContext) {
   const f = await fixture(ctx);
   const field = (name: string, valueType = "string") => ({
     name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
@@ -679,7 +679,9 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
     } } },
   });
   assert.equal(configured.status, 200, configured.text);
-  await f.profile("existing@example.test");
+  const keep = await f.profile("keep@example.test");
+  const withdraw = await f.profile("withdraw@example.test");
+  const suppress = await f.profile("suppress@example.test");
   const rule = (value: string) => ({
     version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
     root: { kind: "group", op: "and", children: [{ kind: "property", property: "country", op: "eq", value }] },
@@ -687,7 +689,9 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
   const saved = await f.api("POST", "/audiences", { name: "Separate", ir: rule("CA") });
   assert.equal(saved.status, 201, saved.text);
   await f.materialize();
-  assert.equal((await f.run()).delivered, 1);
+  assert.equal((await f.run()).delivered, 3);
+  const pending = await f.profile("pending@example.test");
+  await f.materialize();
   const path = "/audiences/" + saved.json.audience_id;
   const current = (await f.api("GET", path)).json;
   const edit = { editor: "single_rule", expected_revision: current.revision, name: current.name, ir: rule("AU") };
@@ -696,14 +700,143 @@ it("reviews workspace-wide removal risk before an unrelated group edit on a save
   assert.equal(preview.json.active_syncs, 0);
   const applied = await f.api("PATCH", path, { ...edit, action: "apply", preview_id: preview.json.preview_id });
   assert.equal(applied.status, 200, applied.text);
-  // Run before the next rebuild, then verify membership returns after it.
-  assert.equal((await f.run()).delivered, 1);
-  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
-  await f.materialize();
-  assert.equal((await f.run()).delivered, 1);
-  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove", "add"]);
   assert.equal(preview.json.rebuild_syncs, 1);
   assert.equal(applied.json.rebuild_syncs, 1);
+  return { f, keep, withdraw, suppress, pending };
+}
+
+for (const trigger of ["manual", "scheduled"]) {
+  it(`rechecks consent and holds new adds during a separate group rebuild (${trigger})`, async (ctx) => {
+    const { f, keep, withdraw, suppress, pending } = await editSeparateGroup(ctx);
+    const drain = async () => {
+      if (trigger === "manual") return f.run();
+      const result = await f.t.call("POST", "/internal/cron/cohorts", {
+        headers: { authorization: "Bearer " + f.t.deps.cronSecret },
+      });
+      assert.equal(result.status, 200, result.text);
+    };
+    const history = async (id: string) => (await f.rows()).filter(r => r.profile_id === id)
+      .map(r => [r.action, r.status, r.priority]);
+    const added = [["add", "delivered", "normal"]];
+    const removed = [...added, ["remove", "delivered", "urgent"]];
+    const consent = await f.api("POST", "/profiles/" + withdraw + "/consent", {
+      channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
+    });
+    assert.equal(consent.status, 201, consent.text);
+    assert.equal((await f.api("PATCH", "/profiles/" + suppress, { suppressed: true })).status, 200);
+    f.tick(1440);
+    await drain();
+    await drain();
+    assert.deepEqual(await history(keep), added);
+    assert.deepEqual(await history(withdraw), removed);
+    assert.deepEqual(await history(suppress), removed);
+    assert.deepEqual(await history(pending), [["add", "pending", "normal"]]);
+    const seen = (name: string) => {
+      const hash = createHash("sha256").update(name + "@example.test").digest("hex");
+      return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
+    };
+    assert.deepEqual(seen("pending"), []);
+    assert.deepEqual(seen("keep"), ["add"]);
+    await f.materialize();
+    await drain();
+    await drain();
+    assert.deepEqual(await history(pending), added);
+    assert.deepEqual(seen("pending"), ["add"]);
+    assert.deepEqual(seen("keep"), ["add"]);
+    assert.deepEqual(seen("withdraw"), ["add", "remove"]);
+    assert.deepEqual(seen("suppress"), ["add", "remove"]);
+  });
+}
+
+it("retains valid members on a consent recheck without publishing stale candidates", async (ctx) => {
+  const { f, keep } = await editSeparateGroup(ctx);
+  const args = [f.w.workspaceId, f.audience, "2026-12-11T19:15:00Z", f.sync];
+  const published = await f.pool.query("SELECT * FROM cdp_sync_candidates($1,$2,$3,true,false,NULL,$4)", args);
+  assert.equal(published.rowCount, 0);
+  await f.pool.query("SELECT cdp_recheck_member($1,$2,$3)", [f.w.workspaceId, keep, args[2]]);
+  assert.deepEqual((await f.rows()).filter(r => r.profile_id === keep).map(r => r.action), ["add"]);
+});
+
+it("never sends a held add for someone who leaves during a rebuild", async (ctx) => {
+  const { f, keep, pending } = await editSeparateGroup(ctx);
+  for (const id of [keep, pending]) {
+    const changed = await f.api("PATCH", "/profiles/" + id, { ops: [{ op: "set", key: "country", value: "CA" }] });
+    assert.equal(changed.status, 200, changed.text);
+  }
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  await f.materialize();
+  await f.run();
+  await f.materialize();
+  await f.run();
+  const sent = (email: string) => f.calls.filter(c =>
+    c.body.includes(createHash("sha256").update(email).digest("hex"))).map(c => JSON.parse(c.body).action);
+  assert.deepEqual(sent("keep@example.test"), ["add", "remove"]);
+  assert.ok(!sent("pending@example.test").includes("add"));
+});
+
+it("holds failed adds through a legacy edit and retries the same delivery once after rebuild", async (ctx) => {
+  const { f, pending } = await editSeparateGroup(ctx);
+  await f.materialize();
+  f.fail(true);
+  assert.equal((await f.run()).pending, 1);
+  const failed = f.calls.at(-1)!;
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: current.name, ir: current.ir_json,
+  });
+  assert.equal(saved.status, 201, saved.text);
+  f.fail(false);
+  f.tick(1440);
+  await f.run();
+  const retry = (await f.rows()).find(r => r.profile_id === pending);
+  assert.equal(retry.attempts, 1);
+  assert.equal(f.calls.length, 2);
+  await f.materialize();
+  await f.run();
+  await f.run();
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1)!.key, failed.key);
+});
+
+it("drains explicit pause removals even while rebuilding and resumes from verified membership", async (ctx) => {
+  const { f } = await editSeparateGroup(ctx);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  await f.run();
+  const removed = (await f.rows()).filter(r => r.action === "remove");
+  assert.equal(removed.length, 4);
+  assert.ok(removed.every(r => r.status === "delivered" && r.priority === "urgent"));
+  assert.equal((await f.api("PATCH", f.path, { enabled: true })).status, 200);
+  await f.run();
+  assert.equal(f.calls.filter(c => JSON.parse(c.body).action === "add").length, 1);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 4);
+  assert.equal((await f.run()).delivered, 0);
+});
+
+it("reconciles a changed destination rule once after overlapping drains", async (ctx) => {
+  const { f, pending } = await editSeparateGroup(ctx);
+  const path = "/audiences/" + f.audience;
+  const current = (await f.api("GET", path)).json;
+  const proposal = {
+    expected_revision: current.revision, name: current.name,
+    ir: { ...current.ir_json, root: { ...current.ir_json.root, value: "CA" } },
+  };
+  const preview = await f.api("PATCH", path, { ...proposal, action: "preview" });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json.active_syncs, 1);
+  const changed = await f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+  assert.equal(changed.status, 200, changed.text);
+  await Promise.all([f.run(), f.run()]);
+  assert.equal(f.calls.length, 1);
+  await f.materialize();
+  await Promise.all([f.run(), f.run()]);
+  await f.materialize();
+  await f.run();
+  const rows = await f.rows();
+  assert.ok(!rows.some(r => r.profile_id === pending && r.action === "add"));
+  assert.equal(rows.filter(r => r.action === "remove" && r.status === "delivered").length, 4);
+  assert.equal(f.calls.filter(c => JSON.parse(c.body).action === "add").length, 1);
 });
 
 it("honors the schedule after the Data Graph narrows sync identifiers", async (ctx) => {

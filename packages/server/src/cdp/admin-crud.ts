@@ -1174,9 +1174,9 @@ export function mountAdminCdpCrudRoutes(
         const linked = consumers.rows.filter(sync => affected.has(sync.audience_id));
         if (linked.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
         const syncs = linked.filter(sync => sync.enabled).map(({ id }) => ({ id }));
-        // A saved graph becomes unready on apply. Until the next rebuild the
-        // candidate function excludes every audience, so an unrelated destination
-        // can also receive removals. Bind the enabled set, not just its size.
+        // A saved graph holds additions across every enabled sync until the
+        // next rebuild. Bind the exact set so a newly enabled sync requires a
+        // fresh review. Older workers can still remove members in this window.
         const rebuildSyncs = version > 0 ? (await client.query<{ id: string }>(
           "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled ORDER BY id", [w.id],
         )).rows : [];

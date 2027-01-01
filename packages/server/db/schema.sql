@@ -968,7 +968,7 @@ BEGIN
       SELECT 1 FROM cdp_sync_members m
       JOIN cdp_sync_candidates(ws,s.audience_id,at_time,
         (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
-        s.config_json->>'external_id_field',s.id) c USING(profile_id)
+        s.config_json->>'external_id_field',s.id,true) c USING(profile_id)
       WHERE m.workspace_id=ws AND m.sync_id=s.id AND m.profile_id=pid
         AND c.in_audience AND c.digest=m.payload_digest
     ) THEN
@@ -1053,6 +1053,16 @@ END $$;
 
 CREATE FUNCTION public.cdp_sync_candidates(ws uuid, audience uuid, as_of timestamp with time zone, allow_email boolean, allow_phone boolean, external_field text, sid uuid) RETURNS TABLE(profile_id uuid, member jsonb, digest text, in_audience boolean)
     LANGUAGE sql STABLE
+    AS $$
+  SELECT * FROM cdp_sync_candidates(ws,audience,as_of,allow_email,allow_phone,external_field,sid,false)
+$$;
+
+--
+-- Name: cdp_sync_candidates(uuid, uuid, timestamp with time zone, boolean, boolean, text, uuid, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.cdp_sync_candidates(ws uuid, audience uuid, as_of timestamp with time zone, allow_email boolean, allow_phone boolean, external_field text, sid uuid, recheck_only boolean) RETURNS TABLE(profile_id uuid, member jsonb, digest text, in_audience boolean)
+    LANGUAGE sql STABLE
     AS $_$
   WITH RECURSIVE definitions AS (
     SELECT a.audience_id,a.ir_json FROM cdp_audiences a WHERE a.workspace_id=ws AND a.audience_id=audience
@@ -1135,11 +1145,15 @@ CREATE FUNCTION public.cdp_sync_candidates(ws uuid, audience uuid, as_of timesta
       SELECT grants.email_at > greatest('-infinity',grants.email_denied_at,router.denied_at) AS email_ok,
              grants.phone_at > greatest('-infinity',grants.phone_denied_at,router.denied_at) AS phone_ok
     ) permission
-    WHERE p.workspace_id=ws AND p.suppressed_at IS NULL AND (
-        p.audiences_cache->>audience::text='true' OR EXISTS (
-          SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=ws AND m.sync_id=sid AND m.profile_id=p.profile_id))
+    WHERE p.workspace_id=ws AND p.suppressed_at IS NULL
       AND (permission.email_ok OR permission.phone_ok)
-      AND NOT EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=ws AND NOT g.audiences_ready)
+      -- Rechecks can only narrow a prior sync. New candidates always require a
+      -- published graph. Both paths still evaluate live consent and endpoints.
+      AND (recheck_only OR NOT EXISTS (
+        SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=ws AND NOT g.audiences_ready))
+      AND ((NOT recheck_only AND p.audiences_cache->>audience::text='true') OR EXISTS (
+        SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=ws AND m.sync_id=sid
+          AND m.profile_id=p.profile_id AND (NOT recheck_only OR m.audience_id=audience)))
   )
   SELECT e.profile_id,e.member,encode(sha256(convert_to(e.member::text || coalesce(e.consent_state,''),'UTF8')),'hex'),e.in_audience
     FROM eligible e WHERE e.member <> '{}'::jsonb
