@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--delivery" ) ]]; then
+  echo "Usage: ./scripts/demo-audience.sh [--delivery]" >&2
+  exit 2
+fi
+
 if [[ -z "${PG_BIN:-}" ]]; then
   for dir in /usr/lib/postgresql/18/bin /opt/homebrew/opt/postgresql@18/bin /usr/local/opt/postgresql@18/bin; do
     if [[ -x "$dir/initdb" ]]; then PG_BIN=$dir; break; fi
@@ -53,15 +58,24 @@ if [[ "$icu" != t ]]; then
   exit 1
 fi
 
-echo "Same audience size. Different people."
+if [[ ${1:-} == "--delivery" ]]; then
+  echo "One page view. Two destinations. Which requests should you retry?"
+  checks=(packages/server/test/delivery-recovery.test.ts)
+  expected_tests=2
+  expected_steps=3
+else
+  echo "Same audience size. Different people."
+  checks=(--test-name-pattern='refreshes the review' packages/server/test/cdp-audience-revision.test.ts)
+  expected_tests=1
+  expected_steps=4
+fi
 unset PGHOST PGPORT PGUSER PGPASSWORD PGSERVICE PGDATABASE PGSSLMODE PGOPTIONS DATABASE_URL TEST_DB_PREFIX
 if ! TEST_DATABASE_ADMIN_URL="postgresql://postgres@localhost/postgres?host=$work" \
-    node --test --test-reporter=tap --test-name-pattern='refreshes the review' \
-    packages/server/test/cdp-audience-revision.test.ts >"$work/result" 2>&1 ||
-    ! grep -qx '# pass 1' "$work/result"; then
+    node --test --test-reporter=tap "${checks[@]}" >"$work/result" 2>&1 ||
+    ! grep -qx "# pass $expected_tests" "$work/result"; then
   cat "$work/result" >&2
   exit 1
 fi
 sed -n 's/^ *# Demo: //p' "$work/result" >"$work/steps"
-[[ $(wc -l <"$work/steps") -eq 4 ]] || { echo "Incomplete demo output." >&2; exit 1; }
+[[ $(wc -l <"$work/steps") -eq $expected_steps ]] || { echo "Incomplete demo output." >&2; exit 1; }
 cat "$work/steps"

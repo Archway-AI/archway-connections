@@ -20,7 +20,7 @@ Apache-2.0. Node 24 LTS or Node 26, pnpm, Hono, Drizzle, PostgreSQL 18.
 
 You reviewed an audience of one. Ada leaves and Bea joins before you save. The count still says one. Should the old review count?
 
-On macOS or Linux, use Node.js 24 or 26, pnpm 11 and PostgreSQL 18 with ICU. From the source root, run as a regular user.
+On macOS or Linux, use Node.js 24.11+ (24.x) or 26, pnpm 11 and PostgreSQL 18 with ICU. From the source root, run as a regular user.
 
 ```sh
 ./scripts/demo-audience.sh
@@ -36,6 +36,21 @@ The [example](packages/server/test/cdp-audience-revision.test.ts) calls the real
 | Repeat the same save | HTTP 409 `revision_conflict`. The saved revision is unchanged. |
 
 The script installs locked dependencies if needed, starts a temporary database on a private Unix socket, then stops it and removes its temporary files. No running database, Docker, Console account or destination is required. If PostgreSQL is outside the usual locations, set `PG_BIN` to its `bin` directory. This example protects a saved audience edit. It sends no messages.
+
+## Try a delivery with a lost reply
+
+You sent a page view to two destinations. Both received it. Neither reply reached your worker. Would you retry both?
+
+```sh
+./scripts/demo-audience.sh --delivery
+```
+
+Use the same prerequisites as above. The [delivery example](packages/server/test/delivery-recovery.test.ts) runs the worker, Meta and GA4 adapters, Studio counts and settlement API against a temporary database. Synthetic receivers run in memory. No provider credentials or external delivery are involved.
+
+- **One outage.** Meta returns HTTP 503. Only Meta retries after backoff.
+- **Two lost replies.** Meta retries with the original event ID. A GA4 page view stays uncertain until the operator matches a receipt. Settling that delivery twice records one decision and sends no further request.
+
+These checks verify local retry decisions. A provider still controls deduplication. Without a matching receipt, leave an uncertain delivery unresolved.
 
 ## Architecture
 
