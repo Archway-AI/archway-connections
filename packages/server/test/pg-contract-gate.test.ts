@@ -206,7 +206,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         },
       ]);
 
-      // Narrow SECURITY DEFINER lookup functions must pin search_path=pg_catalog and never grant EXECUTE to PUBLIC.
+      // Narrow SECURITY DEFINER lookup functions must pin search_path=pg_catalog, pg_temp and never grant EXECUTE to PUBLIC.
       const lookupRes = await t.pool.query<{
         proname: string;
         prosecdef: boolean;
@@ -247,8 +247,8 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         assert.equal(fn.runtime_exec, true, `${fn.proname} must be executable by runtime`);
         assert.equal(fn.worker_exec, true, `${fn.proname} must be executable by worker`);
         assert.ok(
-          fn.proconfig?.includes("search_path=pg_catalog"),
-          `${fn.proname} must pin search_path=pg_catalog`,
+          fn.proconfig?.includes("search_path=pg_catalog, pg_temp"),
+          `${fn.proname} must pin search_path=pg_catalog, pg_temp`,
         );
       }
     });
