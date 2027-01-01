@@ -13,8 +13,8 @@ if [[ -z "${PG_BIN:-}" ]]; then
   done
 fi
 if [[ -n "${PG_BIN:-}" ]]; then export PATH="$PG_BIN:$PATH"; fi
-if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 24 ? 1 : 0)'; then
-  echo "Install Node.js 24 or newer." >&2
+if ! command -v node >/dev/null || ! node_version=$(node --version) || ! bash scripts/demo-version.sh node "$node_version"; then
+  echo "Use Node.js 24.11 or later in the 24.x series, or Node.js 26. Then rerun the demo." >&2
   exit 1
 fi
 if [[ $(id -u) == 0 || $(initdb --version 2>/dev/null || true) != *" 18."* ]]; then
@@ -22,7 +22,7 @@ if [[ $(id -u) == 0 || $(initdb --version 2>/dev/null || true) != *" 18."* ]]; t
   exit 1
 fi
 if [[ ! -d packages/server/node_modules/pg ]]; then
-  if ! command -v pnpm >/dev/null; then
+  if ! command -v pnpm >/dev/null || ! pnpm_version=$(pnpm --version) || ! bash scripts/demo-version.sh pnpm "$pnpm_version"; then
     echo "Install pnpm 11 first, then rerun this command." >&2
     exit 1
   fi
