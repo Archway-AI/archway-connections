@@ -20,8 +20,8 @@ import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpA
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
 import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
-import { hasActiveEngineSource, isCommerceObservation, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
-import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
+import { hasActiveEngineSource, isCommerceObservation, legacyPhoneKeysForEvent, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, routeReceipt, storedEvent } from "./router.ts";
+import type { DestinationRow, EventRow, EventToPlan, Routed } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
 import { resolveCorrections } from "./contracts/review.ts";
 import type { BlockedContract, CorrectionKey, TrackingPlan } from "./contracts/enforce.ts";
@@ -64,7 +64,7 @@ function withCanonicalUids(base: string[]): string[] {
 export function guardKeysOf(event: ArchwayEvent, raw?: unknown): string[] {
   const group = event.type === "group" || event.event_name === "group";
   // Ingest also guards a phone's legacy bare 10-digit hash, so an erasure under that hash hides the order too.
-  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  const legacyPhoneKeys = legacyPhoneKeysForEvent(event);
   return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event), ...legacyPhoneKeys])];
 }
 
@@ -76,9 +76,9 @@ export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
   const revocationSubject = group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event;
   // Data written before phones were canonical sits under the bare 10-digit hash: guard and look it up too, but never store it.
-  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(gated.traits?.phone);
+  const legacyPhoneKeys = legacyPhoneKeysForEvent(gated);
   const revocationKeys = stated && (scope === "denied" || scope === "unknown")
-    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhonePersonKeys(revocationSubject.traits?.phone)]
+    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhoneKeysForEvent(revocationSubject)]
     : undefined;
   // A denied user identifier is confined to suppression and erasure checks, never the stored event.
   // Lock it without letting its tombstone suppress a live device's withdrawal.
@@ -149,10 +149,23 @@ export async function prelockEventsBatch(
 export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile"; readonly metricCapture?: MetricCapture };
 
 export type IngestResult =
-  | { event_id: string | null; status: "accepted"; consent_scope: string; routed: Record<string, RouteDecision["kind"]> }
+  | { event_id: string | null; status: "accepted"; consent_scope: string; routed: Routed }
   | BlockedContract
   | { event_id: string | null; status: "duplicate" }
   | { event_id: string | null; status: "rejected"; issues: { path: string; message: string }[] };
+
+// HTTP reports this source's routing plan. Only internal callers receive exact
+// queue receipts because delivery state is shared across sources.
+export function collectionReceipt(result: IngestResult): IngestResult {
+  if (result.status !== "accepted") return result;
+  let plan: Routed | undefined;
+  for (const id of Object.keys(result.routed)) {
+    if (result.routed[id] !== "left_alone") continue;
+    plan ??= { ...result.routed };
+    plan[id] = "pending";
+  }
+  return plan ? { ...result, routed: plan } : result;
+}
 
 export type RequestMeta = { ip?: string; userAgent?: string; origin?: string; sentAt?: string };
 
@@ -1130,7 +1143,8 @@ async function storePreparedBatch(
       .sort((a, b) => (a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0));
     const eventsJson = JSON.stringify(eventsInput);
 
-    let insertedRows: { id: string; event_id: string }[];
+    type InsertedEvent = { id: string; event_id: string; queued?: string[] | null };
+    let insertedRows: InsertedEvent[];
     if (planned.deliveries.length > 0) {
       const deliveriesInput = planned.deliveries
         .map((d) => ({
@@ -1154,7 +1168,7 @@ async function storePreparedBatch(
                   : 0,
         );
       const deliveriesJson = JSON.stringify(deliveriesInput);
-      const res = await tx.db.execute<{ id: string; event_id: string }>(sql`
+      const res = await tx.db.execute<InsertedEvent>(sql`
         WITH inserted_events AS (
           INSERT INTO events (
             workspace_id, source_id, event_id, event_name, type,
@@ -1233,17 +1247,18 @@ async function storePreparedBatch(
             updated_at = excluded.updated_at,
             delivered_at = null,
             last_error_class = null
-          WHERE (
-            deliveries.trust < excluded.trust
-            AND (
-              deliveries.status IN ('skipped', 'blocked_consent')
-              OR (deliveries.status = 'pending' AND excluded.status IN ('pending', 'blocked_consent'))
-            )
-          ) OR (
-            deliveries.trust <= excluded.trust
-            AND deliveries.status = 'blocked_consent'
-            AND excluded.status = 'pending'
-          )
+          WHERE (deliveries.status <> 'blocked_consent' OR deliveries.send_started_at IS NULL)
+            AND ((
+              deliveries.trust < excluded.trust
+              AND (
+                deliveries.status IN ('skipped', 'blocked_consent')
+                OR (deliveries.status = 'pending' AND excluded.status IN ('pending', 'blocked_consent'))
+              )
+            ) OR (
+              deliveries.trust <= excluded.trust
+              AND deliveries.status = 'blocked_consent'
+              AND excluded.status = 'pending'
+            ))
           RETURNING id, workspace_id, destination_id, event_id, status, last_error, updated_at
         ),
         logged AS (
@@ -1254,7 +1269,11 @@ async function storePreparedBatch(
           FROM upserted_deliveries
           WHERE status = 'blocked_consent' OR (status = 'skipped' AND ${tx.logSkippedDeliveries !== false}::boolean)
         )
-        SELECT id, event_id FROM inserted_events
+        SELECT ie.id, ie.event_id, q.queued FROM inserted_events ie
+        LEFT JOIN (
+          SELECT event_id, array_agg(destination_id) AS queued
+          FROM upserted_deliveries WHERE status = 'pending' GROUP BY event_id
+        ) q USING (event_id)
       `);
       insertedRows = res.rows;
     } else {
@@ -1294,8 +1313,8 @@ async function storePreparedBatch(
       insertedRows = res.rows;
     }
 
-    const insertedByEventId = new Map<string, string>();
-    for (const r of insertedRows) insertedByEventId.set(r.event_id, r.id);
+    const insertedByEventId = new Map<string, InsertedEvent>();
+    for (const r of insertedRows) insertedByEventId.set(r.event_id, r);
 
     const needCdp = tx.cdpEnabled && !opts.skipCdpProjection;
     const withdrawalsToRecord: WithdrawalEntry[] = [];
@@ -1311,12 +1330,13 @@ async function storePreparedBatch(
     for (let i = 0; i < uniquePending.length; i++) {
       const { index, item, isWithdrawal, wKeys } = uniquePending[i]!;
       const id = item.values.eventId;
-      const rowId = insertedByEventId.get(id);
-      if (!rowId) {
+      const inserted = insertedByEventId.get(id);
+      if (!inserted) {
         out[index] = { event_id: id, status: "duplicate" };
         continue;
       }
-      out[index] = { event_id: id, status: "accepted", consent_scope: item.values.consentScope, routed: planned.routed[i]! };
+      const routed = routeReceipt(planned.routed[i]!, inserted.queued ? new Set(inserted.queued) : undefined);
+      out[index] = { event_id: id, status: "accepted", consent_scope: item.values.consentScope, routed };
       if (isWithdrawal && wKeys.length > 0) {
         withdrawalsToRecord.push({ keys: wKeys, scope: item.values.consentScope, at: item.values.occurredAt });
         if (tx.cdpEnabled && item.values.occurredAt.getTime() <= nowMs) {
@@ -1324,7 +1344,7 @@ async function storePreparedBatch(
         }
       }
       if (needCdp) {
-        const row: EventRow = { id: rowId, ...item.values, receivedAt: now };
+        const row: EventRow = { id: inserted.id, ...item.values, receivedAt: now };
         acceptedForCdp.push({
           row,
           withdrawn: withdrawnPerEntry[i]!,
@@ -1601,11 +1621,13 @@ async function enrichServerPurchaseFromLateBrowser(
   }
   if (checkoutId) serverMatches.push(matchesCommerceId("checkout_id", checkoutId));
 
+  // Enrichment never changes event keys. Replay can hold KEY SHARE while
+  // waiting for this transaction's first delivery of the same purchase.
   const [serverRow] = await tx.db.select().from(events)
     .where(and(eq(events.workspaceId, source.workspaceId), eq(events.eventName, "purchase"), gte(events.trust, 2), or(...serverMatches)))
     .orderBy(desc(events.occurredAt))
     .limit(1)
-    .for("update");
+    .for("no key update");
   if (!serverRow) return;
 
   const fromPixel = source.name === SHOPIFY_PIXEL_SOURCE_NAME;
@@ -1670,7 +1692,7 @@ async function enrichServerPurchaseFromLateBrowser(
       ),
     ))
     .orderBy(events.id)
-    .for("update");
+    .for("no key update");
   for (const refundRow of refundRows) {
     const r = storedEvent(refundRow.payload);
     const canUnlockRefund = !refundRow.consentStated && refundRow.consentScope === "unknown";

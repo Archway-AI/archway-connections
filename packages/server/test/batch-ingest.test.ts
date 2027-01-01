@@ -3,7 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import type { JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
-import { storeEngineEvent } from "../src/ingest.ts";
+import { ingestRaw, storeEngineEvent } from "../src/ingest.ts";
+import { sources } from "../src/db/schema.ts";
+import { signShopifyBody } from "../src/sources/engine.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -31,6 +33,57 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     });
   });
   after(async () => { await t?.drop(); });
+
+  it("keeps a started send blocked when another source submits a copy via track or batch", async () => {
+    const w = await workspace("started-send");
+    const source = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, {
+      admin: true, body: { kind: "http", name: "second", default_consent_scope: "marketing" },
+    });
+    assert.equal(source.status, 201, source.text);
+    const track = evt({ event_id: "started_track" });
+    const batch = evt({ event_id: "started_batch" });
+    const internal = evt({ event_id: "started_internal" });
+    const purchase = evt({ event_id: "purchase_7021" });
+    await sendBatch(w.writeKey, [track, batch, internal, purchase]);
+    const read = async () => (await t.pool.query(
+      "select event_row_id, status, attempts, send_started_at from deliveries where destination_id = $1 order by event_id",
+      [w.dests.ads],
+    )).rows;
+    await t.pool.query(
+      "update deliveries set status = 'blocked_consent', attempts = 2, send_started_at = $1 where destination_id = $2",
+      [now, w.dests.ads],
+    );
+    const original = await read();
+    assert.equal(original.length, 4);
+    // Only the marketing copies have prior receipts. The other route must still enqueue.
+    await t.pool.query("delete from deliveries where destination_id = $1", [w.dests.analytics]);
+    const key = source.json.write_key;
+    const result = await t.call("POST", "/v1/track", { key, body: track });
+    assert.equal(result.status, 202, result.text);
+    const [copy, fresh] = await sendBatch(key, [batch, evt({ event_id: "fresh_batch" })]);
+    // Public results describe the source's plan, independent of delivery state.
+    assert.deepEqual(result.json.results[0].routed, fresh.routed);
+    assert.deepEqual(copy.routed, fresh.routed);
+    assert.deepEqual(fresh.routed, { [w.dests.ads!]: "pending", [w.dests.analytics!]: "pending" });
+    const second = (await t.db.select().from(sources)).find((s) => s.id === source.json.id);
+    assert.ok(second);
+    const [receipt] = await ingestRaw(t.deps, second, [internal], {});
+    assert.ok(receipt?.status === "accepted");
+    assert.deepEqual(receipt.routed, { [w.dests.ads!]: "left_alone", [w.dests.analytics!]: "pending" });
+    const raw = JSON.stringify({ id: 7021, currency: "USD", totalMinor: "100", processed_at: now.toISOString() });
+    const signed = await t.call("POST", "/v1/sources/engine", {
+      raw, headers: {
+        "x-shopify-topic": "orders/paid",
+        "x-shopify-shop-domain": `${w.slug}.example.com`,
+        "x-shopify-hmac-sha256": signShopifyBody(raw, w.engineSecret),
+      },
+    });
+    assert.equal(signed.status, 202, signed.text);
+    assert.deepEqual(signed.json.routed, fresh.routed);
+    const [newDelivery, ...prior] = await read();
+    assert.equal(newDelivery.status, "pending");
+    assert.deepEqual(prior, original);
+  });
 
   it("reuses existing and newly created iid profiles, preserving first accepted duplicates and rejecting erased neighbors", async () => {
     const w = await workspace("batch-profile-dedupe");
@@ -75,6 +128,37 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     ]);
     assert.deepEqual([results[0].routed[w.dests.ads!], results[0].routed[w.dests.analytics!]], ["blocked_consent", "blocked_consent"]);
     assert.deepEqual([results[1].routed[w.dests.ads!], results[1].routed[w.dests.analytics!]], ["pending", "pending"]);
+
+    const replay = await t.call("POST", `/admin/v1/workspaces/batch-legacy-phone-withdrawal/destinations/${w.dests.ads}/replay`, {
+      admin: true, body: { from: "2026-12-06T09:00:00Z", to: now.toISOString(), mode: "failed" },
+    });
+    assert.equal(replay.status, 200, replay.text);
+    assert.deepEqual(replay.json, { examined: 2, blocked_consent: 1, requeued: 0, left_alone: 1, filtered: 0, skipped: 0, past_retention: 0 });
+    const { rows } = await t.pool.query("SELECT event_id, status FROM deliveries WHERE destination_id = $1 ORDER BY event_id", [w.dests.ads]);
+    assert.deepEqual(rows, [
+      { event_id: "legacy_phone_after", status: "pending" },
+      { event_id: "legacy_phone_late", status: "blocked_consent" },
+    ]);
+  });
+
+  it("matches a canonical withdrawal when replaying an event stored with a legacy phone key", async () => {
+    const w = await workspace("replay-old-phone");
+    const phoneKey = (digits: string) => "ph:" + createHash("sha256").update(digits).digest("hex");
+    const oldKey = phoneKey("5551234567");
+    await sendBatch(w.writeKey, [
+      evt({ event_id: "old_phone_event", traits: { phone: "5551234567" }, occurred_at: "2026-12-06T10:00:00Z" }),
+    ]);
+    await t.db.execute(sql`update events set person_keys = array[${oldKey}] where workspace_id = ${w.workspaceId}`);
+    await t.db.execute(sql`update deliveries set status = 'dead' where workspace_id = ${w.workspaceId}`);
+    await t.db.execute(sql`insert into consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      values (${w.workspaceId}, ${phoneKey("15551234567")}, 'denied', '2026-12-06T11:00:00Z')`);
+    const r = await t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests.ads}/replay`, {
+      admin: true, body: { from: "2026-12-06T09:00:00Z", to: now.toISOString(), mode: "failed" },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.blocked_consent, 1);
+    const stored = await t.pool.query("select person_keys from events where workspace_id = $1", [w.workspaceId]);
+    assert.deepEqual(stored.rows, [{ person_keys: [oldKey] }]);
   });
 
   it("applies a legacy bare 10-digit phone withdrawal to a single-event engine order of that phone", async () => {

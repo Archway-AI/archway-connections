@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { parseEvent } from "@archwayai/connections-spec";
 import { and, eq, sql } from "drizzle-orm";
 import type pg from "pg";
-import { deliveries, deliveryLog, destinationRuntime, destinations, events } from "../src/db/schema.ts";
-import { ingestRaw, storeEngineEvent } from "../src/ingest.ts";
+import { deliveries, deliveryLog, destinationRuntime, destinations, events, sources } from "../src/db/schema.ts";
+import { inTransaction } from "../src/deps.ts";
+import { applyReviewedProfileConsent, ingestRaw, storeEngineEvent } from "../src/ingest.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { takeTokens } from "../src/ratelimit.ts";
-import { decide, PAIRED_BROWSER_PURCHASE_HOLD_REASON } from "../src/router.ts";
+import { decide, PAIRED_BROWSER_PURCHASE_HOLD_REASON, routeEvent, storedEvent } from "../src/router.ts";
 import { runDestinationCycle, runWorkerOnce } from "../src/worker.ts";
-import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
+import { countPoolSql, createTestApp, evt, fakeAdapter, fakeVendor, seedWorkspace, fixtureCredentials, purchaseEvt } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 function sqlText(first: unknown): string {
@@ -972,5 +974,141 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       .from(deliveries)
       .where(and(eq(deliveries.eventId, "purchase_ord_p2_meta"), eq(deliveries.destinationId, w.dests.analytics!)));
     assert.equal(anaDel?.status, "pending");
+  });
+
+  it("enriches a purchase and refund while replay holds their foreign key references", async () => {
+    const shop = await seedWorkspace(t, { slug: "replay-references", scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads" }] });
+    const [engine] = await t.db.select().from(sources).where(eq(sources.id, shop.engineSourceId));
+    const [web] = await t.db.select().from(sources).where(eq(sources.id, shop.httpSourceId));
+    assert.ok(engine && web);
+    const purchase = parseEvent(purchaseEvt("replay_refs", {
+      occurred_at: "2026-12-19T05:50:00Z", identity: { user_id: null }, consent: { scope: "unknown" },
+    }));
+    assert.ok(purchase.ok);
+    const refund = {
+      ...purchase.event, event_id: "refund_replay_refs_1", event_name: "refund", occurred_at: "2026-12-19T05:51:00Z",
+      properties: { ...purchase.event.properties, refund_id: "1" },
+    };
+    for (const event of [purchase.event, refund]) {
+      assert.equal((await storeEngineEvent(t.deps, engine, event, false)).status, "accepted");
+    }
+    await t.db.transaction(async replay => {
+      const locked = await replay.execute(sql`select id from events where source_id = ${engine.id} for key share`);
+      assert.equal(locked.rowCount, 2);
+      await inTransaction({ ...t.deps, db: t.db }, async tx => {
+        await tx.db.execute(sql`set local lock_timeout = '500ms'`);
+        const [result] = await ingestRaw(tx, web, [evt({
+          event_id: purchase.event.event_id, event_name: "purchase", occurred_at: "2026-12-19T05:50:30Z",
+          identity: { user_id: "replay-reference-buyer" }, consent: { scope: "marketing" }, properties: purchase.event.properties,
+        })], {});
+        assert.equal(result?.status, "accepted");
+      });
+    });
+    const enriched = await t.db.select({ scope: events.consentScope }).from(events).where(eq(events.sourceId, engine.id));
+    assert.deepEqual(enriched, [{ scope: "marketing" }, { scope: "marketing" }]);
+  });
+
+  it("uses the current destination category for both the withdrawal and the enrichment upgrade", async () => {
+    const shop = await seedWorkspace(t, { slug: "replay-category", scope: "marketing", destinations: [{ type: "fake_analytics", name: "visits" }] });
+    const earlier = await t.db.select().from(destinations).where(eq(destinations.workspaceId, shop.workspaceId));
+    const body = evt({ event_id: "replay_category_1", occurred_at: "2026-12-19T05:50:00Z", consent: { scope: "marketing" } });
+    const accepted = await t.call("POST", "/v1/track", { key: shop.writeKey, body });
+    assert.equal(accepted.status, 202);
+    const [row] = await t.db.select().from(events).where(eq(events.workspaceId, shop.workspaceId));
+    assert.ok(row);
+    const status = async () => (await t.db.select().from(deliveries).where(eq(deliveries.eventRowId, row.id)))[0]?.status;
+    assert.equal(await status(), "pending");
+    await t.db.update(destinations).set({ consentCategory: "marketing" }).where(eq(destinations.id, shop.dests.visits!));
+    await inTransaction({ ...t.deps, db: t.db }, async tx => {
+      await routeEvent(tx, row, earlier, { allowSkippedUpgrade: true, withdrawn: "analytics" });
+    });
+    assert.equal(await status(), "blocked_consent");
+  });
+
+  it("blocks pending and claimed replays when late browser enrichment links a purchase to a withdrawn user", async () => {
+    const names = ["queued", "claimed", "paused", "filtered", "ambiguous", "sending"];
+    const shop = await seedWorkspace(t, {
+      slug: "replay-enrichment", scope: "marketing",
+      destinations: names.map(name => ({ type: "fake_marketing", name })),
+    });
+    const [engine] = await t.db.select().from(sources).where(eq(sources.id, shop.engineSourceId));
+    assert.ok(engine);
+    const orderId = "replay_enrichment";
+    const userId = "late_withdrawn_buyer";
+    const purchase = parseEvent(purchaseEvt(orderId, {
+      occurred_at: "2026-12-19T05:50:00Z", identity: { user_id: null }, consent: { scope: "marketing" },
+    }));
+    assert.ok(purchase.ok);
+    const { event_id: eventId, properties } = purchase.event;
+    const stored = await storeEngineEvent(t.deps, engine, purchase.event, true);
+    assert.equal(stored.status, "accepted");
+    const failed = await t.db.update(deliveries).set({ status: "dead" })
+      .where(and(eq(deliveries.eventId, eventId), eq(deliveries.status, "pending")));
+    assert.equal(failed.rowCount, names.length);
+
+    const routes = await t.db.select().from(destinations).where(eq(destinations.workspaceId, shop.workspaceId));
+    await inTransaction({ ...t.deps, db: t.db }, async tx => {
+      await applyReviewedProfileConsent(tx, shop.workspaceId, routes, clock, [{ userId, scope: "denied" }]);
+    });
+    for (const route of routes) {
+      const replay = await t.call("POST", `/admin/v1/workspaces/${shop.slug}/destinations/${route.id}/replay`, {
+        admin: true, body: { mode: "failed", from: purchase.event.occurred_at, to: clock.toISOString() },
+      });
+      assert.equal(replay.status, 200, replay.text);
+      assert.equal(replay.json.requeued, 1);
+    }
+
+    const statuses = async () => (await t.db.select({ status: deliveries.status }).from(deliveries)
+      .where(eq(deliveries.eventId, eventId))).map(row => row.status).sort();
+    await t.db.update(deliveries).set({ attempts: 2 }).where(eq(deliveries.eventId, eventId));
+    await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, shop.dests.paused!));
+    await t.db.update(destinations).set({ eventFilter: { include: ["identify"] } }).where(eq(destinations.id, shop.dests.filtered!));
+    const started = new Date("2026-12-19T05:59:00Z");
+    await t.db.update(deliveries).set({ sendStartedAt: started }).where(eq(deliveries.destinationId, shop.dests.ambiguous!));
+    const lease = randomUUID();
+    await t.db.update(deliveries).set({ sendStartedAt: started, status: "in_flight", leaseToken: lease })
+      .where(eq(deliveries.destinationId, shop.dests.sending!));
+    const vendor = fakeVendor();
+    const deps = { ...t.deps, fetch: vendor.fetch };
+    const held = holdClientSql(t.deps.db.$client, "set send_started_at =", "before");
+    const worker = runDestinationCycle(deps, shop.dests.claimed!);
+    try {
+      await Promise.race([held.reached, worker]);
+      assert.deepEqual(await statuses(), ["in_flight", "in_flight", "pending", "pending", "pending", "pending"]);
+      const browser = await t.call("POST", "/v1/track", {
+        key: shop.writeKey,
+        body: evt({
+          event_id: "late_browser_replay_enrichment", event_name: "purchase", occurred_at: "2026-12-19T05:50:30Z",
+          identity: { user_id: userId }, consent: { scope: "marketing" }, properties,
+        }),
+      });
+      assert.equal(browser.status, 202, browser.text);
+      const [enriched] = await t.db.select().from(events).where(eq(events.eventId, eventId));
+      assert.ok(enriched);
+      assert.ok(enriched.personKeys.includes(`uid:${userId}`));
+      assert.equal(storedEvent(enriched.payload).identity.user_id, userId);
+    } finally {
+      held.release();
+      held.restore();
+      await worker;
+    }
+    const lateRetry = await t.db.update(deliveries).set({ status: "pending" }).where(eq(deliveries.leaseToken, lease));
+    assert.equal(lateRetry.rowCount, 0);
+    await t.db.update(destinations).set({ enabled: true }).where(eq(destinations.id, shop.dests.paused!));
+    await t.db.update(destinations).set({ eventFilter: {} }).where(eq(destinations.id, shop.dests.filtered!));
+    for (const route of routes) await runDestinationCycle(deps, route.id);
+    assert.deepEqual({ statuses: await statuses(), sends: vendor.requests.length }, {
+      statuses: names.map(() => "blocked_consent"), sends: 0,
+    });
+    const blocked = await t.db.select({ destination: deliveries.destinationId, attempts: deliveries.attempts, logged: deliveryLog.attempt, marker: deliveries.sendStartedAt })
+      .from(deliveries).innerJoin(deliveryLog, eq(deliveries.id, deliveryLog.deliveryId))
+      .where(and(eq(deliveries.eventId, eventId), eq(deliveryLog.outcome, "blocked_consent")));
+    assert.equal(blocked.length, names.length);
+    for (const name of names) {
+      const attempts = name === "claimed" ? 3 : 2;
+      const marker = name === "sending" || name === "ambiguous" ? started : null;
+      const destination = shop.dests[name];
+      assert.deepEqual(blocked.find(row => row.destination === destination), { destination, attempts, logged: attempts, marker });
+    }
   });
 });
