@@ -23,6 +23,7 @@ export async function GET(request: Request): Promise<Response> {
     fetchConnectionsBackendJson<{ readonly audiences?: readonly AudienceRecord[] }>(
       auth,
       "/cdp/audiences",
+      { query: { editor: "single_rule" } },
     ),
     fetchConnectionsBackendJson<{ readonly lists?: readonly StaticListRecord[] }>(
       auth,

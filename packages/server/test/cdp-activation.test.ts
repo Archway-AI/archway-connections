@@ -5,6 +5,8 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createServer } from "node:http";
 import { it } from "node:test";
 import type { TestContext } from "node:test";
+import { syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
+import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
@@ -341,6 +343,136 @@ it("blocks transitive exports and cancels a pending add when the sync is disable
   assert.equal((await f.api("DELETE", f.path)).status, 200);
 });
 
+it("never queues a pause or removal behind a reviewed edit", async (ctx) => {
+  const f = await fixture(ctx);
+  const gate = await f.t.pool.connect();
+  try {
+    await gate.query("BEGIN");
+    await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [syncReviewLockKey(f.w.workspaceId)]);
+    for (const method of ["PATCH", "DELETE"]) {
+      const response = await f.api(method, f.path, method === "PATCH" ? { enabled: false } : undefined);
+      assert.equal(response.status, 409, response.text);
+      assert.equal(response.json.error, "audiences_busy");
+    }
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+  const syncs = await f.api("GET", "/audience-syncs");
+  assert.equal(syncs.json.length, 1);
+  assert.equal(syncs.json[0].enabled, true);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  assert.equal((await f.api("DELETE", f.path)).status, 200);
+});
+
+it("allows a pause during unrelated graph planning without a reviewed edit", async (ctx) => {
+  const f = await fixture(ctx);
+  const gate = await f.t.pool.connect();
+  try {
+    await gate.query("BEGIN");
+    await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(f.w.workspaceId)]);
+    const paused = await f.api("PATCH", f.path, { enabled: false });
+    assert.equal(paused.status, 200, paused.text);
+    assert.equal(paused.json.enabled, false);
+    const resume = await f.api("PATCH", f.path, { enabled: true });
+    assert.equal(resume.status, 409, resume.text);
+    assert.equal(resume.json.error, "audiences_busy");
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+  const syncs = await f.api("GET", "/audience-syncs");
+  assert.equal(syncs.json[0].enabled, false);
+  assert.equal((await f.api("PATCH", f.path, { enabled: true })).status, 200);
+});
+
+for (const order of ["save first", "delivery first"]) {
+  it("delivers both generations while a reviewed save is in progress: " + order, async (ctx) => {
+    const f = await fixture(ctx);
+    for (const email of ["first@example.test", "next@example.test"]) {
+      await f.profile(email);
+      await f.materialize();
+    }
+    const path = "/audiences/" + f.audience;
+    const current = (await f.api("GET", path)).json;
+    const proposal = { action: "preview", expected_revision: current.revision, name: "Domestic", ir: current.ir_json };
+    const preview = await f.api("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.active_syncs, 1);
+
+    // Hold only the final audience UPDATE. The sync runner must remain free to
+    // acquire its own locks, even after committing the first delivery batch.
+    const gate = await f.t.pool.connect();
+    const first = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    f.pause(() => { first.resolve(); return proceed.promise; });
+    try {
+      await gate.query("BEGIN");
+      await gate.query("LOCK TABLE cdp_audiences IN SHARE MODE");
+      const running = order === "delivery first" ? f.run() : null;
+      if (running) await Promise.race([first.promise, running.then(() => assert.fail("first batch never sent"))]);
+      const saving = f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        const waiting = await gate.query(`SELECT 1 FROM pg_locks WHERE relation='cdp_audiences'::regclass
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+          AND mode='RowExclusiveLock' AND NOT granted`);
+        if (waiting.rowCount) break;
+        assert.ok(Date.now() < deadline, "save did not reach its final update");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      proceed.resolve();
+      const summary = await (running ?? f.run());
+      await gate.query("COMMIT");
+      const saved = await saving;
+      assert.equal(saved.status, 200, saved.text);
+      assert.deepEqual(summary, { delivered: 2, pending: 0, dead_letter: 0 });
+      assert.equal(f.calls.length, 2);
+      assert.equal(new Set(f.calls.map(call => call.key)).size, 2);
+      assert.deepEqual((await f.rows()).map(row => row.status), ["delivered", "delivered"]);
+    } finally {
+      proceed.resolve();
+      await gate.query("ROLLBACK");
+      gate.release();
+    }
+  });
+}
+
+it("rechecks export permission when resuming a sync after a paused audience edit", async (ctx) => {
+  const f = await fixture(ctx);
+  const path = "/audiences/" + f.audience;
+  const original = (await f.api("GET", path)).json;
+  const revise = async (root: unknown) => {
+    const current = (await f.api("GET", path)).json;
+    const proposal = {
+      action: "preview", expected_revision: current.revision, name: current.name,
+      ir: { ...current.ir_json, root },
+    };
+    const preview = await f.api("PATCH", path, proposal);
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.active_syncs, 0);
+    const applied = await f.api("PATCH", path, { ...proposal, action: "apply", preview_id: preview.json.preview_id });
+    assert.equal(applied.status, 200, applied.text);
+  };
+  const paused = await f.api("PATCH", f.path, { enabled: false });
+  assert.equal(paused.status, 200, paused.text);
+  // Simulate a legacy writer that does not use the reviewed editor.
+  const replaced = await f.api("POST", "/audiences", {
+    audience_id: f.audience, name: original.name,
+    ir: { ...original.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  });
+  assert.equal(replaced.status, 201, replaced.text);
+  const refused = await f.api("PATCH", f.path, { enabled: true, name: "Must not change" });
+  assert.equal(refused.status, 400, refused.text);
+  assert.equal(refused.json.error, "audience_disallowed");
+  assert.deepEqual((await f.api("GET", "/audience-syncs")).json, [paused.json]);
+  await revise(original.ir_json.root);
+  const resumed = await f.api("PATCH", f.path, { enabled: true });
+  assert.equal(resumed.status, 200, resumed.text);
+  assert.deepEqual(resumed.json, { ...paused.json, enabled: true });
+  assert.deepEqual(f.calls, []);
+});
+
 it("withdraws cached audience references when a derived trait is deleted and preserves unrelated memberships", async (ctx) => {
   const f = await fixture(ctx);
   const pid = await f.profile("computed@example.test");
@@ -533,6 +665,45 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
   assert.deepEqual(f.calls.map((c) => JSON.parse(c.body).action), ["add", "remove", "add"]);
   assert.match(f.calls[2]!.body, /email_hash/);
   assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
+});
+
+it("reviews workspace-wide removal risk before an unrelated group edit on a saved graph", async (ctx) => {
+  const f = await fixture(ctx);
+  const field = (name: string, valueType = "string") => ({
+    name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization", "external_destination"],
+  });
+  const configured = await f.api("PUT", "/data-graph", {
+    graph: { parentModel: "customers", models: { customers: {
+      name: "customers", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+      columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+    } } },
+  });
+  assert.equal(configured.status, 200, configured.text);
+  await f.profile("existing@example.test");
+  const rule = (value: string) => ({
+    version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
+    root: { kind: "group", op: "and", children: [{ kind: "property", property: "country", op: "eq", value }] },
+  });
+  const saved = await f.api("POST", "/audiences", { name: "Separate", ir: rule("CA") });
+  assert.equal(saved.status, 201, saved.text);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  const path = "/audiences/" + saved.json.audience_id;
+  const current = (await f.api("GET", path)).json;
+  const edit = { editor: "single_rule", expected_revision: current.revision, name: current.name, ir: rule("AU") };
+  const preview = await f.api("PATCH", path, { ...edit, action: "preview" });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.json.active_syncs, 0);
+  const applied = await f.api("PATCH", path, { ...edit, action: "apply", preview_id: preview.json.preview_id });
+  assert.equal(applied.status, 200, applied.text);
+  // Run before the next rebuild, then verify membership returns after it.
+  assert.equal((await f.run()).delivered, 1);
+  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove", "add"]);
+  assert.equal(preview.json.rebuild_syncs, 1);
+  assert.equal(applied.json.rebuild_syncs, 1);
 });
 
 it("honors the schedule after the Data Graph narrows sync identifiers", async (ctx) => {
