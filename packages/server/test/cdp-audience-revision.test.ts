@@ -286,23 +286,28 @@ describe("Reviewed changes to saved audience definitions", () => {
   it("marks both pages of a split group name collision for the editor only", async () => {
     const { workspaceId, slug } = await seedWorkspace(t, { slug: "split-groups" });
     const catalog = async (query: string) => (await api("GET", "/audiences" + query, undefined, slug)).json;
-    const created = await api("POST", "/audiences", { name: "Café", ir: rules(randomUUID()) }, slug);
+    const group = rules(randomUUID());
+    group.root.children[0]!.property = "country";
+    group.root.children[0]!.value = "US";
+    const created = await api("POST", "/audiences", { name: "Café", ir: group }, slug);
     assert.equal(created.status, 201, created.text);
     const id = created.json.audience_id;
     await t.db.$client.query(`INSERT INTO cdp_audiences
       (workspace_id, audience_id, name, portability_tier, ir_json, created_at, updated_at)
       SELECT workspace_id, gen_random_uuid(), CASE WHEN i=201 THEN $3 ELSE 'Filler ' || i END,
-             portability_tier, ir_json, now(), '2025-11-01'::timestamptz - i * interval '1 second'
+             portability_tier, jsonb_set(ir_json, '{root,children,0,value}', '"CA"'), now(), '2025-11-01' ::timestamptz - i * interval '1 second'
       FROM cdp_audiences CROSS JOIN generate_series(1,201) i WHERE workspace_id=$1 AND audience_id=$2`,
       [workspaceId, id, "Cafe\u0301"]);
     const first = await catalog("?editor=single_rule");
     assert.equal(first.audiences.length, 200);
     assert.equal(first.audiences[0].audience_id, id);
     assert.equal(first.audiences[0].name_conflict_off_page, true);
+    assert.equal(first.audiences[0].ir_json.root.children[0].value, "US");
     assert.equal(first.audiences[1].name_conflict_off_page, undefined);
     const next = await catalog("?editor=single_rule&cursor=" + first.next_cursor);
     assert.equal(next.audiences.at(-1).name, "Cafe\u0301");
     assert.equal(next.audiences.at(-1).name_conflict_off_page, true);
+    assert.equal(next.audiences.at(-1).ir_json.root.children[0].value, "CA");
     assert.equal((await catalog("")).audiences[0].name_conflict_off_page, undefined);
   });
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { LIST_LABEL_HIDDEN, LIST_LABEL_SPACES } from "../../../packages/cdp/src/list-label.ts";
 import { POSTGRES_CAPABILITIES } from "../../../packages/cdp/src/audience-ir.ts";
-import { advanceGroupEdit, ambiguousNames, editableGroup, groupDescription, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
+import { advanceGroupEdit, ambiguousNames, editableGroup, groupActionId, groupDescription, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
 import type { AudienceRecord } from "../src/lib/types.ts";
 
 const workspaceId = "workspace-a";
@@ -212,6 +212,20 @@ describe("Group review", () => {
       const saved = { ...group, ir_json: { ...ir, root: { ...root, children: [draft.rule] } } };
       assert.equal(groupDescription(saved, lists), "On list " + name);
     }
+  });
+
+  it("preserves the matching rule while withholding actions on split-page names", () => {
+    const us = { ...group, name: "Café", text_equality_field: "country", name_conflict_off_page: true,
+      ir_json: { ...ir, root: { ...root, children: [{ ...property, property: "country", value: "US" }] } } };
+    const ca = { ...us, audience_id: "group-b", name: "Cafe\u0301",
+      ir_json: { ...ir, root: { ...root, children: [{ ...property, property: "country", value: "CA" }] } } };
+    for (const row of [us, ca]) {
+      assert.equal(groupActionId(row), null);
+      assert.equal(editableGroup(row, workspaceId, []), null);
+      assert.equal(groupActionId({ ...row, name_conflict_off_page: false }), row.audience_id);
+    }
+    assert.equal(groupDescription(us, []), "country is US");
+    assert.equal(groupDescription(ca, []), "country is CA");
   });
 
   it("distinguishes lookalike group names while binding each edit to its own sync", async () => {

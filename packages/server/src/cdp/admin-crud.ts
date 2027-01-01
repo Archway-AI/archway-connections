@@ -815,7 +815,7 @@ export function mountAdminCdpCrudRoutes(
     }
     const records = visible.map(({ page_time: _, ...row }) => {
       if (!graph) return row;
-      if (offPage.has(listLabelKey(String(row.name)))) return { ...row, name_conflict_off_page: true };
+      if (offPage.has(listLabelKey(String(row.name)))) row.name_conflict_off_page = true;
       const parsed = catalogPredicate.safeParse(row.ir_json);
       const field = parsed.success && parsed.data.root.children[0].property;
       return field && isTextField(graph, field) ? { ...row, text_equality_field: field } : row;
