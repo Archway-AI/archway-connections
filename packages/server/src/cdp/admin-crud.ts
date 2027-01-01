@@ -12,6 +12,8 @@ import {
   filterRowByPrivacy,
   filterTraitsByPrivacy,
   JourneyGraphSchema,
+  LIST_LABEL_IGNORABLES,
+  listLabelKey,
   PostgresJourneyRunner,
   PostgresWarehouseDriver,
   resolveConsentState,
@@ -1059,9 +1061,7 @@ export function mountAdminCdpCrudRoutes(
           const ids = new Set([prior.data.root, ir.root].flatMap(referencedListIds));
           // A second, visually identical name may be on another catalog page or have appeared since preview.
           // Check the workspace snapshot, returning at most the two expected rows plus one collision.
-          const hidden = "\u200b\u200c\u200d\u2060\ufeff";
-          const labels = Object.values(expectedNames).map(name =>
-            name.normalize("NFKC").replace(/[\u200b-\u200d\u2060\ufeff]/gu, "").replace(/\s+/gu, " ").trim());
+          const labels = Object.values(expectedNames).map(listLabelKey);
           if (ids.size !== labels.length || new Set(labels).size !== labels.length || labels.includes("") ||
               [...ids].some(id => expectedNames[id] === undefined)) {
             return c.json({ error: "list_changed" }, 409);
@@ -1069,7 +1069,7 @@ export function mountAdminCdpCrudRoutes(
           const lists = await client.query<{ list_id: string; name: string }>(
             `SELECT list_id, name FROM cdp_lists WHERE workspace_id=$1 AND
                btrim(regexp_replace(translate(normalize(name, NFKC), $3, ''), '[[:space:]]+', ' ', 'g')) = ANY($2::text[])
-             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, hidden],
+             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, LIST_LABEL_IGNORABLES],
           );
           if (lists.rows.length !== ids.size || lists.rows.some(list => expectedNames[list.list_id] !== list.name)) {
             return c.json({ error: "list_changed" }, 409);

@@ -18,7 +18,8 @@ type Props = {
 function describe(rule: GroupEdit["rule"], lists: readonly StaticListRecord[]) {
   if (rule.kind === "event") return eventRuleLabel(rule);
   if (rule.kind === "property") return `${rule.property} is ${reviewLiteral(rule.value)}`;
-  return `On list ${lists.find(list => list.list_id === rule.listId)?.name ?? "unavailable"}`;
+  const list = lists.find(item => item.list_id === rule.listId);
+  return list ? `On list ${groupLabel(list.name)}` : "List unavailable on this page";
 }
 
 export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props) {
@@ -93,7 +94,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
                 {original.rule.kind !== "list_ref" && <option value="">Current rule</option>}
                 {lists.map(list => (
                   <option key={list.list_id} value={list.list_id} disabled={ambiguous.has(list.name)}>
-                    On list {list.name}{ambiguous.has(list.name) ? " (rename to distinguish)" : ""}
+                    On list {groupLabel(list.name)}{ambiguous.has(list.name) ? " (rename to distinguish)" : ""}
                   </option>
                 ))}
               </NativeSelect>

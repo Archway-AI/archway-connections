@@ -185,12 +185,12 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(list) => list.list_id}
           columns={[
-            { id: "name", label: "List", phone: "primary", cell: (list) => list.name },
+            { id: "name", label: "List", phone: "primary", cell: (list) => groupLabel(list.name) },
             { id: "purpose", label: "What it is for", phone: "secondary", cell: (list) => list.description || "—" },
             { id: "people", label: "People", phone: "secondary", align: "right", cell: () => "—" },
             { id: "updated", label: "Updated", phone: "value", align: "right", cell: (list) => formatCalendarDate(list.updated_at, false) },
           ]}
-          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, list.name) } : {})}
+          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, groupLabel(list.name)) } : {})}
         />
       </TabsContent>
 

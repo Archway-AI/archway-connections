@@ -1,4 +1,5 @@
 import type { AudienceRecord, StaticListRecord } from "./types.ts";
+import { listLabelKey } from "../../../../packages/cdp/src/list-label.ts";
 import { requestFailure } from "../../../../packages/studio/src/model/request-failure.ts";
 import { groupSummary, type AudienceIR } from "../../../../packages/studio/src/model/audience-builder.ts";
 
@@ -76,13 +77,15 @@ export function sameGroupRule(a: Rule, b: Rule): boolean {
 
 // Make exact matches legible even where HTML collapses whitespace. Escape the marker itself.
 export function reviewLiteral(value: string): string {
-  // Canonically equivalent strings can name different groups or match different people.
-  // Escape the non-normal form for display only, never normalize a stored value or request.
-  const invisible = value.normalize("NFKC") === value
-    ? /[␣\p{Cf}\p{Zl}\p{Zp}\p{Variation_Selector}]|[^\S ]/gu
-    : /[^\x20-\x7e]/g;
-  const quoted = JSON.stringify(value).replace(invisible, char =>
-    char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
+  const escape = (char: string) =>
+    char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+  let quoted = JSON.stringify(value).replace(/[␣\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/gu, escape);
+  // Different spellings can address different groups. Only mark the affected graphemes.
+  if (quoted.normalize("NFKC") !== quoted) {
+    const segments = new Intl.Segmenter("und", { granularity: "grapheme" }).segment(quoted);
+    quoted = Array.from(segments, ({ segment }) =>
+      segment.normalize("NFKC") === segment ? segment : segment.replace(/[^\x20-\x7e]/g, escape)).join("");
+  }
   return quoted.replace(/ +/g, (spaces: string, offset: number) =>
     spaces.length > 1 || offset === 1 || offset + spaces.length === quoted.length - 1
       ? "␣".repeat(spaces.length) : spaces);
@@ -113,8 +116,8 @@ export function groupDescription(group: AudienceRecord, lists: readonly StaticLi
     }
     if (record(rule) && rule.kind === "list_ref") {
       const list = lists.find(item => item.list_id === rule.listId);
-      if (!list) return "List unavailable";
-      return rule.member ? `On list ${list.name}` : `Outside list ${list.name}`;
+      if (!list) return "List unavailable on this page";
+      return rule.member ? `On list ${groupLabel(list.name)}` : `Outside list ${groupLabel(list.name)}`;
     }
   }
   return groupSummary(ir);
@@ -125,7 +128,7 @@ export function ambiguousListNames(lists: readonly StaticListRecord[]): Set<stri
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
   for (const { name } of lists) {
-    const label = name.normalize("NFKC").replace(/[\u200b-\u200d\u2060\ufeff]/gu, "").replace(/\s+/gu, " ").trim();
+    const label = listLabelKey(name);
     const prior = seen.get(label);
     if (prior !== undefined) {
       ambiguous.add(prior);

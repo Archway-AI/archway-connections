@@ -282,33 +282,40 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await api("GET", row.path)).json.revision, row.revision);
   });
 
-  it("blocks an indistinguishable list beyond the first catalog page on preview and apply", async () => {
-    const chosen = await createList("Autumn  members");
-    const row = await save(randomUUID());
-    const proposal = {
-      action: "preview", expected_revision: row.revision, name: "Autumn",
-      ir: listRules(chosen.list_id), expected_lists: [chosen],
-    };
-    await createList("Autumn members", other.slug);
-    const review = await api("PATCH", row.path, proposal);
-    assert.equal(review.status, 200);
-    await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
-      SELECT $1, gen_random_uuid(), CASE WHEN i=201 THEN 'Autumn members' ELSE 'Filler ' || i END,
-        now(), '2025-12-01'::timestamptz - i * interval '1 second'
-      FROM generate_series(1,201) i`, [w.workspaceId]);
-    const first = (await api("GET", "/lists")).json;
-    assert.equal(first.lists.length, 200);
-    assert.ok(first.lists.some((item: { name: string }) => item.name === chosen.name));
-    assert.ok(!first.lists.some((item: { name: string }) => item.name === "Autumn members"));
-    const second = (await api("GET", "/lists?cursor=" + first.next_cursor)).json;
-    assert.ok(second.lists.some((item: { name: string }) => item.name === "Autumn members"));
-    for (const request of [proposal, { ...proposal, action: "apply", preview_id: review.json.preview_id }]) {
-      const stale = await api("PATCH", row.path, request);
-      assert.equal(stale.status, 409);
-      assert.equal(stale.json.error, "list_changed");
-    }
-    assert.equal((await api("GET", row.path)).json.revision, row.revision);
-  });
+  for (const [variant, label] of [["spacing", "Autumn  members"], ["soft hyphen", "Autu\u00admn members"]] as const) {
+    it(`blocks a ${variant} collision beyond the first catalog page on preview and apply`, async () => {
+      const { workspaceId, slug } = await seedWorkspace(t, { slug: "later-" + variant.replace(" ", "-") });
+      const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+      const chosen = await createList(label, slug);
+      const created = await call("POST", "/audiences", { name: "Autumn", ir: rules(randomUUID()) });
+      assert.equal(created.status, 201, created.text);
+      const path = "/audiences/" + created.json.audience_id;
+      const row = { path, revision: (await call("GET", path)).json.revision };
+      const proposal = {
+        action: "preview", expected_revision: row.revision, name: "Autumn",
+        ir: listRules(chosen.list_id), expected_lists: [chosen],
+      };
+      await createList("Autumn members", variant === "spacing" ? other.slug : w.slug);
+      const review = await call("PATCH", row.path, proposal);
+      assert.equal(review.status, 200);
+      await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
+        SELECT $1, gen_random_uuid(), CASE WHEN i=201 THEN 'Autumn members' ELSE 'Filler ' || i END,
+          now(), '2025-12-01'::timestamptz - i * interval '1 second'
+        FROM generate_series(1,201) i`, [workspaceId]);
+      const first = (await call("GET", "/lists")).json;
+      assert.equal(first.lists.length, 200);
+      assert.ok(first.lists.some((item: { name: string }) => item.name === chosen.name));
+      assert.ok(!first.lists.some((item: { name: string }) => item.name === "Autumn members"));
+      const second = (await call("GET", "/lists?cursor=" + first.next_cursor)).json;
+      assert.ok(second.lists.some((item: { name: string }) => item.name === "Autumn members"));
+      for (const request of [proposal, { ...proposal, action: "apply", preview_id: review.json.preview_id }]) {
+        const stale = await call("PATCH", row.path, request);
+        assert.equal(stale.status, 409);
+        assert.equal(stale.json.error, "list_changed");
+      }
+      assert.equal((await call("GET", row.path)).json.revision, row.revision);
+    });
+  }
 
   it("protects active and paused syncs when a governed list matches exactly the same people as an exportable rule", async () => {
     const { slug } = await seedWorkspace(t, { slug: "governed" });

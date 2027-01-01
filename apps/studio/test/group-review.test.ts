@@ -117,7 +117,7 @@ describe("Group review", () => {
   });
 
   it("blocks both sides of a visually ambiguous list choice before preview", async () => {
-    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers"]) {
+    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers", "Spr\u00ading buyers", "Spring bu\u034fyers", "Spring\ufe0f buyers"]) {
       const a = { ...list, name: "Spring buyers" };
       const b = { ...list, list_id: "list-b", name: lookalike };
       const lists = [a, b, { ...list, list_id: "other" }];
@@ -143,6 +143,10 @@ describe("Group review", () => {
     assert.equal(reviewLiteral("US\u200b"), '"US\\u200b"');
     assert.notEqual(reviewLiteral("Cafe\u0301").normalize(), reviewLiteral("Café").normalize());
     assert.notEqual(reviewLiteral("Cafe\u0301"), reviewLiteral("Cafe\\u0301"));
+    assert.equal(groupLabel("東京　顧客"), "東京\\u3000顧客");
+    assert.equal(groupLabel("資料 Cafe\u0301 原本"), "資料 Cafe\\u0301 原本");
+    assert.equal(groupLabel("資料 Ａ 顧客"), "資料 \\uff21 顧客");
+    assert.equal(groupLabel("東京の顧客"), "東京の顧客");
     assert.notEqual(reviewLiteral("Ａ").normalize("NFKC"), reviewLiteral("A"));
     for (const value of ["US ", "New  York", "Cafe\u0301"]) {
       const ir_json = { ...ir, root: { ...root, children: [{ ...property, value }] } };
@@ -200,7 +204,7 @@ describe("Group review", () => {
   it("uses the list name after saving and never substitutes an ID when it is unavailable", () => {
     const saved = { ...group, ir_json: { ...ir, root: { ...root, children: [draft.rule] } } };
     assert.equal(groupDescription(saved, [list]), "On list Participants");
-    assert.equal(groupDescription(saved, []), "List unavailable");
+    assert.equal(groupDescription(saved, []), "List unavailable on this page");
     assert.equal(groupDescription(group, [list]), "tier is gold");
   });
 
