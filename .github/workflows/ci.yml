@@ -209,7 +209,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y postgresql-client-18
           fi
-      - run: pnpm test
+      - run: node scripts/ci-tests.mjs suite
         env:
           NODE_OPTIONS: --test-shard=${{ matrix.shard }}/6
 
@@ -232,6 +232,44 @@ jobs:
       - run: pnpm --dir apps/studio build
       - name: Verify Studio standalone staging contract
         run: node scripts/check-single-host-deploy.mjs --verify-studio-stage
+
+  # Exhaustive CDP replay has 4,096 schedules at 0053. It exhausted a
+  # 15-minute serial shard on Node 26. Keep its own required job on both runtimes.
+  pg-contract:
+    name: PostgreSQL contract (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: dev
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    env:
+      TEST_DATABASE_ADMIN_URL: postgresql://postgres:dev@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/ci-tests.mjs contract
 
   privileges:
     name: PostgreSQL privilege manifests
@@ -269,7 +307,7 @@ jobs:
   # Branch protection requires these two names. A skipped required check counts as passed, so this job always runs and reads the results.
   check:
     name: Verify (Node ${{ matrix.node }})
-    needs: [static, test, studio, privileges]
+    needs: [static, test, pg-contract, studio, privileges]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -283,8 +321,9 @@ jobs:
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
           STUDIO: ${{ needs.studio.result }}
+          CONTRACT: ${{ needs.pg-contract.result }}
           PRIVILEGES: ${{ needs.privileges.result }}
-        run: test "$STATIC" = success && test "$TEST" = success && test "$STUDIO" = success && test "$PRIVILEGES" = success
+        run: test "$STATIC" = success && test "$TEST" = success && test "$CONTRACT" = success && test "$STUDIO" = success && test "$PRIVILEGES" = success
 
   server-sdks:
     name: Verify (Server SDKs - Rust, Python, Go)

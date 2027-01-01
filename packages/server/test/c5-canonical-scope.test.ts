@@ -10,6 +10,7 @@ import {
   MIGRATIONS_DIR, runCdpMigrations, runMigrations, runStartupMigrations,
   withSystemScope, withWorkspaceScope,
 } from "../src/db/client.ts";
+import { cdpMigrationNames } from "./cdp-migration-catalog.ts";
 import { createTestDb } from "./helpers.ts";
 import { assertNoLegacy } from "./scope-catalog.ts";
 
@@ -99,7 +100,7 @@ it("C6 preserves all eleven routines through immediate, deferred and repeated CD
     }
     const claims = () => db.runtimePool.query("SELECT * FROM cdp_schema_migrations ORDER BY name");
     const before = await claims();
-    assert.equal(before.rowCount, 9);
+    assert.deepEqual(before.rows.map(row => row.name), cdpMigrationNames);
     await runStartupMigrations(db.runtimeDb, true);
     assert.deepEqual((await claims()).rows, before.rows);
     assert.deepEqual(await verifyLatest(db), initial);
