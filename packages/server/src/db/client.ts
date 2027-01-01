@@ -654,7 +654,7 @@ export function splitSqlStatements(sqlText: string): string[] {
   return statements;
 }
 
-type CdpMigrationPrefix = "0011" | "0012" | "0013" | "0014" | "0027" | "0028" | "0029" | "0031" | "0038" | "0051";
+type CdpMigrationPrefix = "0011" | "0012" | "0013" | "0014" | "0027" | "0028" | "0029" | "0031" | "0038" | "0051" | "0052";
 
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */
 export async function runCdpMigrations(db: Db | DbTx, options: { through?: CdpMigrationPrefix } = {}): Promise<void> {
@@ -689,6 +689,7 @@ export async function runCdpMigrations(db: Db | DbTx, options: { through?: CdpMi
         { migration: "0031_cdp_object_feeds.sql", file: "cdp/0031_cdp_object_feeds.sql" },
         { migration: "0038_cdp_klaviyo_test_jobs.sql", file: "cdp/0038_cdp_klaviyo_test_jobs.sql" },
         { migration: "0051_cdp_sync_recheck.sql", file: "cdp/0051_cdp_sync_recheck.sql" },
+        { migration: "0052_cdp_sync_endpoints.sql", file: "cdp/0052_cdp_sync_endpoints.sql" },
       ];
       // Historical 0027 and 0028 overwrite these two installers. Preserve
       // their installed bodies without replaying the core readers or definers.

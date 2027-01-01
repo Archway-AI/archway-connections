@@ -721,8 +721,9 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
       "0013_cdp_cohort_consent.sql", "0014_cdp_lists.sql", "0027_cdp_campaigns_parity.sql",
       "0028_cdp_identities_lower_uuid_idx.sql", "0029_frequency_caps_and_stripe_idx.sql",
       "0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql", "0051_cdp_sync_recheck.sql",
+      "0052_cdp_sync_endpoints.sql",
     ] as const;
-    const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038", "0051"] as const;
+    const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038", "0051", "0052"] as const;
     const ledger = async (db: Db | DbTx) => (await db.execute<{ name: string; applied_at: Date }>(sql`
       SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name
     `)).rows;
