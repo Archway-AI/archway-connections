@@ -26,11 +26,11 @@ On macOS or Linux, use Node.js 24.11+ (24.x) or 26, pnpm 11 and PostgreSQL 18 wi
 ./scripts/demo-audience.sh
 ```
 
-The [example](packages/server/test/cdp-audience-revision.test.ts) calls the real Connections API in process. It checks four outcomes using synthetic profiles.
+The [example](packages/server/test/cdp-audience-revision.test.ts) calls the real Connections API in process. It first removes Ada and puts her back, then repeats the same two writes with Bea taking her place. Watch the count stay at one both times. Only the substitution changes the review ID. The demo compares the IDs without printing them.
 
 | Action | Outcome |
 | --- | --- |
-| Preview a list containing Ada | One match |
+| Remove Ada and add Ada back | The count and review ID stay the same. |
 | Swap Ada for Bea and apply the original review | HTTP 409 `review_changed`. The definition stays unchanged. |
 | Review again and save | HTTP 200. The new revision matches only Bea. |
 | Repeat the same save | HTTP 409 `revision_conflict`. The saved revision is unchanged. |
