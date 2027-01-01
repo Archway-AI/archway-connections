@@ -23,7 +23,8 @@
   },
   "bin": {
     "archway-connections": "./src/cli-main.ts",
-    "archway-connections-mcp": "./src/mcp-main.ts"
+    "archway-connections-mcp": "./src/mcp-main.ts",
+    "connections-mcp": "./src/mcp-main.ts"
   },
   "exports": {
     ".": "./src/index.ts"
@@ -45,7 +46,8 @@
     "types": "./dist/index.d.ts",
     "bin": {
       "archway-connections": "./dist/cli-main.js",
-      "archway-connections-mcp": "./dist/mcp-main.js"
+      "archway-connections-mcp": "./dist/mcp-main.js",
+      "connections-mcp": "./dist/mcp-main.js"
     },
     "exports": {
       ".": {

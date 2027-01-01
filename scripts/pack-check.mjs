@@ -95,6 +95,7 @@ try {
       assert.equal(manifest.mcpName, "io.github.Archway-AI/connections-mcp");
       assert.equal(manifest.bin?.["archway-connections"], "./dist/cli-main.js");
       assert.equal(manifest.bin?.["archway-connections-mcp"], "./dist/mcp-main.js");
+      assert.equal(manifest.bin?.["connections-mcp"], "./dist/mcp-main.js");
       const mcpServerMeta = JSON.parse(readFileSync(join(pkgDir, "server.json"), "utf8"));
       assert.equal(mcpServerMeta.version, manifest.version, "packages/mcp/server.json version mismatch");
       assert.equal(mcpServerMeta.packages?.[0]?.version, manifest.version, "packages/mcp/server.json package version mismatch");
@@ -273,6 +274,11 @@ for (const name of [
 assert.equal(DataGraphSchema.safeParse({}).success, false);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();
 assert.equal(cliVer, MCP_SERVER_VERSION);
+const mcpVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/mcp-main.js", "--version"], { encoding: "utf8" }).trim();
+assert.equal(mcpVer, MCP_SERVER_VERSION);
+const mcpHelp = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/mcp-main.js", "--help"], { encoding: "utf8" });
+assert.match(mcpHelp, /connections-mcp/);
+assert.match(mcpHelp, /archway-connections/);
 const mcpPkgVer = JSON.parse(readFileSync("./node_modules/@archwayai/connections-mcp/package.json", "utf8")).version;
 const nodePkgVer = JSON.parse(readFileSync("./node_modules/@archwayai/connections-node/package.json", "utf8")).version;
 assert.equal(MCP_SERVER_VERSION, mcpPkgVer);
