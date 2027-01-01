@@ -168,6 +168,23 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await api("PATCH", protectedRow.path, { ...proposal, expected_revision: protectedRow.revision })).status, 409);
   });
 
+  it("refuses a different rule with the same membership and a previous preview ID", async () => {
+    const row = await save(randomUUID());
+    const preview = { action: "preview", name: row.name, ir: rules(randomUUID()), expected_revision: row.revision };
+    const changed = { ...preview, ir: rules(randomUUID()) };
+    const first = await api("PATCH", row.path, preview);
+    const second = await api("PATCH", row.path, changed);
+    assert.equal(first.status, 200, first.text);
+    assert.equal(second.status, 200, second.text);
+    assert.equal(first.json.after_count, 0);
+    assert.equal(second.json.after_count, 0);
+    assert.notEqual(first.json.preview_id, second.json.preview_id);
+    const applied = await api("PATCH", row.path, { ...changed, action: "apply", preview_id: first.json.preview_id });
+    assert.equal(applied.status, 409);
+    assert.equal(applied.json.error, "review_changed");
+    assert.equal((await api("GET", row.path)).json.revision, row.revision);
+  });
+
   it("refreshes the review when the matched people change without changing the counts", async (ctx) => {
     const row = await save(randomUUID());
     const ada = (await api("POST", "/profiles", { attributes: {} })).json.profile_id;

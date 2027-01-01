@@ -261,6 +261,29 @@ describe("Group review", () => {
     assert.equal(groupDescription(group, [list]), "tier is gold");
   });
 
+  it("keeps the reviewed event window when a caller edits the draft in place", async () => {
+    const rule = {
+      kind: "event", eventName: "page_view", quantifier: { op: ">=", value: 1 },
+      window: { kind: "last_days", days: 7 },
+    } satisfies GroupEdit["rule"];
+    const edit = { ...draft, rule };
+    const expected = {
+      name: edit.savedName, expected_revision: edit.revision,
+      ir: { ...ir, root: { ...root, children: [structuredClone(rule)] } },
+    };
+    const review = await advanceGroupEdit({ stage: "edit" }, edit, async body => {
+      assert.deepEqual(body, { ...expected, action: "preview" });
+      return impact;
+    });
+    assert.equal(review.stage, "review");
+    rule.window.days = 30;
+    const saved = await advanceGroupEdit(review, edit, async body => {
+      assert.deepEqual(body, { ...expected, action: "apply", preview_id: impact.preview_id });
+      return { ...impact, revision: "d".repeat(64) };
+    });
+    assert.equal(saved.stage, "saved");
+  });
+
   it("requires a fresh preview after a same-size substitution, then saves exactly the reviewed change", async () => {
     const request = {
       action: "preview", name: draft.savedName, expected_revision: group.revision,
