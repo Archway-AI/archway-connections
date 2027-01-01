@@ -568,7 +568,9 @@ export interface CohortOutboxResponse {
 export interface AudiencesResponse {
   readonly cdpDisabled?: boolean | undefined;
   readonly audiences: readonly AudienceRecord[];
+  readonly audiences_next_cursor?: string;
   readonly lists: readonly StaticListRecord[];
+  readonly lists_next_cursor?: string;
   readonly journeys: readonly JourneyRecord[];
   readonly journeysUnavailable?: boolean;
   readonly cohort_outbox: CohortOutboxResponse | null;

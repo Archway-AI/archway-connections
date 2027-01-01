@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createAudienceCatalog, initialCatalog } from "../src/lib/audience-catalog.ts";
+import { editableGroup, groupActionId, groupDescription } from "../src/lib/group-review.ts";
+import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../src/lib/types.ts";
+
+const workspaceId = "studio-a";
+function group(n: number): AudienceRecord {
+  return {
+    audience_id: `group-${n}`, name: `Group ${n}`, revision: "a".repeat(64), graph_usable: true,
+    holdout_pct: 0, holdout_salt: null, created_at: "", updated_at: "", portability_tier: "shopify_core",
+    ir_json: { version: "audience-ir/1", workspaceId, parentModel: "customers",
+      root: { kind: "group", op: "and", children: [{ kind: "list_ref", listId: "list-201", member: true }] } },
+  };
+}
+function list(n: number): StaticListRecord {
+  return { list_id: `list-${n}`, name: `List ${n}`, description: null, created_at: "", updated_at: "" };
+}
+const first: AudiencesResponse = {
+  audiences: Array.from({ length: 200 }, (_, i) => group(i + 1)),
+  lists: Array.from({ length: 200 }, (_, i) => list(i + 1)),
+  audiences_next_cursor: "group/+=", lists_next_cursor: "list/+=", journeys: [], cohort_outbox: null,
+};
+
+// Resolve requests by hand, even after cancellation, to exercise late completions.
+function fixture() {
+  let state = initialCatalog;
+  const requests: Array<PromiseWithResolvers<unknown> & { url: string; signal?: AbortSignal }> = [];
+  const catalog = createAudienceCatalog(<T>(url: string, signal?: AbortSignal) => {
+    const pending = Promise.withResolvers<unknown>();
+    requests.push({ ...pending, url, signal });
+    return pending.promise as Promise<T>;
+  }, next => { state = next; });
+  return { ...catalog, requests, get state() { return state; } };
+}
+
+async function opened() {
+  const view = fixture();
+  const load = view.reload();
+  view.requests[0]!.resolve(first);
+  await load;
+  assert.deepEqual(view.requests.map(r => r.url), ["/api/studio/audiences"]);
+  return view;
+}
+
+describe("Studio group and list paging", () => {
+  it("loads independent pages on demand, deduplicates IDs and offers list 201 to the editor", async () => {
+    const view = await opened();
+    const edit = () => editableGroup(group(1), workspaceId, view.state.data!.lists);
+    assert.equal(edit(), null);
+    const groups = view.more("audiences");
+    const lists = view.more("lists");
+    await view.more("lists");
+    assert.equal(view.state.lists, "loading");
+    assert.deepEqual(view.requests.slice(1).map(r => r.url), [
+      "/api/studio/audiences?audiences_cursor=group%2F%2B%3D",
+      "/api/studio/audiences?lists_cursor=list%2F%2B%3D",
+    ]);
+    view.requests[2]!.resolve({ lists: [list(200), list(201), list(201)] });
+    await lists;
+    assert.equal(edit()?.lists.length, 201);
+    assert.equal(edit()?.savedListId, "list-201");
+    assert.equal(groupDescription(group(1), view.state.data!.lists), "On list List 201");
+    assert.equal(view.state.audiences, "loading");
+    view.requests[1]!.resolve({ audiences: [group(200), group(201), group(201)] });
+    await groups;
+    const data = view.state.data!;
+    assert.equal(data.audiences.length, 201);
+    assert.equal(data.audiences.at(-1)?.audience_id, "group-201");
+    assert.equal(data.lists.length, 201);
+    assert.equal(data.journeys, first.journeys);
+    await view.more("lists");
+    await view.more("audiences");
+    assert.equal(view.requests.length, 3);
+  });
+
+  it("keeps rows, cursor and other tab on failure and refuses to unlock conflicting groups", async () => {
+    const view = await opened();
+    const failed = view.more("audiences");
+    view.requests[1]!.reject(new Error("Unavailable"));
+    await failed;
+    assert.equal(view.state.data, first);
+    assert.equal(view.state.audiences, "failed");
+    assert.equal(view.state.lists, "idle");
+    const retry = view.more("audiences");
+    assert.equal(view.requests[2]!.url, view.requests[1]!.url);
+    view.requests[2]!.resolve({ audiences: [{ ...group(1), name_conflict_off_page: true }], audiences_next_cursor: "second" });
+    await retry;
+    assert.equal(view.state.audiences, "idle");
+    const next = view.more("audiences");
+    assert.equal(view.requests[3]!.url, "/api/studio/audiences?audiences_cursor=second");
+    view.requests[3]!.resolve({ audiences: [group(1), group(201)] });
+    await next;
+    const blocked = view.state.data!.audiences[0]!;
+    assert.equal(groupActionId(blocked), null);
+    assert.equal(editableGroup(blocked, workspaceId, [list(201)]), null);
+  });
+
+  it("keeps the last valid list cursor when a page stalls or returns the wrong collection", async () => {
+    const view = await opened();
+    for (const page of [{ lists: [list(201)], lists_next_cursor: first.lists_next_cursor }, { audiences: [] }]) {
+      const request = view.more("lists");
+      view.requests.at(-1)!.resolve(page);
+      await request;
+      assert.equal(view.state.lists, "failed");
+      assert.equal(view.state.data, first);
+    }
+    const retry = view.more("lists");
+    view.requests.at(-1)!.resolve({ lists: [list(201)] });
+    await retry;
+    assert.equal(view.state.lists, "idle");
+    assert.equal(view.state.data!.lists.length, 201);
+    assert.equal(new Set(view.requests.slice(1).map(r => r.url)).size, 1);
+  });
+
+  it("ignores old pages and reloads, including stale failures after a workspace switch", async () => {
+    const view = await opened();
+    const old = view.more("lists");
+    const earlier = view.reload();
+    const latest = view.reload();
+    assert.ok(view.requests[1]!.signal?.aborted);
+    assert.ok(view.requests[2]!.signal?.aborted);
+    view.requests[3]!.resolve({ ...first, lists: [list(30)] });
+    await latest;
+    view.requests[2]!.reject(new Error("late failure"));
+    view.requests[1]!.resolve({ lists: [list(201)] });
+    await Promise.all([earlier, old]);
+    assert.deepEqual(view.state.data?.lists, [list(30)]);
+    assert.equal(view.state.error, null);
+    const pending = view.more("audiences");
+    const beforeSwitch = view.state;
+    view.cancel();
+    view.requests[4]!.reject(new Error("old workspace"));
+    await pending;
+    assert.equal(view.state, beforeSwitch);
+  });
+});
