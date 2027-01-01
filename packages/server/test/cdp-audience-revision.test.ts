@@ -84,6 +84,42 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await call("GET", path)).json.ir_json.root.children[0].value, "001");
   });
 
+  it("uses the compiler's person model even when a related customers model has opposite column types", async () => {
+    const { slug } = await seedWorkspace(t, { slug: "aliased-parent" });
+    const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+    const field = (name: string, valueType: string) => ({
+      name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization"],
+    });
+    await t.pool.query(`CREATE SCHEMA IF NOT EXISTS cdp_related;
+      CREATE TABLE cdp_related.customer_tiers (workspace_id uuid, profile_id uuid, tier text, region integer)`);
+    const graph = await call("PUT", "/data-graph", { graph: { parentModel: "person", models: {
+      person: {
+        name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+        columns: { profile_id: field("profile_id", "uuid"), tier: field("tier", "integer"), region: field("region", "string") },
+        relations: [{ name: "tiers", targetModel: "customers", foreignKey: "profile_id", parentKey: "profile_id", cardinality: "1:N" }],
+      },
+      customers: {
+        name: "customers", kind: "related", tableName: "customer_tiers", primaryKey: "profile_id",
+        columns: { profile_id: field("profile_id", "uuid"), tier: field("tier", "string"), region: field("region", "integer") },
+      },
+    } } });
+    assert.equal(graph.status, 200, graph.text);
+    for (const key of ["tier", "region"]) {
+      const ir = { ...rules(""), root: {
+        kind: "group", op: "and", children: [{ kind: "property", property: key, op: "eq", value: "001" }],
+      } };
+      const created = await call("POST", "/audiences", { name: key, ir });
+      assert.equal(created.status, 201, created.text);
+      const catalog = await call("GET", "/audiences?editor=single_rule");
+      const row = catalog.json.audiences.find((r: { name: string }) => r.name === key);
+      assert.equal(row.text_equality_field, key === "region" ? key : undefined);
+      const request = { name: key, action: "preview", expected_revision: row.revision, editor: "single_rule", ir };
+      const result = await call("PATCH", "/audiences/" + row.audience_id, request);
+      assert.equal(result.status, key === "region" ? 200 : 409, result.text);
+      if (key === "tier") assert.equal(result.json.error, "protected_audience");
+    }
+  });
+
   it("previews the actual membership delta and active triggers, then keeps the segment ID and previous runs intact", async () => {
     const a = (await api("POST", "/profiles", { attributes: {} })).json.profile_id;
     const b = (await api("POST", "/profiles", { attributes: {} })).json.profile_id;

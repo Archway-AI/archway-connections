@@ -461,6 +461,8 @@ describe("write forwarding", () => {
       assert.equal(response.headers.get("cache-control"), "private, no-store");
       if (built.route.body === "none") {
         assert.equal(call.body, built.route.method === "DELETE" ? undefined : "{}");
+      } else if (action === "audienceUpdate") {
+        assert.deepEqual(JSON.parse(call.body!), { ...JSON.parse(built.sample.body!), editor: "single_rule" });
       } else if (!built.route.forwardReason) {
         assert.equal(call.body, built.sample.body);
       }
@@ -478,7 +480,7 @@ describe("write forwarding", () => {
   }
 
   it("sends reviewed group changes to the active workspace and relays stale reviews", async () => {
-    const body = JSON.stringify({ action: "apply", preview_id: "b".repeat(64), expected_revision: "a".repeat(64) });
+    const body = JSON.stringify({ action: "apply", preview_id: "b".repeat(64), expected_revision: "a".repeat(64), editor: "other" });
     const { calls, response } = await run("audienceUpdate", { body }, () => jsonRes({ error: "review_changed" }, 409));
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.method, "PATCH");

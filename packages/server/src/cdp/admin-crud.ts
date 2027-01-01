@@ -6,6 +6,7 @@ import {
   assertAudienceIrBounds,
   AudienceCompileError,
   AudienceIRSchema,
+  audienceParentModel,
   classifyPortabilityTier,
   evaluateColumnAccess,
   filterRowByPrivacy,
@@ -89,7 +90,7 @@ const catalogPredicate = z.object({
 });
 
 function isTextField(graph: SchemaGraph, field: string): boolean {
-  const columns = graph.models.customers?.columns;
+  const columns = graph.models[audienceParentModel(graph, "customers")]?.columns;
   return !!columns && Object.hasOwn(columns, field) && columns[field]?.valueType === "string";
 }
 
