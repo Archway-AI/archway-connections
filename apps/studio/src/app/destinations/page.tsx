@@ -179,10 +179,27 @@ function DestinationsInner() {
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [logEventFilter, setLogEventFilter] = useState("");
   const [logEventSearch, setLogEventSearch] = useState("");
-  const [logEntries, setLogEntries] = useState<readonly DeliveryLogEntry[]>([]);
-  const [logLoading, setLogLoading] = useState(false);
-  const [logError, setLogError] = useState<string | null>(null);
+  const [logResult, setLogResult] = useState<{
+    key: string;
+    entries: readonly DeliveryLogEntry[];
+    loading: boolean;
+    error?: string;
+  } | null>(null);
   const logRead = useRef(0);
+  const logQuery = useMemo(() => {
+    const params = new URLSearchParams({ limit: "100" });
+    if (logDestFilter !== "all") params.set("destination_id", logDestFilter);
+    if (logStatusFilter !== "all") params.set("status", logStatusFilter);
+    if (logEventFilter.trim()) params.set("event_id", logEventFilter.trim());
+    return params.toString();
+  }, [logDestFilter, logStatusFilter, logEventFilter]);
+  const logKey = JSON.stringify([activeWorkspaceId, logQuery]);
+  // The input changes before its debounced filter and before the next read starts.
+  const searchPending = logEventSearch.trim() !== logEventFilter.trim();
+  const log = !searchPending && logResult?.key === logKey ? logResult : null;
+  const logEntries = log?.entries ?? [];
+  const logLoading = !log || log.loading;
+  const logError = log?.error;
 
   useEffect(() => setActiveTab(tabFromQuery), [tabFromQuery, searchParams]);
   const addRequested = searchParams.get("add") === "1";
@@ -342,21 +359,22 @@ function DestinationsInner() {
 
   const loadLog = useCallback(async () => {
     const read = ++logRead.current;
-    setLogLoading(true);
-    setLogError(null);
+    setLogResult(previous => ({
+      key: logKey,
+      entries: previous?.key === logKey ? previous.entries : [],
+      loading: true,
+    }));
     try {
-      const params = new URLSearchParams({ limit: "100" });
-      if (logDestFilter !== "all") params.set("destination_id", logDestFilter);
-      if (logStatusFilter !== "all") params.set("status", logStatusFilter);
-      if (logEventFilter.trim()) params.set("event_id", logEventFilter.trim());
-      const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?${params.toString()}`);
-      if (logRead.current === read) setLogEntries(data.entries ?? []);
+      const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?${logQuery}`);
+      if (logRead.current !== read) return;
+      if (!Array.isArray(data?.entries)) throw new Error("The delivery log response was incomplete. Try again.");
+      setLogResult({ key: logKey, entries: data.entries, loading: false });
     } catch (err) {
-      if (logRead.current === read) setLogError(err instanceof Error ? err.message : "Failed to load delivery log.");
-    } finally {
-      if (logRead.current === read) setLogLoading(false);
+      if (logRead.current !== read) return;
+      const error = err instanceof Error && err.message ? err.message : "Failed to load delivery log.";
+      setLogResult(previous => previous?.key === logKey ? { ...previous, loading: false, error } : previous);
     }
-  }, [fetchJson, logDestFilter, logStatusFilter, logEventFilter]);
+  }, [fetchJson, logKey, logQuery]);
 
   useEffect(() => {
     const apply = setTimeout(() => setLogEventFilter(logEventSearch), 250);
@@ -364,9 +382,12 @@ function DestinationsInner() {
   }, [logEventSearch]);
 
   useEffect(() => {
-    if (activeTab === "log") {
-      void loadLog();
+    if (activeTab !== "log") {
+      setLogResult(null);
+      return;
     }
+    void loadLog();
+    return () => { logRead.current++; };
   }, [activeTab, loadLog]);
 
   const destOptions = useMemo(
@@ -809,8 +830,11 @@ function DestinationsInner() {
             </form>
           </div>
         </div>
+        {logLoading && logEntries.length > 0 && <p role="status" className="text-sm text-ds-muted">
+          Updating the delivery log. Showing the last successful results.
+        </p>}
         {logError && logEntries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
-          <p className="text-sm text-ds-danger">{logError}</p>
+          <p className="text-sm text-ds-danger">{logError} Showing the last successful results.</p>
           <Button variant="secondary" size="sm" onClick={() => void loadLog()}>Try again</Button>
         </div>}
         <Card>
@@ -826,7 +850,7 @@ function DestinationsInner() {
             } },
             { id: "event", label: "Event", width: "28%", phone: "secondary", cell: () => "—" },
             { id: "result", label: "Result", phone: "state", cell: (entry) => <StatusPill quiet status={entry.outcome} label={deliveryResult(entry.outcome)} /> },
-            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={entry.destination_id ?? entry.destinationId} /> },
+            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={logLoading || logError ? undefined : entry.destination_id ?? entry.destinationId} /> },
           ]} />
         {logEntries.length > 0 && <p className="aui-table__footer">Latest 100 attempts</p>}
         </Card>
