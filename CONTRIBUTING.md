@@ -9,6 +9,8 @@ Thank you for contributing to `@archwayai/connections-spec`, `@archwayai/connect
 - Postgres 18 for the full server integration test suite (`TEST_DATABASE_ADMIN_URL`, defaults to `postgresql://postgres:dev@127.0.0.1:54418/postgres`)
 - Optional: ClickHouse via `docker compose up -d --wait clickhouse` for live ClickHouse integration tests (skipped cleanly when unreachable)
 
+To run a single audience review with synthetic data, see [the standalone demo](README.md#try-a-change-that-should-be-rejected). It creates its own PostgreSQL 18 cluster. For the full suite, point `TEST_DATABASE_ADMIN_URL` at an isolated test server. The persistent Docker quickstart uses the same default port with a different role. Keep its data separate from tests that create and remove databases.
+
 ## Local Workflow
 
 ```bash
