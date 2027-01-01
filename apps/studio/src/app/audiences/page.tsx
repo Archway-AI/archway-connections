@@ -25,7 +25,7 @@ import { createAudienceCatalog, initialCatalog } from "../../lib/audience-catalo
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
-import { editableGroup, groupActionId, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
+import { canLoadListName, editableGroup, groupActionId, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
 import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
@@ -49,7 +49,9 @@ function WorkspaceAudiences() {
   const syncCount = syncs.error || syncs.data?.cdpDisabled ? undefined : syncs.data?.syncs.length;
   const [catalog, setCatalog] = useState(initialCatalog);
   const { data, loading, error } = catalog;
-  const keyboardPage = useRef<{ section: "audiences" | "lists"; start: number; button: HTMLElement; panel: Element } | null>(null);
+  const keyboardPage = useRef<{
+    section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
+  } | null>(null);
   const { reload: loadAudiences, more, cancel } = useMemo(
     () => createAudienceCatalog(fetchJson, setCatalog), [fetchJson],
   );
@@ -59,16 +61,16 @@ function WorkspaceAudiences() {
     return cancel;
   }, [loadAudiences, cancel]);
 
-  // A keyboard user should reach the first appended row before the next page button.
+  // Focus the first appended row, or the rule that replaced an inline list button.
   useEffect(() => {
     const pending = keyboardPage.current;
     if (!pending) return;
-    const { section, start, button, panel } = pending;
-    if (section === activeTab && catalog[section] === "loading") return;
+    const { section, tab, button, target } = pending;
+    if (tab === activeTab && catalog[section] === "loading") return;
     keyboardPage.current = null;
-    if (section !== activeTab || catalog[section] !== "idle" || loading) return;
+    if (tab !== activeTab || catalog[section] !== "idle" || loading) return;
     if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) {
-      panel.querySelectorAll<HTMLElement>("[data-catalog-name]")[start]?.focus();
+      target()?.focus();
     }
   }, [activeTab, catalog, loading]);
 
@@ -122,6 +124,31 @@ function WorkspaceAudiences() {
   const listNames = catalogLabels(lists, list => list.list_id);
   const groupLabel = (group: AudienceRecord) => groupNames.get(group.audience_id) ?? group.name;
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
+  const describeGroup = (group: AudienceRecord) => {
+    if (!canLoadListName(group, listNames, !!data?.lists_next_cursor)) return groupDescription(group, lists, listNames);
+    const busy = catalog.lists === "loading";
+    const failed = catalog.lists === "failed";
+    const action = busy ? "Loading more lists…" : failed ? "Try again" : "Load more lists";
+    return (
+      <>
+        {failed ? "Could not load lists. " : "List not loaded. "}
+        <button type="button" className="min-h-6 cursor-pointer font-medium text-ds-foreground underline underline-offset-2"
+          aria-label={`${action} for ${groupLabel(group)}`} disabled={loading} aria-busy={busy} aria-disabled={busy || loading}
+          onClick={event => {
+            if (busy || loading) return;
+            const button = event.currentTarget;
+            const summary = button.parentElement;
+            if (event.detail === 0) keyboardPage.current = {
+              section: "lists", tab: activeTab, button, target: () => button.isConnected ? button : summary,
+            };
+            void more("lists");
+          }}>
+          {action}
+        </button>
+      </>
+    );
+  };
+
   const loadMore = (section: "audiences" | "lists") => {
     const label = section === "audiences" ? "groups" : "lists";
     const busy = catalog[section] === "loading";
@@ -141,7 +168,10 @@ function WorkspaceAudiences() {
                 if (busy || loading) return;
                 const button = event.currentTarget;
                 const panel = button.closest('[role="tabpanel"]');
-                if (event.detail === 0 && panel) keyboardPage.current = { section, start: count ?? 0, button, panel };
+                if (event.detail === 0 && panel) keyboardPage.current = {
+                  section, tab: activeTab, button,
+                  target: () => panel.querySelectorAll<HTMLElement>("[data-catalog-name]")[count ?? 0],
+                };
                 void more(section);
               }}>
               {busy ? `Loading more ${label}…` : `Load more ${label}`}
@@ -199,7 +229,7 @@ function WorkspaceAudiences() {
             { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => (
               <>
                 <span data-catalog-name tabIndex={-1} className="font-medium">{groupLabel(group)}</span>
-                <span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists, listNames)}</span>
+                <span tabIndex={-1} className="block text-[13px] leading-[18px] font-normal text-ds-muted">{describeGroup(group)}</span>
                 {group.name_conflict_off_page && (
                   <span className="block text-[13px] leading-[18px] font-normal">
                     A group on another page has a similar name. Editing and CSV export are unavailable.

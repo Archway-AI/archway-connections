@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createAudienceCatalog, initialCatalog } from "../src/lib/audience-catalog.ts";
-import { editableGroup, groupActionId, groupDescription } from "../src/lib/group-review.ts";
+import { canLoadListName, catalogLabels, editableGroup, groupActionId, groupDescription } from "../src/lib/group-review.ts";
 import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../src/lib/types.ts";
 
 const workspaceId = "studio-a";
@@ -44,6 +44,39 @@ async function opened() {
 }
 
 describe("Studio group and list paging", () => {
+  it("offers more list names from a group through failure and duplicate pages until the exact ID arrives", async () => {
+    const view = await opened();
+    const row = group(1);
+    const canLoad = () => {
+      const { lists, lists_next_cursor } = view.state.data!;
+      return canLoadListName(row, catalogLabels(lists, item => item.list_id), !!lists_next_cursor);
+    };
+    assert.equal(canLoad(), true);
+    const failed = view.more("lists");
+    view.requests[1]!.reject(new Error("Unavailable"));
+    await failed;
+    assert.equal(view.state.lists, "failed");
+    assert.equal(canLoad(), true);
+    const retry = view.more("lists");
+    assert.equal(view.requests[2]!.url, view.requests[1]!.url);
+    view.requests[2]!.resolve({ lists: [list(200), { ...list(202), name: "List 201" }], lists_next_cursor: "third" });
+    await retry;
+    assert.equal(canLoad(), true);
+    assert.equal(editableGroup(row, workspaceId, view.state.data!.lists), null);
+    const next = view.more("lists");
+    view.requests[3]!.resolve({ lists: [{ ...list(201), name: "West Coast" }], lists_next_cursor: "fourth" });
+    await next;
+    assert.equal(canLoad(), false);
+    assert.equal(groupDescription(row, view.state.data!.lists), "On list West Coast");
+    assert.equal(editableGroup(row, workspaceId, view.state.data!.lists)?.savedListId, "list-201");
+  });
+
+  it("never offers another page when the list is missing from the full catalog", () => {
+    assert.equal(canLoadListName(group(1), new Map(), false), false);
+    assert.equal(editableGroup(group(1), workspaceId, []), null);
+    assert.equal(groupDescription(group(1), []), "List unavailable on this page");
+  });
+
   it("loads independent pages on demand, deduplicates IDs and offers list 201 to the editor", async () => {
     const view = await opened();
     const edit = () => editableGroup(group(1), workspaceId, view.state.data!.lists);
