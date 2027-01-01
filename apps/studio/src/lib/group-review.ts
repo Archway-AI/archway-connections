@@ -76,7 +76,12 @@ export function sameGroupRule(a: Rule, b: Rule): boolean {
 
 // Make exact matches legible even where HTML collapses whitespace. Escape the marker itself.
 export function reviewLiteral(value: string): string {
-  const quoted = JSON.stringify(value).replace(/[␣\p{Cf}\p{Zl}\p{Zp}]|[^\S ]/gu, char =>
+  // Canonically equivalent strings can name different groups or match different people.
+  // Escape the non-normal form for display only, never normalize a stored value or request.
+  const invisible = value.normalize("NFKC") === value
+    ? /[␣\p{Cf}\p{Zl}\p{Zp}\p{Variation_Selector}]|[^\S ]/gu
+    : /[^\x20-\x7e]/g;
+  const quoted = JSON.stringify(value).replace(invisible, char =>
     char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
   return quoted.replace(/ +/g, (spaces: string, offset: number) =>
     spaces.length > 1 || offset === 1 || offset + spaces.length === quoted.length - 1

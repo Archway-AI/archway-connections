@@ -141,7 +141,10 @@ describe("Group review", () => {
     assert.equal(reviewLiteral("New  York"), '"New␣␣York"');
     assert.equal(reviewLiteral("US␣"), '"US\\u2423"');
     assert.equal(reviewLiteral("US\u200b"), '"US\\u200b"');
-    for (const value of ["US ", "New  York"]) {
+    assert.notEqual(reviewLiteral("Cafe\u0301").normalize(), reviewLiteral("Café").normalize());
+    assert.notEqual(reviewLiteral("Cafe\u0301"), reviewLiteral("Cafe\\u0301"));
+    assert.notEqual(reviewLiteral("Ａ").normalize("NFKC"), reviewLiteral("A"));
+    for (const value of ["US ", "New  York", "Cafe\u0301"]) {
       const ir_json = { ...ir, root: { ...root, children: [{ ...property, value }] } };
       const edit = editableGroup({ ...group, ir_json }, workspaceId, [])!;
       assert.equal(groupDescription({ ...group, ir_json }, []), "tier is " + reviewLiteral(value));
@@ -176,6 +179,8 @@ describe("Group review", () => {
     const consumers = [
       { audience_id: "group-a", name: "Spring buyers", label: "Spring buyers", sync: "North" },
       { audience_id: "group-b", name: "Spring  buyers", label: "Spring␣␣buyers", sync: "South" },
+      { audience_id: "group-c", name: "Café", label: "Café", sync: "East" },
+      { audience_id: "group-d", name: "Cafe\u0301", label: "Cafe\\u0301", sync: "West" },
     ];
     assert.notEqual(groupLabel("Spring␣␣buyers"), consumers[1]!.label);
     assert.notEqual(groupLabel("Spring\u200bbuyers"), groupLabel("Springbuyers"));
