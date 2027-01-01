@@ -1064,18 +1064,12 @@ $$;
 CREATE FUNCTION public.cdp_sync_candidates(ws uuid, audience uuid, as_of timestamp with time zone, allow_email boolean, allow_phone boolean, external_field text, sid uuid, recheck_only boolean) RETURNS TABLE(profile_id uuid, member jsonb, digest text, in_audience boolean)
     LANGUAGE sql STABLE
     AS $_$
-  WITH RECURSIVE definitions AS (
-    SELECT a.audience_id,a.ir_json FROM cdp_audiences a WHERE a.workspace_id=ws AND a.audience_id=audience
-    UNION
-    SELECT a.audience_id,a.ir_json FROM definitions d
-    CROSS JOIN LATERAL jsonb_path_query(d.ir_json, '$.root.** ? (@.kind == "audience_ref")') ref
-    JOIN cdp_audiences a ON a.workspace_id=ws AND a.audience_id::text=lower(ref->>'audienceId')
-  ), inputs AS MATERIALIZED (
-    SELECT DISTINCT clause->>'channel' AS channel, clause->>'purpose' AS purpose FROM definitions d
-    CROSS JOIN LATERAL jsonb_path_query(d.ir_json, '$.root.** ? (@.kind == "consent")') clause
-    UNION
-    SELECT 'email','marketing' FROM definitions d
-    WHERE d.ir_json @? '$.root.** ? (@.kind == "trait" && @.trait == "email_subscribed")'
+  WITH inputs AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset(coalesce(
+      (SELECT s.config_json->'verified_consent_inputs' FROM cdp_audience_syncs s
+       WHERE recheck_only AND s.workspace_id=ws AND s.id=sid AND s.audience_id=audience),
+      cdp_sync_consent_inputs(ws,audience)
+    )) AS i(channel text,purpose text)
   ), eligible AS (
     SELECT p.profile_id, coalesce(p.audiences_cache->>audience::text='true',false) AS in_audience, jsonb_strip_nulls(jsonb_build_object(
       'email_hash', CASE WHEN allow_email AND permission.email_ok THEN endpoints.email_hash END,
@@ -1163,6 +1157,30 @@ CREATE FUNCTION public.cdp_sync_candidates(ws uuid, audience uuid, as_of timesta
   )
   SELECT e.profile_id,e.member,encode(sha256(convert_to(e.member::text || coalesce(e.consent_state,''),'UTF8')),'hex'),e.in_audience
     FROM eligible e WHERE e.member <> '{}'::jsonb
+$_$;
+
+--
+-- Name: cdp_sync_consent_inputs(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.cdp_sync_consent_inputs(ws uuid, audience uuid) RETURNS jsonb
+    LANGUAGE sql STABLE
+    AS $_$
+  WITH RECURSIVE definitions AS (
+    SELECT a.audience_id,a.ir_json FROM cdp_audiences a WHERE a.workspace_id=ws AND a.audience_id=audience
+    UNION
+    SELECT a.audience_id,a.ir_json FROM definitions d
+    CROSS JOIN LATERAL jsonb_path_query(d.ir_json, '$.root.** ? (@.kind == "audience_ref")') ref
+    JOIN cdp_audiences a ON a.workspace_id=ws AND a.audience_id::text=lower(ref->>'audienceId')
+  ), inputs AS MATERIALIZED (
+    SELECT DISTINCT clause->>'channel' AS channel, clause->>'purpose' AS purpose FROM definitions d
+    CROSS JOIN LATERAL jsonb_path_query(d.ir_json, '$.root.** ? (@.kind == "consent")') clause
+    UNION
+    SELECT 'email','marketing' FROM definitions d
+    WHERE d.ir_json @? '$.root.** ? (@.kind == "trait" && @.trait == "email_subscribed")'
+  )
+  SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.channel,i.purpose), '[]'::jsonb)
+  FROM inputs i
 $_$;
 
 --

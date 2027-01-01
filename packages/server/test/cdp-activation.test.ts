@@ -857,6 +857,64 @@ it("wakes an idle sync only when a rule loses export permission during rebuild",
   assert.equal(await cron(), 0);
 });
 
+for (const trigger of ["manual", "direct"]) {
+  it(`keeps the published consent inputs when a new clause is already satisfied (${trigger})`, async ctx => {
+    const f = await fixture(ctx);
+    const id = await f.profile("eligible@example.test");
+    await f.materialize();
+    assert.equal((await f.run()).delivered, 1);
+    const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+    const saved = await f.api("POST", "/audiences", {
+      audience_id: f.audience, name: current.name,
+      ir: { ...current.ir_json, root: { kind: "group", op: "and", children: [
+        current.ir_json.root, { kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" },
+      ] } },
+    });
+    assert.equal(saved.status, 201, saved.text);
+    f.tick();
+    if (trigger === "direct") {
+      await f.pool.query("SELECT cdp_recheck_member($1,$2,$3)", [f.w.workspaceId, id, "2026-12-11T19:15:00Z"]);
+    } else {
+      await f.run();
+    }
+    assert.deepEqual((await f.rows()).map(r => [r.action, r.status]), [["add", "delivered"]]);
+  });
+}
+
+it("honors withdrawn consent inputs from a reference until its replacement publishes", async ctx => {
+  const f = await fixture(ctx);
+  const id = await f.profile("referenced@example.test");
+  const consent = async (status: string) => {
+    const result = await f.api("POST", "/profiles/" + id + "/consent", { channel: "in_app", purpose: "marketing", status });
+    assert.equal(result.status, 201, result.text);
+  };
+  await consent("subscribed");
+  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+  const save = async (audience_id: string | undefined, name: string, root: unknown) => {
+    const result = await f.api("POST", "/audiences", { audience_id, name, ir: { ...current.ir_json, root } });
+    assert.equal(result.status, 201, result.text);
+    return result.json.audience_id;
+  };
+  const source = await save(undefined, "Subscribers", {
+    kind: "consent", channel: "in_app", purpose: "marketing", status: "subscribed",
+  });
+  await save(f.audience, current.name, { kind: "audience_ref", audienceId: source, member: true });
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  await save(source, "Subscribers", current.ir_json.root);
+  f.tick();
+  const actions = () => f.calls.map(c => JSON.parse(c.body).action);
+  await f.run();
+  assert.deepEqual(actions(), ["add"]);
+  // The email address and its grant are unchanged. Only the prior rule required in-app consent.
+  await consent("unsubscribed");
+  await f.run();
+  assert.deepEqual(actions(), ["add", "remove"]);
+  await f.materialize();
+  await f.run();
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+});
+
 it("retains valid members on a consent recheck without publishing stale candidates", async (ctx) => {
   const { f, keep } = await editSeparateGroup(ctx);
   const args = [f.w.workspaceId, f.audience, "2026-12-11T19:15:00Z", f.sync];

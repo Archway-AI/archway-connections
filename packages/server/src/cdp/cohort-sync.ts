@@ -204,16 +204,19 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
       );
       continue;
     }
-    // The scheduler must compare against exactly the same identifier set as
-    // the newly materialized snapshot, including after a graph replacement.
+    // Publish the input keys in the same transaction as the membership,
+    // even if the new definition produces no changes to the delivered set.
     const identifiers = columns(graph, sync.destination_type, sync.config_json);
     const [allow_email, allow_phone] = identifiers;
-    if (allow_email !== sync.config_json.allow_email || allow_phone !== sync.config_json.allow_phone) {
-      await client.query(
-        "UPDATE cdp_audience_syncs SET config_json=config_json || $3::jsonb WHERE workspace_id=$1 AND id=$2",
-        [ws, sync.id, JSON.stringify({ allow_email, allow_phone })],
-      );
-    }
+    await client.query(
+      `WITH snapshot AS MATERIALIZED (
+         SELECT $3::jsonb || jsonb_build_object('verified_consent_inputs',
+           cdp_sync_consent_inputs($1,$4)) AS settings
+       )
+       UPDATE cdp_audience_syncs SET config_json=config_json || snapshot.settings
+       FROM snapshot WHERE workspace_id=$1 AND id=$2 AND config_json IS DISTINCT FROM (config_json || snapshot.settings)`,
+      [ws, sync.id, JSON.stringify({ allow_email, allow_phone }), sync.audience_id],
+    );
     const diff = await client.query<{
       profile_id: string; member: CohortMember | null; candidate_digest: string; digest: string; existed: boolean; urgent: boolean;
     }>(

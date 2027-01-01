@@ -12,6 +12,7 @@ const catalog = [
   ["0038", "cdp_klaviyo_test_jobs.sql"],
   ["0051", "cdp_sync_recheck.sql"],
   ["0052", "cdp_sync_endpoints.sql"],
+  ["0053", "cdp_verified_consent_inputs.sql"],
 ] as const;
 
 export const cdpPrefixes = catalog.map(([prefix]) => prefix);
