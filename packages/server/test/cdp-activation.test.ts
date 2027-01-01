@@ -375,8 +375,36 @@ async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
     const hash = createHash("sha256").update(email).digest("hex");
     return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
   };
-  return { f, cron, actions, restoreGraph, syncIds, unused };
+  return { f, cron, actions, restoreGraph, syncIds, unused, active, legacy };
 }
+
+it("leaves 25 normal removals on schedule when a later edit revokes export permission", async ctx => {
+  const { f, cron, actions, active, legacy } = await scheduledWithdrawals(ctx, 25);
+  const { slug, workspaceId } = f.other;
+  const move = await f.api("PATCH", "/profiles/" + legacy, {
+    ops: [{ op: "set", key: "country", value: "CA" }],
+  }, slug);
+  assert.equal(move.status, 200, move.text);
+  const built = await f.api("POST", "/materialize", {}, slug);
+  assert.equal(built.status, 200, built.text);
+  const waiting = await f.pool.query(`SELECT 1 FROM cdp_cohort_outbox WHERE workspace_id=$1
+    AND action='remove' AND priority='normal' AND status='pending'`, [workspaceId]);
+  assert.equal(waiting.rowCount, 25);
+  const current = (await f.api("GET", "/audiences/" + active, undefined, slug)).json;
+  const saved = await f.api("POST", "/audiences", {
+    audience_id: active, name: current.name,
+    ir: { ...current.ir_json, root: { kind: "property", property: "first_name", op: "eq", value: "Ada" } },
+  }, slug);
+  assert.equal(saved.status, 201, saved.text);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), Array(25).fill("add"));
+  f.tick(1440);
+  await cron();
+  await cron();
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(25).fill("remove")]);
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
 
 it("delivers scheduled withdrawals past a full batch on an invalid ready graph", async ctx => {
   const { f, cron, actions, restoreGraph } = await scheduledWithdrawals(ctx, 25);

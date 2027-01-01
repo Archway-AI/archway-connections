@@ -451,12 +451,15 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 // graph can mark it ready without a rebuild. Recheck policy once per workspace
 // with prior members, independently of readiness, before assigning slots.
 async function checkSyncPolicies(client: Client, now: string) {
-  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string }>(`
-    SELECT s.workspace_id, s.id, s.audience_id
-    FROM cdp_audience_syncs s
-    WHERE EXISTS (
-      SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
-    ) OR EXISTS (
+  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string; has_members: boolean }>(`
+    WITH placements AS MATERIALIZED (
+      SELECT s.workspace_id, s.id, s.audience_id, EXISTS (
+        SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
+      ) AS has_members
+      FROM cdp_audience_syncs s
+    )
+    SELECT * FROM placements s
+    WHERE s.has_members OR EXISTS (
       -- An explicit removal can outlive the last member. Check its workspace
       -- before LIMIT so failed claims cannot crowd out healthy withdrawals.
       SELECT 1 FROM cdp_cohort_outbox o WHERE o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -475,8 +478,12 @@ async function checkSyncPolicies(client: Client, now: string) {
       invalidGraphs.push(ws);
       continue;
     }
+    // A normal removal may already be queued for a later delivery window.
+    // With no remaining placement, a policy change has nothing to revoke.
+    const active = syncs.filter(sync => sync.has_members);
+    if (!active.length) continue;
     const allowed = await activationPolicy(client, graph, ws, now);
-    for (const sync of syncs) {
+    for (const sync of active) {
       if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
     }
   }
