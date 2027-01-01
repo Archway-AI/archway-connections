@@ -283,6 +283,22 @@ for (const mode of ["live", "test"])
       await p.close();
     });
   }
+test("interrupted sign-in offers both recovery links on a narrow phone", async (t) => {
+  const p = await browser.newPage({ viewport: { width: 320, height: 844 }, hasTouch: true });
+  t.after(() => p.close());
+  await p.goto(root + "/auth/callback?error=cancelled");
+  await visible(p, "To choose an organization or store, go back to Console.");
+  const consoleLink = p.getByRole("link", { name: "Back to Console", exact: true });
+  const localLink = p.getByRole("link", { name: "Back to Connections", exact: true });
+  assert.equal(new URL(await consoleLink.getAttribute("href"), root).pathname, "/apps");
+  assert.equal(await localLink.getAttribute("href"), "/?auth_error=1");
+  for (const link of [consoleLink, localLink]) {
+    const box = await link.boundingBox();
+    assert.ok(box && box.height >= 40 && box.x >= 0 && box.x + box.width <= p.viewportSize().width);
+  }
+  assert.ok(await p.locator("html").evaluate((page) => page.scrollWidth <= page.clientWidth));
+});
+
 test("new key can be selected without clipboard access", async () => {
   const p = await open(browser);
   await p.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
@@ -1773,6 +1789,49 @@ test("Source event filters offer extra categories when present in the sample", a
   }
 });
 
+for (const width of [390, 1440]) {
+  test(`Frame search returns to People and Back closes the old preview at ${width}px`, async (t) => {
+    const p = await open(browser, width);
+    t.after(() => p.close());
+    await p.route("**/api/studio/profiles?*", route => {
+      const query = new URL(route.request().url()).searchParams.get("search");
+      const profiles = [{
+        profile_id: query, attributes: { first_name: "Person", last_name: query },
+        audiences: {}, identity_count: 1, updated_at: now,
+      }];
+      return route.fulfill({ json: { profiles, count: 1, limit: 7, offset: 0 } });
+    });
+    await p.route("**/api/studio/profiles/second", route => route.fulfill({ json: {
+      identities: [], endpoints: [], orders: [], audiences: {}, merges: [], recent_events: [],
+    } }));
+    await go(p, "/profiles?search=first");
+    await visible(p, "Person first");
+    for (const repeat of [false, true]) {
+      await p.getByRole("tab", { name: "May be the same person" }).click();
+      await visible(p, "Why profiles stayed separate");
+      if (repeat) {
+        await p.evaluate(() => globalThis.addEventListener("studio-search-navigation", event => event.preventDefault(), { once: true }));
+        await chooseSecond();
+        await visible(p, "Why profiles stayed separate");
+      }
+      await chooseSecond();
+      await visible(p, "Person second");
+      assert.equal(await p.getByRole("tab", { name: "People" }).getAttribute("aria-selected"), "true");
+    }
+    await button(p, "Open Person second").click();
+    await visible(p, "Open full profile");
+    await p.goBack();
+    await visible(p, "Person first");
+    assert.equal(await p.getByText("Open full profile", { exact: true }).count(), 0);
+
+    async function chooseSecond() {
+      await p.keyboard.press("Control+k");
+      await p.getByRole("combobox", { name: "Search Connections" }).fill("second");
+      await p.getByRole("option", { name: "Search profiles for second" }).click();
+    }
+  });
+}
+
 test("The directory loads seven people and appends the next page without doubling the count", async (t) => {
   const p = await open(browser);
   t.after(() => p.close());
@@ -2181,12 +2240,14 @@ test("Delivery totals describe request acceptance", async t => {
     deliveries: [
       { id: "request", event_name: "purchase", status: "delivered", attempts: 1, updated_at: now },
       { id: "unanswered", event_name: "refund", status: "maybe_delivered", attempts: 1, updated_at: now },
+      { id: "queued", event_name: "signup", status: "pending", attempts: 0, updated_at: now },
     ],
   } }));
   await go(p, "/destinations/d1?tab=delivery");
   await visible(p, "Purchase");
   assert.equal(await p.getByRole("table", { name: "Recent deliveries" }).getByText("Accepted", { exact: true }).count(), 1);
   assert.equal(await p.getByRole("table", { name: "Recent deliveries" }).getByText("Unconfirmed", { exact: true }).count(), 1);
+  assert.equal(await p.getByRole("table", { name: "Recent deliveries" }).getByText("Pending", { exact: true }).count(), 1);
   await p.getByText("Accepted, 24 h", { exact: true }).first().waitFor({ timeout: 3000 });
 });
 
@@ -2233,11 +2294,11 @@ for (const tab of ["queue", "log"]) {
   test("Phone shows the failure and recovery link in " + tab, async t => {
     const p = await open(browser, 390);
     t.after(() => p.close());
-    const failed = { id: 1, destination_id: dest.id, destination_name: dest.name, event_name: "purchase",
+    const failed = { destination_id: dest.id, destination_name: dest.name, event_name: "purchase",
       status: "dead", outcome: "dead", error: "Missing amount", last_error: "Missing amount",
       attempts: 3, updated_at: now, created_at: now };
-    await p.route("**/api/studio/deliveries?*", route => route.fulfill({ json: { deliveries: [failed] } }));
-    await p.route("**/api/studio/log?*", route => route.fulfill({ json: { entries: [failed] } }));
+    await p.route("**/api/studio/deliveries?*", route => route.fulfill({ json: { deliveries: [{ ...failed, id: "1" }] } }));
+    await p.route("**/api/studio/log?*", route => route.fulfill({ json: { entries: [{ ...failed, id: 1 }] } }));
     await go(p, "/destinations?tab=" + tab);
     const row = p.getByRole("row").filter({ hasText: "Failed" }).first();
     await row.waitFor();

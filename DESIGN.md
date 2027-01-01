@@ -8,10 +8,11 @@ Studio is a Next.js 16.5 app. Its workspace screens use `AppFrame` from `@archwa
 
 - Overview is at `/`. Follow events in `/debugger` and review a website migration in `/migration`.
 - The lists at `/sources`, `/destinations` and `/profiles` open detail pages at `/sources/[id]`, `/destinations/[id]` and `/profiles/[id]`.
+- In Destinations → Queue, Waiting includes pending and in-progress deliveries. A single destination also has a narrower Pending only filter. Both views of that destination label pending rows Pending and share one retry under Recent deliveries. The lists warn when they reach the latest 100 matches across destinations or 50 on the detail page. They hide previous results while loading and offer a retry on a failed or incomplete read.
 - The other workspace screens are `/schemas`, `/audiences`, `/objects`, `/suppressions`, `/metrics`, `/settings` and `/syncs` (warehouse syncs).
 - Health checks live at `/healthz` and `/ready`.
 
-Store sign-in (`/auth/store`) and the Console callback (`/auth/callback`) run outside the frame. Studio's auth and frame handlers live at `/api/auth/oidc-discovery`, `/api/auth/oidc-token` and `/api/console/frame`; workspace API proxy routes live under `/api/studio/*`.
+Store sign-in (`/auth/store`) and the Console callback (`/auth/callback`) run outside the frame. Sign-in and recovery links, buttons and disclosure summaries have a minimum height of 44 px on phones and touch devices. Studio's auth and frame handlers live at `/api/auth/oidc-discovery`, `/api/auth/oidc-token` and `/api/console/frame`. Workspace API proxy routes live under `/api/studio/*`.
 
 The API server has its own standalone Studio at `/studio` and `/studio/*`. The destination amounts page at `/admin/money` is served without server-side auth and includes its own key field. Depending on configuration, the server accepts either a Console OIDC token or a static `CONNECTIONS_ADMIN_KEY` (mutually exclusive at startup).
 
@@ -53,3 +54,11 @@ Studio needs Console OIDC for sign-in. For workspace data, point `CONNECTIONS_AP
 In another terminal, run `pnpm --dir apps/studio dev` from the repo root. Open `http://localhost:4450`.
 
 Change this file in the same pull request as the screens.
+
+## Searching profiles
+
+Search Connections opens matching profiles on the People tab, including when the same search is chosen again. It clears the previous directory filters and person preview without closing a pending CSV import. Searching inside People keeps the applied filters. Repeating a failed search tries again. An import refreshes the directory using the current search when it finishes.
+
+## Reviewing sources and destinations
+
+Source settings keep Before and After next to each value on a phone. Delivery filters count destinations within the current search and filters. The list counts waiting deliveries of any age. Health summaries limit waiting to the displayed creation window. Waiting includes pending and in-progress deliveries. The 24-hour acceptance rate counts only accepted and failed deliveries created during that window. Last accepted shows the most recent confirmed acceptance across all dates. Missing summaries leave both counts blank. An unavailable figure affects only its own filter or cell. A measured zero remains visible. The list explains how to see destinations without measurements.

@@ -79,6 +79,7 @@ import { DestinationReplayDrawer } from "../../../components/DestinationReplayDr
 import { SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
+import { currentQueue, queueLimitNotice, queueRows, type QueueSelection } from "../../../lib/delivery-queue.ts";
 import {
   buildAstFromTriggerRows,
   computeDeliveryFunnel,
@@ -1224,10 +1225,11 @@ function ActionsCard({ item }: { readonly item: DestinationCatalogItem }) {
 
 /* ── Event Delivery tab ── */
 
+const RECENT_DELIVERIES_LIMIT = 50;
 const QUEUE_FILTERS = [
   { id: "all", label: "All" },
   { id: "failed", label: "Failed / DLQ" },
-  { id: "pending", label: "Pending" },
+  { id: "pending", label: "Pending only" },
 ] as const;
 
 type QueueFilter = (typeof QUEUE_FILTERS)[number]["id"];
@@ -1242,17 +1244,23 @@ function DeliveryTab({
   readonly destination: DestinationRecord;
   readonly canWrite: boolean;
 }) {
-  const { fetchJson } = useStudio();
+  const { fetchJson, activeWorkspaceId } = useStudio();
+  const id = encodeURIComponent(destination.id);
   const [health, setHealth] = useState<DestinationHealthResponse | null>(null);
   const [healthError, setHealthError] = useState<StudioErrorView | null>(null);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
-  const [queue, setQueue] = useState<readonly StudioDeliveryItem[] | null>(null);
-  const [queueError, setQueueError] = useState<StudioErrorView | null>(null);
+  const [queueResult, setQueueResult] = useState<QueueSelection & {
+    rows: readonly StudioDeliveryItem[];
+    error?: StudioErrorView;
+  } | null>(null);
+  const current = currentQueue(queueResult, { workspaceId: activeWorkspaceId, destination: id, status: queueFilter });
+  const queue = current?.rows ?? null;
+  const queueError = current?.error;
+  const queueRead = useRef(0);
+  const limitNotice = queueLimitNotice(queue?.length ?? 0, RECENT_DELIVERIES_LIMIT);
   const [log, setLog] = useState<readonly DeliveryLogEntry[] | null>(null);
   const [logError, setLogError] = useState<StudioErrorView | null>(null);
   const [replayOpen, setReplayOpen] = useState(false);
-
-  const id = encodeURIComponent(destination.id);
 
   const loadHealth = useCallback(async () => {
     setHealthError(null);
@@ -1265,16 +1273,20 @@ function DeliveryTab({
   }, [fetchJson, id]);
 
   const loadQueue = useCallback(async () => {
-    setQueueError(null);
+    const read = ++queueRead.current;
+    const selection = { workspaceId: activeWorkspaceId, destination: id, status: queueFilter };
+    setQueueResult(null);
     try {
       const data = await fetchJson<{ readonly deliveries?: readonly StudioDeliveryItem[] }>(
-        `/api/studio/deliveries?destination_id=${id}&limit=50${queueFilter === "all" ? "" : "&status=" + queueFilter}`,
+        `/api/studio/deliveries?destination_id=${id}&limit=${RECENT_DELIVERIES_LIMIT}${queueFilter === "all" ? "" : "&status=" + queueFilter}`,
       );
-      setQueue(data.deliveries ?? []);
+      if (read === queueRead.current) setQueueResult({ ...selection, rows: queueRows(data) });
     } catch (err) {
-      setQueueError(describeStudioError(err, "Failed to load the delivery queue."));
+      if (read !== queueRead.current) return;
+      const error = describeStudioError(err, "Failed to load the delivery queue.");
+      setQueueResult({ ...selection, rows: [], error });
     }
-  }, [fetchJson, id, queueFilter]);
+  }, [fetchJson, id, queueFilter, activeWorkspaceId]);
 
   const loadLog = useCallback(async () => {
     setLogError(null);
@@ -1299,6 +1311,7 @@ function DeliveryTab({
 
   useEffect(() => {
     void loadQueue();
+    return () => { queueRead.current++; };
   }, [loadQueue]);
 
   const counts = health?.counts ?? {};
@@ -1335,14 +1348,24 @@ function DeliveryTab({
       <MetricStrip label="Delivery, 24 h" items={[
         { label: "Accepted, 24 h", value: health ? formatCount(count("delivered")) : null },
         { label: "Failed, 24 h", value: health ? formatCount(count("dead") + count("dropped")) : null },
-        { label: "Waiting", value: health ? formatCount(health.queue.pending + health.queue.in_flight) : null },
-        { label: "Success", value: health ? kpi(formatRate(health.success_rate)) : null },
+        {
+          label: "Waiting, 24 h",
+          value: health ? formatCount(health.queue.pending + health.queue.in_flight) : null,
+          caption: "Pending or in progress, created in the last 24 hours.",
+        },
+        {
+          label: "Acceptance rate, 24 h",
+          value: health ? kpi(formatRate(health.success_rate)) : null,
+          caption: health && (health.success_rate === null
+            ? "No accepted or failed deliveries."
+            : "Only accepted and failed deliveries count."),
+        },
       ]} />
       {logError && <div className="flex flex-wrap items-center gap-2">
         <ErrorAlert error={logError} />
         <Button size="sm" onClick={() => void loadLog()}>Try again</Button>
       </div>}
-      <Card>
+      <Card id="recent-deliveries" tabIndex={-1} className="scroll-mt-24">
       <DataTable label="Recent deliveries" rows={queue ?? []} rowId={(row) => row.id}
         state={queueError ? "failed" : !queue ? "loading" : queue.length ? "ready" : "empty"}
         message={queueError?.message ?? "No deliveries for this selection."} onRetry={loadQueue}
@@ -1350,14 +1373,14 @@ function DeliveryTab({
           { id: "event", label: "Event", phone: "primary", cell: (row) => eventLabel(row.event_name ?? "Unknown event") },
           { id: "status", label: "Status", phone: "secondary", cell: (row) => (
             <StatusPill quiet status={row.status} label={["dead", "dropped", "failed"].includes(row.status) ? "Failed" :
-              row.status === "blocked_consent" ? "No consent" : row.status === "pending" ? "Waiting" : undefined} />
+              row.status === "blocked_consent" ? "No consent" : undefined} />
           ) },
           { id: "tries", label: "Tries", align: "right", cell: (row) => formatCount(row.attempts) },
           { id: "why", label: "Why", phone: "state", cell: (row) => row.last_error ?? "—" },
           { id: "updated", label: "Updated", phone: "value", align: "right", cell: (row) => formatTimestamp(row.updated_at) },
         ]}
       />
-      {queue?.length ? <p className="aui-table__footer">Latest 50 attempts</p> : null}
+      {limitNotice && <p role="status" className="aui-table__footer">{limitNotice}</p>}
       </Card>
       {!!funnel?.dryRun && <p>{formatCount(funnel.dryRun)} dry run</p>}
       {health && (funnel?.maybeDelivered || count("blocked_consent") > 0 || count("skipped") > 0 || health.last_error) ? (
@@ -1483,7 +1506,7 @@ function DeliveryTab({
               <p className="text-ds-muted">No delivery errors recorded.</p>
             )}
             <p className="text-ds-muted">
-              Last success:{" "}
+              Last accepted:{" "}
               <span className="aui-num text-ds-foreground">
                 {health ? formatRelativeTime(health.last_success_at) : "-"}
               </span>
@@ -1496,6 +1519,7 @@ function DeliveryTab({
         <CardHeader className="flex-row flex-wrap items-center justify-between">
           <div className="min-w-0">
             <CardTitle>Delivery queue</CardTitle>
+            <CardDescription>Waiting includes pending deliveries and those in progress.</CardDescription>
           </div>
           <FilterChips<QueueFilter>
             label="Queue status"
@@ -1505,12 +1529,22 @@ function DeliveryTab({
           />{" "}
         </CardHeader>
 
-          {queue === null ? (
+          {queueError ? (
+            <div className="px-5 py-4 text-sm">
+              {queueError.code !== "error" || queueError.issues.length > 0
+                ? <ErrorAlert error={queueError} />
+                : <p>Delivery queue unavailable.</p>}
+              <a className="inline-flex min-h-11 items-center underline underline-offset-4" href="#recent-deliveries">
+                Go to Recent deliveries to try again
+              </a>
+            </div>
+          ) : queue === null ? (
             <p className="px-5 py-4 text-xs text-ds-muted">Loading deliveries…</p>
           ) : queue.length === 0 ? (
-            <p className="px-5 py-4 text-xs text-ds-muted">Queue is clear for this status.</p>
+            <p className="px-5 py-4 text-xs text-ds-muted">No deliveries match this filter.</p>
           ) : (
             <div className="overflow-x-auto">
+              {limitNotice && <p className="px-5 py-2 text-[13px] text-ds-muted">{limitNotice}</p>}
               <table className="w-full min-w-[40rem] text-left text-xs">
                 <thead>
                   <tr className="border-b border-ds-line bg-ds-subtle/50 text-ds-muted">
