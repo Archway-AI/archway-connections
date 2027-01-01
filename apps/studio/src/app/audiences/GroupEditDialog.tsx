@@ -4,36 +4,36 @@ import { useRef, useState } from "react";
 import { Button, DialogFooter, Input } from "@archwayai/ui/ui";
 import { cdpWrite } from "../../lib/cdp-write-client.ts";
 import { eventLabel, formatCount } from "../../lib/format.ts";
-import { advanceGroupEdit, ambiguousListNames, eventRuleLabel, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
-import type { StaticListRecord } from "../../lib/types.ts";
+import { advanceGroupEdit, ambiguousNames, eventRuleLabel, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
 import { ErrorAlert, Field, Modal, NativeSelect } from "./write-ui.tsx";
 
 type Props = {
   original: GroupEdit;
+  label: string;
   onClose: () => void;
   onReload: () => void;
   onSaved: () => void;
 };
 
-function describe(rule: GroupEdit["rule"], lists: readonly StaticListRecord[]) {
+function describe(rule: GroupEdit["rule"], labels: ReadonlyMap<string, string>) {
   if (rule.kind === "event") return eventRuleLabel(rule);
   if (rule.kind === "property") return `${rule.property} is ${reviewLiteral(rule.value)}`;
-  const list = lists.find(item => item.list_id === rule.listId);
-  return list ? `On list ${groupLabel(list.name)}` : "List unavailable on this page";
+  const list = labels.get(rule.listId);
+  return list ? `On list ${list}` : "List unavailable on this page";
 }
 
-export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props) {
+export function GroupEditDialog({ original, label, onClose, onReload, onSaved }: Props) {
   const { lists } = original;
-  const ambiguous = ambiguousListNames(lists);
+  const ambiguous = ambiguousNames(lists);
   const [draftRule, setDraftRule] = useState(original.rule);
   const [selectedList, setSelectedList] = useState(original.savedListId ?? "");
   const rule: GroupEdit["rule"] = selectedList ? { kind: "list_ref", listId: selectedList, member: true } : draftRule;
   const [step, setStep] = useState<GroupStep>({ stage: "edit" });
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
-  const label = groupLabel(original.savedName);
-  const current = describe(original.rule, lists);
-  const proposed = describe(rule, lists);
+  const labels = catalogLabels(lists, list => list.list_id);
+  const current = describe(original.rule, labels);
+  const proposed = describe(rule, labels);
   const unchanged = sameGroupRule(rule, original.rule);
 
   async function advance() {
@@ -66,7 +66,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
       ) : step.stage === "review" ? (
         <>
           <section role="status" className="grid gap-3 text-sm">
-            <p className="break-words">Proposed group · <strong>{groupLabel(step.request.name)}</strong><br />{proposed}</p>
+            <p className="break-words">Proposed group · <strong>{label}</strong><br />{proposed}</p>
             <dl className="grid grid-cols-2 gap-3 rounded-ds-sm border border-ds-line p-3">
               {([["Current matches", "before_count"], ["Projected matches", "after_count"], ["New matches", "added"], ["No longer matching", "removed"]] as const).map(([label, key]) => (
                 <div key={key}><dt className="text-ds-muted">{label}</dt><dd className="text-lg tabular-nums">{formatCount(step.impact[key])}</dd></div>
@@ -94,7 +94,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
                 {original.rule.kind !== "list_ref" && <option value="">Current rule</option>}
                 {lists.map(list => (
                   <option key={list.list_id} value={list.list_id} disabled={ambiguous.has(list.name)}>
-                    On list {groupLabel(list.name)}{ambiguous.has(list.name) ? " (rename to distinguish)" : ""}
+                    On list {labels.get(list.list_id)}{ambiguous.has(list.name) ? " (rename to distinguish)" : ""}
                   </option>
                 ))}
               </NativeSelect>
@@ -114,7 +114,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
               </div>
             )}
             {rule.kind === "property" && <Field label={`${eventLabel(rule.property)} equals`} htmlFor="edit-group-match">
-              <Input id="edit-group-match" value={rule.value} required onChange={event => setDraftRule({ ...rule, value: event.target.value })} />
+              <Input id="edit-group-match" value={rule.value} onChange={event => setDraftRule({ ...rule, value: event.target.value })} />
             </Field>}
           </fieldset>
           <DialogFooter>

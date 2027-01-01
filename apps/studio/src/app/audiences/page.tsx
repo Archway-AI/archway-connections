@@ -23,14 +23,14 @@ import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../../
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
-import { editableGroup, groupDescription, groupLabel, type GroupEdit } from "../../lib/group-review.ts";
+import { editableGroup, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
 import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
 export default function AudiencesPage() {
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();
-  const [editing, setEditing] = useState<{ group: GroupEdit; epoch: number } | null>(null);
+  const [editing, setEditing] = useState<{ group: GroupEdit; label: string; epoch: number } | null>(null);
   const [saved, setSaved] = useState(false);
   const [groupExport, setGroupExport] = useState<{
     id: string; name: string; workspaceId: string | null; epoch: number;
@@ -107,7 +107,9 @@ export default function AudiencesPage() {
 
   const outbox = data?.cohort_outbox ?? null;
   const lists = data?.lists ?? [];
-  const groupNames = new Map(data?.audiences.map((group) => [group.audience_id, groupLabel(group.name)]));
+  const groupNames = catalogLabels(data?.audiences ?? [], group => group.audience_id);
+  const listNames = catalogLabels(lists, list => list.list_id);
+  const groupLabel = (group: AudienceRecord) => groupNames.get(group.audience_id) ?? group.name;
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
 
   return (
@@ -139,7 +141,7 @@ export default function AudiencesPage() {
           }} />
       )}
       {editing && access.canWrite && editing.group.workspaceId === activeWorkspaceId && editing.epoch === getOidcSessionEpoch() && (
-        <GroupEditDialog original={editing.group}
+        <GroupEditDialog original={editing.group} label={editing.label}
           onClose={() => setEditing(null)}
           onReload={() => { setEditing(null); void loadAudiences(); }}
           onSaved={() => { setEditing(null); setSaved(true); void loadAudiences(); }} />
@@ -154,7 +156,7 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(group) => group.audience_id}
           columns={[
-            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{groupLabel(group.name)}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists)}</span></> },
+            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{groupLabel(group)}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists, listNames)}</span></> },
             { id: "portability", label: "Data level", width: "17%", phone: "secondary", cell: (group) => eventLabel(group.portability_tier) },
             { id: "graph", label: "State", phone: "state", cell: (group) => (
               <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Rule ready" : "Needs rebuild"}</Badge>
@@ -166,9 +168,9 @@ export default function AudiencesPage() {
             const editable = editableGroup(group, activeWorkspaceId, lists);
             return (
               <div className="flex flex-wrap gap-2">
-                {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${groupLabel(group.name)}`}
-                  disabled={loading || !!error} onClick={() => { setSaved(false); setEditing({ group: editable, epoch: getOidcSessionEpoch() }); }}>Edit</WriteButton>}
-                {exportButton("audience_id", group.audience_id, groupLabel(group.name))}
+                {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${groupLabel(group)}`}
+                  disabled={loading || !!error} onClick={() => { setSaved(false); setEditing({ group: editable, label: groupLabel(group), epoch: getOidcSessionEpoch() }); }}>Edit</WriteButton>}
+                {exportButton("audience_id", group.audience_id, groupLabel(group))}
               </div>
             );
           }} : {})}
@@ -185,12 +187,12 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(list) => list.list_id}
           columns={[
-            { id: "name", label: "List", phone: "primary", cell: (list) => groupLabel(list.name) },
+            { id: "name", label: "List", phone: "primary", cell: (list) => listNames.get(list.list_id) ?? list.name },
             { id: "purpose", label: "What it is for", phone: "secondary", cell: (list) => list.description || "—" },
             { id: "people", label: "People", phone: "secondary", align: "right", cell: () => "—" },
             { id: "updated", label: "Updated", phone: "value", align: "right", cell: (list) => formatCalendarDate(list.updated_at, false) },
           ]}
-          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, groupLabel(list.name)) } : {})}
+          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, listNames.get(list.list_id) ?? list.name) } : {})}
         />
       </TabsContent>
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { POSTGRES_CAPABILITIES } from "../../../packages/cdp/src/audience-ir.ts";
-import { advanceGroupEdit, ambiguousListNames, editableGroup, groupDescription, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
+import { advanceGroupEdit, ambiguousNames, editableGroup, groupDescription, catalogLabels, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
 import type { AudienceRecord } from "../src/lib/types.ts";
 
 const workspaceId = "workspace-a";
@@ -121,7 +121,7 @@ describe("Group review", () => {
       const a = { ...list, name: "Spring buyers" };
       const b = { ...list, list_id: "list-b", name: lookalike };
       const lists = [a, b, { ...list, list_id: "other" }];
-      assert.deepEqual(ambiguousListNames(lists), new Set([a.name, b.name]));
+      assert.deepEqual(ambiguousNames(lists), new Set([a.name, b.name]));
       for (const target of [a, b]) {
         let calls = 0;
         const result = await advanceGroupEdit({ stage: "edit" }, {
@@ -143,12 +143,8 @@ describe("Group review", () => {
     assert.equal(reviewLiteral("US\u200b"), '"US\\u200b"');
     assert.notEqual(reviewLiteral("Cafe\u0301").normalize(), reviewLiteral("Café").normalize());
     assert.notEqual(reviewLiteral("Cafe\u0301"), reviewLiteral("Cafe\\u0301"));
-    assert.equal(groupLabel("東京　顧客"), "東京\\u3000顧客");
-    assert.equal(groupLabel("資料 Cafe\u0301 原本"), "資料 Cafe\\u0301 原本");
-    assert.equal(groupLabel("資料 Ａ 顧客"), "資料 \\uff21 顧客");
-    assert.equal(groupLabel("東京の顧客"), "東京の顧客");
     assert.notEqual(reviewLiteral("Ａ").normalize("NFKC"), reviewLiteral("A"));
-    for (const value of ["US ", "New  York", "Cafe\u0301"]) {
+    for (const value of ["", "US ", "New  York", "Cafe\u0301"]) {
       const ir_json = { ...ir, root: { ...root, children: [{ ...property, value }] } };
       const edit = editableGroup({ ...group, ir_json }, workspaceId, [])!;
       assert.equal(groupDescription({ ...group, ir_json }, []), "tier is " + reviewLiteral(value));
@@ -179,6 +175,17 @@ describe("Group review", () => {
     }
   });
 
+  it("keeps ordinary catalog names readable in rows and rule descriptions", () => {
+    for (const name of ["❤️ VIP", "👩‍💻", "Premium™", "Soon…", "½", "客户（北京）", "東京　顧客", "資料 Ａ 顧客", "می‌روم", 'A "quote"', "Sales\\North"]) {
+      const audiences = [{ ...group, name }];
+      const lists = [{ ...list, name }];
+      assert.equal(catalogLabels(audiences, item => item.audience_id).get(group.audience_id), name);
+      assert.equal(catalogLabels(lists, item => item.list_id).get(list.list_id), name);
+      const saved = { ...group, ir_json: { ...ir, root: { ...root, children: [draft.rule] } } };
+      assert.equal(groupDescription(saved, lists), "On list " + name);
+    }
+  });
+
   it("distinguishes lookalike group names while binding each edit to its own sync", async () => {
     const consumers = [
       { audience_id: "group-a", name: "Spring buyers", label: "Spring buyers", sync: "North" },
@@ -186,16 +193,20 @@ describe("Group review", () => {
       { audience_id: "group-c", name: "Café", label: "Café", sync: "East" },
       { audience_id: "group-d", name: "Cafe\u0301", label: "Cafe\\u0301", sync: "West" },
     ];
-    assert.notEqual(groupLabel("Spring␣␣buyers"), consumers[1]!.label);
-    assert.notEqual(groupLabel("Spring\u200bbuyers"), groupLabel("Springbuyers"));
+    const labels = catalogLabels(consumers, row => row.audience_id);
+    assert.deepEqual(catalogLabels([...consumers].reverse(), row => row.audience_id), labels);
+    const names = ["Spring buyers", "Spring  buyers", "Spring␣␣buyers", "Spring\u200bbuyers", "Springbuyers",
+      "東京 顧客", "東京　顧客", "Cafe\u0301", "Café", "Cafe\\u0301"];
+    const distinct = catalogLabels(names.map(name => ({ name })), row => row.name);
+    assert.equal(new Set(Array.from(distinct.values(), label => label.normalize())).size, names.length);
     for (const { audience_id, name, label, sync } of consumers) {
       const current = editableGroup({ ...group, audience_id, name }, workspaceId, [])!;
-      assert.equal(groupLabel(current.savedName), label);
+      assert.equal(labels.get(current.id), label);
       const edit = { ...current, rule: { ...property, kind: "property" as const, op: "eq" as const, value: "silver" } };
       const result = { ...impact, audience_id, active_syncs: 1 };
       const preview = await advanceGroupEdit({ stage: "edit" }, edit, async () => result);
       assert.equal(preview.stage, "review");
-      assert.equal(groupLabel(preview.request.name), label);
+      assert.equal(labels.get(preview.impact.audience_id), label);
       assert.equal(preview.request.name, name);
       assert.equal(consumers.find(row => row.audience_id === preview.impact.audience_id)?.sync, sync);
     }

@@ -91,9 +91,15 @@ export function reviewLiteral(value: string): string {
       ? "␣".repeat(spaces.length) : spaces);
 }
 
-// Keep the exact API name separate from the label rendered in HTML and action names.
-export function groupLabel(name: string): string {
-  return reviewLiteral(name).slice(1, -1);
+// Names are for reading. Show exact spelling only for lookalikes, hidden controls
+// and literal escape markers that could otherwise impersonate a disambiguated label.
+export function catalogLabels<T extends { name: string }>(rows: readonly T[], id: (row: T) => string): Map<string, string> {
+  const collisions = ambiguousNames(rows);
+  return new Map(rows.map(row => {
+    const name = row.name;
+    const exact = collisions.has(name) || /[␣\p{Bidi_Control}\p{Cc}]|\\[unrtbf"\\]|^\s|\s$| {2}/u.test(name) || !listLabelKey(name);
+    return [id(row), exact ? reviewLiteral(name).slice(1, -1) : name];
+  }));
 }
 
 export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {
@@ -104,27 +110,29 @@ export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {
   return `Event ${event} at least ${count} ${count === 1 ? "time" : "times"} in ${days} ${days === 1 ? "day" : "days"}`;
 }
 
-export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[]): string {
+export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[],
+  labels = catalogLabels(lists, list => list.list_id)): string {
   const ir = group.ir_json;
   if (record(ir) && record(ir.root) && ir.root.kind === "group" && !ir.root.negated &&
       Array.isArray(ir.root.children) && ir.root.children.length === 1) {
     const rule: unknown = ir.root.children[0];
     if (supported(rule, lists) && rule.kind === "event") return eventRuleLabel(rule);
     if (record(rule) && rule.kind === "property" && rule.op === "eq" &&
-        typeof rule.value === "string" && typeof rule.property === "string" && group.text_equality_field === rule.property && reviewLiteral(rule.value) !== '"' + rule.value + '"') {
+        typeof rule.value === "string" && typeof rule.property === "string" && group.text_equality_field === rule.property &&
+        (rule.value === "" || reviewLiteral(rule.value) !== '"' + rule.value + '"')) {
       return `${rule.property} is ${reviewLiteral(rule.value)}`;
     }
     if (record(rule) && rule.kind === "list_ref") {
-      const list = lists.find(item => item.list_id === rule.listId);
+      const list = typeof rule.listId === "string" && labels.get(rule.listId);
       if (!list) return "List unavailable on this page";
-      return rule.member ? `On list ${groupLabel(list.name)}` : `Outside list ${groupLabel(list.name)}`;
+      return rule.member ? `On list ${list}` : `Outside list ${list}`;
     }
   }
   return groupSummary(ir);
 }
 
 // The native picker and the review text both collapse whitespace.
-export function ambiguousListNames(lists: readonly StaticListRecord[]): Set<string> {
+export function ambiguousNames(lists: readonly { name: string }[]): Set<string> {
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
   for (const { name } of lists) {
@@ -147,7 +155,7 @@ function reviewRequest(edit: GroupEdit) {
   const ids = new Set<string>();
   if (edit.savedListId) ids.add(edit.savedListId);
   if (edit.rule.kind === "list_ref") ids.add(edit.rule.listId);
-  const ambiguous = ambiguousListNames(edit.lists);
+  const ambiguous = ambiguousNames(edit.lists);
   const expected = Array.from(ids, list_id => {
     const matches = edit.lists.filter(list => list.list_id === list_id);
     const name = matches[0]?.name;
