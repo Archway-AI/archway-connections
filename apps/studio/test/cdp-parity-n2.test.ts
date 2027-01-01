@@ -483,7 +483,7 @@ describe("write forwarding", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.method, "PATCH");
     assert.equal(calls[0]!.url, `${API}/admin/v1/workspaces/${WS_A}/cdp/audiences/${SYNC_ID}`);
-    assert.equal(calls[0]!.body, body);
+    assert.equal(calls[0]!.body, JSON.stringify({ ...JSON.parse(body), editor: "single_rule" }));
     assert.equal(response.status, 409);
     assert.equal(await errorOf(response), "review_changed");
   });

@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Button, DialogFooter, Input } from "@archwayai/ui/ui";
 import { cdpWrite } from "../../lib/cdp-write-client.ts";
 import { eventLabel, formatCount } from "../../lib/format.ts";
-import { advanceGroupEdit, ambiguousListNames, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
+import { advanceGroupEdit, ambiguousListNames, eventRuleLabel, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
 import type { StaticListRecord } from "../../lib/types.ts";
 import { ErrorAlert, Field, Modal, NativeSelect } from "./write-ui.tsx";
 
@@ -16,11 +16,7 @@ type Props = {
 };
 
 function describe(rule: GroupEdit["rule"], lists: readonly StaticListRecord[]) {
-  if (rule.kind === "event") {
-    const count = rule.quantifier.value;
-    const days = rule.window.days;
-    return `Event ${reviewLiteral(rule.eventName)} at least ${count} ${count === 1 ? "time" : "times"} in ${days} ${days === 1 ? "day" : "days"}`;
-  }
+  if (rule.kind === "event") return eventRuleLabel(rule);
   if (rule.kind === "property") return `${rule.property} is ${reviewLiteral(rule.value)}`;
   return `On list ${lists.find(list => list.list_id === rule.listId)?.name ?? "unavailable"}`;
 }

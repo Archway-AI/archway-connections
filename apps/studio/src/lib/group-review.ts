@@ -59,6 +59,8 @@ export function editableGroup(group: AudienceRecord, workspaceId: string | null,
   if (!record(root) || Object.keys(root).length !== 3 || root.kind !== "group" || root.op !== "and" ||
       !Array.isArray(root.children) || root.children.length !== 1 || !supported(root.children[0], lists)) return null;
   const rule = root.children[0];
+  if (rule.kind === "property" &&
+      (rule.property !== group.text_equality_field || /[\r\n]/.test(rule.value))) return null;
   return {
     id: group.audience_id, savedName: group.name, workspaceId, revision: group.revision, rule, lists,
     ...(rule.kind === "list_ref" ? { savedListId: rule.listId } : {}),
@@ -86,13 +88,22 @@ export function groupLabel(name: string): string {
   return reviewLiteral(name).slice(1, -1);
 }
 
+export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {
+  const count = rule.quantifier.value;
+  const days = rule.window.days;
+  const event = reviewLiteral(rule.eventName);
+  if (count === 0) return `Event ${event} at least 0 times in ${days} ${days === 1 ? "day" : "days"}. This includes people with no such event.`;
+  return `Event ${event} at least ${count} ${count === 1 ? "time" : "times"} in ${days} ${days === 1 ? "day" : "days"}`;
+}
+
 export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[]): string {
   const ir = group.ir_json;
   if (record(ir) && record(ir.root) && ir.root.kind === "group" && !ir.root.negated &&
       Array.isArray(ir.root.children) && ir.root.children.length === 1) {
     const rule: unknown = ir.root.children[0];
+    if (supported(rule, lists) && rule.kind === "event") return eventRuleLabel(rule);
     if (record(rule) && rule.kind === "property" && rule.op === "eq" &&
-        typeof rule.value === "string" && typeof rule.property === "string" && reviewLiteral(rule.value) !== '"' + rule.value + '"') {
+        typeof rule.value === "string" && typeof rule.property === "string" && group.text_equality_field === rule.property && reviewLiteral(rule.value) !== '"' + rule.value + '"') {
       return `${rule.property} is ${reviewLiteral(rule.value)}`;
     }
     if (record(rule) && rule.kind === "list_ref") {

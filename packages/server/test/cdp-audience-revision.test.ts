@@ -40,6 +40,50 @@ describe("Reviewed changes to saved audience definitions", () => {
   });
   after(() => t.drop());
 
+  it("uses the workspace field type for text editor discovery, preview and apply", async () => {
+    const { slug } = await seedWorkspace(t, { slug: "typed-editor" });
+    const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
+    const property = (key: string, value: string) => ({
+      ...rules(""), root: { kind: "group", op: "and", children: [{ kind: "property", property: key, op: "eq", value }] },
+    });
+    const saveProperty = async (key: string, value: string) => {
+      const row = await call("POST", "/audiences", { name: key, ir: property(key, value) });
+      assert.equal(row.status, 201, row.text);
+      const path = "/audiences/" + row.json.audience_id;
+      const saved = await call("GET", path);
+      return { path, name: key, expected_revision: saved.json.revision };
+    };
+    const numeric = await saveProperty("orders_count", "1");
+    const text = await saveProperty("country", "US");
+    const catalog = (await call("GET", "/audiences?editor=single_rule")).json.audiences;
+    const field = (key: string) => catalog.find((row: { name: string }) => row.name === key).text_equality_field;
+    assert.equal(field("orders_count"), undefined);
+    assert.equal(field("country"), "country");
+    for (const [current, next] of [[numeric, "country"], [text, "orders_count"]] as const) {
+      const { path, ...saved } = current;
+      const request = { ...saved, action: "preview", ir: property(next, " ") };
+      const apiReview = await call("PATCH", path, request);
+      assert.equal(apiReview.status, 200, apiReview.text);
+      for (const attempt of [request, { ...request, action: "apply", preview_id: apiReview.json.preview_id }]) {
+        const blocked = await call("PATCH", path, { ...attempt, editor: "single_rule" });
+        assert.equal(blocked.status, 409, blocked.text);
+        assert.equal(blocked.json.error, "protected_audience");
+      }
+      assert.equal((await call("GET", path)).json.revision, saved.expected_revision);
+    }
+    const { path, ...saved } = text;
+    const request = { ...saved, action: "preview", ir: property("country", "001") };
+    const preview = await call("PATCH", path, { ...request, editor: "single_rule" });
+    assert.equal(preview.status, 200, preview.text);
+    const apply = { ...request, action: "apply", preview_id: preview.json.preview_id };
+    const unbound = await call("PATCH", path, apply);
+    assert.equal(unbound.status, 409);
+    assert.equal(unbound.json.error, "review_changed");
+    const accepted = await call("PATCH", path, { ...apply, editor: "single_rule" });
+    assert.equal(accepted.status, 200, accepted.text);
+    assert.equal((await call("GET", path)).json.ir_json.root.children[0].value, "001");
+  });
+
   it("previews the actual membership delta and active triggers, then keeps the segment ID and previous runs intact", async () => {
     const a = (await api("POST", "/profiles", { attributes: {} })).json.profile_id;
     const b = (await api("POST", "/profiles", { attributes: {} })).json.profile_id;

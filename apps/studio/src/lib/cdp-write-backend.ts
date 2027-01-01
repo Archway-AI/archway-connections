@@ -431,7 +431,8 @@ export async function handleCdpWrite(
         return finish(studioErrorResponse("invalid_body", 400));
       }
       if (!isPlainObject(parsed)) return finish(studioErrorResponse("invalid_body", 400));
-      payload = route.forwardReason && reason !== null ? JSON.stringify({ ...parsed, reason }) : text;
+      if (action === "audienceUpdate") payload = JSON.stringify({ ...parsed, editor: "single_rule" });
+      else payload = route.forwardReason && reason !== null ? JSON.stringify({ ...parsed, reason }) : text;
     } else {
       payload = text;
       if (route.forwardReason && reason !== null) query.set("reason", reason);

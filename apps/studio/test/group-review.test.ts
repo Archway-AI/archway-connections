@@ -10,7 +10,7 @@ const property = { kind: "property", property: "tier", op: "eq", value: "gold" }
 const root = { kind: "group", op: "and", children: [property] };
 const ir = { version: "audience-ir/1", parentModel: "customers", workspaceId, root };
 const group: AudienceRecord = {
-  audience_id: "group-a", name: "Customers", revision: "a".repeat(64), ir_json: ir,
+  audience_id: "group-a", name: "Customers", text_equality_field: "tier", revision: "a".repeat(64), ir_json: ir,
   portability_tier: "shopify_core", graph_usable: true, holdout_pct: 0, holdout_salt: null,
   created_at: "", updated_at: "",
 };
@@ -44,6 +44,22 @@ describe("Group review", () => {
     }
   });
 
+  it("offers exact text editing only for a verified field and a lossless input", () => {
+    const edit = (key: string, value: string, field?: string) => editableGroup({
+      ...group, text_equality_field: field,
+      ir_json: { ...ir, root: { ...root, children: [{ ...property, property: key, value }] } },
+    }, workspaceId, []);
+    for (const key of ["orders_count", "ltv_minor", "created_at", "unknown"]) {
+      assert.equal(edit(key, "1"), null);
+      assert.equal(edit(key, " ", "tier"), null);
+    }
+    assert.equal(edit("tier", "one\ntwo", "tier"), null);
+    assert.equal(edit("tier", "one\rtwo", "tier"), null);
+    for (const value of [" ", "001"]) {
+      assert.deepEqual(edit("tier", value, "tier")?.rule, { ...property, value });
+    }
+  });
+
   it("only reviews windows that PostgreSQL evaluates in full", async () => {
     assert.equal(MAX_GROUP_DAYS, POSTGRES_CAPABILITIES.maxScanDays);
     const event = (days: number): GroupEdit["rule"] => ({
@@ -52,6 +68,9 @@ describe("Group review", () => {
     const saved = (days: number) => editableGroup({
       ...group, ir_json: { ...ir, root: { ...root, children: [event(days)] } },
     }, workspaceId, []);
+    const noMinimum = { ...event(7), quantifier: { op: ">=", value: 0 }, eventName: "purchase_refunded" };
+    const summary = groupDescription({ ...group, ir_json: { ...ir, root: { ...root, children: [noMinimum] } } }, []);
+    assert.match(summary, /"purchase_refunded".*includes people with no such event/);
     const atLimit = saved(90)!;
     assert.ok(atLimit);
     assert.ok(sameGroupRule(atLimit.rule, {

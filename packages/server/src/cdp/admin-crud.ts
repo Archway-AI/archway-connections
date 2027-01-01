@@ -16,7 +16,7 @@ import {
   resolveConsentState,
   validateJourneyGraph,
 } from "@archwayai/connections-cdp";
-import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
+import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp, SchemaGraph } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
 import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
@@ -62,6 +62,7 @@ const AUDIENCE_REVISION_SQL = `encode(sha256(convert_to(jsonb_build_array(
 
 const revisionDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const revisionRequest = z.strictObject({
+  editor: z.literal("single_rule").optional(),
   action: z.enum(["preview", "apply"]),
   expected_revision: revisionDigest,
   expected_lists: z.array(z.strictObject({
@@ -76,6 +77,27 @@ const revisionRequest = z.strictObject({
 function editableRules(node: AudienceCondition): boolean {
   if (node.kind === "group") return node.children.every(editableRules);
   return ["object", "event", "property", "trait", "consent", "list_ref"].includes(node.kind);
+}
+
+// A string in the IR can still be coerced to a number, boolean or timestamp by the compiler.
+const textPredicate = z.object({
+  kind: z.literal("property"), op: z.literal("eq"), property: z.string(), value: z.string().regex(/^[^\r\n]*$/),
+});
+const catalogPredicate = z.object({
+  parentModel: z.literal("customers"),
+  root: z.object({ kind: z.literal("group"), children: z.tuple([textPredicate]) }),
+});
+
+function isTextField(graph: SchemaGraph, field: string): boolean {
+  const columns = graph.models.customers?.columns;
+  return !!columns && Object.hasOwn(columns, field) && columns[field]?.valueType === "string";
+}
+
+function supportsSingleRule(graph: SchemaGraph, root: AudienceCondition): boolean {
+  if (root.kind !== "group" || root.op !== "and" || root.negated || root.children.length !== 1) return false;
+  const node = root.children[0]!;
+  if (node.kind === "list_ref" || node.kind === "event") return true;
+  return node.kind === "property" && textPredicate.safeParse(node).success && isTextField(graph, node.property);
 }
 
 function referencedListIds(node: AudienceCondition): string[] {
@@ -748,7 +770,7 @@ export function mountAdminCdpCrudRoutes(
 
   const listFields = sql`list_id, name, description, created_at, updated_at`;
   // Use the database timestamp at full precision. A JavaScript Date truncates microseconds.
-  const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string) => {
+  const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string, editor = false) => {
     const id = kind === "lists" ? sql`list_id` : sql`audience_id`;
     const columns = kind === "lists" ? listFields : sql`audience_id, name, portability_tier, ir_json, priority_list_id,
       priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable, ${sql.raw(AUDIENCE_REVISION_SQL)} AS revision`;
@@ -770,7 +792,14 @@ export function mountAdminCdpCrudRoutes(
     const next = rows.length > 200 && last ? encodeCursor([
       workspaceId, kind, last.page_time, kind === "lists" ? last.list_id : last.audience_id,
     ].join("|")) : undefined;
-    return { workspace_id: workspaceId, [kind]: rows.slice(0, 200).map(({ page_time: _, ...row }) => row),
+    const graph = editor && kind === "audiences" ? (await loadDataGraph(deps.db, workspaceId)).graph : null;
+    const records = rows.slice(0, 200).map(({ page_time: _, ...row }) => {
+      if (!graph) return row;
+      const parsed = catalogPredicate.safeParse(row.ir_json);
+      const field = parsed.success && parsed.data.root.children[0].property;
+      return field && isTextField(graph, field) ? { ...row, text_equality_field: field } : row;
+    });
+    return { workspace_id: workspaceId, [kind]: records,
       ...(next ? { next_cursor: next } : {}) };
   };
 
@@ -900,7 +929,7 @@ export function mountAdminCdpCrudRoutes(
   admin.get("/workspaces/:ws/cdp/audiences", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const page = await catalogPage(w.id, "audiences", c.req.query("cursor"));
+    const page = await catalogPage(w.id, "audiences", c.req.query("cursor"), c.req.query("editor") === "single_rule");
     return page ? c.json(page) : c.json({ error: "invalid_query" }, 400);
   });
 
@@ -1047,6 +1076,9 @@ export function mountAdminCdpCrudRoutes(
         }
 
         const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+        if (input.editor && (!supportsSingleRule(graph, prior.data.root) || !supportsSingleRule(graph, ir.root))) {
+          return c.json({ error: "protected_audience" }, 409);
+        }
         const driver = new PostgresWarehouseDriver();
         const nowIso = nowOf(deps).toISOString();
         const compile = (definition: AudienceIR) => driver.compileAudience(definition, graph, {
@@ -1124,6 +1156,7 @@ export function mountAdminCdpCrudRoutes(
         const preview_id = sha256Hex(canonicalJson({
           id, version, revision: row.revision, name: input.name, ir, counts, usage,
           prior_set, proposed_set, journeyVersions, syncs,
+          ...(input.editor && { editor: input.editor }),
           ...(expectedNames && { expected_lists: expectedNames }),
         }));
         const impact = { audience_id: id, preview_id, ...counts, ...usage };
