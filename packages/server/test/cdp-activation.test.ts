@@ -315,7 +315,7 @@ it("rechecks scheduled withdrawals for delivered members without waiting for new
   assert.equal((await f.rows())[1].priority, "urgent");
 });
 
-it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
   const f = await fixture(ctx);
   const { workspaceId, slug } = f.other;
   const healthy = await f.profile("healthy@example.test");
@@ -334,16 +334,20 @@ it("delivers scheduled withdrawals in healthy workspaces while a legacy graph aw
   };
   const active = await audience("US", "US");
   const unused = await audience("Unused", "CA");
-  const sync = await f.api("POST", "/audience-syncs", {
-    audience_id: active, name: "legacy", destination_type: "signed_webhook",
-    config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
-  }, slug);
-  assert.equal(sync.status, 201, sync.text);
+  const syncIds: string[] = [];
+  for (let i = 0; i < syncCount; i++) {
+    const sync = await f.api("POST", "/audience-syncs", {
+      audience_id: active, name: "legacy-" + i, destination_type: "signed_webhook",
+      config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+    }, slug);
+    assert.equal(sync.status, 201, sync.text);
+    syncIds.push(sync.json.sync_id);
+  }
   const legacy = await f.profile("legacy@example.test", slug);
   const built = await f.api("POST", "/materialize", {}, slug);
   assert.equal(built.status, 200, built.text);
   const cron = () => runDueCohortSyncs(f.t.deps);
-  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: syncCount, failed: 0 });
   for (const [id, workspace] of [[healthy, f.w.slug], [legacy, slug]] as const) {
     const consent = await f.api("POST", "/profiles/" + id + "/consent", {
       channel: "email", status: "unsubscribed", effective_at: "2026-12-11T19:00:00Z",
@@ -364,24 +368,47 @@ it("delivers scheduled withdrawals in healthy workspaces while a legacy graph aw
     name: "products", kind: "related", tableName: "commerce_products", primaryKey: "product_id",
     columns: { product_id: field("product_id") },
   };
-  await f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
+  const restoreGraph = () => f.pool.query("INSERT INTO cdp_data_graphs(workspace_id,graph_json) VALUES ($1,$2)", [
     workspaceId, JSON.stringify({ parentModel: "customers", models: { customers, products } }),
   ]);
-  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
-  assert.equal(deleted.status, 200, deleted.text);
-  f.tick();
-  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
   const actions = (email: string) => {
     const hash = createHash("sha256").update(email).digest("hex");
     return f.calls.filter(c => c.body.includes(hash)).map(c => JSON.parse(c.body).action);
   };
+  return { f, cron, actions, restoreGraph, syncIds, unused };
+}
+
+it("delivers scheduled withdrawals past a full batch on an invalid ready graph", async ctx => {
+  const { f, cron, actions, restoreGraph } = await scheduledWithdrawals(ctx, 25);
+  // Older adds give these 25 urgent rechecks precedence over the healthy
+  // workspace regardless of UUID order. Neither withdrawal is queued yet.
+  await f.profile("pending@example.test", f.other.slug);
+  const built = await f.api("POST", "/materialize", {}, f.other.slug);
+  assert.equal(built.status, 200, built.text);
+  await restoreGraph();
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), Array(25).fill("add"));
+  assert.deepEqual(actions("pending@example.test"), []);
+});
+
+it("delivers scheduled withdrawals in healthy workspaces while a legacy graph awaits repair", async ctx => {
+  const { f, cron, actions, restoreGraph, syncIds, unused } = await scheduledWithdrawals(ctx, 1);
+  const { workspaceId, slug } = f.other;
+  await restoreGraph();
+  const deleted = await f.api("DELETE", "/audiences/" + unused, undefined, slug);
+  assert.equal(deleted.status, 200, deleted.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0, invalid_graph_workspaces: 1 });
   assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
   assert.deepEqual(actions("legacy@example.test"), ["add"]);
   assert.equal((await f.rows())[1].priority, "urgent");
 
   // Disabling clears the final member and leaves an urgent outbox entry.
   // A failed claim here must not keep taking a scheduler slot on every tick.
-  const paused = await f.api("PATCH", "/audience-syncs/" + sync.json.sync_id, { enabled: false }, slug);
+  const paused = await f.api("PATCH", "/audience-syncs/" + syncIds[0], { enabled: false }, slug);
   assert.equal(paused.status, 200, paused.text);
   const warnings: unknown[] = [];
   const held = await runDueCohortSyncs({ ...f.t.deps, log: record => warnings.push(record) });
@@ -830,28 +857,38 @@ for (const trigger of ["manual", "scheduled"]) {
   });
 }
 
-it("withdraws on the default graph when a replacement rule prohibits external sync", async ctx => {
-  const f = await fixture(ctx);
-  await f.profile("default@example.test");
-  const current = (await f.api("GET", "/audiences/" + f.audience)).json;
-  const replace = async (root: unknown) => {
-    const saved = await f.api("POST", "/audiences", {
-      audience_id: f.audience, name: current.name, ir: { ...current.ir_json, root },
-    });
-    assert.equal(saved.status, 201, saved.text);
-  };
-  await replace({ kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" });
-  await f.materialize();
-  assert.equal((await f.run()).delivered, 1);
-  assert.equal((await f.pool.query("SELECT 1 FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId])).rowCount, 0);
-  f.tick();
-  const tick = () => runDueCohortSyncs(f.t.deps);
-  assert.equal((await tick()).attempted, 0);
-  await replace({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
-  assert.equal((await tick()).attempted, 1);
-  assert.equal((await tick()).attempted, 0);
-  assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
-});
+for (const mode of ["default", "newly saved"]) {
+  it(`withdraws on the ${mode} graph when a replacement rule prohibits external sync`, async ctx => {
+    const f = await fixture(ctx);
+    await f.profile("default@example.test");
+    const current = (await f.api("GET", "/audiences/" + f.audience)).json;
+    const replace = async (root: unknown) => {
+      const saved = await f.api("POST", "/audiences", {
+        audience_id: f.audience, name: current.name, ir: { ...current.ir_json, root },
+      });
+      assert.equal(saved.status, 201, saved.text);
+    };
+    await replace({ kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" });
+    await f.materialize();
+    assert.equal((await f.run()).delivered, 1);
+    assert.equal((await f.pool.query("SELECT 1 FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId])).rowCount, 0);
+    f.tick();
+    const tick = () => runDueCohortSyncs(f.t.deps);
+    assert.equal((await tick()).attempted, 0);
+    await replace({ kind: "property", property: "first_name", op: "eq", value: "Ada" });
+    if (mode === "newly saved") {
+      const currentGraph = await f.api("GET", "/data-graph");
+      assert.equal(currentGraph.status, 200, currentGraph.text);
+      const saved = await f.api("PUT", "/data-graph", { graph: currentGraph.json.graph });
+      assert.equal(saved.status, 200, saved.text);
+      const row = await f.pool.query("SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id=$1", [f.w.workspaceId]);
+      assert.equal(row.rows[0]?.audiences_ready, true);
+    }
+    assert.equal((await tick()).attempted, 1);
+    assert.equal((await tick()).attempted, 0);
+    assert.deepEqual(f.calls.map(c => JSON.parse(c.body).action), ["add", "remove"]);
+  });
+}
 
 it("wakes an idle sync only when a rule loses export permission during rebuild", async ctx => {
   const { f } = await editSeparateGroup(ctx);

@@ -59,7 +59,7 @@ it("preserves endpoint choices and sync digests across an upgrade and honors a n
   const upgrade = () => pool.query("SELECT name FROM cdp_schema_migrations WHERE name='0052_cdp_sync_endpoints.sql'");
   assert.equal((await upgrade()).rowCount, 0);
   for (let pass = 0; pass < 2; pass++) {
-    await runCdpMigrations(t.db);
+    await runCdpMigrations(t.db, { through: "0052" });
     assert.equal((await upgrade()).rowCount, 1);
     assert.deepEqual(await legacy(), before);
     assert.deepEqual(await recheck(), before);

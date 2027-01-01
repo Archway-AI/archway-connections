@@ -447,16 +447,16 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
 }
 
 // A legacy definition edit can revoke export permission without changing
-// the cached membership or the consent digest. Default graphs have no saved
-// readiness flag, so include them alongside rebuilds when members exist.
-// Replan once per workspace. Only revoked syncs need a delivery slot.
+// the cached membership or the consent digest. Saving an unchanged default
+// graph can mark it ready without a rebuild. Recheck policy once per workspace
+// with prior members, independently of readiness, before assigning slots.
 async function checkSyncPolicies(client: Client, now: string) {
-  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string; audiences_ready: boolean }>(`
-    SELECT s.workspace_id, s.id, s.audience_id, g.audiences_ready IS TRUE AS audiences_ready
-    FROM cdp_audience_syncs s LEFT JOIN cdp_data_graphs g USING (workspace_id)
-    WHERE (g.audiences_ready IS NOT TRUE AND EXISTS (
+  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string }>(`
+    SELECT s.workspace_id, s.id, s.audience_id
+    FROM cdp_audience_syncs s
+    WHERE EXISTS (
       SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
-    )) OR EXISTS (
+    ) OR EXISTS (
       -- An explicit removal can outlive the last member. Check its workspace
       -- before LIMIT so failed claims cannot crowd out healthy withdrawals.
       SELECT 1 FROM cdp_cohort_outbox o WHERE o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -475,7 +475,6 @@ async function checkSyncPolicies(client: Client, now: string) {
       invalidGraphs.push(ws);
       continue;
     }
-    if (syncs[0]!.audiences_ready) continue;
     const allowed = await activationPolicy(client, graph, ws, now);
     for (const sync of syncs) {
       if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
