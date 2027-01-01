@@ -117,7 +117,7 @@ describe("Group review", () => {
   });
 
   it("blocks both sides of a visually ambiguous list choice before preview", async () => {
-    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers", "Spr\u00ading buyers", "Spring bu\u034fyers", "Spring\ufe0f buyers"]) {
+    for (const lookalike of ["Spring  buyers", "Spring\tbuyers", "Spring\nbuyers", "Spring\u00a0buyers", "Spring \u200bbuyers", "Spr\u00ading buyers", "Spring bu\u034fyers", "Spring\ufe0f buyers", "Spring\u{e0100} buyers"]) {
       const a = { ...list, name: "Spring buyers" };
       const b = { ...list, list_id: "list-b", name: lookalike };
       const lists = [a, b, { ...list, list_id: "other" }];
@@ -160,6 +160,7 @@ describe("Group review", () => {
   });
 
   it("preserves the saved group name through a rule edit even when another group reuses an old name", async () => {
+    assert.equal(editableGroup({ ...group, name_conflict_off_page: true }, workspaceId, [list]), null);
     assert.equal(editableGroup({ ...group, name: "Spring " }, workspaceId, [list]), null);
     for (const [audience_id, name] of [["group-a", "Summer"], ["group-b", "Spring"]] as const) {
       const current = editableGroup({ ...group, audience_id, name }, workspaceId, [list])!;

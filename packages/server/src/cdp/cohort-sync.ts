@@ -91,6 +91,20 @@ function permittedAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, ws: st
   return new Set(plan.filter((a) => a.compiled).map((a) => a.audienceId));
 }
 
+// Review needs a stable set of active consumers. Pauses and removals must
+// neither block delivery nor wait behind unrelated materialization work.
+export function syncReviewLockKey(ws: string): string {
+  return `cdp:review-syncs:${ws.toLowerCase()}`;
+}
+
+async function canChangeSyncSet(tx: Deps, ws: string, activating: boolean) {
+  const key = activating ? materializerLockKey(ws) : syncReviewLockKey(ws);
+  const result = await tx.db.execute<{ acquired: boolean }>(activating
+    ? sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS acquired`
+    : sql`SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) AS acquired`);
+  return result.rows[0]?.acquired;
+}
+
 async function canActivateAudience(tx: Deps, graph: SchemaGraph, ws: string, audienceId: string) {
   const definitions = await tx.db.execute<SavedAudienceRow>(sql`
     SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${ws} AND graph_usable`);
@@ -674,9 +688,8 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!body.success) return c.json({ error: "invalid_sync" }, 400);
     const runPatch = async () => {
       const updated = await inTransaction(deps, async (tx) => {
-        // Serialize changes to the reviewed sync set, without involving delivery.
-        if (body.data.enabled !== undefined) {
-          await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+        if (body.data.enabled !== undefined && !await canChangeSyncSet(tx, w.id, body.data.enabled)) {
+          return "audiences_busy";
         }
         const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
         const sync = found.rows[0];
@@ -706,6 +719,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
         return result.rows[0]!;
       });
       if (!updated) return c.json({ error: "not_found" }, 404);
+      if (updated === "audiences_busy") return c.json({ error: updated }, 409);
       if (updated === "audience_disallowed") return c.json({ error: updated }, 400);
       if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
       return c.json(publicSync(updated));
@@ -731,7 +745,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     const id = c.req.param("syncId");
     if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
     const result = await inTransaction(deps, async (tx) => {
-      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+      if (!await canChangeSyncSet(tx, w.id, false)) return "audiences_busy";
       const sync = await tx.db.execute(sql`SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
       if (!sync.rowCount) return 404;
       const active = await tx.db.execute(sql`SELECT 1 FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}
@@ -740,6 +754,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
       await tx.db.execute(sql`DELETE FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id}`);
       return 200;
     });
+    if (result === "audiences_busy") return c.json({ error: result }, 409);
     return result === 200 ? c.json({ deleted: true }) : c.json({ error: result === 404 ? "not_found" : "drain_required" }, result);
   });
   admin.post(`${path}/:syncId/run`, async (c) => {

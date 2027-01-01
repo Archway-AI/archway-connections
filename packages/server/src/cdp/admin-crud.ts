@@ -40,7 +40,7 @@ import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateData
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend, reserveFrequencyCapSend } from "./frequency-cap-runtime.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
-import { revokeCohorts } from "./cohort-sync.ts";
+import { revokeCohorts, syncReviewLockKey } from "./cohort-sync.ts";
 import { liveJourneysStartingOn } from "./journey-enroll.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
@@ -796,8 +796,25 @@ export function mountAdminCdpCrudRoutes(
       workspaceId, kind, last.page_time, kind === "lists" ? last.list_id : last.audience_id,
     ].join("|")) : undefined;
     const graph = editor && kind === "audiences" ? (await loadDataGraph(deps.db, workspaceId)).graph : null;
-    const records = rows.slice(0, 200).map(({ page_time: _, ...row }) => {
+    const visible = rows.slice(0, 200);
+    // Two spellings can look identical. A client comparing only this page cannot
+    // disambiguate a group whose counterpart is on another page.
+    const offPage = new Set<string>();
+    if (graph && visible.length && (cursor || next)) {
+      const keys = visible.map(row => listLabelKey(String(row.name)));
+      const ids = visible.map(row => row.audience_id);
+      const matches = await deps.db.execute<{ label: string }>(sql`
+        SELECT DISTINCT label FROM (
+          SELECT btrim(regexp_replace(translate(normalize(name, NFKC), ${LIST_LABEL_IGNORABLES}, ''),
+            '[[:space:]]+', ' ', 'g')) AS label
+          FROM cdp_audiences WHERE workspace_id=${workspaceId}::uuid
+            AND NOT (audience_id = ANY(${sql.param(ids)}::uuid[]))
+        ) others WHERE label = ANY(${sql.param(keys)}::text[])`);
+      for (const { label } of matches.rows) offPage.add(label);
+    }
+    const records = visible.map(({ page_time: _, ...row }) => {
       if (!graph) return row;
+      if (offPage.has(listLabelKey(String(row.name)))) return { ...row, name_conflict_off_page: true };
       const parsed = catalogPredicate.safeParse(row.ir_json);
       const field = parsed.success && parsed.data.root.children[0].property;
       return field && isTextField(graph, field) ? { ...row, text_equality_field: field } : row;
@@ -1025,11 +1042,13 @@ export function mountAdminCdpCrudRoutes(
     try {
       const response = await withScopedClient(deps.db, { kind: "workspace", workspaceId: w.id }, async (client) => {
         if (apply) {
-          // Sync creation, activation, pause and removal share this workspace lock.
-          // Read after acquiring it at READ COMMITTED. Locking the sync rows here
-          // would make the delivery worker skip a batch while a review is saving.
+          // Coordinate with creation and activation under the materializer lock.
+          // Pauses and removals use a separate shared lock so they can proceed during
+          // unrelated rebuilds. Never take the delivery worker’s sync row locks here.
           const lock = await client.query<{ acquired: boolean }>(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [materializerLockKey(w.id)],
+            `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))
+               AND pg_try_advisory_xact_lock(hashtextextended($2, 0)) AS acquired`,
+            [materializerLockKey(w.id), syncReviewLockKey(w.id)],
           );
           if (!lock.rows[0]?.acquired) return c.json({ error: "revision_conflict" }, 409);
         }

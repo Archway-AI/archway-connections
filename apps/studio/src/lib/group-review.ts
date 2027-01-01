@@ -52,7 +52,7 @@ function supported(rule: unknown, lists: readonly StaticListRecord[]): rule is R
 
 export function editableGroup(group: AudienceRecord, workspaceId: string | null, lists: readonly StaticListRecord[]): GroupEdit | null {
   const ir = group.ir_json;
-  if (!workspaceId || !group.name || group.name.trim() !== group.name || !digest(group.revision) || !group.graph_usable || group.priority_list_id != null ||
+  if (!workspaceId || group.name_conflict_off_page || !group.name || group.name.trim() !== group.name || !digest(group.revision) || !group.graph_usable || group.priority_list_id != null ||
       group.priority_rank != null || group.holdout_pct !== 0 || group.holdout_salt != null ||
       !record(ir) || Object.keys(ir).length !== 4 || ir.version !== "audience-ir/1" ||
       ir.workspaceId !== workspaceId || ir.parentModel !== "customers") return null;

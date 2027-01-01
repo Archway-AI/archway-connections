@@ -156,7 +156,7 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(group) => group.audience_id}
           columns={[
-            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{groupLabel(group)}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists, listNames)}</span></> },
+            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{groupLabel(group)}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{group.name_conflict_off_page ? "Editing unavailable. A group on another page has a similar name." : groupDescription(group, lists, listNames)}</span></> },
             { id: "portability", label: "Data level", width: "17%", phone: "secondary", cell: (group) => eventLabel(group.portability_tier) },
             { id: "graph", label: "State", phone: "state", cell: (group) => (
               <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Rule ready" : "Needs rebuild"}</Badge>

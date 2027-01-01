@@ -507,6 +507,7 @@ export interface SchemasResponse {
 }
 
 export interface AudienceRecord {
+  readonly name_conflict_off_page?: boolean;
   readonly text_equality_field?: string;
   readonly revision?: string;
   readonly priority_list_id?: string | null;

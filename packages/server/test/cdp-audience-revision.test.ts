@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -282,7 +283,30 @@ describe("Reviewed changes to saved audience definitions", () => {
     assert.equal((await api("GET", row.path)).json.revision, row.revision);
   });
 
-  for (const [variant, label] of [["spacing", "Autumn  members"], ["soft hyphen", "Autu\u00admn members"]] as const) {
+  it("marks both pages of a split group name collision for the editor only", async () => {
+    const { workspaceId, slug } = await seedWorkspace(t, { slug: "split-groups" });
+    const catalog = async (query: string) => (await api("GET", "/audiences" + query, undefined, slug)).json;
+    const created = await api("POST", "/audiences", { name: "Café", ir: rules(randomUUID()) }, slug);
+    assert.equal(created.status, 201, created.text);
+    const id = created.json.audience_id;
+    await t.db.$client.query(`INSERT INTO cdp_audiences
+      (workspace_id, audience_id, name, portability_tier, ir_json, created_at, updated_at)
+      SELECT workspace_id, gen_random_uuid(), CASE WHEN i=201 THEN $3 ELSE 'Filler ' || i END,
+             portability_tier, ir_json, now(), '2025-11-01'::timestamptz - i * interval '1 second'
+      FROM cdp_audiences CROSS JOIN generate_series(1,201) i WHERE workspace_id=$1 AND audience_id=$2`,
+      [workspaceId, id, "Cafe\u0301"]);
+    const first = await catalog("?editor=single_rule");
+    assert.equal(first.audiences.length, 200);
+    assert.equal(first.audiences[0].audience_id, id);
+    assert.equal(first.audiences[0].name_conflict_off_page, true);
+    assert.equal(first.audiences[1].name_conflict_off_page, undefined);
+    const next = await catalog("?editor=single_rule&cursor=" + first.next_cursor);
+    assert.equal(next.audiences.at(-1).name, "Cafe\u0301");
+    assert.equal(next.audiences.at(-1).name_conflict_off_page, true);
+    assert.equal((await catalog("")).audiences[0].name_conflict_off_page, undefined);
+  });
+
+  for (const [variant, label] of [["spacing", "Autumn  members"], ["soft hyphen", "Autu\u00admn members"], ["selector", "Autu\u{e0100}mn members"]] as const) {
     it(`blocks a ${variant} collision beyond the first catalog page on preview and apply`, async () => {
       const { workspaceId, slug } = await seedWorkspace(t, { slug: "later-" + variant.replace(" ", "-") });
       const call = (method: string, path: string, body?: unknown) => api(method, path, body, slug);
@@ -295,7 +319,8 @@ describe("Reviewed changes to saved audience definitions", () => {
         action: "preview", expected_revision: row.revision, name: "Autumn",
         ir: listRules(chosen.list_id), expected_lists: [chosen],
       };
-      await createList("Autumn members", variant === "spacing" ? other.slug : w.slug);
+      const foreign = await seedWorkspace(t, { slug: "foreign-" + variant.replace(" ", "-") });
+      await createList("Autumn members", foreign.slug);
       const review = await call("PATCH", row.path, proposal);
       assert.equal(review.status, 200);
       await t.db.$client.query(`INSERT INTO cdp_lists (workspace_id, list_id, name, created_at, updated_at)
@@ -379,7 +404,7 @@ describe("Reviewed changes to saved audience definitions", () => {
     const holder = await t.pool.connect();
     try {
       await holder.query("BEGIN");
-      await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(original.ir_json.workspaceId)]);
+      await holder.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [syncReviewLockKey(original.ir_json.workspaceId)]);
       const pending = await holder.query("UPDATE cdp_audience_syncs SET enabled=false WHERE id=$1", [sync.json.sync_id]);
       assert.equal(pending.rowCount, 1);
       const blocked = await call("PATCH", path, {

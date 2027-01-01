@@ -5,6 +5,7 @@ import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { createServer } from "node:http";
 import { it } from "node:test";
 import type { TestContext } from "node:test";
+import { syncReviewLockKey } from "../src/cdp/cohort-sync.ts";
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
@@ -342,28 +343,47 @@ it("blocks transitive exports and cancels a pending add when the sync is disable
   assert.equal((await f.api("DELETE", f.path)).status, 200);
 });
 
-it("waits for an audience writer before pausing or removing a sync", async (ctx) => {
+it("never queues a pause or removal behind a reviewed edit", async (ctx) => {
   const f = await fixture(ctx);
   const gate = await f.t.pool.connect();
   try {
+    await gate.query("BEGIN");
+    await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [syncReviewLockKey(f.w.workspaceId)]);
     for (const method of ["PATCH", "DELETE"]) {
-      await gate.query("BEGIN");
-      await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(f.w.workspaceId)]);
-      const updating = f.api(method, f.path, method === "PATCH" ? { enabled: false } : undefined);
-      const deadline = Date.now() + 2000;
-      while (!(await gate.query(`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
-        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`)).rowCount) {
-        assert.ok(Date.now() < deadline, method + " did not wait for the audience writer");
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      await gate.query("COMMIT");
-      const updated = await updating;
-      assert.equal(updated.status, 200, updated.text);
+      const response = await f.api(method, f.path, method === "PATCH" ? { enabled: false } : undefined);
+      assert.equal(response.status, 409, response.text);
+      assert.equal(response.json.error, "audiences_busy");
     }
   } finally {
     await gate.query("ROLLBACK");
     gate.release();
   }
+  const syncs = await f.api("GET", "/audience-syncs");
+  assert.equal(syncs.json.length, 1);
+  assert.equal(syncs.json[0].enabled, true);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  assert.equal((await f.api("DELETE", f.path)).status, 200);
+});
+
+it("allows a pause during unrelated graph planning without a reviewed edit", async (ctx) => {
+  const f = await fixture(ctx);
+  const gate = await f.t.pool.connect();
+  try {
+    await gate.query("BEGIN");
+    await gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(f.w.workspaceId)]);
+    const paused = await f.api("PATCH", f.path, { enabled: false });
+    assert.equal(paused.status, 200, paused.text);
+    assert.equal(paused.json.enabled, false);
+    const resume = await f.api("PATCH", f.path, { enabled: true });
+    assert.equal(resume.status, 409, resume.text);
+    assert.equal(resume.json.error, "audiences_busy");
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+  const syncs = await f.api("GET", "/audience-syncs");
+  assert.equal(syncs.json[0].enabled, false);
+  assert.equal((await f.api("PATCH", f.path, { enabled: true })).status, 200);
 });
 
 for (const order of ["save first", "delivery first"]) {
