@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { POSTGRES_CAPABILITIES } from "../../../packages/cdp/src/audience-ir.ts";
-import { advanceGroupEdit, ambiguousListNames, editableGroup, groupDescription, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
+import { advanceGroupEdit, ambiguousListNames, editableGroup, groupDescription, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit } from "../src/lib/group-review.ts";
 import type { AudienceRecord } from "../src/lib/types.ts";
 
 const workspaceId = "workspace-a";
@@ -150,6 +150,26 @@ describe("Group review", () => {
         return { ...impact, audience_id, revision: "d".repeat(64) };
       });
       assert.equal(saved.stage, "saved");
+    }
+  });
+
+  it("distinguishes lookalike group names while binding each edit to its own sync", async () => {
+    const consumers = [
+      { audience_id: "group-a", name: "Spring buyers", label: "Spring buyers", sync: "North" },
+      { audience_id: "group-b", name: "Spring  buyers", label: "Spring␣␣buyers", sync: "South" },
+    ];
+    assert.notEqual(groupLabel("Spring␣␣buyers"), consumers[1]!.label);
+    assert.notEqual(groupLabel("Spring\u200bbuyers"), groupLabel("Springbuyers"));
+    for (const { audience_id, name, label, sync } of consumers) {
+      const current = editableGroup({ ...group, audience_id, name }, workspaceId, [])!;
+      assert.equal(groupLabel(current.savedName), label);
+      const edit = { ...current, rule: { ...property, kind: "property" as const, op: "eq" as const, value: "silver" } };
+      const result = { ...impact, audience_id, active_syncs: 1 };
+      const preview = await advanceGroupEdit({ stage: "edit" }, edit, async () => result);
+      assert.equal(preview.stage, "review");
+      assert.equal(groupLabel(preview.request.name), label);
+      assert.equal(preview.request.name, name);
+      assert.equal(consumers.find(row => row.audience_id === preview.impact.audience_id)?.sync, sync);
     }
   });
 

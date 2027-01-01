@@ -23,7 +23,7 @@ import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../../
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
-import { editableGroup, groupDescription, type GroupEdit } from "../../lib/group-review.ts";
+import { editableGroup, groupDescription, groupLabel, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
 import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
@@ -107,7 +107,7 @@ export default function AudiencesPage() {
 
   const outbox = data?.cohort_outbox ?? null;
   const lists = data?.lists ?? [];
-  const groupNames = new Map(data?.audiences.map((group) => [group.audience_id, group.name]));
+  const groupNames = new Map(data?.audiences.map((group) => [group.audience_id, groupLabel(group.name)]));
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
 
   return (
@@ -154,7 +154,7 @@ export default function AudiencesPage() {
           onRetry={loadAudiences}
           rowId={(group) => group.audience_id}
           columns={[
-            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{group.name}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists)}</span></> },
+            { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => <><span className="font-medium">{groupLabel(group.name)}</span><span className="block text-[13px] leading-[18px] font-normal text-ds-muted">{groupDescription(group, lists)}</span></> },
             { id: "portability", label: "Data level", width: "17%", phone: "secondary", cell: (group) => eventLabel(group.portability_tier) },
             { id: "graph", label: "State", phone: "state", cell: (group) => (
               <Badge className="text-[13px]! font-normal! text-ds-muted!" tone={group.graph_usable ? "ok" : "warn"}>{group.graph_usable ? "Rule ready" : "Needs rebuild"}</Badge>
@@ -166,9 +166,9 @@ export default function AudiencesPage() {
             const editable = editableGroup(group, activeWorkspaceId, lists);
             return (
               <div className="flex flex-wrap gap-2">
-                {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${group.name}`}
+                {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${groupLabel(group.name)}`}
                   disabled={loading || !!error} onClick={() => { setSaved(false); setEditing({ group: editable, epoch: getOidcSessionEpoch() }); }}>Edit</WriteButton>}
-                {exportButton("audience_id", group.audience_id, group.name)}
+                {exportButton("audience_id", group.audience_id, groupLabel(group.name))}
               </div>
             );
           }} : {})}

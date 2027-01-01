@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Button, DialogFooter, Input } from "@archwayai/ui/ui";
 import { cdpWrite } from "../../lib/cdp-write-client.ts";
 import { eventLabel, formatCount } from "../../lib/format.ts";
-import { advanceGroupEdit, ambiguousListNames, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
+import { advanceGroupEdit, ambiguousListNames, groupLabel, MAX_GROUP_DAYS, reviewLiteral, sameGroupRule, type GroupEdit, type GroupStep } from "../../lib/group-review.ts";
 import type { StaticListRecord } from "../../lib/types.ts";
 import { ErrorAlert, Field, Modal, NativeSelect } from "./write-ui.tsx";
 
@@ -34,6 +34,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
   const [step, setStep] = useState<GroupStep>({ stage: "edit" });
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
+  const label = groupLabel(original.savedName);
   const current = describe(original.rule, lists);
   const proposed = describe(rule, lists);
   const unchanged = sameGroupRule(rule, original.rule);
@@ -56,8 +57,8 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
   return (
     <Modal open onClose={() => { if (!busy.current) onClose(); }}
       title={step.stage === "review" ? "Review group changes" : "Edit group rule"}
-      description={`Current group · ${original.savedName} · ${current}`}>
-      {(current.includes("␣") || proposed.includes("␣")) && (
+      description={`Current group · ${label} · ${current}`}>
+      {(label.includes("␣") || current.includes("␣") || proposed.includes("␣")) && (
         <p className="text-sm">Each ␣ marks one space. Spaces affect exact matches.</p>
       )}
       {step.stage === "reload" ? (
@@ -68,7 +69,7 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
       ) : step.stage === "review" ? (
         <>
           <section role="status" className="grid gap-3 text-sm">
-            <p className="break-words">Proposed group · <strong>{step.request.name}</strong><br />{proposed}</p>
+            <p className="break-words">Proposed group · <strong>{groupLabel(step.request.name)}</strong><br />{proposed}</p>
             <dl className="grid grid-cols-2 gap-3 rounded-ds-sm border border-ds-line p-3">
               {([["Current matches", "before_count"], ["Projected matches", "after_count"], ["New matches", "added"], ["No longer matching", "removed"]] as const).map(([label, key]) => (
                 <div key={key}><dt className="text-ds-muted">{label}</dt><dd className="text-lg tabular-nums">{formatCount(step.impact[key])}</dd></div>
@@ -76,6 +77,9 @@ export function GroupEditDialog({ original, onClose, onReload, onSaved }: Props)
             </dl>
             <p>Direct journeys · {formatCount(step.impact.entry_journeys)} on entry · {formatCount(step.impact.exit_journeys)} on exit<br />Active syncs · {formatCount(step.impact.active_syncs)}</p>
             <p>Journeys linked through other groups can also run. They aren’t counted here.</p>
+            {original.rule.kind !== "list_ref" && rule.kind === "list_ref" && (
+              <p>After saving, this editor can only switch lists. It cannot restore the current rule.</p>
+            )}
             <p>Saving changes the rule. Syncs can act on membership changes. CSV exports can still include people who no longer match.</p>
           </section>
           <DialogFooter>

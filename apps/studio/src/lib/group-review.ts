@@ -81,6 +81,11 @@ export function reviewLiteral(value: string): string {
       ? "␣".repeat(spaces.length) : spaces);
 }
 
+// Keep the exact API name separate from the label rendered in HTML and action names.
+export function groupLabel(name: string): string {
+  return reviewLiteral(name).slice(1, -1);
+}
+
 export function groupDescription(group: AudienceRecord, lists: readonly StaticListRecord[]): string {
   const ir = group.ir_json;
   if (record(ir) && record(ir.root) && ir.root.kind === "group" && !ir.root.negated &&
