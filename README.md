@@ -52,6 +52,20 @@ Use the same prerequisites as above. The [delivery example](packages/server/test
 
 These checks verify local retry decisions. A provider still controls deduplication. Without a matching receipt, leave an uncertain delivery unresolved.
 
+## Stop the worker after receipt
+
+What happens if the worker dies before it can record success?
+
+```sh
+./scripts/demo-audience.sh --crash
+```
+
+The [interruption test](packages/server/test/delivery-interruption.test.ts) runs with the same prerequisites. A synthetic GA4 receiver records a page view, then stops the child worker before it can acknowledge delivery. The database still says `in_flight`.
+
+The test advances the clock past the lease deadline. A new worker marks the delivery `maybe_delivered` and sends nothing. Match the receipt and the first settlement changes one row. Repeat it and zero rows change. A third worker leaves the receiver at **one request**.
+
+Only the child worker stops. The test keeps the receiver and temporary PostgreSQL instance running. It makes no external requests to GA4.
+
 ## Architecture
 
 ```mermaid

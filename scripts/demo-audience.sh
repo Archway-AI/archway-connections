@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--delivery" ) ]]; then
-  echo "Usage: ./scripts/demo-audience.sh [--delivery]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--delivery" && "$1" != "--crash" ) ]]; then
+  echo "Usage: ./scripts/demo-audience.sh [--delivery | --crash]" >&2
   exit 2
 fi
 
@@ -58,7 +58,12 @@ if [[ "$icu" != t ]]; then
   exit 1
 fi
 
-if [[ ${1:-} == "--delivery" ]]; then
+if [[ ${1:-} == "--crash" ]]; then
+  echo "The receiver has the page view. The worker has stopped. What should the next worker do?"
+  checks=(packages/server/test/delivery-interruption.test.ts)
+  expected_tests=1
+  expected_steps=3
+elif [[ ${1:-} == "--delivery" ]]; then
   echo "One page view. Two destinations. Which requests should you retry?"
   checks=(packages/server/test/delivery-recovery.test.ts)
   expected_tests=2
