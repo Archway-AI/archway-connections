@@ -379,6 +379,16 @@ it("delivers scheduled withdrawals in healthy workspaces while a legacy graph aw
   assert.deepEqual(actions("legacy@example.test"), ["add"]);
   assert.equal((await f.rows())[1].priority, "urgent");
 
+  // Disabling clears the final member and leaves an urgent outbox entry.
+  // A failed claim here must not keep taking a scheduler slot on every tick.
+  const paused = await f.api("PATCH", "/audience-syncs/" + sync.json.sync_id, { enabled: false }, slug);
+  assert.equal(paused.status, 200, paused.text);
+  const warnings: unknown[] = [];
+  const held = await runDueCohortSyncs({ ...f.t.deps, log: record => warnings.push(record) });
+  assert.deepEqual(held, { attempted: 0, failed: 0, invalid_graph_workspaces: 1 });
+  assert.deepEqual(warnings, [{ level: "warn", msg: "cohort sync held for invalid data graph", invalid_graph_workspaces: 1 }]);
+  assert.deepEqual(actions("legacy@example.test"), ["add"]);
+
   await f.pool.query("UPDATE cdp_data_graphs SET graph_json=graph_json #- '{models,products}' WHERE workspace_id=$1", [workspaceId]);
   assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
   assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
