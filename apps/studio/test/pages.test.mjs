@@ -1082,7 +1082,7 @@ test("A sync draft survives failed refreshes and rechecks the selected revision 
   await field.focus();
   assert.ok(await field.evaluate(input => {
     const bounds = input.getBoundingClientRect();
-    return document.elementFromPoint(bounds.left + bounds.width / 2, bounds.bottom - 2) === input;
+    return input.ownerDocument.elementFromPoint(bounds.left + bounds.width / 2, bounds.bottom - 2) === input;
   }), "The footer must not cover the focused schedule field");
   assert.equal(await submit.isDisabled(), true);
   assert.equal(await picker.isDisabled(), true);
