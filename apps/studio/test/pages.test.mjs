@@ -603,6 +603,55 @@ test("Catalog keyboard paging keeps focus when the last page adds no rows", asyn
   assert.equal(await lists.count(), 0);
 });
 
+test("Groups refresh keeps earlier Lists pages read-only until a fresh snapshot arrives", async t => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const first = { list_id: "west", name: "West Coast", updated_at: now };
+  const second = { ...first, list_id: "east", name: "East Coast" };
+  const group = {
+    audience_id: "group-1", name: "Spring buyers", graph_usable: true,
+    portability_tier: "standard", holdout_pct: 0, created_at: now, updated_at: now,
+    ir_json: { root: { kind: "group", op: "and", children: [{ kind: "list_ref", listId: "east", member: true }] } },
+  };
+  let reads = 0;
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [++reads === 1 ? group : { ...group, name: "Summer buyers" }], journeys: [], cohort_outbox: null,
+    ...(reads === 1 ? { lists: [first], lists_next_cursor: "next" }
+      : reads === 2 ? { lists: [], listsUnavailable: true }
+      : { lists: [{ ...second, name: "East region" }] }),
+  } }));
+  await p.route("**/api/studio/audiences?lists_cursor=next", route => route.fulfill({ json: {
+    lists: [second], lists_next_cursor: "old",
+  } }));
+  await go(p, "/audiences");
+  const tab = p.getByRole("tab", { name: /^Lists/ });
+  await tab.click();
+  await button(p, "Load more lists").click();
+  await visible(p, "East Coast");
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  await visible(p, "On list East Coast");
+  await button(p, "More").click();
+  await button(p, "Refresh").click();
+  await visible(p, "Summer buyers");
+  assert.equal(await p.getByText("On list East Coast").count(), 0);
+  await tab.click();
+  for (const list of [first, second]) {
+    assert.equal(await p.getByText(list.name, { exact: true }).count(), 1);
+    assert.equal(await button(p, "Export " + list.name + " as CSV").count(), 0);
+  }
+  await visible(p, /previously loaded lists/i);
+  assert.equal(await button(p, "Load more lists").count(), 0);
+  await button(p, "Try again").click();
+  await visible(p, "East region");
+  assert.equal(await button(p, "Export East region as CSV").isEnabled(), true);
+  assert.equal(await p.getByText("West Coast", { exact: true }).count(), 0);
+  assert.equal(await p.getByText("East Coast", { exact: true }).count(), 0);
+  assert.equal(reads, 3);
+});
+
 test("A partial Groups response retains groups when Journeys is unavailable", async (t) => {
   const p = await open(browser);
   const totals = Promise.withResolvers();

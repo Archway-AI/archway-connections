@@ -5,6 +5,8 @@ type FetchJson = <T>(path: string, signal?: AbortSignal) => Promise<T>;
 type PageState = "idle" | "loading" | "failed";
 interface Catalog {
   data: AudiencesResponse | null;
+  // These rows are only for reading in Lists, never for rules or exports.
+  retainedLists?: AudiencesResponse["lists"] | undefined;
   loading: boolean;
   error: string | null;
   audiences: PageState;
@@ -72,7 +74,9 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
         audiences_next_cursor: cursor,
       };
       requestedGroupPages = seen.size + 1;
-      update({ data, loading: false });
+      const previous = state.retainedLists ?? state.data?.lists;
+      const retainedLists = data.listsUnavailable && previous?.length ? previous : undefined;
+      update({ data, retainedLists, loading: false });
     } catch (cause) {
       if (!signal.aborted) update({ loading: false, error: cause instanceof Error ? cause.message : "Could not load groups." });
     }
@@ -81,6 +85,7 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
   async function more(section: Section) {
     const { signal } = controller;
     const cursor = state.data?.[`${section}_next_cursor`];
+    if (section === "lists" && state.data?.listsUnavailable) return;
     if (!cursor || signal.aborted || state.loading || state.error || state[section] === "loading") return;
     if (section === "audiences" && state.audiences === "idle") requestedGroupPages++;
     update({ [section]: "loading" });

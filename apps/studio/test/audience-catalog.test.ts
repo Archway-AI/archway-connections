@@ -254,3 +254,28 @@ it("keeps a failed group page in the next sync refresh without counting retries 
   assert.equal(view.state.audiences, "idle");
   assert.equal(view.requests.length, 5);
 });
+
+it("keeps earlier lists separate from the live catalog through repeated outages and clears them on empty success", async () => {
+  const view = await opened();
+  const second = view.more("lists");
+  view.requests.at(-1)!.resolve({ lists: [list(201)], lists_next_cursor: "old" });
+  await second;
+  const before = view.state.data!.lists;
+  assert.equal(before.length, 201);
+  for (const id of [4, 5]) {
+    const reload = view.reload();
+    view.requests.at(-1)!.resolve({ ...first, audiences: [group(id)], listsUnavailable: true, lists: [] });
+    await reload;
+    assert.deepEqual(view.state.data!.audiences, [group(id)]);
+    assert.deepEqual(view.state.data!.lists, []);
+    assert.equal(view.state.retainedLists, before);
+    const count = view.requests.length;
+    await view.more("lists");
+    assert.equal(view.requests.length, count);
+  }
+  const recover = view.reload();
+  view.requests.at(-1)!.resolve({ audiences: [], lists: [], journeys: [], cohort_outbox: null });
+  await recover;
+  assert.equal(view.state.retainedLists, undefined);
+  assert.deepEqual(view.state.data!.lists, []);
+});

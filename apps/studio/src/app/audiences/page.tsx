@@ -112,8 +112,9 @@ function WorkspaceAudiences() {
       aria-label={`Export ${name} as CSV`}
       onClick={() => {
         if (exportingId !== null || !currentCatalog) return;
-        if (kind === "list_id") void exportCsv(kind, id);
-        else if (currentGroups) setGroupExport({ id, name, workspaceId: activeWorkspaceId, epoch: getOidcSessionEpoch(), snapshot: currentGroups });
+        if (kind === "list_id") {
+          if (!currentCatalog.listsUnavailable) void exportCsv(kind, id);
+        } else if (currentGroups) setGroupExport({ id, name, workspaceId: activeWorkspaceId, epoch: getOidcSessionEpoch(), snapshot: currentGroups });
       }}
     >
       <span>{exportingId === id ? "Exporting…" : "Export CSV"}</span>
@@ -135,8 +136,11 @@ function WorkspaceAudiences() {
   const deliveryNames = currentCatalog ? groups.names : null;
   const outbox = syncs.loading ? null : syncs.error ? currentCatalog?.cohort_outbox : syncs.data?.outbox;
   const lists = data?.lists ?? [];
+  const listRows = catalog.retainedLists ?? lists;
+  const listActions = currentCatalog && !currentCatalog.listsUnavailable;
   const groupNames = groups.names;
   const listNames = catalogLabels(lists, list => list.list_id);
+  const rowLabels = catalog.retainedLists ? catalogLabels(listRows, list => list.list_id) : listNames;
   const groupLabel = (group: AudienceRecord) => groupNames.get(group.audience_id) ?? group.name;
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
   const describeGroup = (group: AudienceRecord) => {
@@ -202,7 +206,7 @@ function WorkspaceAudiences() {
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
-      {activeTab !== "lists" && activeTab !== "outbox" && !(activeTab === "journeys" && data?.journeysUnavailable) && (
+      {(activeTab !== "lists" || (error && !data?.listsUnavailable)) && activeTab !== "outbox" && !(activeTab === "journeys" && data?.journeysUnavailable) && (
         <PageActions><MoreActions onRefresh={refresh} refreshing={loading || syncs.loading} /></PageActions>
       )}
       <TabsList variant="page">
@@ -281,25 +285,33 @@ function WorkspaceAudiences() {
       </TabsContent>
 
       <TabsContent value="lists" className="m-0">
+        {catalog.retainedLists && (
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <p role="status" className="text-sm text-ds-muted">
+              {loading ? "Refreshing lists…" : "Could not refresh lists. Previously loaded lists are read-only."}
+            </p>
+            <Button size="sm" variant="secondary" disabled={loading} onClick={refresh}>Try again</Button>
+          </div>
+        )}
         <DataTable<StaticListRecord>
           label="Lists"
-          rows={data?.lists ?? []}
-          state={data?.listsUnavailable ? (loading ? "loading" : "failed") : state}
+          rows={listRows}
+          state={data?.listsUnavailable && !catalog.retainedLists ? (loading ? "loading" : "failed") : state}
           loadingRows={3}
           message={data?.listsUnavailable ? "Could not load lists. Try again." : error ?? undefined}
           onRetry={refresh}
           rowId={(list) => list.list_id}
           columns={[
             { id: "name", label: "List", phone: "primary", cell: (list) => (
-              <span data-catalog-name tabIndex={-1}>{listNames.get(list.list_id) ?? list.name}</span>
+              <span data-catalog-name tabIndex={-1}>{rowLabels.get(list.list_id) ?? list.name}</span>
             ) },
             { id: "purpose", label: "What it is for", phone: "secondary", cell: (list) => list.description || "—" },
             { id: "people", label: "People", phone: "secondary", align: "right", cell: () => "—" },
             { id: "updated", label: "Updated", phone: "value", align: "right", cell: (list) => formatCalendarDate(list.updated_at, false) },
           ]}
-          {...(access.canWrite ? { rowActions: (list) => exportButton("list_id", list.list_id, listNames.get(list.list_id) ?? list.name) } : {})}
+          {...(access.canWrite && listActions ? { rowActions: (list) => exportButton("list_id", list.list_id, listNames.get(list.list_id) ?? list.name) } : {})}
         />
-        {loadMore("lists")}
+        {!data?.listsUnavailable && loadMore("lists")}
       </TabsContent>
 
       <TabsContent value="journeys" className="grid min-w-0 gap-5">
