@@ -102,8 +102,8 @@ export async function loadDataGraphBundles(client: GraphClient, workspaceIds: st
   return result.rows;
 }
 
-export function readDataGraphBundle(row: DataGraphBundleRow) {
-  return derivedGraph(readDataGraphRow(row.graph_row ?? undefined), row.managed ?? []);
+export function readDataGraphBundle(row: DataGraphBundleRow | undefined) {
+  return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
 }
 
 export async function loadDataGraph(db: Db, workspaceId: string, includeDerived = true) {
@@ -132,14 +132,14 @@ export async function loadDataGraph(db: Db, workspaceId: string, includeDerived 
           WHERE m.workspace_id = ${workspaceId}::uuid
         ), '[]'::jsonb) AS managed
     `);
-    return readDataGraphBundle(result.rows[0]!);
+    return readDataGraphBundle(result.rows[0]);
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 export async function loadDataGraphSnapshot(client: GraphClient, workspaceId: string) {
   const rows = await loadDataGraphBundles(client, [workspaceId]);
-  return readDataGraphBundle(rows[0]!);
+  return readDataGraphBundle(rows[0]);
 }
 
 export function materializerLockKey(workspaceId: string): string {
