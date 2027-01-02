@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Users } from "lucide-react";
@@ -113,11 +113,8 @@ function ProfilesInner() {
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [filterDraft, setFilterDraft] = useState(EMPTY_FILTERS);
 
-  useEffect(() => {
-    setSearchInput(initialSearch);
-    setAppliedSearch(initialSearch);
-  }, [initialSearch]);
-
+  // Import completion can arrive after the user has already changed the query.
+  const [listRevision, refreshList] = useReducer((n: number) => n + 1, 0);
   const [listData, setListData] = useState<ProfilesListResponse | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
@@ -162,11 +159,41 @@ function ProfilesInner() {
     void loadProfiles(controller.signal, pageOffset);
   }, [loadProfiles]);
 
+  const closeDetail = useCallback(() => {
+    detailRead.current?.abort();
+    setSelectedProfileId(null);
+    setDetail(null);
+  }, []);
+
+  const showPeople = useCallback(() => {
+    setActiveTab("directory");
+    setSearchInput(initialSearch);
+    setAppliedSearch(initialSearch);
+    setFilters(EMPTY_FILTERS);
+    setFilterDraft(EMPTY_FILTERS);
+    closeDetail();
+  }, [initialSearch, closeDetail]);
+
+  useLayoutEffect(showPeople, [showPeople]);
+
   useEffect(() => {
+    function repeatSearch() {
+      showPeople();
+      if (listError) refreshList();
+    }
+    window.addEventListener("studio-repeat-profile-search", repeatSearch);
+    return () => window.removeEventListener("studio-repeat-profile-search", repeatSearch);
+  }, [showPeople, listError]);
+
+  useLayoutEffect(() => {
+    closeDetail();
     setListData(null);
     readPage(0);
-    return () => listRead.current?.abort();
-  }, [readPage]);
+    return () => {
+      listRead.current?.abort();
+      detailRead.current?.abort();
+    };
+  }, [readPage, closeDetail, listRevision]);
 
   const loadDetail = useCallback(
     async (profileId: string) => {
@@ -252,7 +279,7 @@ function ProfilesInner() {
       <ErrorAlert message={access.error} />
       {importOpen && (
         <ImportCsvDialog workspaceId={activeWorkspaceId} onClose={() => setImportOpen(false)}
-          onImported={() => readPage(0)} />
+          onImported={refreshList} />
       )}
       <TabsContent value="directory" className="m-0 space-y-5">
         <InventoryControls
@@ -315,7 +342,7 @@ function ProfilesInner() {
         </div>
         {selectedProfileId && (
           <SidePanel title={selected ? personName(selected) : "Person"} recordKey={selectedProfileId}
-            onClose={() => { detailRead.current?.abort(); setSelectedProfileId(null); }}
+            onClose={closeDetail}
             footer={<Link href={`/profiles/${encodeURIComponent(selectedProfileId)}`}
               className="inline-flex w-fit rounded-ds-sm bg-ds-brand px-3 py-2 text-[13px] font-medium text-ds-on-brand focus-visible:outline-2 focus-visible:outline-offset-2">
               Open full profile

@@ -216,12 +216,15 @@ export default function StudioOverviewPage() {
           ))}
         </Card>
         <Card>
-          <CardHeader className="flex-row items-center justify-between">
+          <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
             <h2 data-slot="card-title" className="m-0 text-sm leading-5 font-medium text-ds-foreground">To</h2>
             <Link className="text-[13px] font-medium text-ds-muted" href="/destinations">
               All destinations
             </Link>
           </CardHeader>
+          {!destinationsError && shownDestinations.length > 0 && (
+            <p className="px-4 pb-2 text-right text-[13px] text-ds-muted">Acceptance rate, 24 h</p>
+          )}
           {destinationsError ? (
             <div role="alert" className="m-4 flex flex-wrap items-center gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm">
               <TriangleAlert className="size-4 shrink-0 text-ds-warning" aria-hidden="true" />
@@ -236,7 +239,9 @@ export default function StudioOverviewPage() {
               <ProviderMark kind={d.type} />
               <span className="min-w-0 flex-1 break-words font-medium">{d.name}</span>
               <DestinationStatus destination={d} />
-              <span className={d.needs_reauth ? "aui-num text-ds-danger" : "aui-num"} title="Success, 24 h">{formatRate(byId.get(d.id)?.success_rate_24h)}</span>
+              <span className={d.needs_reauth ? "aui-num text-ds-danger" : "aui-num"} title="Acceptance rate, 24 h">
+                <span className="sr-only">Acceptance rate, 24 h </span>{formatRate(byId.get(d.id)?.success_rate_24h)}
+              </span>
             </Link>
           ))}
           {!destinationsError && !shownDestinations.length && (

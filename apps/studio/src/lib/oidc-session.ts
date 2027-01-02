@@ -33,7 +33,9 @@ export interface OidcSession {
   readonly tenantId: string | null;
 }
 
-export type ConsoleLaunchReason = "signed_out" | "auth_error" | "cooldown" | null;
+export type ConsoleLaunchReason = "signed_out" | "auth_error" | "cooldown" | "organization_mismatch" | null;
+
+const ORG_RETURN = "connections_org_return";
 
 export type ConsoleLaunchPlan =
   | { readonly action: "none" }
@@ -111,6 +113,15 @@ export function validHttpUrl(
     );
   }
   return url;
+}
+
+export function consoleAppsUrl(issuerUrl: string | undefined): string | null {
+  if (!issuerUrl) return null;
+  try {
+    return new URL("/apps", validHttpUrl(issuerUrl)).href;
+  } catch {
+    return null;
+  }
 }
 
 export function asOidcRecord(raw: unknown): Record<string, unknown> {
@@ -265,6 +276,7 @@ export function parseConsoleLaunchHint(search: string): ConsoleLaunchHint {
 export function stripConsoleAuthParams(pathname: string, search: string): string {
   const cleanPath = pathname.startsWith("/") && !pathname.startsWith("//") ? pathname : "/";
   const params = new URLSearchParams(search);
+  params.delete(ORG_RETURN);
   params.delete("org_id");
   params.delete("store_id");
   params.delete("signed_out");
@@ -275,9 +287,22 @@ export function stripConsoleAuthParams(pathname: string, search: string): string
   return remaining ? `${cleanPath}?${remaining}` : cleanPath;
 }
 
+// The callback clears the cooldown. Keep the requested destination for one comparison
+// after sign-in, including when the operator starts it manually.
+export function consoleSignInReturnTo(pathname: string, search: string): string {
+  const cleanUrl = stripConsoleAuthParams(pathname, search);
+  const hint = parseConsoleLaunchHint(search);
+  if (!hint.orgId || hint.invalidStoreId) return cleanUrl;
+  const destination = new URLSearchParams({ org_id: hint.orgId });
+  if (hint.storeId) destination.set("store_id", hint.storeId);
+  destination.set(ORG_RETURN, "1");
+  return cleanUrl + (cleanUrl.includes("?") ? "&" : "?") + destination.toString();
+}
+
 export function withSignedOutParam(pathname: string, search: string): string {
   const cleanPath = pathname.startsWith("/") && !pathname.startsWith("//") ? pathname : "/";
   const params = new URLSearchParams(search);
+  params.delete(ORG_RETURN);
   params.delete("org_id");
   params.delete("store_id");
   params.delete("auth_error");
@@ -465,6 +490,24 @@ export function planConsoleLaunch({
         message: authErrorMessage,
       };
     }
+    if (hint.orgId && new URLSearchParams(search).get(ORG_RETURN) === "1") {
+      if (!activeSession) {
+        return {
+          action: "sign_in_required",
+          storeId: hint.storeId,
+          reason: "auth_error",
+          message: "Connections could not confirm your session. Try signing in again.",
+        };
+      }
+      return {
+        action: "sign_in_required",
+        storeId: hint.storeId,
+        reason: "organization_mismatch",
+        message: hint.storeId
+          ? "Choose the organization and store for this link in Console, then open Connections again."
+          : "Choose the organization for this link in Console, then open Connections again.",
+      };
+    }
     const targetStoreId = hint.storeId ?? undefined;
     const targetKey = targetStoreId ?? (hint.orgId ? `org:${hint.orgId}` : "console");
     if (canAutoStart(targetKey)) {
@@ -472,7 +515,7 @@ export function planConsoleLaunch({
         action: "auto_sign_in",
         storeId: targetStoreId,
         targetKey,
-        returnTo: cleanUrl,
+        returnTo: consoleSignInReturnTo(pathname, search),
       };
     }
     return { action: "sign_in_required", storeId: hint.storeId, reason: "cooldown" };
