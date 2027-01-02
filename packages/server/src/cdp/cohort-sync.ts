@@ -16,9 +16,10 @@ import {
   destinationTypes, emailOnlyDestinations, klaviyoProfileId, readKlaviyoList, sendCohortBatch, validateCohortDestination, validCohortMember,
 } from "./cohort-adapters.ts";
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
+import { runCohortBatch, type ScheduledSync } from "./cohort-schedule.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
-import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { loadDataGraph, loadDataGraphBundles, loadDataGraphSnapshot, materializerLockKey, readDataGraphBundle } from "./data-graph.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 
 type Client = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
@@ -467,24 +468,34 @@ async function checkSyncPolicies(client: Client, now: string) {
     )`, [now]);
   const revoked: { workspace_id: string; id: string }[] = [];
   const invalidGraphs: string[] = [];
-  for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
-    // A legacy model can become invalid when a new release reserves its table.
-    // Hold this workspace without blocking withdrawals for healthy workspaces.
-    let graph: SchemaGraph;
-    try {
-      graph = (await loadDataGraphSnapshot(client, ws)).graph;
-    } catch (error) {
-      if (!(error instanceof AudienceCompileError)) throw error;
-      invalidGraphs.push(ws);
-      continue;
+  const placements = Map.groupBy(pending.rows, row => row.workspace_id);
+  const workspaces = [...placements.keys()];
+  const batchSize = 64;
+  for (let start = 0; start < workspaces.length; start += batchSize) {
+    const bundles = await loadDataGraphBundles(client, workspaces.slice(start, start + batchSize));
+    const graphs = new Map<string, SchemaGraph>();
+    for (const bundle of bundles) {
+      const ws = bundle.workspace_id;
+      try {
+        const { graph } = readDataGraphBundle(bundle);
+        if (placements.get(ws)!.some(sync => sync.has_members)) graphs.set(ws, graph);
+      } catch (error) {
+        if (!(error instanceof AudienceCompileError)) throw error;
+        invalidGraphs.push(ws);
+      }
     }
-    // A normal removal may already be queued for a later delivery window.
-    // With no remaining placement, a policy change has nothing to revoke.
-    const active = syncs.filter(sync => sync.has_members);
-    if (!active.length) continue;
-    const allowed = await activationPolicy(client, graph, ws, now);
-    for (const sync of active) {
-      if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+    if (!graphs.size) continue;
+
+    const definitions = await client.query<SavedAudienceRow & { workspace_id: string }>(
+      "SELECT workspace_id, audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=ANY($1::uuid[]) AND graph_usable",
+      [[...graphs.keys()]],
+    );
+    const byWorkspace = Map.groupBy(definitions.rows, row => row.workspace_id);
+    for (const [ws, graph] of graphs) {
+      const allowed = permittedAudiences(byWorkspace.get(ws) ?? [], graph, ws, now);
+      for (const sync of placements.get(ws)!) {
+        if (sync.has_members && !allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+      }
     }
   }
   return { revoked, invalidGraphs };
@@ -494,7 +505,7 @@ export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
   const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
     const { revoked, invalidGraphs } = await checkSyncPolicies(client, now);
-    const { rows } = await client.query<{ workspace_id: string; id: string }>(`
+    const { rows } = await client.query<ScheduledSync>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -511,18 +522,17 @@ export async function runDueCohortSyncs(deps: Deps) {
         SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
         WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
       )
-      SELECT workspace_id,id FROM candidates WHERE workspace_id <> ALL($4::uuid[]) GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
+      SELECT workspace_id, id, max(priority) AS priority
+      FROM candidates WHERE workspace_id <> ALL($4::uuid[])
+      GROUP BY workspace_id, id
+      ORDER BY max(priority) DESC,
+        row_number() OVER (PARTITION BY workspace_id, max(priority) ORDER BY min(next_attempt_at), id),
+        min(next_attempt_at), id
+      LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
     return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
-  let failed = 0;
-  for (const sync of due.rows) {
-    try {
-      await runCohortSync(deps, sync.workspace_id, sync.id, "cron");
-    } catch {
-      failed++;
-    }
-  }
+  const failed = await runCohortBatch(due.rows, sync =>
+    runCohortSync(deps, sync.workspace_id, sync.id, "cron"));
   const result = { attempted: due.rows.length, failed };
   if (!due.invalidCount) return result;
   deps.log?.({ level: "warn", msg: "cohort sync held for invalid data graph", invalid_graph_workspaces: due.invalidCount });

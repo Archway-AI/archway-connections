@@ -77,9 +77,9 @@ type DataGraphBundleRow = {
 };
 
 const DATA_GRAPH_BUNDLE_SQL = `
-  SELECT
+  SELECT w.workspace_id,
     (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
-     FROM cdp_data_graphs WHERE workspace_id = $1::uuid LIMIT 1) AS graph_row,
+     FROM cdp_data_graphs WHERE workspace_id = w.workspace_id LIMIT 1) AS graph_row,
     coalesce((
       SELECT jsonb_agg(jsonb_build_object(
         'key', m.key,
@@ -91,8 +91,20 @@ const DATA_GRAPH_BUNDLE_SQL = `
       ))
       FROM cdp_managed_trait_keys m
       LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
-      WHERE m.workspace_id = $1::uuid
-    ), '[]'::jsonb) AS managed`;
+      WHERE m.workspace_id = w.workspace_id
+    ), '[]'::jsonb) AS managed
+  FROM unnest($1::uuid[]) AS w(workspace_id)`;
+
+type GraphClient = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
+
+export async function loadDataGraphBundles(client: GraphClient, workspaceIds: string[]) {
+  const result = await client.query<DataGraphBundleRow & { workspace_id: string }>(DATA_GRAPH_BUNDLE_SQL, [workspaceIds]);
+  return result.rows;
+}
+
+export function readDataGraphBundle(row: DataGraphBundleRow) {
+  return derivedGraph(readDataGraphRow(row.graph_row ?? undefined), row.managed ?? []);
+}
 
 export async function loadDataGraph(db: Db, workspaceId: string, includeDerived = true) {
   const run = async () => {
@@ -120,19 +132,14 @@ export async function loadDataGraph(db: Db, workspaceId: string, includeDerived 
           WHERE m.workspace_id = ${workspaceId}::uuid
         ), '[]'::jsonb) AS managed
     `);
-    const row = result.rows[0];
-    return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
+    return readDataGraphBundle(result.rows[0]!);
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
-export async function loadDataGraphSnapshot(
-  client: { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> },
-  workspaceId: string,
-) {
-  const result = await client.query<DataGraphBundleRow>(DATA_GRAPH_BUNDLE_SQL, [workspaceId]);
-  const row = result.rows[0];
-  return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
+export async function loadDataGraphSnapshot(client: GraphClient, workspaceId: string) {
+  const rows = await loadDataGraphBundles(client, [workspaceId]);
+  return readDataGraphBundle(rows[0]!);
 }
 
 export function materializerLockKey(workspaceId: string): string {

@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { runCohortBatch } from "../src/cdp/cohort-schedule.ts";
+
+it("lets other workspaces drain urgent syncs while a destination stalls", async () => {
+  const release = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const running = runCohortBatch([
+    { workspace_id: "west", id: "slow", priority: "urgent" },
+    { workspace_id: "east", id: "failed", priority: "urgent" },
+    { workspace_id: "south", id: "third", priority: "urgent" },
+    { workspace_id: "west", id: "same-store", priority: "urgent" },
+    { workspace_id: "east", id: "retry", priority: "urgent" },
+    { workspace_id: "south", id: "ordinary", priority: "normal" },
+  ], async ({ id }) => {
+    started.push(id);
+    if (id === "slow") await release.promise;
+    if (id === "failed") throw new Error("Offline");
+  });
+  assert.deepEqual(started, ["slow", "failed"]);
+  await setImmediate();
+  assert.deepEqual(started, ["slow", "failed", "third", "retry"]);
+  release.resolve();
+  assert.equal(await running, 1);
+  assert.deepEqual(started, ["slow", "failed", "third", "retry", "same-store", "ordinary"]);
+});
+
+it("starts at most two workspaces at once and attempts every selected sync once", async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    workspace_id: String(i), id: String(i), priority: "normal" as const,
+  }));
+  const seen: string[] = [];
+  let active = 0;
+  let peak = 0;
+  const failures = await runCohortBatch(rows, async ({ id }) => {
+    peak = Math.max(peak, ++active);
+    seen.push(id);
+    await setImmediate();
+    active--;
+  });
+  assert.equal(failures, 0);
+  assert.equal(peak, 2);
+  assert.deepEqual(seen, rows.map(row => row.id));
+});

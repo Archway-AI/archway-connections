@@ -9,7 +9,7 @@ import { runDueCohortSyncs, syncReviewLockKey } from "../src/cdp/cohort-sync.ts"
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { countPoolSql, createTestApp, seedWorkspace } from "./helpers.ts";
 
 // The admin API needs proof of an SMS marketing opt-in.
 const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "d".repeat(64) };
@@ -377,6 +377,58 @@ async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
   };
   return { f, cron, actions, restoreGraph, syncIds, unused, active, legacy };
 }
+
+it("checks two idle workspaces in at most four data queries before consent changes take effect", async ctx => {
+  const { f, cron } = await scheduledWithdrawals(ctx, 1);
+  const counter = countPoolSql(f.t.runtimePool);
+  try {
+    assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+    assert.ok(counter.dataCount > 0 && counter.dataCount <= 4, `Saw ${counter.dataCount} data queries`);
+    assert.equal(f.calls.length, 2);
+  } finally {
+    counter.restore();
+  }
+});
+
+it("shares 25 urgent slots across workspaces before taking a second sync from one", async ctx => {
+  const { f, cron, actions, syncIds } = await scheduledWithdrawals(ctx, 25);
+  for (const id of syncIds) {
+    const disabled = await f.api("PATCH", "/audience-syncs/" + id, { enabled: false }, f.other.slug);
+    assert.equal(disabled.status, 200, disabled.text);
+  }
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(24).fill("remove")]);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(25).fill("remove")]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("keeps one workspace serial while a second delivers past a stalled withdrawal", async ctx => {
+  const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
+  f.tick();
+  const both = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.pause(async () => {
+    if (f.calls.length === 5) both.resolve();
+    await release.promise;
+  });
+  const run = cron();
+  const timeout = setTimeout(() => both.reject(new Error("Second workspace did not reach the destination")), 5000);
+  try {
+    await both.promise;
+    assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+    assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove"]);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+    await run;
+  }
+  assert.deepEqual(await run, { attempted: 3, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove", "remove"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
 
 it("leaves 25 normal removals on schedule when a later edit revokes export permission", async ctx => {
   const { f, cron, actions, active, legacy } = await scheduledWithdrawals(ctx, 25);
