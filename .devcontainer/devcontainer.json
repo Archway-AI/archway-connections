@@ -18,7 +18,7 @@
     },
     "4450": {
       "label": "Archway Connections Studio",
-      "onAutoForward": "openPreview"
+      "onAutoForward": "openBrowser"
     },
     "9464": {
       "label": "Connections Worker Metrics",
