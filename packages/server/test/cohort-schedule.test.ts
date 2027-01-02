@@ -82,3 +82,23 @@ it("reports which phase failed without a diagnostic failure interrupting other w
   assert.deepEqual(failures, ["both normal"]);
   assert.deepEqual(visits, ["both", "both", "later"]);
 });
+
+it("reuses only an unstarted urgent slot, including the sibling's own remaining budget", async () => {
+  const seen: string[] = [];
+  const failed = await runCohortBatch([
+    { workspace_id: "one", id: "held", priority: "urgent", sibling_id: "sibling", sibling_has_normal: true },
+    { workspace_id: "one", id: "partial", priority: "urgent", sibling_id: "unused" },
+    { workspace_id: "one", id: "busy", priority: "urgent", sibling_id: "selected" },
+    { workspace_id: "one", id: "selected", priority: "urgent", has_normal: true, sibling_id: "only-urgent" },
+    { workspace_id: "one", id: "normal", priority: "normal", sibling_id: "other" },
+  ], async ({ id, priority }, budget) => {
+    seen.push([id, priority, budget].join(" "));
+    if (id === "sibling" || id === "only-urgent") return { remaining: budget - 7 };
+    return { remaining: 0, lockedBeforeStart: id !== "partial" };
+  });
+  assert.equal(failed, 0);
+  assert.deepEqual(seen, [
+    "held urgent 20", "sibling urgent 20", "partial urgent 20", "busy urgent 20", "selected urgent 20",
+    "only-urgent urgent 20", "sibling normal 13", "normal normal 20",
+  ]);
+});

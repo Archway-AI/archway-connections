@@ -427,7 +427,7 @@ async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "man
           const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
           await client.query("ROLLBACK");
           inTx = false;
-          return found.rowCount ? { counts, remaining: 0 } : null;
+          return found.rowCount ? { counts, remaining: 0, lockedBeforeStart: remaining === budget } : null;
         }
         const checkedAt = nowOf(deps);
         regularDue ??= trigger === "manual" || !sync.last_synced_at ||
@@ -550,10 +550,11 @@ export async function runDueCohortSyncs(deps: Deps) {
       )
       -- A reservation already uses that workspace's turn. Only a workspace
       -- leading both sources can take two slots before other workspaces.
-      SELECT workspace_id, id, priority, has_normal FROM ranked
-      ORDER BY priority DESC, reserved DESC,
-        row_number() OVER (PARTITION BY workspace_id, priority ORDER BY reserved DESC, due_at, id),
-        due_at, id
+      SELECT workspace_id, id, priority, has_normal,
+        lead(id) OVER turn AS sibling_id, lead(has_normal) OVER turn AS sibling_has_normal
+      FROM ranked
+      WINDOW turn AS (PARTITION BY workspace_id, priority ORDER BY reserved DESC, due_at, id)
+      ORDER BY priority DESC, reserved DESC, row_number() OVER turn, due_at, id
       LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
     return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
