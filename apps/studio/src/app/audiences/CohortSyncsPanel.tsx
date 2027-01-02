@@ -30,7 +30,7 @@ import {
   useStudioWriteAccess,
 } from "../../lib/cdp-write-client.ts";
 import { KlaviyoListComparison } from "./KlaviyoListComparison.tsx";
-import { CohortSyncDialog } from "./CohortSyncDialog.tsx";
+import { CohortSyncDialog, GroupPages, syncGroupsReady, type SyncGroups } from "./CohortSyncDialog.tsx";
 import {
   ConfirmDialog,
   ErrorAlert,
@@ -60,34 +60,42 @@ type Dialog =
 
 export function useCohortSyncs() {
   const { fetchJson } = useStudio();
-  const [data, setData] = useState<CohortSyncsResponse | null>(null);
+  type Syncs = Omit<CohortSyncsResponse, "audiences">;
+  const [data, setData] = useState<Syncs | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setError(null);
     try {
-      const next = await fetchJson<CohortSyncsResponse>("/api/studio/audience-syncs");
-      if (!Array.isArray(next?.syncs) || !Array.isArray(next.audiences)) {
+      const next = await fetchJson<Syncs>("/api/studio/audience-syncs?view=syncs", signal);
+      if (signal.aborted) return;
+      if (!Array.isArray(next?.syncs)) {
         throw new Error("Could not load group syncs.");
       }
       setData(next);
     } catch (err) {
-      setError(errorText(err, "Failed to load cohort syncs."));
+      if (!signal.aborted) setError(errorText(err, "Failed to load cohort syncs."));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [fetchJson]);
 
   useEffect(() => {
     void load();
+    return () => pending.current?.abort();
   }, [load]);
 
   return { data, error, loading, load };
 }
 
-export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
-  readonly onChanged?: () => void;
+export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
+  readonly groups: SyncGroups;
   readonly onOpenGroups: () => void;
   readonly syncsState: ReturnType<typeof useCohortSyncs>;
 }) {
@@ -100,13 +108,19 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [menuId, setMenuId] = useState<string | null>(null);
 
-  const changed = () => {
+  const refresh = () => {
     void load();
-    onChanged?.();
+    groups.refresh();
   };
 
-  const audienceName = (id: string): string =>
-    data?.audiences.find((a) => a.audience_id === id)?.name ?? "Unknown group";
+  const syncsReady = !!data && !loading && !error;
+  const ready = syncGroupsReady(groups) && syncsReady;
+  const canDeliver = (sync: CohortSyncRecord) =>
+    ready && groups.names.has(sync.audience_id) && !groups.blocked.has(sync.audience_id);
+  const audienceName = (id: string): string => {
+    if (groups.status !== "ready") return "Group not loaded";
+    return groups.names.get(id) ?? (groups.loadMore ? "Group not loaded" : "Group unavailable");
+  };
 
   const start = (id: string) => {
     if (busy.current.has(id)) return false;
@@ -120,31 +134,40 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
     setBusyIds(new Set(busy.current));
   };
 
+  const canRun = (sync: CohortSyncRecord) =>
+    sync.enabled ? canDeliver(sync) : syncsReady && data.syncs.includes(sync);
+
   const runNow = async (sync: CohortSyncRecord) => {
-    if (!start(sync.sync_id)) return;
+    if (!canRun(sync) || !start(sync.sync_id)) return;
+    const operation = sync.enabled ? "run" : "run-removals";
     try {
       const result = await cdpWrite<RunResult>(
-        `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/run`,
+        `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/${operation}`,
         { method: "POST", workspaceId: activeWorkspaceId },
       );
       setDialog({ kind: "run", sync, result });
-      changed();
+      refresh();
     } catch (err) {
-      setRowErrors((current) => ({ ...current, [sync.sync_id]: `Run now failed: ${errorText(err)}` }));
+      const conflict = !sync.enabled && err instanceof StudioWriteError && err.status === 409;
+      if (conflict) refresh();
+      const message = conflict
+        ? errorText(err)
+        : `${sync.enabled ? "Run now" : "Send removals"} failed: ${errorText(err)}`;
+      setRowErrors((current) => ({ ...current, [sync.sync_id]: message }));
     } finally {
       finish(sync.sync_id);
     }
   };
 
   const resume = async (sync: CohortSyncRecord) => {
-    if (!start(sync.sync_id)) return;
+    if (!canDeliver(sync) || !start(sync.sync_id)) return;
     try {
       await cdpWrite(`/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}`, {
         method: "PATCH",
         workspaceId: activeWorkspaceId,
         json: { enabled: true },
       });
-      changed();
+      refresh();
     } catch (err) {
       setRowErrors((current) => ({ ...current, [sync.sync_id]: `Resume failed: ${errorText(err)}` }));
     } finally {
@@ -154,12 +177,14 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
 
   const syncs = data?.syncs ?? [];
 
-  const noGroups = data !== null && data.audiences.length === 0;
+  const showDetails = Object.values(rowErrors).some(Boolean) ||
+    (groups.status === "ready" && syncs.some(sync => groups.blocked.has(sync.audience_id)));
+  const noGroups = groups.status === "ready" && groups.names.size === 0;
   return (
-    <div className={`grid min-w-0 gap-4 ${Object.values(rowErrors).some(Boolean) ? "md:[--aui-table-actions-width:22%]" : ""}`}>
+    <div className={`grid min-w-0 gap-4 ${showDetails ? "md:[--aui-table-actions-width:22%]" : ""}`}>
       <PageActions>
-        {!noGroups && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={() => void load()} refreshing={loading} />}
-        <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={loading || !data?.audiences.length}
+        {(!noGroups || syncs.length > 0) && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={refresh} refreshing={loading} />}
+        <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={!ready || noGroups}
           onClick={() => setDialog({ kind: "create" })}>
           {(noGroups || !access.canWrite) && <LockKeyhole aria-hidden="true" className="size-3.5" />}
           New sync
@@ -167,6 +192,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
       </PageActions>
       <ReadOnlyBanner access={access} />
       <ErrorAlert message={access.error ?? (data ? error : null)} />
+      <GroupPages groups={groups} needed={syncs.some(sync => !groups.names.has(sync.audience_id))} />
       {!loading && noGroups && !syncs.length && !error ? (
         <EmptyState icon={<Users aria-hidden="true" />} title="No groups to sync"
           description="Save a group before creating a sync." primaryLabel="Open groups" onPrimary={onOpenGroups} />
@@ -177,7 +203,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           rowId={(sync) => sync.sync_id}
           state={loading && !data ? "loading" : error && !data ? "failed" : "ready"}
           loadingRows={3}
-          onRetry={load}
+          onRetry={refresh}
           message={error ?? undefined}
           columns={[
             { id: "name", label: "Sync", width: "23%", phone: "primary", cell: (sync) => {
@@ -187,15 +213,15 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
               <>
                 <Popover open={menuId === sync.sync_id} onOpenChange={(open) => setMenuId(open ? sync.sync_id : null)}>
                   <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
-                  <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
+                  <PopoverContent align="start" className="grid w-auto min-w-36 gap-1 p-1">
                     <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
-                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || loading} />}
+                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || !ready} />}
                     {access.canWrite && <>
-                    <Button variant="ghost" size="sm" onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
+                    <Button variant="ghost" size="sm" disabled={!ready} onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
                     {sync.enabled ? (
                       <Button variant="ghost" size="sm" onClick={() => pick({ kind: "pause", sync })}>Pause</Button>
                     ) : (
-                      <Button variant="ghost" size="sm" onClick={() => { setMenuId(null); void runNow(sync); }}>Run now</Button>
+                      <Button variant="ghost" size="sm" disabled={!canRun(sync)} onClick={() => { setMenuId(null); void runNow(sync); }}>Send removals</Button>
                     )}
                     <Button variant="ghost" size="sm" onClick={() => pick({ kind: "delete", sync })}>Delete</Button>
                     </>}
@@ -213,15 +239,21 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           ]}
           rowActions={(sync) => {
             const pending = busyIds.has(sync.sync_id);
+            const reason = groups.status === "ready" && groups.blocked.get(sync.audience_id);
             return (
               <div className="grid w-full gap-2 sm:justify-items-end">
+                {reason && <p className="text-sm text-ds-muted whitespace-normal">
+                  {reason === "needs rebuild"
+                    ? "Rebuild this group to send new members. Scheduled removals can still run."
+                    : "Resolve the similar group names before sending."}
+                </p>}
                 {rowErrors[sync.sync_id] && <p role="alert" className="rounded-ds-sm border border-ds-line p-2 text-left text-sm whitespace-normal">
                   <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
                   {rowErrors[sync.sync_id]}
                 </p>}
-                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending}
+                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending || !canDeliver(sync)}
                   onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
-                  {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
+                  {pending ? sync.enabled ? "Running…" : "Working…" : sync.enabled ? "Run now" : "Resume"}
                 </Button>}
               </div>
             );
@@ -233,12 +265,12 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
         <CohortSyncDialog
           mode={dialog.kind}
           sync={dialog.kind === "edit" ? dialog.sync : undefined}
-          audiences={data?.audiences ?? []}
+          groups={groups}
           workspaceId={activeWorkspaceId}
           onClose={() => setDialog(null)}
           onSaved={() => {
             setDialog(null);
-            changed();
+            refresh();
           }}
         />
       ) : null}
@@ -256,7 +288,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
               workspaceId: activeWorkspaceId,
               json: { enabled: false },
             });
-            changed();
+            refresh();
           }}
         />
       ) : null}
@@ -266,7 +298,7 @@ export function CohortSyncsPanel({ onChanged, onOpenGroups, syncsState }: {
           sync={dialog.sync}
           workspaceId={activeWorkspaceId}
           onClose={() => setDialog(null)}
-          onDeleted={changed}
+          onDeleted={refresh}
         />
       ) : null}
 

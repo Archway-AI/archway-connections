@@ -98,3 +98,26 @@ it("treats 404 as disabled only on the initial load and reports failed or stalle
   assert.equal((await get("?audiences_cursor=wrong")).status, 502);
   assert.equal((await get("?lists_cursor=empty")).status, 502);
 });
+
+it("keeps groups available for syncing when lists are temporarily down", async t => {
+  const group = { name: "Weekly", graph_usable: true };
+  const { get } = catalog(t, url => {
+    if (url.pathname.endsWith("/audiences")) return Response.json({ audiences: [group], next_cursor: "second" });
+    if (url.pathname.endsWith("/lists")) return Response.json({ error: "unavailable" }, { status: 503 });
+    return Response.json({ error: "not_found" }, { status: 404 });
+  });
+  const result = await get();
+  assert.equal(result.status, 200);
+  const body = await result.json();
+  assert.deepEqual(body.audiences, [group]);
+  assert.equal(body.audiences_next_cursor, "second");
+  assert.equal(body.listsUnavailable, true);
+  assert.equal((await get("?lists_cursor=second")).status, 503);
+});
+
+it("still reports an access refusal for lists even with a healthy group catalog", async t => {
+  const { get } = catalog(t, url => url.pathname.endsWith("/lists")
+    ? Response.json({ error: "forbidden" }, { status: 403 })
+    : Response.json({ audiences: [] }));
+  assert.equal((await get()).status, 403);
+});

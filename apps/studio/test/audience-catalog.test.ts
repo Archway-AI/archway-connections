@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createAudienceCatalog, initialCatalog } from "../src/lib/audience-catalog.ts";
-import { canLoadListName, catalogLabels, editableGroup, groupActionId, groupDescription } from "../src/lib/group-review.ts";
+import { canLoadListName, catalogLabels, editableGroup, groupActionId, groupDescription, syncGroupChoices } from "../src/lib/group-review.ts";
 import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../src/lib/types.ts";
 
 const workspaceId = "studio-a";
@@ -44,6 +44,25 @@ async function opened() {
 }
 
 describe("Studio group and list paging", () => {
+  it("explains why lookalike groups and rules awaiting rebuild cannot sync", async () => {
+    const view = await opened();
+    const page = view.more("audiences");
+    view.requests[1]!.resolve({ audiences: [
+      { ...group(201), name: "Group  1" },
+      { ...group(202), name_conflict_off_page: true },
+      group(203),
+      { ...group(204), graph_usable: false },
+    ] });
+    await page;
+    const choices = syncGroupChoices(view.state.data!.audiences);
+    assert.equal(choices.names.get("group-201"), "Group␣␣1");
+    assert.equal(choices.names.get("group-203"), "Group 203");
+    assert.deepEqual(choices.blocked, new Map([
+      ["group-1", "similar name"], ["group-201", "similar name"],
+      ["group-202", "similar name"], ["group-204", "needs rebuild"],
+    ]));
+  });
+
   it("offers more list names from a group through failure and duplicate pages until the exact ID arrives", async () => {
     const view = await opened();
     const row = group(1);
@@ -167,4 +186,96 @@ describe("Studio group and list paging", () => {
     await pending;
     assert.equal(view.state, beforeSwitch);
   });
+});
+
+it("revalidates only loaded group pages with fresh cursors and never publishes a partial refresh", async () => {
+  const view = await opened();
+  const second = view.more("audiences");
+  view.requests[1]!.resolve({ audiences: [group(201)], audiences_next_cursor: "old" });
+  await second;
+  const previous = view.state.data;
+  const refresh = view.reload();
+  view.requests[2]!.resolve({ ...first, audiences: [group(30)], audiences_next_cursor: "new" });
+  await Promise.resolve();
+  assert.equal(view.requests[3]!.url, "/api/studio/audiences?audiences_cursor=new");
+  assert.equal(view.state.data, previous);
+  view.requests[3]!.reject(new Error("Unavailable"));
+  await refresh;
+  assert.equal(view.state.data, previous);
+  assert.equal(view.state.error, "Unavailable");
+
+  const retry = view.reload();
+  view.requests[4]!.resolve({ ...first, audiences: [group(40)], audiences_next_cursor: "again" });
+  await Promise.resolve();
+  view.requests[5]!.resolve({ audiences: [group(60)], audiences_next_cursor: "stop" });
+  await retry;
+  assert.equal(view.requests.length, 6);
+  assert.equal(view.state.error, null);
+  assert.deepEqual(view.state.data!.audiences, [group(40), group(60)]);
+  assert.equal(view.state.data!.audiences_next_cursor, "stop");
+});
+
+it("discards late refresh pages after a newer catalog has replaced them", async () => {
+  const view = await opened();
+  const second = view.more("audiences");
+  view.requests[1]!.resolve({ audiences: [group(201)] });
+  await second;
+  const older = view.reload();
+  view.requests[2]!.resolve(first);
+  await Promise.resolve();
+  const latest = view.reload();
+  assert.equal(view.requests[3]!.signal?.aborted, true);
+  view.requests[4]!.resolve({ ...first, audiences: [group(9)], audiences_next_cursor: "fresh" });
+  await Promise.resolve();
+  assert.equal(view.requests[5]!.url, "/api/studio/audiences?audiences_cursor=fresh");
+  view.requests[5]!.resolve({ audiences: [] });
+  await latest;
+  view.requests[3]!.resolve({ audiences: [group(50)] });
+  await older;
+  assert.deepEqual(view.state.data!.audiences, [group(9)]);
+  assert.equal(view.state.error, null);
+});
+
+it("keeps a failed group page in the next sync refresh without counting retries twice", async () => {
+  const view = await opened();
+  for (let i = 1; i <= 2; i++) {
+    const failed = view.more("audiences");
+    view.requests[i]!.reject(new Error("Unavailable"));
+    await failed;
+    assert.equal(view.state.audiences, "failed");
+  }
+  const refresh = view.reload();
+  view.requests[3]!.resolve({ ...first, audiences: [group(1)], audiences_next_cursor: "fresh" });
+  await Promise.resolve();
+  assert.equal(view.requests[4]?.url, "/api/studio/audiences?audiences_cursor=fresh");
+  view.requests[4]!.resolve({ audiences: [{ ...group(1), name_conflict_off_page: true }], audiences_next_cursor: "stop" });
+  await refresh;
+  assert.equal(view.state.data?.audiences[0]?.name_conflict_off_page, true);
+  assert.equal(view.state.audiences, "idle");
+  assert.equal(view.requests.length, 5);
+});
+
+it("keeps earlier lists separate from the live catalog through repeated outages and clears them on empty success", async () => {
+  const view = await opened();
+  const second = view.more("lists");
+  view.requests.at(-1)!.resolve({ lists: [list(201)], lists_next_cursor: "old" });
+  await second;
+  const before = view.state.data!.lists;
+  assert.equal(before.length, 201);
+  for (const id of [4, 5]) {
+    const reload = view.reload();
+    view.requests.at(-1)!.resolve({ ...first, audiences: [group(id)], listsUnavailable: true, lists: [] });
+    await reload;
+    assert.deepEqual(view.state.data!.audiences, [group(id)]);
+    assert.deepEqual(view.state.data!.lists, []);
+    assert.equal(view.state.retainedLists, before);
+    const count = view.requests.length;
+    await view.more("lists");
+    assert.equal(view.requests.length, count);
+  }
+  const recover = view.reload();
+  view.requests.at(-1)!.resolve({ audiences: [], lists: [], journeys: [], cohort_outbox: null });
+  await recover;
+  assert.equal(view.state.retainedLists, undefined);
+  assert.deepEqual(view.state.data!.lists, []);
 });

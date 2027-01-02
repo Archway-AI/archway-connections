@@ -91,6 +91,10 @@ export const CDP_WRITE_ROUTES = {
     params: ["syncId"],
     body: "none",
   }),
+  syncRunRemovals: spec("POST", (p) => `/cdp/audience-syncs/${p["syncId"]}/run-removals`, {
+    params: ["syncId"],
+    body: "none",
+  }),
   warehouseRun: spec("POST", (p) => `/retl/syncs/${p["syncId"]}/run`, {
     params: ["syncId"],
     body: "none",
@@ -639,19 +643,20 @@ export async function handleSyncsGet(request: Request, options: ReadOptions = {}
   const gate = await authorizeRead(request, options);
   if ("denied" in gate) return gate.denied;
   const { auth } = gate;
+  const syncsOnly = new URL(request.url).searchParams.get("view") === "syncs";
   const [syncsRes, outboxRes, audiencesRes] = await Promise.all([
     fetchConnectionsBackendJson<unknown>(auth, "/cdp/audience-syncs", backendOptions(options)),
     fetchConnectionsBackendJson<CohortSyncsResponse["outbox"]>(auth, "/cdp/cohort-outbox", backendOptions(options)),
-    fetchConnectionsBackendJson<{ readonly audiences?: readonly { audience_id: string; name: string }[] }>(
+    syncsOnly ? null : fetchConnectionsBackendJson<{ readonly audiences?: CohortSyncsResponse["audiences"] }>(
       auth,
       "/cdp/audiences",
       backendOptions(options),
     ),
   ]);
-  const results = [syncsRes, outboxRes, audiencesRes];
+  const results = audiencesRes ? [syncsRes, outboxRes, audiencesRes] : [syncsRes, outboxRes];
   if (results.every((res) => !res.ok && res.status === 404)) {
-    const disabled: CohortSyncsResponse = { cdpDisabled: true, syncs: [], outbox: null, audiences: [] };
-    return studioJsonResponse(disabled, 200);
+    const disabled = { cdpDisabled: true, syncs: [], outbox: null };
+    return studioJsonResponse(syncsOnly ? disabled : { ...disabled, audiences: [] }, 200);
   }
   for (const res of results) {
     if (!res.ok && res.status !== 404) return studioErrorResponse(res.error, res.status);
@@ -662,15 +667,16 @@ export async function handleSyncsGet(request: Request, options: ReadOptions = {}
     : isPlainObject(rawSyncs) && Array.isArray(rawSyncs["syncs"])
       ? rawSyncs["syncs"]
       : [];
-  const body: CohortSyncsResponse = {
+  const body: Omit<CohortSyncsResponse, "audiences"> = {
     cdpDisabled: false,
     syncs,
     outbox: outboxRes.ok ? outboxRes.data : null,
-    audiences: audiencesRes.ok
-      ? (audiencesRes.data.audiences ?? []).map(({ audience_id, name }) => ({ audience_id, name }))
-      : [],
   };
-  return studioJsonResponse(body, 200);
+  if (!audiencesRes) return studioJsonResponse(body, 200);
+  const audiences = audiencesRes.ok
+    ? (audiencesRes.data.audiences ?? []).map(({ audience_id, name }) => ({ audience_id, name }))
+    : [];
+  return studioJsonResponse({ ...body, audiences }, 200);
 }
 
 function isCount(value: unknown): value is number {

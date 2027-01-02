@@ -2,6 +2,7 @@
 // Field names follow the Connections Admin API (`/admin/v1/workspaces/:ws/cdp/...`) so the BFF forwards bodies unchanged.
 // Domain models shared with the standalone Studio live in packages/studio/src/model and are re-exported here.
 
+import type { CohortOutboxResponse } from "./types.ts";
 import type { MetricsCatalog } from "../../../../packages/studio/src/model/metrics-catalog.ts";
 
 export {
@@ -81,15 +82,7 @@ export interface KlaviyoMembership {
   readonly dead_letter: number;
 }
 
-export interface CohortOutboxSnapshot {
-  readonly counts: {
-    readonly pending: number;
-    readonly leased: number;
-    readonly delivered: number;
-    readonly dead_letter: number;
-  };
-  readonly rows: readonly Readonly<Record<string, unknown>>[];
-}
+export type CohortOutboxSnapshot = CohortOutboxResponse;
 
 /** `GET /api/studio/audience-syncs`. */
 export interface CohortSyncsResponse {

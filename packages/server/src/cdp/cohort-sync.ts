@@ -400,11 +400,12 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
   return result?.counts ?? null;
 }
 
-async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" | "urgent", budget: number) {
+async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" | "urgent" | "removals", budget: number) {
   return runWithWorkspaceScope(ws, async () => {
     // A due run can span multiple transactions. An urgent-only wake-up never
     // advances the regular schedule or sends newly queued normal work early.
     const urgentOnly = trigger === "urgent";
+    const removalsOnly = trigger === "removals";
     let regularDue: boolean | undefined;
     const counts = { delivered: 0, pending: 0, dead_letter: 0 };
     const scopeSql = rlsScopeSql({ kind: "workspace", workspaceId: ws });
@@ -427,13 +428,21 @@ async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "man
           const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
           await client.query("ROLLBACK");
           inTx = false;
+          if (removalsOnly && remaining < budget) break;
           return found.rowCount ? { counts, remaining: 0, lockedBeforeStart: remaining === budget } : null;
         }
+        // A resume can commit between batches. Keep the receipt for work already committed.
+        if (removalsOnly && sync.enabled) {
+          await client.query("ROLLBACK");
+          inTx = false;
+          if (remaining < budget) break;
+          return { counts, remaining: 0, conflict: "sync_not_paused" };
+        }
         const checkedAt = nowOf(deps);
-        regularDue ??= trigger === "manual" || !sync.last_synced_at ||
+        regularDue ??= trigger === "manual" || removalsOnly || !sync.last_synced_at ||
           sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
         const sent = await sendNext(client, deps, sync, regularDue, urgentOnly);
-        if (regularDue && !urgentOnly) {
+        if (regularDue && !urgentOnly && !removalsOnly) {
           await client.query(`UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2 AND ${published('$1')}`, [ws, id, checkedAt]);
         }
         await client.query("COMMIT");
@@ -866,13 +875,21 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (result === "audiences_busy") return c.json({ error: result }, 409);
     return result === 200 ? c.json({ deleted: true }) : c.json({ error: result === 404 ? "not_found" : "drain_required" }, result);
   });
-  admin.post(`${path}/:syncId/run`, async (c) => {
-    const w = await workspaceOf(c.req.param("ws"));
-    const id = c.req.param("syncId");
-    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
-    const summary = await runCohortSync(deps, w.id, id);
-    return summary ? c.json(summary) : c.json({ error: "not_found" }, 404);
-  });
+  for (const action of ["run", "run-removals"] as const) {
+    admin.post(`${path}/:syncId/${action}`, async (c) => {
+      const w = await workspaceOf(c.req.param("ws"));
+      const id = c.req.param("syncId");
+      if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+      const trigger = action === "run-removals" ? "removals" : "manual";
+      const result = await drainCohortSync(deps, w.id, id, trigger, MAX_SYNC_BATCHES);
+      if (!result) return c.json({ error: "not_found" }, 404);
+      if (trigger === "removals" && "lockedBeforeStart" in result && result.lockedBeforeStart) {
+        return c.json({ error: "sync_busy" }, 409);
+      }
+      if ("conflict" in result) return c.json({ error: result.conflict }, 409);
+      return c.json(result.counts);
+    });
+  }
   admin.get("/workspaces/:ws/cdp/cohort-outbox", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);

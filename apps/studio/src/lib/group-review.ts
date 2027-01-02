@@ -98,13 +98,28 @@ export function reviewLiteral(value: string): string {
 
 // Names are for reading. Show exact spelling only for lookalikes, hidden controls
 // and literal escape markers that could otherwise impersonate a disambiguated label.
-export function catalogLabels<T extends { name: string }>(rows: readonly T[], id: (row: T) => string): Map<string, string> {
-  const collisions = ambiguousNames(rows);
+export function catalogLabels<T extends { name: string }>(rows: readonly T[], id: (row: T) => string,
+  collisions = ambiguousNames(rows)): Map<string, string> {
   return new Map(rows.map(row => {
     const name = row.name;
     const exact = collisions.has(name) || /[␣\p{Bidi_Control}\p{Cc}]|\\[unrtbf"\\]|^\s|\s$| {2}/u.test(name) || !listLabelKey(name);
     return [id(row), exact ? reviewLiteral(name).slice(1, -1) : name];
   }));
+}
+
+export function syncGroupChoices(groups: readonly AudienceRecord[]) {
+  const collisions = ambiguousNames(groups);
+  const names = catalogLabels(groups, group => group.audience_id, collisions);
+  const searchNames = new Map<string, string>();
+  const revisions = new Map<string, string>();
+  const blocked = new Map<string, "similar name" | "needs rebuild">();
+  for (const group of groups) {
+    searchNames.set(group.audience_id, group.name.toLowerCase());
+    revisions.set(group.audience_id, group.revision ?? group.updated_at);
+    if (!group.graph_usable) blocked.set(group.audience_id, "needs rebuild");
+    else if (!groupActionId(group) || collisions.has(group.name)) blocked.set(group.audience_id, "similar name");
+  }
+  return { names, searchNames, blocked, revisions };
 }
 
 export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {

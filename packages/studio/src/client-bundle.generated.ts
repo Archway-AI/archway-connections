@@ -1916,6 +1916,8 @@ export const CLIENT_BUNDLE: string = [
   "    case \"shared_erasure_key\": return \"This information is linked to another profile. Check both profiles before continuing.\";",
   "    case \"conflict\":",
   "    case \"destination_conflict\": return \"This change conflicts with saved settings. Refresh and check the name and current settings.\";",
+  "    case \"sync_busy\": return \"This sync is busy. Wait for the current run to finish, then try again.\";",
+  "    case \"sync_not_paused\": return \"This sync has resumed. Check its current status before running it.\";",
   "    case \"audiences_busy\":",
   "    case \"audiences_rebuilding\": return \"Groups are being updated. Wait for the update to finish.\";",
   "    case \"profile_suppressed\": return \"Contact is blocked for this profile. Check the contact preferences.\";",

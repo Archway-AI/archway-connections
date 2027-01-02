@@ -1375,10 +1375,15 @@ it("holds failed adds through a legacy edit and retries the same delivery once a
   assert.equal(f.calls.at(-1)!.key, failed.key);
 });
 
-it("drains explicit pause removals even while rebuilding and resumes from verified membership", async (ctx) => {
+it("runs only pause removals during a rebuild and resumes from verified membership", async (ctx) => {
   const { f } = await editSeparateGroup(ctx);
-  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
-  await f.run();
+  const paused = await f.api("PATCH", f.path, { enabled: false });
+  assert.equal(paused.status, 200, paused.text);
+  f.tick();
+  const receipt = await f.api("POST", f.path + "/run-removals", {});
+  assert.equal(receipt.status, 200, receipt.text);
+  assert.deepEqual(receipt.json, { delivered: 4, pending: 0, dead_letter: 0 });
+  assert.equal((await f.api("GET", "/audience-syncs")).json[0].last_synced_at, paused.json.last_synced_at);
   const removed = (await f.rows()).filter(r => r.action === "remove");
   assert.equal(removed.length, 4);
   assert.ok(removed.every(r => r.status === "delivered" && r.priority === "urgent"));
@@ -1388,6 +1393,66 @@ it("drains explicit pause removals even while rebuilding and resumes from verifi
   await f.materialize();
   assert.equal((await f.run()).delivered, 4);
   assert.equal((await f.run()).delivered, 0);
+});
+
+it("keeps the first removal receipt when a resume queues behind delivery", async (ctx) => {
+  const f = await fixture(ctx);
+  await f.profile("concurrent@example.test");
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  const sending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.pause(() => { sending.resolve(); return release.promise; });
+  const running = f.api("POST", f.path + "/run-removals", {});
+  await Promise.race([sending.promise, running.then(() => assert.fail("withdrawal never sent"))]);
+  const resume = f.api("PATCH", f.path, { enabled: true });
+  try {
+    const deadline = Date.now() + 2000;
+    while (!(await f.t.pool.query(`SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+      WHERE a.datname=current_database() AND l.locktype='transactionid' AND NOT l.granted`)).rowCount) {
+      assert.ok(Date.now() < deadline, "resume did not reach the locked sync");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally {
+    release.resolve();
+  }
+  const receipt = await running;
+  assert.equal(receipt.status, 200, receipt.text);
+  assert.deepEqual(receipt.json, { delivered: 1, pending: 0, dead_letter: 0 });
+  assert.equal((await resume).status, 200);
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.body).action), ["add", "remove"]);
+});
+
+it("reports a busy paused sync when run-removals cannot lock its first batch", async (ctx) => {
+  const f = await fixture(ctx);
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  const gate = await f.t.pool.connect();
+  try {
+    await gate.query("BEGIN");
+    const locked = await gate.query("SELECT 1 FROM cdp_audience_syncs WHERE id=$1 FOR UPDATE", [f.sync]);
+    assert.equal(locked.rowCount, 1);
+    const busy = await f.api("POST", f.path + "/run-removals", {});
+    assert.equal(busy.status, 409, busy.text);
+    assert.deepEqual(busy.json, { error: "sync_busy" });
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+});
+
+it("refuses a stale run-removals request after resume with additions waiting", async (ctx) => {
+  const f = await fixture(ctx);
+  await f.profile("resumed@example.test");
+  assert.equal((await f.api("PATCH", f.path, { enabled: false })).status, 200);
+  assert.equal((await f.api("PATCH", f.path, { enabled: true })).status, 200);
+  await f.materialize();
+  const refused = await f.api("POST", f.path + "/run-removals", {});
+  assert.equal(refused.status, 409, refused.text);
+  assert.deepEqual(refused.json, { error: "sync_not_paused" });
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.run()).delivered, 1);
+  assert.equal(JSON.parse(f.calls[0]!.body).action, "add");
 });
 
 it("reconciles a changed destination rule once after overlapping drains", async (ctx) => {

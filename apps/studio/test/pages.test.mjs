@@ -619,13 +619,76 @@ test("Catalog keyboard paging keeps focus when the last page adds no rows", asyn
   assert.equal(await lists.count(), 0);
 });
 
-test("A partial Groups response retains groups when Journeys is unavailable", async () => {
+test("Groups refresh keeps earlier Lists pages read-only until a fresh snapshot arrives", async t => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const first = { list_id: "west", name: "West Coast", updated_at: now };
+  const second = { ...first, list_id: "east", name: "East Coast" };
+  const group = {
+    audience_id: "group-1", name: "Spring buyers", graph_usable: true,
+    portability_tier: "standard", holdout_pct: 0, created_at: now, updated_at: now,
+    ir_json: { root: { kind: "group", op: "and", children: [{ kind: "list_ref", listId: "east", member: true }] } },
+  };
+  let reads = 0;
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [++reads === 1 ? group : { ...group, name: "Summer buyers" }], journeys: [], cohort_outbox: null,
+    ...(reads === 1 ? { lists: [first], lists_next_cursor: "next" }
+      : reads === 2 ? { lists: [], listsUnavailable: true }
+      : { lists: [{ ...second, name: "East region" }] }),
+  } }));
+  await p.route("**/api/studio/audiences?lists_cursor=next", route => route.fulfill({ json: {
+    lists: [second], lists_next_cursor: "old",
+  } }));
+  await go(p, "/audiences");
+  const tab = p.getByRole("tab", { name: /^Lists/ });
+  await tab.click();
+  await button(p, "Load more lists").click();
+  await visible(p, "East Coast");
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  await visible(p, "On list East Coast");
+  await button(p, "More").click();
+  await button(p, "Refresh").click();
+  await visible(p, "Summer buyers");
+  assert.equal(await p.getByText("On list East Coast").count(), 0);
+  await tab.click();
+  for (const list of [first, second]) {
+    assert.equal(await p.getByText(list.name, { exact: true }).count(), 1);
+    assert.equal(await button(p, "Export " + list.name + " as CSV").count(), 0);
+  }
+  await visible(p, /previously loaded lists/i);
+  assert.equal(await button(p, "Load more lists").count(), 0);
+  await button(p, "Try again").click();
+  await visible(p, "East region");
+  assert.equal(await button(p, "Export East region as CSV").isEnabled(), true);
+  assert.equal(await p.getByText("West Coast", { exact: true }).count(), 0);
+  assert.equal(await p.getByText("East Coast", { exact: true }).count(), 0);
+  assert.equal(reads, 3);
+});
+
+test("A partial Groups response retains groups when Journeys is unavailable", async (t) => {
   const p = await open(browser);
+  const totals = Promise.withResolvers();
+  t.after(() => {
+    totals.resolve();
+    return p.close();
+  });
   const group = {
     audience_id: "group-1", name: "Returning shoppers", portability_tier: "standard",
     holdout_pct: 0, holdout_salt: null, graph_usable: true, created_at: now, updated_at: now,
   };
   let journeysUnavailable = true;
+  let syncReads = 0;
+  await p.route("**/api/studio/audience-syncs?view=syncs", async route => {
+    const retry = ++syncReads > 1;
+    if (retry) await totals.promise;
+    await route.fulfill({ json: {
+      cdpDisabled: false, syncs: [],
+      outbox: { rows: [], counts: { pending: retry ? 733 : 177, leased: 0, delivered: 0, dead_letter: 0 } },
+    } });
+  });
   await p.route("**/api/studio/audiences", (route) => route.fulfill({
     json: { audiences: [group], lists: [], journeys: [], journeysUnavailable, cohort_outbox: null },
   }));
@@ -637,9 +700,76 @@ test("A partial Groups response retains groups when Journeys is unavailable", as
   await visible(p, group.name);
   await p.getByRole("tab", { name: "Journeys" }).click();
   journeysUnavailable = false;
+  assert.equal(syncReads, 1);
   await button(p, "Try again").click();
   await visible(p, "No journeys yet");
-  await p.close();
+  assert.equal(await p.getByText("177", { exact: true }).count(), 0);
+  totals.resolve();
+  await visible(p, "733");
+  assert.equal(syncReads, 2);
+});
+
+test("Journeys keeps fresh totals without pairing them with stale group names", async t => {
+  const p = await open(browser, 390);
+  const later = Promise.withResolvers();
+  t.after(() => { later.resolve(); return p.close(); });
+  let reads = 0;
+  let syncReads = 0;
+  const group = {
+    audience_id: "group-1", name: "Spring buyers", portability_tier: "standard",
+    holdout_pct: 0, graph_usable: true, created_at: now, updated_at: now,
+  };
+  const totals = pending => ({
+    rows: [{ id: "entry", sync_id: "weekly", audience_id: group.audience_id, action: "remove",
+      status: "pending", priority: "urgent", attempts: 0, generation: 1, last_error: null,
+      next_attempt_at: now, updated_at: now, created_at: now }],
+    counts: { pending, leased: 0, delivered: 0, dead_letter: 0 },
+  });
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [], audiences_next_cursor: "more", lists: [], journeys: [], cohort_outbox: totals(++reads === 1 ? 177 : 183),
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=more", async route => {
+    if (reads === 2) {
+      await later.promise;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    return route.fulfill({ json: { audiences: [{ ...group, name: reads === 1 ? group.name : "Summer buyers" }] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => {
+    if (++syncReads === 3) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: {
+      cdpDisabled: false, syncs: [], outbox: syncReads === 4 ? null : totals(syncReads === 1 ? 177 : 733),
+    } });
+  });
+  const refresh = async () => {
+    await button(p, "More").click();
+    await button(p, "Refresh").click();
+  };
+  await go(p, "/audiences");
+  await button(p, "Load more groups").click();
+  await visible(p, group.name);
+  await p.getByRole("tab", { name: "Journeys" }).click();
+  await visible(p, group.name);
+  await refresh();
+  await visible(p, "733");
+  assert.equal(await p.getByText(group.name, { exact: true }).count(), 0);
+  await visible(p, "Unknown group");
+  later.resolve();
+  await p.locator('main [role="alert"]').filter({ hasText: /\S/ }).first().waitFor();
+  await visible(p, "733");
+  assert.equal(await p.getByText(group.name, { exact: true }).count(), 0);
+  await refresh();
+  await visible(p, "Summer buyers");
+  await visible(p, "183");
+  assert.equal(await p.getByText("Could not load delivery totals. Refresh to try again.").count(), 0);
+  const empty = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await refresh();
+  await empty;
+  await button(p, "More").click();
+  await p.getByRole("button", { name: "Refresh", exact: true, disabled: false }).waitFor();
+  assert.equal(reads, 4);
+  assert.equal(syncReads, 4);
+  assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
 });
 
 test("Settings splits its sections and keeps an export selectable when copy fails", async () => {
@@ -816,12 +946,548 @@ test("Events keeps the observed field and sampled count associated with its sele
   await p.close();
 });
 
+test("Sync picker shares group pages, keeps the draft on retry and runs the newly created sync", async (t) => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const group = n => ({
+    audience_id: "00000000-0000-4000-8000-" + String(n).padStart(12, "0"), name: "Group " + n,
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  });
+  const page = start => Array.from({ length: 200 }, (_, i) => group(start + i));
+  const sync = { sync_id: "weekly", audience_id: group(201).audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  let created;
+  let attempts = 0;
+  const runs = [];
+  const writes = [];
+  let catalogReads = 0;
+  let outbox = null;
+  let lastGroup = group(401);
+  let failRefresh = false;
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => {
+    catalogReads++;
+    return route.fulfill({ json: {
+      audiences: page(1), audiences_next_cursor: "second", lists: [], listsUnavailable: true, journeys: [],
+      cohort_outbox: { rows: [], counts: { pending: 4567, leased: 0, delivered: 0, dead_letter: 0 } },
+    } });
+  });
+  await p.route("**/api/studio/audience-syncs/*/run", route => {
+    runs.push(new URL(route.request().url()).pathname);
+    lastGroup = { ...lastGroup, name: "Summer buyers" };
+    return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
+  });
+  await p.route("**/api/studio/audiences?audiences_cursor=second", route => route.fulfill({ json: {
+    audiences: page(201).map(row => row.audience_id === sync.audience_id && !lastGroup.graph_usable
+      ? { ...row, graph_usable: false } : row), audiences_next_cursor: "last",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=last", route => route.fulfill(++attempts === 1 || failRefresh
+    ? { status: 503, json: { error: "unavailable" } }
+    : { json: { audiences: [{ ...group(201), name_conflict_off_page: true }, lastGroup, { ...group(402), name_conflict_off_page: true }] } }));
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: created ? [created, sync] : [sync], outbox,
+  } }));
+  await p.route("**/api/studio/audience-syncs", route => {
+    const { audience_id, name, enabled, schedule_minutes } = route.request().postDataJSON();
+    writes.push(audience_id);
+    lastGroup = { ...lastGroup, name: "Spring buyers" };
+    created = { ...sync, sync_id: "daily", audience_id, name, enabled, schedule_minutes };
+    return route.fulfill({ status: 201, json: created });
+  });
+  await go(p, "/audiences");
+  await button(p, "Load more groups").click();
+  await visible(p, "Group 400");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  await dialog.locator("#sync-name").fill("Daily");
+  await picker.selectOption({ label: "Group 201" });
+  await button(dialog, "Load more groups").press("Enter");
+  await dialog.getByRole("alert").filter({ hasText: "Could not load more groups" }).waitFor();
+  assert.equal(await picker.inputValue(), group(201).audience_id);
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  await button(dialog, "Try again").press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
+  assert.equal(await picker.inputValue(), "");
+  await visible(dialog, "Choose another group. This one is no longer available for syncing.");
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  assert.equal(await picker.locator("option", { hasText: "Group 402" }).isDisabled(), true);
+  const search = dialog.getByRole("searchbox", { name: "Search loaded groups" });
+  await search.fill("Group 999");
+  assert.equal(await picker.inputValue(), "");
+  await visible(dialog, "No matching groups.");
+  await search.fill("  gRoUp 401 ");
+  await search.press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(await picker.locator("option").count(), 2);
+  assert.deepEqual(writes, []);
+  await picker.selectOption({ label: "Group 401" });
+  await dialog.locator("#sync-destination").selectOption("signed_webhook");
+  await dialog.locator("#sync-config-url").fill("https://example.test/events");
+  await dialog.locator("#sync-cred-secret").fill("synthetic");
+  await dialog.locator("#sync-schedule").fill("1440");
+  assert.equal(catalogReads, 1);
+  assert.equal(attempts, 2);
+  await button(dialog, "Create sync").click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(writes, [group(401).audience_id]);
+  await visible(p, "Daily");
+  const newSyncReady = p.locator('button:not(:disabled)').filter({ hasText: /^New sync$/ });
+  await newSyncReady.waitFor();
+  assert.equal(catalogReads, 2);
+  await visible(p, "Spring buyers");
+  const refreshed = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Run now").click();
+  await refreshed;
+  assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
+  await visible(p, "Sent in this run");
+  await newSyncReady.waitFor();
+  await visible(p, "Summer buyers");
+  await p.getByRole("tab", { name: /^Journeys/ }).click();
+  await p.getByRole("tabpanel").waitFor();
+  assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  assert.equal(catalogReads, 3);
+  assert.equal(attempts, 4);
+  lastGroup = { ...lastGroup, name: "Renamed group", graph_usable: false };
+  failRefresh = true;
+  await button(p, "More").click();
+  await button(p, "Refresh").click();
+  await p.locator('main [role="alert"]').filter({ hasText: /\S/ }).first().waitFor();
+  assert.equal(catalogReads, 4);
+  assert.equal(attempts, 5);
+  assert.equal(await p.getByText("Summer buyers", { exact: true }).count(), 0);
+  for (const action of ["New sync", "Run now", "Resume"]) {
+    assert.equal(await button(p, action).isDisabled(), true, action);
+  }
+  await button(p, "More for Weekly").click();
+  const runActions = p.getByRole("button", { name: "Run now", exact: true });
+  assert.equal(await runActions.count(), 1);
+  assert.ok(await runActions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+  assert.equal(await button(p, "Send removals").isEnabled(), true);
+  await p.keyboard.press("Escape");
+  failRefresh = false;
+  outbox = { rows: [], counts: { pending: 733, leased: 0, delivered: 0, dead_letter: 0 } };
+  await button(p, "More").click();
+  const manual = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Refresh").click();
+  await manual;
+  await newSyncReady.waitFor();
+  assert.equal(catalogReads, 5);
+  await visible(p, "Renamed group");
+  assert.equal(await button(p, "Run now").isDisabled(), true);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  await visible(p, "Rebuild this group to send new members. Scheduled removals can still run.");
+  await button(p, "More for Weekly").click();
+  assert.equal(await runActions.count(), 1);
+  assert.ok(await runActions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+  assert.equal(await button(p, "Send removals").isEnabled(), true);
+  await p.keyboard.press("Escape");
+  assert.equal(await p.getByText("Summer buyers", { exact: true }).count(), 0);
+  await button(p, "New sync").click();
+  assert.equal(await picker.locator("option", { hasText: "Renamed group" }).isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await p.getByRole("tab", { name: /^Journeys/ }).click();
+  await visible(p, "Sends waiting");
+  await visible(p, "733");
+  assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
+  assert.equal(catalogReads, 5);
+  assert.equal(attempts, 6);
+});
+
+test("A background sync refresh cannot submit a renamed group hidden by the current search", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  let renamed = false;
+  const writes = [];
+  const groups = () => Array.from({ length: 21 }, (_, i) => ({
+    audience_id: "00000000-0000-4000-8000-" + String(i).padStart(12, "0"),
+    name: i ? "Group " + i : renamed ? "East coast" : "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  }));
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: groups(), lists: [], journeys: [], cohort_outbox: null,
+  } }));
+  const sync = { sync_id: "weekly", audience_id: groups()[1].audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...sync, enabled: renamed }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await pending.promise;
+    renamed = true;
+    await route.fulfill({ json: { ...sync, enabled: true } });
+  });
+  await p.route("**/api/studio/audience-syncs", route => {
+    writes.push(route.request().method());
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  const search = dialog.getByRole("searchbox");
+  await search.fill("West");
+  await picker.selectOption({ label: "West coast" });
+  assert.equal(await picker.inputValue(), groups()[0].audience_id);
+  pending.resolve();
+  await visible(dialog, "No matching groups.");
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  await search.fill("East");
+  assert.equal(await picker.inputValue(), "");
+  await picker.selectOption({ label: "East coast" });
+  assert.equal(await button(dialog, "Create sync").isEnabled(), true);
+  assert.deepEqual(writes, []);
+});
+
+test("A sync draft survives failed refreshes and rechecks the selected revision on retry", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  let resumed = false;
+  let reads = 0;
+  let writes = 0;
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const sync = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group], lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "next",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=next", route => {
+    reads++;
+    if (reads === 2 || reads === 3) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: { audiences: [{ ...group, name: "East coast",
+      audience_id: "00000000-0000-4000-8000-000000000002", revision: (resumed ? "b" : "a").repeat(64) }] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...sync, enabled: resumed }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await pending.promise;
+    resumed = true;
+    await route.fulfill({ json: { ...sync, enabled: true } });
+  });
+  await p.route("**/api/studio/audience-syncs", route => {
+    writes++;
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  const submit = button(dialog, "Create sync");
+  await dialog.locator("#sync-name").fill("Daily");
+  await button(dialog, "Load more groups").click();
+  await picker.selectOption({ label: "East coast" });
+  await dialog.locator("#sync-destination").selectOption("signed_webhook");
+  await dialog.locator("#sync-schedule").fill("1440");
+  pending.resolve();
+  const retry = button(dialog, "Retry refresh");
+  await retry.waitFor({ timeout: 5000 });
+  const field = dialog.locator("#sync-schedule");
+  await field.focus();
+  assert.ok(await field.evaluate(input => {
+    const bounds = input.getBoundingClientRect();
+    return input.ownerDocument.elementFromPoint(bounds.left + bounds.width / 2, bounds.bottom - 2) === input;
+  }), "The footer must not cover the focused schedule field");
+  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await picker.isDisabled(), true);
+  const failedRefresh = p.waitForResponse(response => response.url().endsWith("audiences_cursor=next"));
+  await retry.press("Enter");
+  assert.equal((await failedRefresh).status(), 503);
+  await dialog.getByText("Could not refresh groups.", { exact: true }).waitFor();
+  assert.equal(reads, 3);
+  assert.equal(await submit.isDisabled(), true);
+  await retry.press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(reads, 4);
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
+  assert.equal(await dialog.locator("#sync-destination").inputValue(), "signed_webhook");
+  assert.equal(await dialog.locator("#sync-schedule").inputValue(), "1440");
+  await picker.selectOption({ label: "East coast" });
+  assert.equal(await submit.isEnabled(), true);
+  assert.equal(writes, 0);
+});
+
+test("A paused sync can send removals while its group rebuilds without sending additions", async t => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const group = { audience_id: "00000000-0000-4000-8000-000000000001", name: "Buyers",
+    revision: "a".repeat(64), portability_tier: "standard", graph_usable: false, holdout_pct: 0, updated_at: now, created_at: now };
+  const sync = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly", enabled: false,
+    destination_type: "signed_webhook", schedule_minutes: 60, last_synced_at: now, last_generation: 2 };
+  const writes = [];
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group], lists: [], journeys: [], cohort_outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [sync], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly/run*", route => {
+    writes.push({ path: new URL(route.request().url()).pathname, method: route.request().method(), body: route.request().postData() });
+    return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await visible(p, "Rebuild this group to send new members. Scheduled removals can still run.");
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  await button(p, "More for Weekly").click();
+  assert.equal(await p.getByRole("button", { name: "Run now", exact: true }).count(), 0);
+  await button(p, "Send removals").click();
+  await visible(p, "Sent in this run");
+  assert.deepEqual(writes, [{ path: "/api/studio/audience-syncs/weekly/run-removals", method: "POST", body: null }]);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+});
+
+test("A sync cannot send while another group page is pending or failed", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const east = { ...group, audience_id: "00000000-0000-4000-8000-000000000002", name: "East coast" };
+  const weekly = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  const daily = { ...weekly, sync_id: "daily", audience_id: east.audience_id, name: "Daily", enabled: true };
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group, east], lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "more",
+  } }));
+  let reads = 0;
+  await p.route("**/api/studio/audiences?audiences_cursor=more", async route => {
+    if (++reads === 1) {
+      await pending.promise;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    return route.fulfill({ json: { audiences: [{ ...group, name_conflict_off_page: true }] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [daily, weekly], outbox: null,
+  } }));
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  await dialog.locator("#sync-audience").selectOption({ label: "West coast" });
+  await button(dialog, "Load more groups").click();
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  await button(dialog, "Cancel").click();
+  const assertHeld = async () => {
+    assert.equal(await button(p, "Run now").isDisabled(), true);
+    assert.equal(await button(p, "Resume").isDisabled(), true);
+    await button(p, "More for Weekly").click();
+    const actions = p.getByRole("button", { name: "Run now", exact: true });
+    assert.equal(await actions.count(), 1);
+    assert.ok(await actions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+    assert.equal(await button(p, "Send removals").isEnabled(), true);
+    await p.keyboard.press("Escape");
+  };
+  await assertHeld();
+  pending.resolve();
+  await visible(p, "Could not load more groups.");
+  await assertHeld();
+  await button(p, "Try again").click();
+  await visible(p, "Resolve the similar group names before sending.");
+  assert.equal(reads, 2);
+  assert.equal(await button(p, "Run now").isEnabled(), true);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  await button(p, "More").click();
+  const reloaded = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Refresh").click();
+  await reloaded;
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await p.locator("button:enabled").filter({ hasText: /^Run now$/ }).waitFor();
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  assert.equal(reads, 3);
+});
+
+test("Sync picker matches pasted group names and never restores a choice invalidated by a later page", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "Spring  buyers", revision: "a".repeat(64),
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const other = { ...group, audience_id: "00000000-0000-4000-8000-000000000002", name: "Winter buyers" };
+  const sync = { sync_id: "weekly", audience_id: other.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  let resumed = false;
+  const writes = [];
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group, other], lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "next",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=next", route => route.fulfill({ json: {
+    audiences: [{ ...group, name_conflict_off_page: !resumed }],
+  } }));
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...sync, enabled: resumed }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await pending.promise;
+    resumed = true;
+    await route.fulfill({ json: { ...sync, enabled: true } });
+  });
+  await p.route("**/api/studio/audience-syncs", route => {
+    writes.push(route.request().postDataJSON().audience_id);
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  const search = dialog.getByRole("searchbox");
+  const submit = button(dialog, "Create sync");
+  const label = "Spring␣␣buyers";
+  await dialog.locator("#sync-name").fill("Spring offers");
+  await search.fill(group.name);
+  await picker.selectOption({ label });
+  await search.fill(label);
+  assert.equal(await picker.inputValue(), group.audience_id);
+  await search.fill(group.name);
+  assert.equal(await picker.inputValue(), group.audience_id);
+  await dialog.locator("#sync-destination").selectOption("signed_webhook");
+  await dialog.locator("#sync-config-url").fill("https://example.test/events");
+  await dialog.locator("#sync-cred-secret").fill("synthetic");
+  await button(dialog, "Load more groups").click();
+  await picker.locator("option[disabled]").waitFor({ state: "attached" });
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await submit.isDisabled(), true);
+
+  const refreshed = p.waitForResponse(response => response.url().endsWith("audiences_cursor=next"));
+  pending.resolve();
+  await refreshed;
+  await picker.locator("option:not([disabled])").filter({ hasText: label }).waitFor({ state: "attached" });
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await submit.isDisabled(), true);
+  await dialog.getByRole("alert").waitFor();
+  assert.equal(await dialog.locator("#sync-name").inputValue(), "Spring offers");
+  assert.equal(await search.inputValue(), group.name);
+  assert.deepEqual(writes, []);
+  await picker.selectOption({ label });
+  await submit.click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(writes, [group.audience_id]);
+});
+
+test("Group CSV export requires a new confirmation after a partial refresh", async t => {
+  const p = await open(browser, 390);
+  const resume = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  t.after(() => { resume.resolve(); later.resolve(); return p.close(); });
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "Spring buyers",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const weekly = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  let reads = 0;
+  const downloads = [];
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [++reads === 1 ? group : { ...group, name: "Summer buyers" }],
+    lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "more",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=more", async route => {
+    if (reads === 2) {
+      await later.promise;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    return route.fulfill({ json: { audiences: [] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...weekly, enabled: reads > 1 }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await resume.promise;
+    await route.fulfill({ json: { ...weekly, enabled: true } });
+  });
+  await p.route("**/api/studio/profiles/export?*", route => {
+    downloads.push(new URL(route.request().url()).searchParams.get("audience_id"));
+    return route.fulfill({ contentType: "text/csv", body: "id\n" });
+  });
+  await go(p, "/audiences");
+  await button(p, "Load more groups").click();
+  await button(p, "Load more groups").waitFor({ state: "hidden" });
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  const original = button(p, "Export Spring buyers as CSV");
+  await original.click();
+  const dialog = p.getByRole("dialog");
+  const confirm = button(dialog, "Download CSV");
+  assert.equal(await confirm.isEnabled(), true);
+  const refreshing = p.waitForRequest(request => request.url().endsWith("?audiences_cursor=more"));
+  resume.resolve();
+  await refreshing;
+  assert.equal(await confirm.isDisabled(), true);
+  later.resolve();
+  await button(dialog, "Cancel").click();
+  await dialog.waitFor({ state: "detached" });
+  await p.locator('main [role="alert"]').filter({ hasText: /\S/ }).first().waitFor();
+  assert.equal(await original.isDisabled(), true);
+  assert.deepEqual(downloads, []);
+  await button(p, "More").click();
+  await button(p, "Refresh").click();
+  await button(p, "Export Summer buyers as CSV").click();
+  await visible(dialog, /saved membership for “Summer buyers”/);
+  assert.deepEqual(downloads, []);
+  await confirm.click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(downloads, [group.audience_id]);
+});
+
 test("A workspace without a group cannot open the new sync form", async () => {
   const p = await open(browser);
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {
     audiences: [], lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", (route) => route.fulfill({ json: {
+  await p.route("**/api/studio/audience-syncs?view=syncs", (route) => route.fulfill({ json: {
     cdpDisabled: false, audiences: [], syncs: [], outbox: null,
   } }));
   await p.route("**/api/studio/csrf", (route) => route.fulfill({ json: {
@@ -1430,10 +2096,12 @@ test("A sync awaiting removals cannot be deleted again from the refusal", async 
     canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
   } }));
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {
-    audiences: [], lists: [], journeys: [], cohort_outbox: null,
+    audiences: [{ audience_id: "a", name: "Shoppers", graph_usable: true,
+      portability_tier: "standard", holdout_pct: 0, created_at: now, updated_at: now }],
+    lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", (route) => route.fulfill({ json: {
-    audiences: [{ audience_id: "a", name: "Shoppers" }], outbox: null,
+  await p.route("**/api/studio/audience-syncs?view=syncs", (route) => route.fulfill({ json: {
+    outbox: null,
     syncs: [{ sync_id: "s", audience_id: "a", name: "Shoppers", destination_type: "meta_custom_audience",
       enabled: true, schedule_minutes: 1440, last_synced_at: now, last_generation: 2 }],
   } }));
@@ -2245,10 +2913,12 @@ test("A paused sync keeps its status visible and offers list comparison in More"
     canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
   } }));
   await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
-    audiences: [], lists: [], journeys: [], cohort_outbox: null,
+    audiences: [{ audience_id: "a", name: "Shoppers", graph_usable: true,
+      portability_tier: "standard", holdout_pct: 0, created_at: now, updated_at: now }],
+    lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", route => route.fulfill({ json: {
-    audiences: [{ audience_id: "a", name: "Shoppers" }], outbox: null,
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    outbox: null,
     syncs: [{ sync_id: "s", audience_id: "a", name: "Shoppers", destination_type: "klaviyo_list",
       enabled: false, schedule_minutes: 60, last_synced_at: now, last_generation: 2 }],
   } }));
