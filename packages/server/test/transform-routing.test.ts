@@ -218,8 +218,8 @@ describe("live router & worker transform pipeline + discord destination", () => 
     const marketingReqs = app.vendor.requests.filter((r) => r.url === "https://hooks.example.com/marketing");
     assert.equal(marketingReqs.some((r) => r.body.includes("evt_shape_gpc_1")), false);
 
-    // Verify Discord received shaped embed with allowed_mentions: { parse: [] } and no raw email.
-    const discordReqs = app.vendor.requests.filter((r) => r.url === DISCORD_WEBHOOK_URL);
+    // Verify Discord received shaped embed with ?wait=true, allowed_mentions: { parse: [] }, and no raw email.
+    const discordReqs = app.vendor.requests.filter((r) => r.url === `${DISCORD_WEBHOOK_URL}?wait=true`);
     assert.equal(discordReqs.length, 2);
     const discordKeep = JSON.parse(discordReqs[0]!.body) as {
       allowed_mentions: { parse: string[] };
@@ -273,6 +273,106 @@ describe("live router & worker transform pipeline + discord destination", () => 
       .from(deliveries)
       .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_tightened_started_1")));
     assert.equal(startedRow?.status, "maybe_delivered");
+
+    // Verify reclaimed row with sendStartedAt stays maybe_delivered on transform drop_event.
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_drop_started_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:59:45Z",
+            identity: { instance_id: "iid_drop_started" },
+            consent: { scope: "marketing" },
+            properties: { internal: true },
+          },
+        ],
+      },
+    });
+    await app.db
+      .update(deliveries)
+      .set({ sendStartedAt: new Date("2026-12-23T11:59:46Z") })
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_drop_started_1")));
+    await runWorkerOnce(app.deps);
+    const [dropStartedRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_drop_started_1")));
+    assert.equal(dropStartedRow?.status, "maybe_delivered");
+  });
+
+  it("blocks queued events against later marketing withdrawals when destination consent_category is tightened", async (ctx) => {
+    const app = await createTestApp({
+      adapters: { webhook: webhookAdapter },
+      credentials: fixtureCredentials({
+        CONNECTIONS_WDWS_WEBHOOK_SIGNING_SECRET: "whsec_wd_test_secret_123456",
+      }),
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
+
+    const ws = await seedWorkspace(app, { slug: "wdws", scope: "marketing" });
+    const destRes = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Analytics Then Marketing",
+        enabled: true,
+        credential_ref: "wdws",
+        config: { url: "https://hooks.example.com/wd", mode: "single" },
+      },
+    });
+    assert.equal(destRes.status, 201, destRes.text);
+
+    // Event arrives with marketing consent and queues for the analytics destination.
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_before_withdraw_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:50:00Z",
+            identity: { instance_id: "iid_wd_1", user_id: "usr_wd_1" },
+            consent: { scope: "marketing" },
+          },
+        ],
+      },
+    });
+
+    // Person withdraws marketing consent (stays at analytics), so the analytics destination keeps the row pending.
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_withdraw_marketing_1",
+            type: "consent",
+            event_name: "consent_updated",
+            occurred_at: "2026-12-23T11:55:00Z",
+            identity: { instance_id: "iid_wd_1", user_id: "usr_wd_1" },
+            consent: { scope: "analytics" },
+          },
+        ],
+      },
+    });
+
+    // Operator later tightens destination to marketing before the worker runs.
+    await app.db
+      .update(destinations)
+      .set({ consentCategory: "marketing" })
+      .where(eq(destinations.id, destRes.json.id));
+
+    await runWorkerOnce(app.deps);
+    assert.equal(app.vendor.requests.length, 0);
+    const [blockedRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_before_withdraw_1")));
+    assert.equal(blockedRow?.status, "blocked_consent");
+    assert.match(blockedRow?.lastError ?? "", /^consent withdrawn: needs marketing/);
   });
 
   it("rechecks consent_category atomically in markSending and hands rows back without sending when tightened mid-cycle", async (ctx) => {

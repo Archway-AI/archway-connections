@@ -107,6 +107,7 @@ describe("discord incoming webhook destination", () => {
     const ev = makeEvent({
       event_name: "lead_created",
       properties: {
+        email: "prop-private@example.com",
         company: "@everyone & @here <@12345> <#98765> <&555>",
       },
     });
@@ -114,7 +115,7 @@ describe("discord incoming webhook destination", () => {
     const cfgDefault = discordConfig.parse({
       titlePrefix: "[@everyone]",
       username: "Bot <@123>",
-      includeProperties: ["company"],
+      includeProperties: ["email", "company"],
     });
     const m1 = discordAdapter.map(ev, { config: cfgDefault, testMode: false, now: NOW });
     assert.equal(m1.kind, "item");
@@ -122,18 +123,20 @@ describe("discord incoming webhook destination", () => {
     assert.deepEqual(payload1.allowed_mentions, { parse: [] });
     const serialized1 = JSON.stringify(payload1);
     assert.equal(serialized1.includes("private@example.com"), false);
+    assert.equal(serialized1.includes("prop-private@example.com"), false);
     assert.equal(serialized1.includes("@everyone"), false);
     assert.equal(serialized1.includes("@here"), false);
     assert.equal(serialized1.includes("<@"), false);
     assert.equal(serialized1.includes("<#"), false);
     assert.equal(serialized1.includes("<&"), false);
 
-    const cfgEmail = discordConfig.parse({ includeUserEmail: true });
+    const cfgEmail = discordConfig.parse({ includeUserEmail: true, includeProperties: ["email"] });
     const m2 = discordAdapter.map(ev, { config: cfgEmail, testMode: false, now: NOW });
     assert.equal(m2.kind, "item");
     assert.deepEqual(m1.matchInputs, ["uid"]);
     assert.deepEqual(m2.matchInputs, ["uid", "em"]);
     assert.ok(JSON.stringify(m2.item).includes("private@example.com"));
+    assert.ok(JSON.stringify(m2.item).includes("prop-private@example.com"));
   });
 
   it("enforces embed limits (title <= 256, field value <= 1024 UTF-16 units including emoji, max 12 fields) and marks items non-idempotent", () => {
@@ -199,15 +202,15 @@ describe("discord incoming webhook destination", () => {
     assert.equal(res.http[0]?.url, "https://discord.com/api/webhooks/123456789012345678/REDACTED");
   });
 
-  it("delivers HTTP 204 cleanly, redacts the token from HttpRecord, and classifies 429, 401/403/404, and 400", async () => {
+  it("delivers with ?wait=true confirmation, redacts the token from HttpRecord, and classifies 429, 401/403/404, and 400", async () => {
     const cfg = discordConfig.parse({ embedColor: 0x2f80ed });
     const mapped = discordAdapter.map(makeEvent(), { config: cfg, testMode: false, now: NOW });
     assert.equal(mapped.kind, "item");
     const item = { eventId: "evt_discord_1", item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
 
-    // 204 No Content success
+    // 200 OK confirmed message delivery with ?wait=true
     {
-      const { fetch, requests } = recordingFetch([{ status: 204 }]);
+      const { fetch, requests } = recordingFetch([{ status: 200, body: { id: "1234567890123456789", content: "echoed" } }]);
       const res = await discordAdapter.send([item], {
         config: cfg,
         credentials: { webhook_url: VALID_LEGACY_HOST_URL },
@@ -216,13 +219,28 @@ describe("discord incoming webhook destination", () => {
         now: NOW,
       });
       assert.equal(requests.length, 1);
-      assert.equal(requests[0]?.url, VALID_LEGACY_HOST_URL);
+      assert.equal(requests[0]?.url, `${VALID_LEGACY_HOST_URL}?wait=true`);
       assert.equal(res.outcomes[0]?.ok, true);
       assert.equal(res.http[0]?.url, "https://discordapp.com/api/webhooks/123456789012345678/REDACTED");
       assert.equal(JSON.stringify(res).includes("secretWebhookTokenXYZ"), false);
+      assert.equal(JSON.stringify(res).includes("echoed"), false);
       const sentBody = JSON.parse(requests[0]!.bodyText) as DiscordWebhookPayload;
       assert.deepEqual(sentBody.allowed_mentions, { parse: [] });
       assert.equal(sentBody.embeds[0]?.color, 0x2f80ed);
+    }
+
+    // 204 No Content also succeeds cleanly
+    {
+      const { fetch, requests } = recordingFetch([{ status: 204 }]);
+      const res = await discordAdapter.send([item], {
+        config: cfg,
+        credentials: { webhook_url: VALID_WEBHOOK_URL },
+        testMode: false,
+        fetch,
+        now: NOW,
+      });
+      assert.equal(requests[0]?.url, `${VALID_WEBHOOK_URL}?wait=true`);
+      assert.equal(res.outcomes[0]?.ok, true);
     }
 
     // 429 with Retry-After -> retry

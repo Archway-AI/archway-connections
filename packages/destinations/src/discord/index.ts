@@ -281,6 +281,7 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
 
         for (const key of config.includeProperties ?? []) {
           if (rawFields.length >= MAX_DISCORD_EMBED_FIELDS) break;
+          if (!config.includeUserEmail && key.toLowerCase() === "email") continue;
           if (!Object.hasOwn(props, key)) continue;
           const val = formatScalarRaw(props[key]);
           if (val !== undefined) {
@@ -364,10 +365,11 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
           };
         }
 
+        const executeUrl = `${rawUrl}?wait=true`;
         const res = await request({
           fetch: ctx.fetch,
           method: "POST",
-          url: rawUrl,
+          url: executeUrl,
           json: item.payload,
           timeoutMs: 10_000,
           signal: ctx.signal,

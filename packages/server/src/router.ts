@@ -85,6 +85,8 @@ export type DestinationTransformOutcome =
   | { readonly kind: "drop"; readonly reason: string; readonly trace: TransformStepTrace[] }
   | { readonly kind: "error"; readonly code: TransformErrorCode; readonly message: string; readonly step?: number };
 
+const CONSENT_SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
+
 /**
  * Runs a destination's post-consent transform pipeline after gating, enforces immutability of all
  * protected envelope fields (consent, identity, traits, context/click_ids, event_id, tenant_id, source),
@@ -94,8 +96,10 @@ export async function applyDestinationTransform(
   rawEvent: ArchwayEvent,
   pipeline: CompiledTransformPipeline | undefined,
   category?: ConsentCategory,
+  withdrawn?: ConsentScope | null,
 ): Promise<DestinationTransformOutcome> {
-  const scope = effectiveScope(rawEvent.consent);
+  const statedScope = effectiveScope(rawEvent.consent);
+  const scope: ConsentScope = withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[statedScope] ? withdrawn : statedScope;
   const gated = applyConsentGate(rawEvent, scope);
   if (category && !satisfies(scope, category)) {
     return { kind: "blocked_consent", category, scope };
@@ -113,7 +117,8 @@ export async function applyDestinationTransform(
     properties: transformed.event.properties,
   };
   const regated = applyConsentGate(protectedEvent, scope);
-  const regatedScope = effectiveScope(regated.consent);
+  const regatedStated = effectiveScope(regated.consent);
+  const regatedScope: ConsentScope = withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[regatedStated] ? withdrawn : regatedStated;
   if (category && !satisfies(regatedScope, category)) {
     return { kind: "blocked_consent", category, scope: regatedScope };
   }

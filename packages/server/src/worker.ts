@@ -7,6 +7,7 @@
 //   * Finishing is batched: one UPDATE and one log INSERT per group of rows with the same end state, in one transaction, retried on connection errors.
 // A destination's cycle never waits for another destination's: `workerLoop` runs one loop per destination.
 import { randomUUID } from "node:crypto";
+import { satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { compileTransformPipeline, MissingCredentials, makeScrubber, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
@@ -19,7 +20,7 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
-import { stricter } from "./consent-withdrawal.ts";
+import { loadWithdrawalSnapshot, stricter, WITHDRAWN } from "./consent-withdrawal.ts";
 import { applyDestinationTransform, hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
@@ -62,7 +63,7 @@ export type WorkerOptions = {
   sendSignal?: AbortSignal;
 };
 
-type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null };
+type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null; personKeys: string[]; occurredAt: Date };
 type OutcomeLog = (typeof LOG_OUTCOMES)[number];
 type Counter = Exclude<keyof WorkerResult, "claimed">;
 
@@ -263,6 +264,7 @@ async function markSending(
             (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
           from destinations
           where id = ${destId}::uuid
+          for share
         ),
         marked as (
           update deliveries
@@ -288,6 +290,7 @@ async function markSending(
             (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
           from destinations
           where id = ${destId}::uuid
+          for share
         ),
         marked as (
           select d.id
@@ -379,7 +382,7 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
       : sql``;
     // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
     // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
-    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null }>(sql`
+    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null; person_keys: string[] | null; occurred_at: Date | null }>(sql`
       with picked as materialized (
         select id from deliveries
         where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
@@ -392,11 +395,11 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
         where d.id = picked.id
         returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at, d.event_row_id, d.send_started_at
       )
-      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust
+      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust, e.person_keys, e.occurred_at
       from claimed c
       left join events e on e.id = c.event_row_id`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
-    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null })) };
+    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null, personKeys: r.person_keys ?? [], occurredAt: r.occurred_at ? new Date(r.occurred_at) : new Date(r.created_at) })) };
   });
 }
 
@@ -572,7 +575,7 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
     from picked
     where d.id = picked.id
     returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at`);
-  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null })) };
+  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null, personKeys: [], occurredAt: new Date(r.created_at) })) };
 }
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {
@@ -700,24 +703,37 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const now0 = nowFn();
   const notIdempotent = (item: MappedItem): boolean => adapter.idempotent?.(item) === false;
   const category = stricter(adapter.category, dest.consentCategory);
+  const maybeDeliveredFin = (row: Claimed, error: string): Fin => ({
+    row,
+    f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error, errorClass: "ambiguous" },
+  });
   let hasActiveEngine: boolean | undefined;
   try {
+    const withdrawals = await loadWithdrawalSnapshot(deps, dest.workspaceId, rows.flatMap((r) => r.personKeys));
     for (const row of rows) {
       const rawEvent = storedEvent(row.payload);
       const originalName = rawEvent.event_name;
-      const preparedEvent = await applyDestinationTransform(rawEvent, transformPipeline, category);
-      if (preparedEvent.kind === "blocked_consent") {
+      const withdrawn = withdrawals.forEvent(row.personKeys, row.occurredAt);
+      if (withdrawn && !satisfies(withdrawn, category)) {
         if (row.sendStartedAt) {
+          early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before consent block; not sent again"));
+        } else {
           early.push({
             row,
             f: {
-              status: "maybe_delivered",
-              outcome: "maybe_delivered",
-              counter: "maybe_delivered",
-              error: "an earlier send of this event may have reached the vendor before consent block; not sent again",
-              errorClass: "ambiguous",
+              status: "blocked_consent",
+              outcome: "blocked_consent",
+              counter: "skipped",
+              error: `${WITHDRAWN}: needs ${category}, the person is now at ${withdrawn}`,
             },
           });
+        }
+        continue;
+      }
+      const preparedEvent = await applyDestinationTransform(rawEvent, transformPipeline, category, withdrawn);
+      if (preparedEvent.kind === "blocked_consent") {
+        if (row.sendStartedAt) {
+          early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before consent block; not sent again"));
         } else {
           early.push({
             row,
@@ -732,6 +748,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
         continue;
       }
       if (preparedEvent.kind === "drop") {
+        if (row.sendStartedAt) {
+          early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before transform drop; not sent again"));
+          continue;
+        }
         const rawPii = extractEventPiiNeedles(rawEvent);
         early.push({
           row,
@@ -745,6 +765,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
         continue;
       }
       if (preparedEvent.kind === "error") {
+        if (row.sendStartedAt) {
+          early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before transform failure; not sent again"));
+          continue;
+        }
         early.push(failFin(row, { message: `transform failed: ${preparedEvent.code}` }, "drop", plain));
         continue;
       }

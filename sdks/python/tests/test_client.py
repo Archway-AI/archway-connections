@@ -688,8 +688,24 @@ class DeliveryTests(unittest.TestCase):
                     client.track('will_fail_flush', consent={'scope': 'analytics'})
                     raise BoomError('body error must not be swallowed')
             self.assertEqual(str(ctx.exception), 'body error must not be swallowed')
+            self.assertTrue(
+                any('ArchwayClient.shutdown() failed during exception exit' in note for note in getattr(ctx.exception, '__notes__', ())),
+                'cleanup failure note should be attached to the active exception',
+            )
             with self.assertRaises(RuntimeError):
                 client.track('after_exception_exit')
+
+            # BaseException (e.g. KeyboardInterrupt) during shutdown also must not replace the active exception.
+            with self.assertRaises(BoomError) as kb_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as kb_client:
+                    def interrupt_shutdown():
+                        raise KeyboardInterrupt('interrupted cleanup')
+                    kb_client.shutdown = interrupt_shutdown
+                    raise BoomError('body error survives KeyboardInterrupt')
+            self.assertEqual(str(kb_ctx.exception), 'body error survives KeyboardInterrupt')
+            self.assertTrue(
+                any('KeyboardInterrupt' in note for note in getattr(kb_ctx.exception, '__notes__', ())),
+            )
         finally:
             server.shutdown()
             server.server_close()
