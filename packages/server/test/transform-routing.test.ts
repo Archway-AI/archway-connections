@@ -758,6 +758,21 @@ describe("live router & worker transform pipeline + discord destination", () => 
             },
           },
           {
+            event_id: "evt_lph_bom_1",
+            event_name: "sign_up",
+            occurred_at: "2026-12-23T11:30:30Z",
+            identity: { instance_id: "iid_lph_bom", user_id: "usr_lph_bom" },
+            traits: { email: "bom@example.com", phone: "\ufeff+00442079460958" },
+            context: { click_ids: { gclid: "gclid_bom_strip", ga: "GA1.1.50.60" } },
+            consent: {
+              scope: "marketing",
+              analytics_storage: "granted",
+              ad_storage: "granted",
+              ad_user_data: "granted",
+              ad_personalization: "granted",
+            },
+          },
+          {
             event_id: "evt_lph_gpc_1",
             event_name: "sign_up",
             occurred_at: "2026-12-23T11:31:00Z",
@@ -778,15 +793,28 @@ describe("live router & worker transform pipeline + discord destination", () => 
     });
     assert.equal(ingest.status, 202, ingest.text);
 
-    // Record an analytics-only withdrawal ONLY under the legacy bare 10-digit phone hash AFTER queueing.
+    // Record analytics-only withdrawals under legacy bare 10-digit hash AND the BOM-prefixed +00... hash
+    // (which diverges if SQL fails to strip leading U+FEFF before checking "+").
     const legacyPhoneKey = `ph:${createHash("sha256").update("5551234567", "utf8").digest("hex")}`;
+    const legacyBomPhoneKey = `ph:${createHash("sha256").update("0000442079460958", "utf8").digest("hex")}`;
     await app.db.execute(sql`
       INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
-      VALUES (${ws.workspaceId}::uuid, ${legacyPhoneKey}, 'analytics', '2026-12-23T11:45:00Z')
+      VALUES
+        (${ws.workspaceId}::uuid, ${legacyPhoneKey}, 'analytics', '2026-12-23T11:45:00Z'),
+        (${ws.workspaceId}::uuid, ${legacyBomPhoneKey}, 'analytics', '2026-12-23T11:45:00Z')
     `);
 
     const r1 = await runWorkerOnce(app.deps);
-    assert.ok(r1.delivered >= 4);
+    assert.equal(r1.deferred, 0, "claim() and markSendingSubWave() must derive identical legacy phone keys including U+FEFF BOM prefix");
+    assert.ok(r1.delivered >= 6);
+
+    const bomHook = app.vendor.requests
+      .filter((req) => req.url === "https://hooks.example.com/lph")
+      .map((req) => JSON.parse(req.body) as { event: { event_id: string; consent_scope: string; context: { click_ids: Record<string, unknown> } } })
+      .find((entry) => entry.event.event_id === "evt_lph_bom_1");
+    assert.ok(bomHook, "expected webhook delivery for BOM-prefixed phone event");
+    assert.equal(bomHook.event.consent_scope, "analytics");
+    assert.deepEqual(bomHook.event.context.click_ids, { ga: "GA1.1.50.60" });
 
     // Webhook must see consent_scope = analytics and stripped gclid for the legacy-phone event.
     const lphHook = app.vendor.requests
@@ -885,5 +913,70 @@ describe("live router & worker transform pipeline + discord destination", () => 
       .from(deliveries)
       .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_lost_commit_1")));
     assert.equal(finalRow?.status, "blocked_consent");
+
+    // 3. Shutdown abort during markSendingSubWave must not start HTTP requests and must clear this sub-wave's send marker before handing back.
+    const abortEvtRes = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_discord_abort_mark_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:51:00Z",
+            identity: { instance_id: "iid_abort_mark_1" },
+            consent: { scope: "marketing" },
+          },
+        ],
+      },
+    });
+    assert.equal(abortEvtRes.status, 202, abortEvtRes.text);
+
+    const ac = new AbortController();
+    let abortedAfterMark = false;
+    const abortingDb = new Proxy(baseDb, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof baseDb.transaction>) => {
+            const out = await target.transaction(...args);
+            if (!abortedAfterMark) {
+              const [markedRow] = await app.db
+                .select({ sendStartedAt: deliveries.sendStartedAt })
+                .from(deliveries)
+                .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_abort_mark_1")));
+              if (markedRow?.sendStartedAt) {
+                abortedAfterMark = true;
+                ac.abort();
+              }
+            }
+            return out;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const abortedCycle = await runWorkerOnce({ ...app.deps, db: abortingDb }, { signal: ac.signal });
+    assert.equal(abortedAfterMark, true);
+    assert.equal(abortedCycle.delivered, 0);
+    assert.equal(abortedCycle.deferred, 1);
+    assert.equal(app.vendor.requests.length, 0);
+
+    const [afterAbortRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_abort_mark_1")));
+    assert.equal(afterAbortRow?.status, "pending");
+    assert.equal(afterAbortRow?.sendStartedAt, null);
+
+    // Next normal cycle delivers Discord cleanly (never maybe_delivered) once next_attempt_at is reached.
+    await app.db
+      .update(deliveries)
+      .set({ nextAttemptAt: NOW })
+      .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_abort_mark_1")));
+    const resumedCycle = await runWorkerOnce(app.deps);
+    assert.equal(resumedCycle.delivered, 1);
+    assert.equal(resumedCycle.maybe_delivered, 0);
+    assert.equal(app.vendor.requests.length, 1);
   });
 });

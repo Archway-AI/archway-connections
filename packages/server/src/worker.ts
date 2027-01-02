@@ -212,12 +212,21 @@ async function finishGroups(deps: Deps, token: string, groupList: readonly Finis
 }
 
 /** Gives rows back to the queue without counting an attempt and without a log line (nothing happened to them). */
-async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promise<number> {
+async function release(
+  deps: Deps,
+  rows: Claimed[],
+  at: Date,
+  now: Date,
+  clearSendStartedIds: readonly string[] = [],
+): Promise<number> {
   if (rows.length === 0) return 0;
   const ids = rows.map((r) => r.id);
   const token = rows[0]!.leaseToken;
   const atIso = at.toISOString();
   const nowIso = now.toISOString();
+  const clearSendMarkSql = clearSendStartedIds.length > 0
+    ? sql`, send_started_at = case when id = any(${sql.param([...clearSendStartedIds])}::uuid[]) then null else send_started_at end`
+    : sql``;
   const res = await retryTransient(() => deps.db.execute<{ n: number }>(sql`
     with released as (
       update deliveries
@@ -226,7 +235,7 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
           locked_until = null,
           next_attempt_at = ${atIso}::timestamptz,
           updated_at = ${nowIso}::timestamptz,
-          attempts = greatest(0, attempts - 1)
+          attempts = greatest(0, attempts - 1)${clearSendMarkSql}
       where id = any(${sql.param(ids)}::uuid[])
         and lease_token = ${token}::uuid
       returning id
@@ -260,18 +269,41 @@ export function withdrawalKeysForEvent(
   return [...new Set([...personKeys, ...legacyPhones])];
 }
 
+/** Exact ECMA-262 String.prototype.trim() whitespace code points so SQL phone parsing matches JS legacyPhonePersonKeys identically. */
+export const JS_TRIM_WHITESPACE =
+  "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/** Strips leading/trailing ASCII spaces only, matching PostgreSQL `btrim(text)` and `consent_withdrawals_{iid,uid}_ix`. */
+const btrimAsciiSpace = (s: string): string => s.replace(/^ +| +$/g, "");
+
 function normalizedLookupKeys(keys: readonly string[]): string[] {
   const out = new Set<string>();
   for (const k of keys) {
     out.add(k);
     const norm = normalizedWithdrawalKey(k);
     if (norm !== k) out.add(norm);
+    if (k.startsWith("iid:") || k.startsWith("uid:")) {
+      const asciiTrimmed = btrimAsciiSpace(k.slice(4));
+      if (asciiTrimmed) out.add(k.slice(0, 4) + asciiTrimmed);
+    }
+  }
+  return [...out];
+}
+
+function sqlLookupKeys(keys: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const k of keys) {
+    out.add(k);
+    if (k.startsWith("iid:") || k.startsWith("uid:")) {
+      const trimmed = btrimAsciiSpace(k.slice(4));
+      if (trimmed) out.add(k.slice(0, 4) + trimmed);
+    }
   }
   return [...out];
 }
 
 function trimmedPrefixedKeys(keys: readonly string[], prefix: "iid:" | "uid:"): string[] {
-  return [...new Set(keys.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).trim()).filter(Boolean))];
+  return [...new Set(keys.filter((k) => k.startsWith(prefix)).map((k) => btrimAsciiSpace(k.slice(prefix.length))).filter(Boolean))];
 }
 
 /**
@@ -431,7 +463,7 @@ async function markSendingSubWave(
     rows.map((r) => ({
       id: r.id,
       expected_withdrawn: r.withdrawnScope ?? "",
-      match_keys: normalizedLookupKeys(r.withdrawalKeys),
+      match_keys: sqlLookupKeys(r.withdrawalKeys),
     })),
   );
   const exactKeys = [...new Set(rows.flatMap((r) => r.withdrawalKeys))];
@@ -492,25 +524,32 @@ async function markSendingSubWave(
       matched_withdrawals as materialized (
         ${withdrawalsCte}
       ),
-      evaluated as materialized (
-        select
-          r.id,
-          d.event_row_id,
-          (
-            (
-              select mw.scope
-              from matched_withdrawals mw
-              where mw.match_key = any(r.match_keys)
-                and mw.effective_at > coalesce(e.occurred_at, d.created_at)
-              order by case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
-              limit 1
-            ) is distinct from r.expected_withdrawn
-          ) as is_stale
+      in_flight as materialized (
+        select r.id, r.expected_withdrawn, r.match_keys, d.event_row_id, coalesce(e.occurred_at, d.created_at) as cutoff_at
         from req r
         join deliveries d on d.id = r.id
         left join events e on e.id = d.event_row_id
         where d.lease_token = ${token}::uuid
           and d.status = 'in_flight'
+      ),
+      resolved_withdrawals as (
+        select distinct on (inf.id)
+          inf.id,
+          mw.scope
+        from in_flight inf
+        cross join lateral unnest(inf.match_keys) as ek(match_key)
+        join matched_withdrawals mw
+          on mw.match_key = ek.match_key
+         and mw.effective_at > inf.cutoff_at
+        order by inf.id, case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+      ),
+      evaluated as materialized (
+        select
+          inf.id,
+          inf.event_row_id,
+          (rw.scope is distinct from inf.expected_withdrawn) as is_stale
+        from in_flight inf
+        left join resolved_withdrawals rw on rw.id = inf.id
       ),
       released_stale as (
         update deliveries d
@@ -638,9 +677,9 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
       : sql``;
     const claimWithdrawalsCte = matchedWithdrawalsCte(
       dest.workspaceId,
-      sql`(select exact_keys from batch_keys)`,
-      sql`(select trimmed_iids from batch_keys)`,
-      sql`(select trimmed_uids from batch_keys)`,
+      sql`(select exact_keys from batch_keys)::text[]`,
+      sql`(select trimmed_iids from batch_keys)::text[]`,
+      sql`(select trimmed_uids from batch_keys)::text[]`,
     );
     // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
     // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
@@ -664,13 +703,13 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
           coalesce(e.person_keys, '{}'::text[]) || coalesce(lp.legacy_keys, '{}'::text[]) as lookup_keys,
           (
             select coalesce(array_agg(distinct norm.mk), '{}'::text[])
-            from unnest(coalesce(e.person_keys, '{}'::text[]) || coalesce(lp.legacy_keys, '{}'::text[])) as k
+            from unnest(coalesce(e.person_keys, '{}'::text[]) || coalesce(lp.legacy_keys, '{}'::text[])) as u(k)
             cross join lateral (
-              select k as mk
+              select u.k as mk
               union all
-              select ('iid:' || btrim(substring(k from 5))) where k like 'iid:%' and btrim(substring(k from 5)) <> ''
+              select ('iid:' || btrim(substring(u.k from 5))) where u.k like 'iid:%' and btrim(substring(u.k from 5)) <> ''
               union all
-              select ('uid:' || btrim(substring(k from 5))) where k like 'uid:%' and btrim(substring(k from 5)) <> ''
+              select ('uid:' || btrim(substring(u.k from 5))) where u.k like 'uid:%' and btrim(substring(u.k from 5)) <> ''
             ) norm
           ) as match_keys
         from claimed c
@@ -682,10 +721,10 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
                 or jsonb_typeof(e.payload -> 'traits' -> 'phone') is distinct from 'string'
                 then '{}'::text[]
               else coalesce((
-                select array_agg('ph:' || encode(sha256(convert_to(cand, 'utf8')), 'hex'))
+                select array_agg('ph:' || encode(sha256(convert_to(rc.cand, 'utf8')), 'hex'))
                 from (
                   select
-                    left(regexp_replace(e.payload -> 'traits' ->> 'phone', '^[[:space:]]+', ''), 1) = '+' as has_plus,
+                    left(ltrim(e.payload -> 'traits' ->> 'phone', ${JS_TRIM_WHITESPACE}::text), 1) = '+' as has_plus,
                     regexp_replace(e.payload -> 'traits' ->> 'phone', '[^0-9]', '', 'g') as written
                 ) p
                 cross join lateral (
@@ -708,32 +747,37 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
                         || case when d0.digits ~ '^1[2-9][0-9]{9}$' and p.written = substring(d0.digits from 2) then array['00' || substring(d0.digits from 2)] else '{}'::text[] end
                     end as raw_cands
                 ) c0
-                cross join lateral unnest(c0.raw_cands) as cand
+                cross join lateral unnest(c0.raw_cands) as rc(cand)
               ), '{}'::text[])
             end as legacy_keys
         ) lp on true
       ),
       batch_keys as materialized (
         select
-          coalesce(array_agg(distinct k), '{}'::text[]) as exact_keys,
-          coalesce(array_agg(distinct btrim(substring(k from 5))) filter (where k like 'iid:%' and btrim(substring(k from 5)) <> ''), '{}'::text[]) as trimmed_iids,
-          coalesce(array_agg(distinct btrim(substring(k from 5))) filter (where k like 'uid:%' and btrim(substring(k from 5)) <> ''), '{}'::text[]) as trimmed_uids
+          coalesce(array_agg(distinct u.k), '{}'::text[]) as exact_keys,
+          coalesce(array_agg(distinct btrim(substring(u.k from 5))) filter (where u.k like 'iid:%' and btrim(substring(u.k from 5)) <> ''), '{}'::text[]) as trimmed_iids,
+          coalesce(array_agg(distinct btrim(substring(u.k from 5))) filter (where u.k like 'uid:%' and btrim(substring(u.k from 5)) <> ''), '{}'::text[]) as trimmed_uids
         from claimed_events ce
-        cross join lateral unnest(ce.lookup_keys) as k
+        cross join lateral unnest(ce.lookup_keys) as u(k)
       ),
       matched_withdrawals as materialized (
         ${claimWithdrawalsCte}
+      ),
+      resolved_withdrawals as (
+        select distinct on (ce.id)
+          ce.id,
+          mw.scope
+        from claimed_events ce
+        cross join lateral unnest(ce.match_keys) as ek(match_key)
+        join matched_withdrawals mw
+          on mw.match_key = ek.match_key
+         and mw.effective_at > coalesce(ce.occurred_at, ce.created_at)
+        order by ce.id, case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
       )
       select ce.id, ce.workspace_id, ce.event_id, ce.attempts, ce.isolate, ce.created_at, ce.send_started_at, ce.payload, ce.trust, ce.person_keys, ce.occurred_at,
-        (
-          select mw.scope
-          from matched_withdrawals mw
-          where mw.match_key = any(ce.match_keys)
-            and mw.effective_at > coalesce(ce.occurred_at, ce.created_at)
-          order by case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
-          limit 1
-        ) as withdrawn_scope
-      from claimed_events ce`);
+        rw.scope as withdrawn_scope
+      from claimed_events ce
+      left join resolved_withdrawals rw on rw.id = ce.id`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
     return {
       token,
@@ -973,9 +1017,9 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       await deps.db.update(destinations).set({ needsReauthAt: null }).where(and(eq(destinations.id, dest.id), sql`${destinations.needsReauthAt} is not null`));
     }
   };
-  const handBack = async (list: Claimed[], waitMs = 0) => {
+  const handBack = async (list: Claimed[], waitMs = 0, clearSendStartedIds: readonly string[] = []) => {
     const t = nowFn();
-    count("deferred", await release(deps, list, new Date(t.getTime() + waitMs), t));
+    count("deferred", await release(deps, list, new Date(t.getTime() + waitMs), t, clearSendStartedIds));
   };
 
   /** Sends a failure to the right end state for one row. */
@@ -1229,6 +1273,18 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
           ...activeChunks.slice(waveStart + conc).flatMap((c) => c.map((p) => p.row)),
         ];
         await handBack(remainingRows, 0);
+        stopAllWaves = true;
+        break;
+      }
+      if (state.halted || opts.signal?.aborted) {
+        const unsentSubRows = subRows.filter((r) => !staleConsent.has(r.id));
+        const newlyMarkedIds = !fenced ? subRows.filter((r) => r.sendStartedAt === null && held.has(r.id)).map((r) => r.id) : [];
+        const remainingRows = [
+          ...unsentSubRows,
+          ...subWaves.slice(subIdx + 1).flatMap((g) => g.chunks.flatMap((c) => c.map((p) => p.row))),
+          ...activeChunks.slice(waveStart + conc).flatMap((c) => c.map((p) => p.row)),
+        ];
+        await handBack(remainingRows, 1000, newlyMarkedIds);
         stopAllWaves = true;
         break;
       }

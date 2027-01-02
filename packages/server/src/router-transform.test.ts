@@ -7,7 +7,7 @@ import { applyConsentGate, effectiveScope, parseEvent } from "@archwayai/connect
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { applyDestinationTransform, decide, planBatchDeliveries } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
-import { chunkPreparedByLockCap, MARK_SENDING_MAX_LOCK_KEYS, partitionChunkGroups, withdrawalKeysForEvent } from "./worker.ts";
+import { chunkPreparedByLockCap, JS_TRIM_WHITESPACE, MARK_SENDING_MAX_LOCK_KEYS, partitionChunkGroups, withdrawalKeysForEvent } from "./worker.ts";
 
 const NOW = new Date("2026-12-23T12:00:00Z");
 
@@ -306,6 +306,14 @@ describe("router & delivery transform pipeline", () => {
     const groupEvent = makeEvent({ type: "group", event_name: "group", traits: { phone: "+1 (555) 123-4567" } });
     const groupKeys = withdrawalKeysForEvent(["iid:inst_group"], groupEvent as unknown as Record<string, unknown>);
     assert.equal(groupKeys.includes(`ph:${legacyBareHash}`), false);
+
+    // Verify JS_TRIM_WHITESPACE used in SQL ltrim() matches String.prototype.trim() across all Unicode code points.
+    const jsTrimChars: string[] = [];
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      const ch = String.fromCodePoint(cp);
+      if (ch.trim() === "") jsTrimChars.push(ch);
+    }
+    assert.equal(JS_TRIM_WHITESPACE, jsTrimChars.join(""));
   });
 
   it("short-circuits only on consent-invariant no-op predicates and defers consent-dependent predicates to the worker", () => {
