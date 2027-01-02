@@ -1,0 +1,160 @@
+# Prebuilt GHCR quickstart for Archway Connections (least-privilege PG18 roles, zero local builds):
+#   - `db-init` runs migrations + `deploy/single-host/setup-app-role.sql` from the prebuilt image,
+#     then exits 0.
+#   - `connections` (HTTP API) runs as least-privilege `connections_runtime` (`NOSUPERUSER NOBYPASSRLS`,
+#     NOT a member of `connections_worker`; cross-workspace system scope is denied at the DB layer).
+#   - `worker` (delivery & background worker) runs as `connections_worker` (`NOSUPERUSER NOBYPASSRLS`,
+#     explicitly authorized for `public.archway_is_system_scope()`).
+#   - Optional `studio` profile pulls `ghcr.io/archway-ai/archway-connections-studio`.
+#   - Optional `clickhouse` profile enables ClickHouse OSS analytics acceleration.
+#
+# Note: Pulling prebuilt images requires public or authenticated GHCR access for the selected
+# `CONNECTIONS_IMAGE_TAG` (defaults to `v0.3.0`).
+#
+# Usage:
+#   - 1-command prebuilt quickstart (generates .env secrets with mode 0600, pulls images, starts stack):
+#       ./scripts/quickstart.sh --prebuilt
+#   - Include optional Operator Studio (:4450):
+#       ./scripts/quickstart.sh --prebuilt --studio
+#   - Enable optional CDP, Unified JourneyEngine & Bell Inbox:
+#       ./scripts/quickstart.sh --prebuilt --cdp
+#   - Add optional ClickHouse OSS analytics acceleration:
+#       ./scripts/quickstart.sh --prebuilt --clickhouse
+#   - Or run Docker Compose directly with .env or exported secrets:
+#       docker compose -f docker-compose.prebuilt.yml pull
+#       docker compose -f docker-compose.prebuilt.yml up --no-build
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: connections
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-connections_dev}
+      POSTGRES_DB: connections
+    ports:
+      - "127.0.0.1:54418:5432"
+    volumes:
+      - quickstart-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U connections -d connections"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  db-init:
+    image: ghcr.io/archway-ai/archway-connections:${CONNECTIONS_IMAGE_TAG:-v0.3.0}
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "scripts/quickstart-db-init.mjs"]
+    environment:
+      DATABASE_URL: postgresql://connections:${POSTGRES_PASSWORD:-connections_dev}@postgres:5432/connections
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      CONNECTIONS_RUNTIME_PASSWORD: ${CONNECTIONS_RUNTIME_PASSWORD:-connections_runtime_dev}
+      CONNECTIONS_WORKER_PASSWORD: ${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}
+    healthcheck:
+      disable: true
+
+  connections:
+    image: ghcr.io/archway-ai/archway-connections:${CONNECTIONS_IMAGE_TAG:-v0.3.0}
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      RUN_WORKER: "0"
+      CONNECTIONS_MIGRATE: "0"
+      DATABASE_URL: postgresql://connections_runtime:${CONNECTIONS_RUNTIME_PASSWORD:-connections_runtime_dev}@postgres:5432/connections
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CRON_SECRET: ${CRON_SECRET:-}
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      CONNECTIONS_COLLECTOR_ORIGINS: ${CONNECTIONS_COLLECTOR_ORIGINS:-}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    image: ghcr.io/archway-ai/archway-connections:${CONNECTIONS_IMAGE_TAG:-v0.3.0}
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    command: ["node", "packages/server/src/worker-main.ts"]
+    environment:
+      CONNECTIONS_MIGRATE: "0"
+      WORKER_METRICS_PORT: "9464"
+      DATABASE_URL: postgresql://connections_worker:${CONNECTIONS_WORKER_PASSWORD:-connections_worker_dev}@postgres:5432/connections
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:9464/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  studio:
+    profiles: ["studio"]
+    image: ghcr.io/archway-ai/archway-connections-studio:${CONNECTIONS_IMAGE_TAG:-v0.3.0}
+    depends_on:
+      connections:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-4450}:4450"
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+      HOSTNAME: 0.0.0.0
+      PORT: "4450"
+      APP_ORIGIN: "${APP_ORIGIN:-http://127.0.0.1:${STUDIO_PORT:-4450}}"
+      CONNECTIONS_API_URL: "http://connections:8787"
+      CONNECTIONS_API_ALLOW_INSECURE_HTTP: "true"
+      CONNECTIONS_BACKEND_AUTH_MODE: "${CONNECTIONS_BACKEND_AUTH_MODE:-admin_key}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Run ./scripts/quickstart.sh or set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CONSOLE_OIDC_ISSUER: "${CONSOLE_OIDC_ISSUER:-}"
+      CONSOLE_OIDC_CLIENT_ID: "${CONSOLE_OIDC_CLIENT_ID:-}"
+      CONSOLE_OIDC_AUDIENCE: "${CONSOLE_OIDC_AUDIENCE:-}"
+      CONSOLE_OIDC_JWKS_URL: "${CONSOLE_OIDC_JWKS_URL:-}"
+      CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "${CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP:-}"
+      STUDIO_CSRF_SECRET: "${STUDIO_CSRF_SECRET:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4450/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  clickhouse:
+    profiles: ["clickhouse"]
+    image: clickhouse/clickhouse-server:26.3.62.3
+    ports:
+      - "127.0.0.1:18123:8123"
+      - "127.0.0.1:19000:9000"
+    environment:
+      CLICKHOUSE_DB: connections
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    volumes:
+      - quickstart-ch-data:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  quickstart-pg-data:
+  quickstart-ch-data:

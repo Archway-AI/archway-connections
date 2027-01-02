@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Local 1-command quickstart for Archway Connections (Postgres 18 + db-init + API + Worker).
-# Generates missing .env secrets with umask 077 (mode 0600) so compose.quickstart.yml and
-# local `pnpm start` / `pnpm worker` run without manual shell exports.
+# Generates missing .env secrets with umask 077 (mode 0600) so compose.quickstart.yml,
+# docker-compose.prebuilt.yml, and local `pnpm start` / `pnpm worker` run without manual exports.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ROOT_DIR}/.env"
@@ -23,11 +23,15 @@ Usage: ./scripts/quickstart.sh [options] [-- docker-compose-up-args...]
 
 Options:
   --init-only    Create or populate .env (mode 0600) with random secrets and exit.
+  --prebuilt     Pull and run prebuilt GHCR images via docker-compose.prebuilt.yml
+                 (requires public or authenticated GHCR image access for CONNECTIONS_IMAGE_TAG).
+  --studio       Enable the optional Operator Studio profile (requires --prebuilt).
   --cdp          Enable optional Composable CDP, JourneyEngine, and Bell Inbox (CONNECTIONS_CDP_ENABLED=1).
   --clickhouse   Enable optional ClickHouse OSS analytics profile (implies --cdp).
   -h, --help     Show this help message.
 
-Any other flags (for example `-d`, `--wait`, `--no-build`) are passed to `docker compose up --build`.
+Any other flags (for example `-d`, `--wait`, `--no-build`) are passed to `docker compose up`.
+By default, images are built locally via compose.quickstart.yml (`docker compose up --build`).
 EOF
 }
 
@@ -162,6 +166,8 @@ read_env_port() {
 }
 
 INIT_ONLY=0
+PREBUILT=0
+ENABLE_STUDIO=0
 ENABLE_CDP=0
 ENABLE_CLICKHOUSE=0
 COMPOSE_UP_ARGS=()
@@ -170,6 +176,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --init-only)
       INIT_ONLY=1
+      shift
+      ;;
+    --prebuilt)
+      PREBUILT=1
+      shift
+      ;;
+    --studio)
+      ENABLE_STUDIO=1
       shift
       ;;
     --cdp)
@@ -197,6 +211,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "${ENABLE_STUDIO}" -eq 1 && "${PREBUILT}" -ne 1 ]]; then
+  echo "quickstart: --studio is only available with --prebuilt (uses docker-compose.prebuilt.yml)" >&2
+  exit 2
+fi
+
 ensure_env_file
 
 if [[ "${INIT_ONLY}" -eq 1 ]]; then
@@ -205,11 +224,20 @@ if [[ "${INIT_ONLY}" -eq 1 ]]; then
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "quickstart: docker is required to run compose.quickstart.yml (use --init-only for local Node)" >&2
+  echo "quickstart: docker is required to run Docker Compose (use --init-only for local Node)" >&2
   exit 1
 fi
 
-COMPOSE_ARGS=(-f "${ROOT_DIR}/compose.quickstart.yml" --env-file "${ENV_FILE}")
+if [[ "${PREBUILT}" -eq 1 ]]; then
+  COMPOSE_FILE="${ROOT_DIR}/docker-compose.prebuilt.yml"
+else
+  COMPOSE_FILE="${ROOT_DIR}/compose.quickstart.yml"
+fi
+
+COMPOSE_ARGS=(-f "${COMPOSE_FILE}" --env-file "${ENV_FILE}")
+if [[ "${ENABLE_STUDIO}" -eq 1 ]]; then
+  COMPOSE_ARGS+=(--profile studio)
+fi
 if [[ "${ENABLE_CLICKHOUSE}" -eq 1 ]]; then
   export CLICKHOUSE_URL="${CLICKHOUSE_URL:-http://clickhouse:8123}"
   COMPOSE_ARGS+=(--profile clickhouse)
@@ -220,6 +248,17 @@ fi
 
 ENV_PORT="$(read_env_port)"
 EFFECTIVE_PORT="${PORT:-${ENV_PORT:-8787}}"
+
+if [[ "${PREBUILT}" -eq 1 ]]; then
+  echo "Pulling prebuilt Archway Connections images from GHCR (docker-compose.prebuilt.yml)..."
+  docker compose "${COMPOSE_ARGS[@]}" pull
+  echo "Starting Archway Connections (prebuilt) on http://127.0.0.1:${EFFECTIVE_PORT} (secrets stored in .env, mode 0600)."
+  if [[ ${#COMPOSE_UP_ARGS[@]} -gt 0 ]]; then
+    exec docker compose "${COMPOSE_ARGS[@]}" up --no-build "${COMPOSE_UP_ARGS[@]}"
+  else
+    exec docker compose "${COMPOSE_ARGS[@]}" up --no-build
+  fi
+fi
 
 echo "Starting Archway Connections on http://127.0.0.1:${EFFECTIVE_PORT} (secrets stored in .env, mode 0600)."
 if [[ ${#COMPOSE_UP_ARGS[@]} -gt 0 ]]; then
