@@ -8,7 +8,7 @@
 // A destination's cycle never waits for another destination's: `workerLoop` runs one loop per destination.
 import { randomUUID } from "node:crypto";
 import { satisfies } from "@archwayai/connections-spec";
-import type { ArchwayEvent } from "@archwayai/connections-spec";
+import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { compileTransformPipeline, MissingCredentials, makeScrubber, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -20,8 +20,9 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
-import { loadWithdrawalSnapshot, stricter, WITHDRAWN } from "./consent-withdrawal.ts";
-import { applyDestinationTransform, hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
+import { loadWithdrawalTimesSnapshot, normalizedWithdrawalKey, stricter, WITHDRAWN } from "./consent-withdrawal.ts";
+import { acquireErasureLocks, erasureGuardsForKeys } from "./lifecycle.ts";
+import { applyDestinationTransform, effectiveDeliveryScope, hasActiveEngineSource, isDeliveryConsentCapped, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
 import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
@@ -234,86 +235,144 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
   return res.rows[0]?.n ?? 0;
 }
 
+type MarkSendingItem = {
+  readonly row: Claimed;
+  readonly effectiveScope: ConsentScope;
+  readonly consentCapped: boolean;
+};
+
+type MarkSendingResult = {
+  readonly held: Set<string>;
+  readonly staleConsent: Set<string>;
+  readonly consentChanged: boolean;
+};
+
 /**
- * The last check before a request leaves: one statement that re-reads each row and, for those this worker still holds (its lease token, still in flight), writes the send-started marker.
- * Erasure, a consent withdrawal, a cancel and a re-claim after lease expiry all change the row, so a row they touched is not returned and is not sent. Because the check and the marker are one
- * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
+ * The last check before a request leaves: inside one transaction holding shared person advisory locks (matching ingest's withdrawal lock order),
+ * re-reads per-scope consent withdrawals, excludes rows whose effective consent scope or withdrawal cap changed since mapping, verifies
+ * `destinations.consent_category` and `event_filter.source_ids`, and (on live waves) writes `send_started_at` on the rows this worker still holds.
+ * Erasure, a consent withdrawal, a cancel and a re-claim after lease expiry all change the row or its withdrawal history, so a row they touched is
+ * never sent with stale consent. Because the recheck and marker happen in one transaction under shared person locks, a concurrent withdrawal or
+ * erasure either commits first (the row is excluded) or waits until `send_started_at` is recorded.
  */
 async function markSending(
   deps: Deps,
-  rows: Claimed[],
+  items: readonly MarkSendingItem[],
   now: Date,
   opts: { setSendStarted?: boolean; expectedConsentCategory: DestinationRow["consentCategory"] },
-): Promise<{ held: Set<string>; consentChanged: boolean }> {
-  if (rows.length === 0) return { held: new Set(), consentChanged: false };
-  const ids = rows.map((r) => r.id);
-  const token = rows[0]!.leaseToken;
-  const destId = rows[0]!.destinationId;
+): Promise<MarkSendingResult> {
+  if (items.length === 0) return { held: new Set(), staleConsent: new Set(), consentChanged: false };
+  const first = items[0]!.row;
+  const workspaceId = first.workspaceId;
+  const token = first.leaseToken;
+  const destId = first.destinationId;
   const nowIso = now.toISOString();
   const setSendStarted = opts.setSendStarted ?? true;
   const expectedConsent = opts.expectedConsentCategory;
-  // A source may have been disconnected or consent_category tightened after the claim. Check both in the same statement as the send marker.
-  // Shadow-fenced waves run the same lease, consent-category, and source-filter check without writing send_started_at so an interrupted shadow
-  // attempt never poisons a later real delivery as maybe_delivered.
-  const res = await retryTransient(() => deps.db.execute<{ consent_ok: boolean; ids: string[] }>(
-    setSendStarted
-      ? sql`
-        with dest_state as (
-          select
-            event_filter -> 'source_ids' as allowed,
-            (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+  const allPersonKeys = [...new Set(items.flatMap((item) => item.row.personKeys))];
+  const lockInputKeys = [...new Set(allPersonKeys.flatMap((k) => {
+    const norm = normalizedWithdrawalKey(k);
+    return norm === k ? [k] : [k, norm];
+  }))];
+  const lockKeys = lockInputKeys.length > 0 ? erasureGuardsForKeys(workspaceId, lockInputKeys).lockKeys : [];
+
+  // A source may have been disconnected, consent_category tightened, or a consent withdrawal recorded after the claim.
+  // Check all three in one transaction under shared person advisory locks before stamping send_started_at.
+  // Shadow-fenced waves run the same checks without writing send_started_at so an interrupted shadow attempt never poisons a later real delivery as maybe_delivered.
+  return retryTransient(() =>
+    deps.db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      if (lockKeys.length > 0) {
+        await acquireErasureLocks(txDb, lockKeys, { shared: true });
+      }
+      const latestWithdrawals = await loadWithdrawalTimesSnapshot(txDb, workspaceId, allPersonKeys);
+      const staleConsent = new Set<string>();
+      const eligibleIds: string[] = [];
+      for (const item of items) {
+        const latestWithdrawn = latestWithdrawals.forEvent(item.row.personKeys, item.row.occurredAt);
+        const latestScope = effectiveDeliveryScope(storedEvent(item.row.payload).consent, latestWithdrawn);
+        const latestCapped = isDeliveryConsentCapped(latestScope, latestWithdrawn);
+        if (latestScope !== item.effectiveScope || latestCapped !== item.consentCapped) {
+          staleConsent.add(item.row.id);
+        } else {
+          eligibleIds.push(item.row.id);
+        }
+      }
+      if (eligibleIds.length === 0) {
+        const destRes = await txDb.execute<{ consent_ok: boolean }>(sql`
+          select (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
           from destinations
           where id = ${destId}::uuid
-          for share
-        ),
-        marked as (
-          update deliveries
-          set send_started_at = ${nowIso}::timestamptz
-          where id = any(${sql.param(ids)}::uuid[])
-            and lease_token = ${token}::uuid
-            and status = 'in_flight'
-            and exists (
-              select 1 from dest_state ds
-              where ds.consent_ok
-                and (ds.allowed is null
-                  or ds.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id))
+          for share`);
+        const destRow = destRes.rows[0];
+        return {
+          held: new Set<string>(),
+          staleConsent,
+          consentChanged: destRow ? !destRow.consent_ok : true,
+        };
+      }
+      const res = await txDb.execute<{ consent_ok: boolean; ids: string[] }>(
+        setSendStarted
+          ? sql`
+            with dest_state as (
+              select
+                event_filter -> 'source_ids' as allowed,
+                (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+              from destinations
+              where id = ${destId}::uuid
+              for share
+            ),
+            marked as (
+              update deliveries
+              set send_started_at = ${nowIso}::timestamptz
+              where id = any(${sql.param(eligibleIds)}::uuid[])
+                and lease_token = ${token}::uuid
+                and status = 'in_flight'
+                and exists (
+                  select 1 from dest_state ds
+                  where ds.consent_ok
+                    and (ds.allowed is null
+                      or ds.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id))
+                )
+              returning id
             )
-          returning id
-        )
-        select
-          coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-          coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`
-      : sql`
-        with dest_state as (
-          select
-            event_filter -> 'source_ids' as allowed,
-            (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-          from destinations
-          where id = ${destId}::uuid
-          for share
-        ),
-        marked as (
-          select d.id
-          from deliveries d
-          where d.id = any(${sql.param(ids)}::uuid[])
-            and d.lease_token = ${token}::uuid
-            and d.status = 'in_flight'
-            and exists (
-              select 1 from dest_state ds
-              where ds.consent_ok
-                and (ds.allowed is null
-                  or ds.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id))
+            select
+              coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+              coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`
+          : sql`
+            with dest_state as (
+              select
+                event_filter -> 'source_ids' as allowed,
+                (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+              from destinations
+              where id = ${destId}::uuid
+              for share
+            ),
+            marked as (
+              select d.id
+              from deliveries d
+              where d.id = any(${sql.param(eligibleIds)}::uuid[])
+                and d.lease_token = ${token}::uuid
+                and d.status = 'in_flight'
+                and exists (
+                  select 1 from dest_state ds
+                  where ds.consent_ok
+                    and (ds.allowed is null
+                      or ds.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id))
+                )
             )
-        )
-        select
-          coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-          coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`,
-  ));
-  const row = res.rows[0];
-  return {
-    held: new Set(row?.ids ?? []),
-    consentChanged: row ? !row.consent_ok : true,
-  };
+            select
+              coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+              coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`,
+      );
+      const row = res.rows[0];
+      return {
+        held: new Set(row?.ids ?? []),
+        staleConsent,
+        consentChanged: row ? !row.consent_ok : true,
+      };
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -697,7 +756,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 
   // Map every claimed row and retain each row's raw personal values so each outbound HTTP chunk builds a tightly scoped scrubber (credentials + that chunk's rows only).
   const credValues = Object.values(credentials);
-  type Prepared = { row: Claimed; mapped: MappedItem; pii: (string | undefined)[] };
+  type Prepared = { row: Claimed; mapped: MappedItem; pii: (string | undefined)[]; effectiveScope: ConsentScope; consentCapped: boolean };
   const prepared: Prepared[] = [];
   const early: Fin[] = [];
   const now0 = nowFn();
@@ -709,11 +768,13 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   });
   let hasActiveEngine: boolean | undefined;
   try {
-    const withdrawals = await loadWithdrawalSnapshot(deps, dest.workspaceId, rows.flatMap((r) => r.personKeys));
+    const withdrawals = await loadWithdrawalTimesSnapshot(deps.db, dest.workspaceId, rows.flatMap((r) => r.personKeys));
     for (const row of rows) {
       const rawEvent = storedEvent(row.payload);
       const originalName = rawEvent.event_name;
       const withdrawn = withdrawals.forEvent(row.personKeys, row.occurredAt);
+      const effectiveScope = effectiveDeliveryScope(rawEvent.consent, withdrawn);
+      const consentCapped = isDeliveryConsentCapped(effectiveScope, withdrawn);
       if (withdrawn && !satisfies(withdrawn, category)) {
         if (row.sendStartedAt) {
           early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before consent block; not sent again"));
@@ -805,7 +866,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
       // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
       if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
-      prepared.push({ row, mapped: item, pii });
+      prepared.push({ row, mapped: item, pii, effectiveScope, consentCapped });
     }
   } finally {
     await transformPipeline?.dispose();
@@ -850,9 +911,9 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       break;
     }
     const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
-    const waveRows = waveChunks.flatMap((c) => c.map((p) => p.row));
-    // One markSending statement for the whole wave. Shadow-fenced waves verify lease, consent_category, and source filter without marking a live send.
-    const { held, consentChanged } = await markSending(deps, waveRows, nowFn(), {
+    const waveItems = waveChunks.flatMap((c) => c);
+    // One markSending transaction for the whole wave. Shadow-fenced waves verify withdrawals, lease, consent_category, and source filter without marking a live send.
+    const { held, staleConsent, consentChanged } = await markSending(deps, waveItems, nowFn(), {
       setSendStarted: !fenced,
       expectedConsentCategory: dest.consentCategory,
     });
@@ -860,18 +921,24 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       await handBack(activeChunks.slice(waveStart).flatMap((c) => c.map((p) => p.row)), 0);
       break;
     }
+    const waveStaleConsent: Claimed[] = [];
     const waveDisconnected: Fin[] = [];
     const readyChunks: Prepared[][] = [];
     for (const planned of waveChunks) {
       const chunk = planned.filter((c) => held.has(c.row.id));
       if (chunk.length !== planned.length) {
         for (const { row } of planned) {
-          if (!held.has(row.id)) {
+          if (staleConsent.has(row.id)) {
+            waveStaleConsent.push(row);
+          } else if (!held.has(row.id)) {
             waveDisconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
           }
         }
       }
       if (chunk.length > 0) readyChunks.push(chunk);
+    }
+    if (waveStaleConsent.length > 0) {
+      await handBack(waveStaleConsent, 0);
     }
 
     const waveResults = await Promise.all(readyChunks.map(async (chunk) => {

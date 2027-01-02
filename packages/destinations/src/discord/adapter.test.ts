@@ -108,6 +108,9 @@ describe("discord incoming webhook destination", () => {
       event_name: "lead_created",
       properties: {
         email: "prop-private@example.com",
+        customer_email: "customer-private@example.com",
+        email_address: "addr-private@example.com",
+        notes: "Reach out to inline-private@example.com ASAP",
         company: "@everyone & @here <@12345> <#98765> <&555>",
       },
     });
@@ -115,7 +118,7 @@ describe("discord incoming webhook destination", () => {
     const cfgDefault = discordConfig.parse({
       titlePrefix: "[@everyone]",
       username: "Bot <@123>",
-      includeProperties: ["email", "company"],
+      includeProperties: ["email", "customer_email", "email_address", "notes", "company"],
     });
     const m1 = discordAdapter.map(ev, { config: cfgDefault, testMode: false, now: NOW });
     assert.equal(m1.kind, "item");
@@ -124,19 +127,24 @@ describe("discord incoming webhook destination", () => {
     const serialized1 = JSON.stringify(payload1);
     assert.equal(serialized1.includes("private@example.com"), false);
     assert.equal(serialized1.includes("prop-private@example.com"), false);
+    assert.equal(serialized1.includes("customer-private@example.com"), false);
+    assert.equal(serialized1.includes("addr-private@example.com"), false);
+    assert.equal(serialized1.includes("inline-private@example.com"), false);
     assert.equal(serialized1.includes("@everyone"), false);
     assert.equal(serialized1.includes("@here"), false);
     assert.equal(serialized1.includes("<@"), false);
     assert.equal(serialized1.includes("<#"), false);
     assert.equal(serialized1.includes("<&"), false);
 
-    const cfgEmail = discordConfig.parse({ includeUserEmail: true, includeProperties: ["email"] });
+    const cfgEmail = discordConfig.parse({ includeUserEmail: true, includeProperties: ["email", "customer_email", "notes"] });
     const m2 = discordAdapter.map(ev, { config: cfgEmail, testMode: false, now: NOW });
     assert.equal(m2.kind, "item");
     assert.deepEqual(m1.matchInputs, ["uid"]);
     assert.deepEqual(m2.matchInputs, ["uid", "em"]);
     assert.ok(JSON.stringify(m2.item).includes("private@example.com"));
     assert.ok(JSON.stringify(m2.item).includes("prop-private@example.com"));
+    assert.ok(JSON.stringify(m2.item).includes("customer-private@example.com"));
+    assert.ok(JSON.stringify(m2.item).includes("inline-private@example.com"));
   });
 
   it("enforces embed limits (title <= 256, field value <= 1024 UTF-16 units including emoji, max 12 fields) and marks items non-idempotent", () => {

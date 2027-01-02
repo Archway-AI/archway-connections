@@ -87,6 +87,40 @@ export type DestinationTransformOutcome =
 
 const CONSENT_SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 
+/** Lowers an event's delivery-only consent block so downstream adapters (webhooks, GA4) never see stale marketing grants after a withdrawal. */
+export function capConsentForDelivery(consent: ArchwayEvent["consent"], scope: ConsentScope): ArchwayEvent["consent"] {
+  if (scope === "marketing") return consent;
+  if (scope === "analytics") {
+    return {
+      ...consent,
+      scope: "analytics",
+      ad_storage: "denied",
+      ad_user_data: "denied",
+      ad_personalization: "denied",
+    };
+  }
+  const purpose = scope === "denied" ? "denied" : "unknown";
+  return {
+    ...consent,
+    scope,
+    analytics_storage: consent.analytics_storage === "denied" ? "denied" : purpose,
+    ad_storage: consent.ad_storage === "denied" ? "denied" : purpose,
+    ad_user_data: consent.ad_user_data === "denied" ? "denied" : purpose,
+    ad_personalization: consent.ad_personalization === "denied" ? "denied" : purpose,
+  };
+}
+
+/** Resolves the strictest effective consent scope and whether a covering withdrawal caps ad purposes. */
+export function effectiveDeliveryScope(consent: ArchwayEvent["consent"], withdrawn?: ConsentScope | null): ConsentScope {
+  const stated = effectiveScope(consent);
+  return withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[stated] ? withdrawn : stated;
+}
+
+/** True when a covering withdrawal lowers or caps the delivery consent block below marketing. */
+export function isDeliveryConsentCapped(scope: ConsentScope, withdrawn?: ConsentScope | null): boolean {
+  return Boolean(withdrawn && scope !== "marketing" && CONSENT_SCOPE_RANK[withdrawn] <= CONSENT_SCOPE_RANK[scope]);
+}
+
 /**
  * Runs a destination's post-consent transform pipeline after gating, enforces immutability of all
  * protected envelope fields (consent, identity, traits, context/click_ids, event_id, tenant_id, source),
@@ -98,9 +132,11 @@ export async function applyDestinationTransform(
   category?: ConsentCategory,
   withdrawn?: ConsentScope | null,
 ): Promise<DestinationTransformOutcome> {
-  const statedScope = effectiveScope(rawEvent.consent);
-  const scope: ConsentScope = withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[statedScope] ? withdrawn : statedScope;
-  const gated = applyConsentGate(rawEvent, scope);
+  const scope = effectiveDeliveryScope(rawEvent.consent, withdrawn);
+  const deliveryInput: ArchwayEvent = isDeliveryConsentCapped(scope, withdrawn)
+    ? { ...rawEvent, consent: capConsentForDelivery(rawEvent.consent, scope) }
+    : rawEvent;
+  const gated = applyConsentGate(deliveryInput, scope);
   if (category && !satisfies(scope, category)) {
     return { kind: "blocked_consent", category, scope };
   }
@@ -117,8 +153,7 @@ export async function applyDestinationTransform(
     properties: transformed.event.properties,
   };
   const regated = applyConsentGate(protectedEvent, scope);
-  const regatedStated = effectiveScope(regated.consent);
-  const regatedScope: ConsentScope = withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[regatedStated] ? withdrawn : regatedStated;
+  const regatedScope = effectiveDeliveryScope(regated.consent, withdrawn);
   if (category && !satisfies(regatedScope, category)) {
     return { kind: "blocked_consent", category, scope: regatedScope };
   }

@@ -457,4 +457,208 @@ describe("live router & worker transform pipeline + discord destination", () => 
       .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_midcycle_tighten_1")));
     assert.equal(afterBlock?.status, "blocked_consent");
   });
+
+  it("uses per-scope withdrawal timestamps from consent_withdrawal_times and caps delivered consent to analytics", async (ctx) => {
+    const app = await createTestApp({
+      adapters: { webhook: webhookAdapter },
+      credentials: fixtureCredentials({
+        CONNECTIONS_TSWS_WEBHOOK_SIGNING_SECRET: "whsec_ts_test_secret_123456",
+      }),
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
+
+    const ws = await seedWorkspace(app, { slug: "tsws", scope: "marketing" });
+    const destRes = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Per-Scope Hook",
+        enabled: true,
+        credential_ref: "tsws",
+        config: { url: "https://hooks.example.com/per-scope", mode: "single" },
+      },
+    });
+    assert.equal(destRes.status, 201, destRes.text);
+
+    // 10:00 denial, followed by an 11:00 marketing event (after the denial), followed by a 12:00 reduction to analytics.
+    // The 10:00 denial does NOT cover the 11:00 event; only the 12:00 analytics withdrawal does.
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_deny_1000",
+            type: "consent",
+            event_name: "consent_updated",
+            occurred_at: "2026-12-23T10:00:00Z",
+            identity: { instance_id: "iid_ts_1", user_id: "usr_ts_1" },
+            consent: { scope: "denied" },
+          },
+        ],
+      },
+    });
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_marketing_1100",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:00:00Z",
+            identity: { instance_id: "iid_ts_1", user_id: "usr_ts_1" },
+            context: { click_ids: { gclid: "gclid_must_be_stripped", ga: "GA1.1.7.8" } },
+            consent: {
+              scope: "marketing",
+              analytics_storage: "granted",
+              ad_storage: "granted",
+              ad_user_data: "granted",
+              ad_personalization: "granted",
+            },
+          },
+        ],
+      },
+    });
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_analytics_1200",
+            type: "consent",
+            event_name: "consent_updated",
+            occurred_at: "2026-12-23T11:55:00Z",
+            identity: { instance_id: "iid_ts_1", user_id: "usr_ts_1" },
+            consent: { scope: "analytics" },
+          },
+        ],
+      },
+    });
+
+    const r = await runWorkerOnce(app.deps);
+    assert.ok(r.delivered >= 1);
+    const req = app.vendor.requests
+      .map((entry) => JSON.parse(entry.body) as { consent_scope: string; event: { event_id: string; context: { click_ids: Record<string, unknown> } } })
+      .find((entry) => entry.event.event_id === "evt_marketing_1100");
+    assert.ok(req, "11:00 event must still be delivered to analytics destination under 12:00 analytics withdrawal");
+    assert.equal(req.consent_scope, "analytics");
+    assert.deepEqual(req.event.context.click_ids, { ga: "GA1.1.7.8" });
+  });
+
+  it("rechecks withdrawals under shared person locks in markSending and hands back stale-consent rows without sending", async (ctx) => {
+    const app = await createTestApp({
+      adapters: { webhook: webhookAdapter },
+      credentials: fixtureCredentials({
+        CONNECTIONS_WDRACE_WEBHOOK_SIGNING_SECRET: "whsec_wdrace_test_secret_123456",
+      }),
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
+
+    const ws = await seedWorkspace(app, { slug: "wdrace", scope: "marketing" });
+    const destRes = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Withdrawal Race Hook",
+        enabled: true,
+        credential_ref: "wdrace",
+        config: { url: "https://hooks.example.com/wdrace", mode: "single" },
+      },
+    });
+    assert.equal(destRes.status, 201, destRes.text);
+
+    // Queue two events in one cycle (defaultConcurrency = 1, single mode -> Wave 0 then Wave 1, both mapped before Wave 0 sends).
+    const ingestRes = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_wdrace_wave0",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:50:00Z",
+            identity: { instance_id: "iid_wave0" },
+            consent: { scope: "marketing" },
+          },
+          {
+            event_id: "evt_wdrace_wave1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:51:00Z",
+            identity: { instance_id: "iid_wdrace_1", user_id: "usr_wdrace_1" },
+            context: { click_ids: { gclid: "gclid_stale_race", ga: "GA1.1.5.5" } },
+            consent: {
+              scope: "marketing",
+              analytics_storage: "granted",
+              ad_storage: "granted",
+              ad_user_data: "granted",
+              ad_personalization: "granted",
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(ingestRes.status, 202, ingestRes.text);
+    // Guarantee Wave 0 claims strictly ahead of Wave 1 regardless of random UUID order.
+    await app.db
+      .update(deliveries)
+      .set({ nextAttemptAt: new Date(NOW.getTime() - 1000) })
+      .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_wdrace_wave0")));
+
+    // While Wave 0 is in flight (after both rows were mapped with marketing consent and before Wave 1 calls markSending),
+    // record a marketing -> analytics withdrawal for Wave 1's person.
+    let withdrew = false;
+    const baseFetch = app.deps.fetch;
+    const racingDeps = {
+      ...app.deps,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await baseFetch(input, init);
+        if (!withdrew) {
+          withdrew = true;
+          const wd = await app.call("POST", "/v1/b", {
+            key: ws.writeKey,
+            body: {
+              events: [
+                {
+                  event_id: "evt_wdrace_withdraw",
+                  type: "consent",
+                  event_name: "consent_updated",
+                  occurred_at: "2026-12-23T11:55:00Z",
+                  identity: { instance_id: "iid_wdrace_1", user_id: "usr_wdrace_1" },
+                  consent: { scope: "analytics" },
+                },
+              ],
+            },
+          });
+          assert.equal(wd.status, 202, wd.text);
+        }
+        return res;
+      }) as typeof fetch,
+    };
+
+    // Wave 0 delivers; Wave 1's markSending detects the stale consent, hands the row back without stamping send_started_at, and sends nothing for Wave 1.
+    const r1 = await runWorkerOnce(racingDeps, { limit: 2, defaultConcurrency: 1 });
+    assert.equal(r1.delivered, 1);
+    assert.equal(r1.deferred, 1);
+    const wave1ReqsAfterCycle1 = app.vendor.requests.filter((entry) => entry.body.includes("evt_wdrace_wave1"));
+    assert.equal(wave1ReqsAfterCycle1.length, 0);
+
+    const [afterHandBack] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_wdrace_wave1")));
+    assert.equal(afterHandBack?.status, "pending");
+    assert.equal(afterHandBack?.sendStartedAt, null);
+
+    // Next cycle re-evaluates Wave 1 under the analytics withdrawal, caps consent_scope to analytics, strips gclid, and delivers safely.
+    const r2 = await runWorkerOnce(app.deps);
+    assert.ok(r2.delivered >= 1);
+    const wave1Body = app.vendor.requests
+      .map((entry) => JSON.parse(entry.body) as { consent_scope: string; event: { event_id: string; context: { click_ids: Record<string, unknown> } } })
+      .find((entry) => entry.event.event_id === "evt_wdrace_wave1");
+    assert.ok(wave1Body);
+    assert.equal(wave1Body.consent_scope, "analytics");
+    assert.deepEqual(wave1Body.event.context.click_ids, { ga: "GA1.1.5.5" });
+  });
 });

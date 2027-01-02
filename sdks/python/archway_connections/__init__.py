@@ -662,5 +662,12 @@ class ArchwayClient:
             self.shutdown()
         except BaseException as shutdown_exc:
             if exc_val is not None:
-                exc_val.add_note(f'ArchwayClient.shutdown() failed during exception exit: {shutdown_exc!r}')
+                try:
+                    detail = repr(shutdown_exc)
+                except BaseException:
+                    detail = type(shutdown_exc).__name__
+                try:
+                    exc_val.add_note(f'ArchwayClient.shutdown() failed during exception exit: {detail}')
+                except BaseException:
+                    pass
         return False

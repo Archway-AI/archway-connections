@@ -171,6 +171,31 @@ function makeEmbedField(
   };
 }
 
+function isEmailPropertyKey(rawKey: string): boolean {
+  const normalized = rawKey
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!normalized) return false;
+  if (normalized === "email" || normalized === "e_mail" || normalized.includes("e_mail")) return true;
+  return normalized.split("_").some((part) => part === "email" || part === "emails");
+}
+
+const EMAIL_LOCAL_TAIL_RE = /[A-Za-z0-9._%+-]+$/;
+const EMAIL_DOMAIN_HEAD_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}(?:$|[^A-Za-z0-9-])/;
+
+function containsEmailAddress(value: string): boolean {
+  if (!value.includes("@")) return false;
+  const parts = value.split("@");
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (EMAIL_LOCAL_TAIL_RE.test(parts[i]!) && EMAIL_DOMAIN_HEAD_RE.test(parts[i + 1]!)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function formatScalarRaw(value: unknown): string | undefined {
   if (value === null || value === undefined) return undefined;
   if (typeof value === "string") return value.trim() ? value.trim() : undefined;
@@ -281,12 +306,12 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
 
         for (const key of config.includeProperties ?? []) {
           if (rawFields.length >= MAX_DISCORD_EMBED_FIELDS) break;
-          if (!config.includeUserEmail && key.toLowerCase() === "email") continue;
+          if (!config.includeUserEmail && isEmailPropertyKey(key)) continue;
           if (!Object.hasOwn(props, key)) continue;
           const val = formatScalarRaw(props[key]);
-          if (val !== undefined) {
-            rawFields.push({ label: key, value: val, inline: false });
-          }
+          if (val === undefined) continue;
+          if (!config.includeUserEmail && containsEmailAddress(val)) continue;
+          rawFields.push({ label: key, value: val, inline: false });
         }
 
         const fields: Array<{ name: string; value: string; inline?: boolean }> = [];

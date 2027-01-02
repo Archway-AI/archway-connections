@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import { ADAPTERS, discordAdapter, webhookAdapter } from "@archwayai/connections-destinations";
+import { ADAPTERS, discordAdapter, ga4Adapter, webhookAdapter } from "@archwayai/connections-destinations";
 import { compileTransformPipeline } from "@archwayai/connections-sdk";
 import { applyConsentGate, parseEvent } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
@@ -177,6 +177,45 @@ describe("router & delivery transform pipeline", () => {
         assert.deepEqual(analyticsGpc.event.context.click_ids, { ga: "GA1.1.123.456" });
         assert.equal(analyticsGpc.event.context.page_url?.includes("gclid"), false);
         assert.equal(analyticsGpc.event.consent.gpc, true);
+      }
+
+      // 3. Withdrawal from marketing -> analytics lowers the delivery-only consent block and ad purposes for both webhook and GA4.
+      const optedInMarketingEvent = makeEvent({
+        event_name: "sign_up",
+        consent: {
+          scope: "marketing",
+          analytics_storage: "granted",
+          ad_storage: "granted",
+          ad_user_data: "granted",
+          ad_personalization: "granted",
+        },
+      });
+      const withdrawnAnalytics = await applyDestinationTransform(optedInMarketingEvent, undefined, "analytics", "analytics");
+      assert.equal(withdrawnAnalytics.kind, "keep");
+      if (withdrawnAnalytics.kind === "keep") {
+        assert.equal(withdrawnAnalytics.event.consent.scope, "analytics");
+        assert.equal(withdrawnAnalytics.event.consent.ad_storage, "denied");
+        assert.equal(withdrawnAnalytics.event.consent.ad_user_data, "denied");
+        assert.equal(withdrawnAnalytics.event.consent.ad_personalization, "denied");
+        assert.deepEqual(withdrawnAnalytics.event.context.click_ids, { ga: "GA1.1.123.456" });
+
+        const webhookMapped = webhookAdapter.map(withdrawnAnalytics.event, {
+          config: webhookAdapter.configSchema.parse({ url: "https://hooks.example.com/events" }),
+          testMode: false,
+          now: NOW,
+        });
+        assert.equal(webhookMapped.kind, "item");
+        assert.equal((webhookMapped.item as { consent_scope: string }).consent_scope, "analytics");
+
+        const ga4Mapped = ga4Adapter.map(withdrawnAnalytics.event, {
+          config: ga4Adapter.configSchema.parse({ measurementId: "G-TEST1234", includeUserData: true }),
+          testMode: false,
+          now: NOW,
+        });
+        assert.equal(ga4Mapped.kind, "item");
+        const ga4Req = (ga4Mapped.item as { request: { consent?: Record<string, string>; user_data?: unknown } }).request;
+        assert.deepEqual(ga4Req.consent, { ad_user_data: "DENIED", ad_personalization: "DENIED" });
+        assert.equal(ga4Req.user_data, undefined);
       }
     } finally {
       await piiPipeline.dispose();

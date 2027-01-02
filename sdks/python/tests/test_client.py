@@ -706,6 +706,21 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue(
                 any('KeyboardInterrupt' in note for note in getattr(kb_ctx.exception, '__notes__', ())),
             )
+
+            # Broken shutdown exception __repr__ or __notes__ = None must never mask the active exception.
+            class BadReprError(RuntimeError):
+                def __repr__(self) -> str:
+                    raise RuntimeError('repr exploded')
+
+            with self.assertRaises(BoomError) as notes_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as bad_client:
+                    def bad_repr_shutdown():
+                        raise BadReprError('cleanup failed')
+                    bad_client.shutdown = bad_repr_shutdown
+                    err = BoomError('body error survives broken notes')
+                    err.__notes__ = None  # type: ignore[assignment]
+                    raise err
+            self.assertEqual(str(notes_ctx.exception), 'body error survives broken notes')
         finally:
             server.shutdown()
             server.server_close()
