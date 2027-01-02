@@ -63,3 +63,22 @@ it("only resumes mixed syncs with capacity left after the urgent phase", async (
     "part normal 17", "regular normal 20",
   ]);
 });
+
+it("reports which phase failed without a diagnostic failure interrupting other work", async () => {
+  const failures: string[] = [];
+  const visits: string[] = [];
+  const failed = await runCohortBatch([
+    { workspace_id: "one", id: "both", priority: "urgent", has_normal: true },
+    { workspace_id: "one", id: "later", priority: "normal" },
+  ], async ({ id, priority }, budget) => {
+    visits.push(id);
+    if (id === "both" && priority === "normal") throw new Error("offline");
+    return { remaining: budget - 1 };
+  }, ({ id, priority }) => {
+    failures.push(id + " " + priority);
+    throw new Error("log sink offline");
+  });
+  assert.equal(failed, 1);
+  assert.deepEqual(failures, ["both normal"]);
+  assert.deepEqual(visits, ["both", "both", "later"]);
+});

@@ -5,6 +5,7 @@ export const MAX_SYNC_BATCHES = 20;
 export async function runCohortBatch(
   rows: readonly ScheduledSync[],
   run: (sync: ScheduledSync, budget: number) => Promise<{ remaining: number } | void>,
+  onFailure?: (sync: ScheduledSync, cause: unknown) => void,
 ) {
   const remaining = new Map<ScheduledSync, number>();
   let failed = 0;
@@ -24,8 +25,13 @@ export async function runCohortBatch(
           if (priority === "urgent" && sync.has_normal && result && result.remaining > 0) {
             remaining.set(sync, result.remaining);
           }
-        } catch {
+        } catch (cause) {
           failed++;
+          try {
+            onFailure?.({ ...sync, priority }, cause);
+          } catch {
+            // A failed log sink must not interrupt unrelated withdrawals.
+          }
         } finally {
           busy.delete(sync.workspace_id);
         }

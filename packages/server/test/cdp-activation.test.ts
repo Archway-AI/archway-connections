@@ -418,6 +418,92 @@ it("finishes selected withdrawals before regular additions from the same syncs",
   assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
 });
 
+async function deliveredMember(ctx: TestContext) {
+  const f = await fixture(ctx);
+  const member = await f.profile("original@example.test");
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  const lastSynced = async () => {
+    const result = await f.pool.query<{ last_synced_at: Date }>("SELECT last_synced_at FROM cdp_audience_syncs WHERE id=$1", [f.sync]);
+    return result.rows[0]!.last_synced_at.getTime();
+  };
+  const withdraw = async () => {
+    const consent = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed" });
+    assert.equal(consent.status, 201, consent.text);
+  };
+  const actions = () => f.calls.map(call => JSON.parse(call.body).action);
+  const cron = () => runDueCohortSyncs(f.t.deps);
+  return { f, lastSynced, initial: await lastSynced(), withdraw, actions, cron };
+}
+
+it("keeps the interval available for normal delivery after an urgent withdrawal at the due time", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  f.tick();
+  await withdraw();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove"]);
+  assert.equal(await lastSynced(), initial);
+
+  await f.profile("second@example.test");
+  await f.materialize();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+  assert.equal(await lastSynced(), initial + 3_600_000);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("retries an addition with the same key after a withdrawal without sending a new addition early", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  await f.profile("retry@example.test");
+  await f.materialize();
+  f.fail(true);
+  assert.equal((await f.run()).pending, 1);
+  f.fail(false);
+  const retryKey = f.calls[1]!.key;
+  assert.ok(retryKey && retryKey !== "undefined");
+
+  f.tick(1);
+  await f.profile("notdue@example.test");
+  await f.materialize();
+  await withdraw();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "add", "remove", "add"]);
+  assert.equal(f.calls[3]!.key, retryKey);
+  assert.equal(await lastSynced(), initial);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+
+  f.tick(59);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "add", "remove", "add", "add"]);
+  assert.notEqual(f.calls[4]!.key, retryKey);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("leaves a locked sync unchanged and delivers its withdrawal before its addition after unlock", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  await f.profile("pending@example.test");
+  await f.materialize();
+  await withdraw();
+  f.tick();
+  const rows = await f.rows();
+  const client = await f.pool.connect();
+  try {
+    await client.query("BEGIN");
+    const held = await client.query("SELECT id FROM cdp_audience_syncs WHERE id=$1 FOR UPDATE", [f.sync]);
+    assert.equal(held.rowCount, 1);
+    assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+    assert.deepEqual(actions(), ["add"]);
+    assert.deepEqual(await f.rows(), rows);
+    assert.equal(await lastSynced(), initial);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
 it("keeps one workspace serial while a second delivers past a stalled withdrawal", async ctx => {
   const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
   f.tick();

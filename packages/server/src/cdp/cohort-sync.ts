@@ -11,6 +11,7 @@ import { z } from "zod";
 import { currentRlsScope, rlsScopeSql, runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
+import { errorFacts } from "../safe-error.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
 import {
   destinationTypes, emailOnlyDestinations, klaviyoProfileId, readKlaviyoList, sendCohortBatch, validateCohortDestination, validCohortMember,
@@ -541,6 +542,11 @@ export async function runDueCohortSyncs(deps: Deps) {
   const failed = await runCohortBatch(due.rows, async (sync, budget) => {
     const trigger = sync.priority === "urgent" ? "urgent" : "cron";
     return (await drainCohortSync(deps, sync.workspace_id, sync.id, trigger, budget)) ?? undefined;
+  }, (sync, cause) => {
+    deps.log?.({
+      level: "warn", msg: "scheduled cohort sync failed", workspace_id: sync.workspace_id,
+      sync_id: sync.id, phase: sync.priority, ...errorFacts(cause),
+    });
   });
   const result = { attempted: due.rows.length, failed };
   if (!due.invalidCount) return result;
