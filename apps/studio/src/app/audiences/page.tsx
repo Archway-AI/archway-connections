@@ -124,7 +124,11 @@ function WorkspaceAudiences() {
     );
   }
 
-  const outbox = syncs.loading || syncs.error ? null : syncs.data?.outbox;
+  // An explicit empty sync result supersedes the catalog. A failed sync
+  // request can fall back to the catalog only after every group page arrived.
+  const currentCatalog = loading || error ? null : data;
+  const deliveryNames = currentCatalog ? groups.names : null;
+  const outbox = syncs.loading ? null : syncs.error ? currentCatalog?.cohort_outbox : syncs.data?.outbox;
   const lists = data?.lists ?? [];
   const groupNames = groups.names;
   const listNames = catalogLabels(lists, list => list.list_id);
@@ -328,7 +332,7 @@ function WorkspaceAudiences() {
             </p>)}
           </Disclosure>
         )}
-        {syncs.error && !data?.journeysUnavailable && (
+        {syncs.error && !outbox && !loading && !data?.journeysUnavailable && (
           <ErrorAlert message="Could not load delivery totals. Refresh to try again." />
         )}
         {outbox && !data?.journeysUnavailable && (
@@ -345,7 +349,7 @@ function WorkspaceAudiences() {
               rowId={(entry) => entry.id}
               columns={[
                 { id: "action", label: "Recent group membership changes", phone: "primary", cell: (row) => row.action === "add" ? "Added 1 person" : row.action === "remove" ? "Removed 1 person" : row.action },
-                { id: "group", label: "Group", phone: "secondary", cell: (row) => groupNames.get(row.audience_id) ?? "Unknown group" },
+                { id: "group", label: "Group", phone: "secondary", cell: (row) => deliveryNames?.get(row.audience_id) ?? "Unknown group" },
                 { id: "status", label: "Status", phone: "state", cell: (row) => <StatusPill status={row.status} label={row.status === "delivered" ? "Accepted" : undefined} /> },
                 { id: "attempts", label: "Tries", align: "right", cell: (row) => formatCount(row.attempts) },
                 { id: "error", label: "Last error", phone: "extra", cell: (row) => <span className="break-words">{row.last_error ?? "—"}</span> },

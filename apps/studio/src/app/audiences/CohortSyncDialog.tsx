@@ -86,11 +86,18 @@ interface Props {
   readonly onSaved: () => void;
 }
 
+type GroupSelection = {
+  id: string;
+  label: string;
+  revision: string | undefined;
+  invalidated?: true;
+};
+
 export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onSaved }: Props) {
   const action = useAction();
   const [name, setName] = useState(sync?.name ?? "");
   const [groupQuery, setGroupQuery] = useState("");
-  const [selection, setSelection] = useState<{ id: string; label: string; revision: string | undefined } | null>(null);
+  const [selection, setSelection] = useState<GroupSelection | null>(null);
   const audienceId = sync?.audience_id ?? selection?.id ?? "";
   const [destinationType, setDestinationType] = useState(sync?.destination_type ?? "");
   const [config, setConfig] = useState<Readonly<Record<string, string>>>({});
@@ -105,12 +112,21 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
   const edit = mode === "edit";
   const audienceName = groups.names.get(audienceId);
   const query = groupQuery.trim().toLowerCase();
-  const choices = useMemo(() => Array.from(groups.names).filter(([, label]) =>
-    label.toLowerCase().includes(query)), [groups.names, query]);
+  const choices = useMemo(() => {
+    if (!query) return groups.names;
+    const matches = new Map<string, string>();
+    for (const [id, label] of groups.names) {
+      if (groups.searchNames.get(id)?.includes(query) || label.toLowerCase().includes(query)) matches.set(id, label);
+    }
+    return matches;
+  }, [groups.names, groups.searchNames, query]);
   const changed = !!selection && (selection.label !== audienceName || selection.revision !== groups.revisions.get(audienceId));
-  const invalidGroup = !edit && !!selection && (
-    changed || !audienceName || groups.blocked.has(audienceId) || !audienceName.toLowerCase().includes(query)
-  );
+  const unavailable = !audienceName || groups.blocked.has(audienceId);
+  const invalidGroup = !edit && !!selection && (selection.invalidated || changed || unavailable || !choices.has(audienceId));
+  // A later refresh or a broader search must never reselect a discarded choice.
+  useLayoutEffect(() => {
+    if (invalidGroup && selection && !selection.invalidated) setSelection({ ...selection, invalidated: true });
+  }, [invalidGroup, selection]);
   const blocked = !edit && (!syncGroupsReady(groups) || invalidGroup);
 
   const submit = async () => {
@@ -242,18 +258,14 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
         ) : (
           <div className="grid gap-3">
             <Field label="Group" htmlFor="sync-audience" error={invalidGroup
-              ? changed && audienceName && !groups.blocked.has(audienceId)
-                ? "This group changed. Check the new details and select it again."
-                : "Choose another group. This one is no longer available for syncing."
+              ? unavailable ? "Choose another group. This one is no longer available for syncing."
+                : changed ? "This group changed. Check the new details and select it again."
+                : "Select a group again to continue."
               : issues["audience_id"]}>
               {(groups.names.size > 20 || groups.loadMore || groupQuery) && (
                 <Input type="search" disabled={groups.status !== "ready"} aria-label="Search loaded groups" placeholder="Search loaded groups"
                   value={groupQuery}
-                  onChange={event => {
-                    const value = event.target.value;
-                    setGroupQuery(value);
-                    if (!audienceName?.toLowerCase().includes(value.trim().toLowerCase())) setSelection(null);
-                  }}
+                  onChange={event => setGroupQuery(event.target.value)}
                   onKeyDown={event => {
                     if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                       event.preventDefault();
@@ -272,14 +284,14 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
                 }}
               >
                 <option value="">Choose a group…</option>
-                {choices.map(([id, label]) => (
+                {Array.from(choices, ([id, label]) => (
                   <option key={id} value={id} disabled={groups.blocked.has(id)}>
                     {label}{groups.blocked.has(id) ? ` (${groups.blocked.get(id)})` : ""}
                   </option>
                 ))}
               </NativeSelect>
               {query && <p role="status" className="text-sm text-ds-muted">
-                {choices.length ? `${formatCount(choices.length)} ${choices.length === 1 ? "match" : "matches"}`
+                {choices.size ? `${formatCount(choices.size)} ${choices.size === 1 ? "match" : "matches"}`
                   : groups.loadMore ? "No matches in the groups loaded so far." : "No matching groups."}
               </p>}
               <GroupPages groups={groups} needed picker />

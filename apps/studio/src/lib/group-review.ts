@@ -110,14 +110,16 @@ export function catalogLabels<T extends { name: string }>(rows: readonly T[], id
 export function syncGroupChoices(groups: readonly AudienceRecord[]) {
   const collisions = ambiguousNames(groups);
   const names = catalogLabels(groups, group => group.audience_id, collisions);
+  const searchNames = new Map<string, string>();
   const revisions = new Map<string, string>();
   const blocked = new Map<string, "similar name" | "needs rebuild">();
   for (const group of groups) {
+    searchNames.set(group.audience_id, group.name.toLowerCase());
     revisions.set(group.audience_id, group.revision ?? group.updated_at);
     if (!group.graph_usable) blocked.set(group.audience_id, "needs rebuild");
     else if (!groupActionId(group) || collisions.has(group.name)) blocked.set(group.audience_id, "similar name");
   }
-  return { names, blocked, revisions };
+  return { names, searchNames, blocked, revisions };
 }
 
 export function eventRuleLabel(rule: Extract<Rule, { kind: "event" }>): string {
