@@ -150,11 +150,9 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
     } catch (err) {
       const conflict = !sync.enabled && err instanceof StudioWriteError && err.status === 409;
       if (conflict) refresh();
-      const message = conflict && err.code === "sync_not_paused"
-        ? "This sync has resumed. Check its current status before running it."
-        : conflict && err.code === "sync_busy"
-          ? "This sync is busy. Wait for the current run to finish, then try again."
-          : `${sync.enabled ? "Run now" : "Send removals"} failed: ${errorText(err)}`;
+      const message = conflict
+        ? errorText(err)
+        : `${sync.enabled ? "Run now" : "Send removals"} failed: ${errorText(err)}`;
       setRowErrors((current) => ({ ...current, [sync.sync_id]: message }));
     } finally {
       finish(sync.sync_id);

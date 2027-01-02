@@ -10,6 +10,8 @@ test("read failures explain server codes while preserving the original code", ()
     ["forbidden", "You do not have permission to do this."],
     ["not_found", "The requested item could not be found."],
     ["retry", "The data is not ready yet. Try again shortly."],
+    ["sync_busy", "This sync is busy. Wait for the current run to finish, then try again."],
+    ["sync_not_paused", "This sync has resumed. Check its current status before running it."],
     ["unknown_future_code", "The request failed. Try again."],
   ] as const) {
     const error = new StudioApiError(500, code, code);
