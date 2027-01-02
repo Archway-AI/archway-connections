@@ -9,7 +9,7 @@ import { runDueCohortSyncs, syncReviewLockKey } from "../src/cdp/cohort-sync.ts"
 import { materializerLockKey } from "../src/cdp/data-graph.ts";
 import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { countPoolSql, createTestApp, seedWorkspace } from "./helpers.ts";
 
 // The admin API needs proof of an SMS marketing opt-in.
 const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "d".repeat(64) };
@@ -377,6 +377,327 @@ async function scheduledWithdrawals(ctx: TestContext, syncCount: number) {
   };
   return { f, cron, actions, restoreGraph, syncIds, unused, active, legacy };
 }
+
+it("checks two idle workspaces in at most four data queries before consent changes take effect", async ctx => {
+  const { f, cron } = await scheduledWithdrawals(ctx, 1);
+  const counter = countPoolSql(f.t.runtimePool);
+  try {
+    assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+    assert.ok(counter.dataCount > 0 && counter.dataCount <= 4, `Saw ${counter.dataCount} data queries`);
+    assert.equal(f.calls.length, 2);
+  } finally {
+    counter.restore();
+  }
+});
+
+it("shares 25 urgent slots across workspaces before taking a second sync from one", async ctx => {
+  const { f, cron, actions, syncIds } = await scheduledWithdrawals(ctx, 25);
+  for (const id of syncIds) {
+    const disabled = await f.api("PATCH", "/audience-syncs/" + id, { enabled: false }, f.other.slug);
+    assert.equal(disabled.status, 200, disabled.text);
+  }
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+  assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(24).fill("remove")]);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), [...Array(25).fill("add"), ...Array(25).fill("remove")]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("finishes selected withdrawals before regular additions from the same syncs", async ctx => {
+  const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
+  await f.profile("later@example.test", f.other.slug);
+  const built = await f.api("POST", "/materialize", {}, f.other.slug);
+  assert.equal(built.status, 200, built.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 3, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove", "remove"]);
+  assert.deepEqual(actions("later@example.test"), ["add", "add"]);
+  assert.deepEqual(f.calls.slice(3).map(c => JSON.parse(c.body).action), ["remove", "remove", "remove", "add", "add"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+async function deliveredMember(ctx: TestContext) {
+  const f = await fixture(ctx);
+  const member = await f.profile("original@example.test");
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  const lastSynced = async () => {
+    const result = await f.pool.query<{ last_synced_at: Date }>("SELECT last_synced_at FROM cdp_audience_syncs WHERE id=$1", [f.sync]);
+    return result.rows[0]!.last_synced_at.getTime();
+  };
+  const withdraw = async (effective_at?: string) => {
+    const consent = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed", effective_at });
+    assert.equal(consent.status, 201, consent.text);
+  };
+  const actions = () => f.calls.map(call => JSON.parse(call.body).action);
+  const cron = () => runDueCohortSyncs(f.t.deps);
+  return { f, lastSynced, initial: await lastSynced(), withdraw, actions, cron };
+}
+
+it("includes a newly effective withdrawal in the first 25 slots despite earlier removals in 25 other workspaces", ctx =>
+  competingWithdrawals(ctx, "separate"));
+
+it("counts a reserved live withdrawal as that workspace's turn when its queued removal can wait", ctx =>
+  competingWithdrawals(ctx, "shared"));
+
+it("serves a sibling withdrawal when a workspace's first sync is locked and 24 peers are due", ctx =>
+  competingWithdrawals(ctx, "locked"));
+
+async function competingWithdrawals(ctx: TestContext, mode: "separate" | "shared" | "locked") {
+  const { f, withdraw, cron } = await deliveredMember(ctx);
+  const peers = [];
+  for (let i = 1; i <= 25; i++) {
+    const shared = mode !== "separate" && i === 2;
+    const { slug, workspaceId } = shared ? f.w : await seedWorkspace(f.t, { slug: "market-" + i, scope: "marketing" });
+    const country = shared ? "CA" : "US";
+    const audience = await f.api("POST", "/audiences", {
+      name: country, ir: {
+        version: "audience-ir/1", workspaceId, parentModel: "customers",
+        root: { kind: "property", property: "country", op: "eq", value: country },
+      },
+    }, slug);
+    assert.equal(audience.status, 201);
+    const sync = await f.api("POST", "/audience-syncs", {
+      audience_id: audience.json.audience_id, name: "Retail", destination_type: "signed_webhook",
+      config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+    }, slug);
+    assert.equal(sync.status, 201);
+    const profile = await f.api("POST", "/profiles", {
+      email: slug + "@example.test", attributes: { country },
+      consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+    }, slug);
+    assert.equal(profile.status, 201);
+    peers.push({ slug, member: profile.json.profile_id });
+    assert.equal((await f.api("POST", "/materialize", {}, slug)).status, 200);
+  }
+  assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+  if (mode === "locked") {
+    await withdraw();
+  } else {
+    await withdraw("2026-12-11T18:19:00Z");
+    assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  }
+  const before = f.calls.length;
+  assert.equal(before, 26);
+  f.tick(1);
+  // The shared workspace queues a removal after the oldest peer but before the others.
+  for (const [index, { slug, member }] of peers.entries()) {
+    if (index === 1 || index === 2) f.tick(1);
+    const result = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed" }, slug);
+    assert.equal(result.status, 201);
+  }
+  const waiting = await f.pool.query("SELECT 1 FROM cdp_cohort_outbox WHERE status='pending' AND action='remove' AND priority='urgent'");
+  assert.equal(waiting.rowCount, mode === "locked" ? 26 : 25);
+
+  f.tick(1);
+  const lock = mode === "locked" ? await f.pool.connect() : null;
+  try {
+    if (lock) {
+      await lock.query("BEGIN");
+      const held = await lock.query("SELECT id FROM cdp_audience_syncs WHERE id=$1 FOR UPDATE", [f.sync]);
+      assert.equal(held.rowCount, 1);
+    }
+    assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+    assert.equal(f.calls.length - before, 25);
+  } finally {
+    if (lock) {
+      await lock.query("ROLLBACK");
+      lock.release();
+    }
+  }
+  const original = createHash("sha256").update("original@example.test").digest("hex");
+  assert.equal(f.calls.slice(before).some(call => call.body.includes(original)), mode !== "locked");
+  const quiet = (await f.rows()).filter(row => row.action === "remove");
+  assert.deepEqual(quiet.map(row => [row.priority, row.status]), [["urgent", mode === "locked" ? "pending" : "delivered"]]);
+  const served = await f.pool.query("SELECT DISTINCT workspace_id FROM cdp_cohort_outbox WHERE action='remove' AND status='delivered'");
+  assert.equal(served.rowCount, 25);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  const sent = f.calls.slice(before);
+  assert.equal(sent.length, 26);
+  assert.ok(sent.some(call => call.body.includes(original)));
+  assert.equal(new Set(sent.map(call => call.key)).size, 26);
+  assert.ok(sent.every(call => JSON.parse(call.body).action === "remove"));
+  for (const { slug } of peers) {
+    const hash = createHash("sha256").update(slug + "@example.test").digest("hex");
+    assert.ok(sent.some(call => call.body.includes(hash)));
+  }
+}
+
+it("retries a due removal batch with the original key when only one member becomes urgent", ctx =>
+  retryRemovalBatch(ctx, "after"));
+
+it("keeps a due removal batch together when one member becomes urgent before the first send", ctx =>
+  retryRemovalBatch(ctx, "before"));
+
+async function retryRemovalBatch(ctx: TestContext, promote: "before" | "after") {
+  const f = await fixture(ctx);
+  const a = await f.profile("first@example.test");
+  const b = await f.profile("second@example.test");
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 2);
+  for (const id of [a, b]) {
+    const move = await f.api("PATCH", "/profiles/" + id, {
+      ops: [{ op: "set", key: "country", value: "CA" }],
+    });
+    assert.equal(move.status, 200, move.text);
+  }
+  await f.materialize();
+  const withdraw = async () => {
+    const consent = await f.api("POST", "/profiles/" + a + "/consent", { channel: "email", status: "unsubscribed" });
+    assert.equal(consent.status, 201, consent.text);
+  };
+  f.fail(true);
+  if (promote === "before") {
+    f.tick();
+    await withdraw();
+    assert.deepEqual(await runDueCohortSyncs(f.t.deps), { attempted: 1, failed: 0 });
+  } else {
+    await f.run();
+  }
+  assert.equal(f.calls.length, 2);
+  const failed = f.calls[1]!;
+  assert.equal(JSON.parse(failed.body).action, "remove");
+  f.fail(false);
+  f.tick(1);
+  if (promote === "after") await withdraw();
+  const pending = (await f.rows()).filter(row => row.action === "remove");
+  assert.deepEqual(pending.map(row => row.priority).sort(), ["normal", "urgent"]);
+  assert.ok(pending.every(row => row.status === "pending" && row.attempts === 1));
+  assert.deepEqual(await runDueCohortSyncs(f.t.deps), { attempted: 1, failed: 0 });
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[2]!.key, failed.key);
+  assert.deepEqual(JSON.parse(f.calls[2]!.body), JSON.parse(failed.body));
+  assert.deepEqual(await runDueCohortSyncs(f.t.deps), { attempted: 0, failed: 0 });
+}
+
+it("keeps the interval available for normal delivery after an urgent withdrawal at the due time", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  f.tick();
+  await withdraw();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove"]);
+  assert.equal(await lastSynced(), initial);
+
+  await f.profile("second@example.test");
+  await f.materialize();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+  assert.equal(await lastSynced(), initial + 3_600_000);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("retries an addition with the same key after a withdrawal without sending a new addition early", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  await f.profile("retry@example.test");
+  await f.materialize();
+  f.fail(true);
+  assert.equal((await f.run()).pending, 1);
+  f.fail(false);
+  const retryKey = f.calls[1]!.key;
+  assert.ok(retryKey && retryKey !== "undefined");
+
+  f.tick(1);
+  await f.profile("notdue@example.test");
+  await f.materialize();
+  await withdraw();
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "add", "remove", "add"]);
+  assert.equal(f.calls[3]!.key, retryKey);
+  assert.equal(await lastSynced(), initial);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+
+  f.tick(59);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "add", "remove", "add", "add"]);
+  assert.notEqual(f.calls[4]!.key, retryKey);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("leaves a locked sync unchanged and delivers its withdrawal before its addition after unlock", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  await f.profile("pending@example.test");
+  await f.materialize();
+  await withdraw();
+  f.tick();
+  const rows = await f.rows();
+  const client = await f.pool.connect();
+  try {
+    await client.query("BEGIN");
+    const held = await client.query("SELECT id FROM cdp_audience_syncs WHERE id=$1 FOR UPDATE", [f.sync]);
+    assert.equal(held.rowCount, 1);
+    assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+    assert.deepEqual(actions(), ["add"]);
+    assert.deepEqual(await f.rows(), rows);
+    assert.equal(await lastSynced(), initial);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("does not duplicate a withdrawal or pass it with a normal addition during overlapping scheduler ticks", async ctx => {
+  const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
+  await f.profile("pending@example.test");
+  await f.materialize();
+  await withdraw();
+  f.tick();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.pause(async () => {
+    if (f.calls.length !== 2) return;
+    entered.resolve();
+    await release.promise;
+  });
+  const running = cron();
+  const timeout = setTimeout(() => entered.reject(new Error("Withdrawal did not reach the receiver")), 5000);
+  try {
+    await entered.promise;
+    const overlapping = await cron();
+    assert.equal(overlapping.failed, 0);
+    assert.deepEqual(actions(), ["add", "remove"]);
+    assert.equal(await lastSynced(), initial);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+    await running;
+  }
+  assert.deepEqual(await running, { attempted: 1, failed: 0 });
+  assert.deepEqual(actions(), ["add", "remove", "add"]);
+  assert.equal(new Set(f.calls.map(call => call.key)).size, 3);
+  assert.equal(await lastSynced(), initial + 3_600_000);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
+it("keeps one workspace serial while a second delivers past a stalled withdrawal", async ctx => {
+  const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
+  f.tick();
+  const both = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.pause(async () => {
+    if (f.calls.length === 5) both.resolve();
+    await release.promise;
+  });
+  const run = cron();
+  const timeout = setTimeout(() => both.reject(new Error("Second workspace did not reach the destination")), 5000);
+  try {
+    await both.promise;
+    assert.deepEqual(actions("healthy@example.test"), ["add", "remove"]);
+    assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove"]);
+  } finally {
+    clearTimeout(timeout);
+    release.resolve();
+    await run;
+  }
+  assert.deepEqual(await run, { attempted: 3, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove", "remove"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
 
 it("leaves 25 normal removals on schedule when a later edit revokes export permission", async ctx => {
   const { f, cron, actions, active, legacy } = await scheduledWithdrawals(ctx, 25);
