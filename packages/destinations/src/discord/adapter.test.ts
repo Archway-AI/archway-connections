@@ -145,6 +145,32 @@ describe("discord incoming webhook destination", () => {
     assert.ok(JSON.stringify(m2.item).includes("prop-private@example.com"));
     assert.ok(JSON.stringify(m2.item).includes("customer-private@example.com"));
     assert.ok(JSON.stringify(m2.item).includes("inline-private@example.com"));
+
+    // Email-shaped identity.user_id must also be withheld from both User field and uid matchInputs unless includeUserEmail is true.
+    const emailUidEvent = {
+      ...makeEvent({
+        identity: { instance_id: "iid_email_uid", user_id: "uid-email@example.com" },
+        traits: {},
+      }),
+      properties: { long_safe: `${"a".repeat(50_000)} !@example.com` },
+    };
+    const m3 = discordAdapter.map(emailUidEvent, {
+      config: discordConfig.parse({ includeProperties: ["long_safe"] }),
+      testMode: false,
+      now: NOW,
+    });
+    assert.equal(m3.kind, "item");
+    assert.deepEqual(m3.matchInputs, []);
+    assert.equal(JSON.stringify(m3.item).includes("uid-email@example.com"), false);
+    assert.ok(JSON.stringify(m3.item).includes("long_safe"));
+    const m4 = discordAdapter.map(emailUidEvent, {
+      config: discordConfig.parse({ includeUserEmail: true }),
+      testMode: false,
+      now: NOW,
+    });
+    assert.equal(m4.kind, "item");
+    assert.deepEqual(m4.matchInputs, ["uid"]);
+    assert.ok(JSON.stringify(m4.item).includes("uid-email@example.com"));
   });
 
   it("enforces embed limits (title <= 256, field value <= 1024 UTF-16 units including emoji, max 12 fields) and marks items non-idempotent", () => {

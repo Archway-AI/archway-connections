@@ -94,6 +94,7 @@ export function capConsentForDelivery(consent: ArchwayEvent["consent"], scope: C
     return {
       ...consent,
       scope: "analytics",
+      analytics_storage: consent.analytics_storage ?? "granted",
       ad_storage: "denied",
       ad_user_data: "denied",
       ad_personalization: "denied",

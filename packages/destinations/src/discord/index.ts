@@ -182,14 +182,15 @@ function isEmailPropertyKey(rawKey: string): boolean {
   return normalized.split("_").some((part) => part === "email" || part === "emails");
 }
 
-const EMAIL_LOCAL_TAIL_RE = /[A-Za-z0-9._%+-]+$/;
+const EMAIL_LOCAL_LAST_CHAR_RE = /^[A-Za-z0-9._%+-]$/;
 const EMAIL_DOMAIN_HEAD_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}(?:$|[^A-Za-z0-9-])/;
 
 function containsEmailAddress(value: string): boolean {
   if (!value.includes("@")) return false;
   const parts = value.split("@");
   for (let i = 0; i < parts.length - 1; i++) {
-    if (EMAIL_LOCAL_TAIL_RE.test(parts[i]!) && EMAIL_DOMAIN_HEAD_RE.test(parts[i + 1]!)) {
+    const prev = parts[i]!;
+    if (prev.length > 0 && EMAIL_LOCAL_LAST_CHAR_RE.test(prev.slice(-1)) && EMAIL_DOMAIN_HEAD_RE.test(parts[i + 1]!.slice(0, 255))) {
       return true;
     }
   }
@@ -280,7 +281,10 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
           { label: "Event ID", value: event.event_id, code: true, inline: true },
         ];
 
-        if (event.identity.user_id) {
+        const includeUserId = Boolean(
+          event.identity.user_id && (config.includeUserEmail || !containsEmailAddress(event.identity.user_id)),
+        );
+        if (includeUserId && event.identity.user_id) {
           rawFields.push({ label: "User", value: event.identity.user_id, code: true, inline: true });
         }
         if (config.includeUserEmail && event.traits.email) {
@@ -329,7 +333,7 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
         }
 
         const matchInputs: string[] = [];
-        if (event.identity.user_id) matchInputs.push("uid");
+        if (includeUserId) matchInputs.push("uid");
         if (config.includeUserEmail && event.traits.email) matchInputs.push("em");
 
         const safeUsername = config.username

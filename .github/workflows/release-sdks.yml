@@ -75,6 +75,22 @@ jobs:
           python3 -m pip install --upgrade pip build twine
           python3 -m build
           twine check --strict dist/*
+          python3 - <<'PY'
+          import glob, tarfile, zipfile
+          wheels = glob.glob('dist/*.whl')
+          sdists = glob.glob('dist/*.tar.gz')
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          with zipfile.ZipFile(wheels[0]) as zf:
+              info = zf.getinfo('archway_connections/py.typed')
+              assert not info.is_dir(), info
+          with tarfile.open(sdists[0], 'r:gz') as tf:
+              has_py_typed = any(
+                  m.isfile() and len(parts) == 3 and parts[1:] == ['archway_connections', 'py.typed']
+                  for m in tf.getmembers()
+                  for parts in [m.name.lstrip('./').split('/')]
+              )
+              assert has_py_typed, [m.name for m in tf.getmembers()]
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-sdk-dist
