@@ -31,7 +31,7 @@ for (const { case: fixture } of loadCases("./fixtures/my-destination")) {
 
 ### Check an adapter upgrade
 
-Define an action with `defineActionDestination`. Its schema appears in `describeAdapter`, the same manifest the server returns in the destination catalog. [The rewards example](./src/destination-contract.test.ts) adds an action and verifies consent, payload validation, the outgoing request, retries and reauthorization with synthetic data.
+Define an action with `defineActionDestination`. Its schema appears in `describeAdapter`, the same manifest the server returns in the destination catalog. [The rewards example](https://github.com/Archway-AI/archway-connections/blob/main/packages/sdk/src/destination-contract.test.ts) adds an action and verifies consent, payload validation, the outgoing request, retries and reauthorization with synthetic data.
 
 Save a `DestinationContract` for each reviewed release. Use an immutable revision ID, the manifest and the OAuth scopes declared by the integration. Use an empty array for an adapter without OAuth. Supply an authorized inventory of destination IDs, workspace IDs and types, including paused destinations.
 
@@ -66,4 +66,4 @@ Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
 
 `compareMatchRates(grants, sample)` returns separate treatment and holdout counts for one measurement snapshot. Supply grants from the host's approved inventory. Each grant pins a workspace, provider, region and revision. An exact match is required. Use pseudonymous UUIDs for subjects and provide one observation per person, including missing outcomes. A subject may appear only once across both arms.
 
-Suppression takes precedence over withheld consent. Only eligible people with observable outcomes enter the match-rate denominator. Empty denominators stay unknown. A reported exposure in the holdout, after suppression or without marketing consent fails the comparison. The observed difference is descriptive. The function never authorizes activation and does not contact a provider, establish a regional agreement or independently verify the supplied grants, feedback, exposures or consent. See [the tests](src/match-report.test.ts).
+Suppression takes precedence over withheld consent. Only eligible people with observable outcomes enter the match-rate denominator. Empty denominators stay unknown. A reported exposure in the holdout, after suppression or without marketing consent fails the comparison. The observed difference is descriptive. The function never authorizes activation and does not contact a provider, establish a regional agreement or independently verify the supplied grants, feedback, exposures or consent. See [the tests](https://github.com/Archway-AI/archway-connections/blob/main/packages/sdk/src/match-report.test.ts).

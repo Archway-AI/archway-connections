@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { evaluateColumnAccess } from "@archwayai/connections-cdp";
+import { AudienceCompileError, evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
 import { compareMatchRates } from "@archwayai/connections-sdk";
 import { ConsentBlock } from "@archwayai/connections-spec";
@@ -91,6 +91,26 @@ function permittedAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, ws: st
   return new Set(plan.filter((a) => a.compiled).map((a) => a.audienceId));
 }
 
+// Review needs a stable set of active consumers. Pauses and removals must
+// neither block delivery nor wait behind unrelated materialization work.
+export function syncReviewLockKey(ws: string): string {
+  return `cdp:review-syncs:${ws.toLowerCase()}`;
+}
+
+async function canChangeSyncSet(tx: Deps, ws: string, activating: boolean) {
+  const key = activating ? materializerLockKey(ws) : syncReviewLockKey(ws);
+  const result = await tx.db.execute<{ acquired: boolean }>(activating
+    ? sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS acquired`
+    : sql`SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) AS acquired`);
+  return result.rows[0]?.acquired;
+}
+
+async function canActivateAudience(tx: Deps, graph: SchemaGraph, ws: string, audienceId: string) {
+  const definitions = await tx.db.execute<SavedAudienceRow>(sql`
+    SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${ws} AND graph_usable`);
+  return permittedAudiences(definitions.rows, graph, ws, nowOf(tx).toISOString()).has(audienceId.toLowerCase());
+}
+
 async function activationPolicy(client: Client, graph: SchemaGraph, ws: string, now: string) {
   const definitions = await client.query<SavedAudienceRow>(
     "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND graph_usable",
@@ -106,12 +126,12 @@ function openSettings(deps: Deps, sync: Sync) {
   })) as { config: Record<string, unknown>; credentials: Record<string, string> };
 }
 
-function consentedCandidates(args: string) {
+function consentedCandidates(args: string, recheckOnly: boolean) {
   return `SELECT c.profile_id, permitted.member, c.in_audience, c.digest AS candidate_digest,
       CASE WHEN permitted.member = c.member THEN c.digest
         ELSE encode(sha256(convert_to(c.digest || permitted.member::text, 'UTF8')), 'hex') END AS digest
     FROM (VALUES (${args})) AS cfg(ws,audience,as_of,email,phone,external_field,sid,requires_ads)
-    CROSS JOIN LATERAL cdp_sync_candidates(cfg.ws,cfg.audience,cfg.as_of,cfg.email,cfg.phone,cfg.external_field,cfg.sid) c
+    CROSS JOIN LATERAL cdp_sync_candidates(cfg.ws,cfg.audience,cfg.as_of,cfg.email,cfg.phone,cfg.external_field,cfg.sid,${recheckOnly}) c
     CROSS JOIN LATERAL (
       SELECT c.member WHERE NOT cfg.requires_ads
       UNION ALL
@@ -144,10 +164,12 @@ function consentedCandidates(args: string) {
     ) permitted WHERE permitted.member IS NOT NULL`;
 }
 
-const boundCandidates = consentedCandidates("$1::uuid,$2::uuid,$3::timestamptz,$4::boolean,$5::boolean,$6::text,$7::uuid,$8::boolean");
+const candidateArgs = "$1::uuid,$2::uuid,$3::timestamptz,$4::boolean,$5::boolean,$6::text,$7::uuid,$8::boolean";
+const boundCandidates = consentedCandidates(candidateArgs, false);
+const recheckedCandidates = consentedCandidates(candidateArgs, true);
 const scheduledCandidates = consentedCandidates(`s.workspace_id,s.audience_id,$1::timestamptz,
   (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
-  s.config_json->>'external_id_field',s.id,s.destination_type <> ALL($2::text[])`);
+  s.config_json->>'external_id_field',s.id,s.destination_type <> ALL($2::text[])`, true);
 
 // cdp_recheck_member compares the original candidate digest. The add receipt tracks
 // the actual identifiers sealed for delivery, which an endpoint grant can narrow.
@@ -182,16 +204,19 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
       );
       continue;
     }
-    // The scheduler must compare against exactly the same identifier set as
-    // the newly materialized snapshot, including after a graph replacement.
+    // Publish the input keys in the same transaction as the membership,
+    // even if the new definition produces no changes to the delivered set.
     const identifiers = columns(graph, sync.destination_type, sync.config_json);
     const [allow_email, allow_phone] = identifiers;
-    if (allow_email !== sync.config_json.allow_email || allow_phone !== sync.config_json.allow_phone) {
-      await client.query(
-        "UPDATE cdp_audience_syncs SET config_json=config_json || $3::jsonb WHERE workspace_id=$1 AND id=$2",
-        [ws, sync.id, JSON.stringify({ allow_email, allow_phone })],
-      );
-    }
+    await client.query(
+      `WITH snapshot AS MATERIALIZED (
+         SELECT $3::jsonb || jsonb_build_object('verified_consent_inputs',
+           cdp_sync_consent_inputs($1,$4)) AS settings
+       )
+       UPDATE cdp_audience_syncs SET config_json=config_json || snapshot.settings
+       FROM snapshot WHERE workspace_id=$1 AND id=$2 AND config_json IS DISTINCT FROM (config_json || snapshot.settings)`,
+      [ws, sync.id, JSON.stringify({ allow_email, allow_phone }), sync.audience_id],
+    );
     const diff = await client.query<{
       profile_id: string; member: CohortMember | null; candidate_digest: string; digest: string; existed: boolean; urgent: boolean;
     }>(
@@ -241,6 +266,20 @@ export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]
   else await runWithWorkspaceScope(ws, run);
 }
 
+// A changed digest revokes the old identifiers just like a missing profile.
+// Set difference evaluates eligibility once per sync. With stale statistics,
+// a correlated left join can run the whole permission check once per member.
+function invalidMembers(members: string, rechecked: string) {
+  return `SELECT profile_id, payload_digest FROM (${members}) m
+    EXCEPT
+    SELECT profile_id, digest FROM (${rechecked}) c WHERE in_audience`;
+}
+
+// An unpublished graph holds additions, including retries. Let explicit
+// removals drain and preserve the schedule for the next verified snapshot.
+const published = (workspace: string) =>
+  `NOT EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=${workspace} AND NOT g.audiences_ready)`;
+
 // The transaction holds the sync lock through one bounded request. Revocation
 // either wins before the claim or follows this send with an ordered removal.
 // A crash rolls the lease back and replays with the same idempotency key.
@@ -253,9 +292,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     ? columns(graph, sync.destination_type, sync.config_json)
     : [false, false, null];
   const invalid = await client.query<{ profile_id: string }>(
-    `SELECT m.profile_id FROM (${boundMembers}) m
-     LEFT JOIN (${boundCandidates}) c USING(profile_id)
-     WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest`,
+    invalidMembers(boundMembers, recheckedCandidates),
     [ws, sync.audience_id, now, ...identifiers, sync.id, !nonAdDestinations.includes(sync.destination_type)],
   );
   if (invalid.rows.length) {
@@ -270,7 +307,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
     `WITH due AS (
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
-        AND (o.action='remove' OR $4)
+        AND (o.action='remove' OR ($4 AND ${published('$1')}))
         AND ($5 OR o.priority='urgent' OR o.attempts>0)
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
@@ -383,7 +420,7 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
           sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
         const sent = await sendNext(client, deps, sync, regularDue);
         if (regularDue) {
-          await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+          await client.query(`UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2 AND ${published('$1')}`, [ws, id, checkedAt]);
         }
         await client.query("COMMIT");
         inTx = false;
@@ -409,30 +446,75 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
   });
 }
 
+// A legacy definition edit can revoke export permission without changing
+// the cached membership or the consent digest. Saving an unchanged default
+// graph can mark it ready without a rebuild. Recheck policy once per workspace
+// with prior members, independently of readiness, before assigning slots.
+async function checkSyncPolicies(client: Client, now: string) {
+  const pending = await client.query<{ workspace_id: string; id: string; audience_id: string; has_members: boolean }>(`
+    WITH placements AS MATERIALIZED (
+      SELECT s.workspace_id, s.id, s.audience_id, EXISTS (
+        SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
+      ) AS has_members
+      FROM cdp_audience_syncs s
+    )
+    SELECT * FROM placements s
+    WHERE s.has_members OR EXISTS (
+      -- An explicit removal can outlive the last member. Check its workspace
+      -- before LIMIT so failed claims cannot crowd out healthy withdrawals.
+      SELECT 1 FROM cdp_cohort_outbox o WHERE o.workspace_id=s.workspace_id AND o.sync_id=s.id
+        AND o.action='remove' AND o.status='pending' AND o.next_attempt_at<=$1
+    )`, [now]);
+  const revoked: { workspace_id: string; id: string }[] = [];
+  const invalidGraphs: string[] = [];
+  for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
+    // A legacy model can become invalid when a new release reserves its table.
+    // Hold this workspace without blocking withdrawals for healthy workspaces.
+    let graph: SchemaGraph;
+    try {
+      graph = (await loadDataGraphSnapshot(client, ws)).graph;
+    } catch (error) {
+      if (!(error instanceof AudienceCompileError)) throw error;
+      invalidGraphs.push(ws);
+      continue;
+    }
+    // A normal removal may already be queued for a later delivery window.
+    // With no remaining placement, a policy change has nothing to revoke.
+    const active = syncs.filter(sync => sync.has_members);
+    if (!active.length) continue;
+    const allowed = await activationPolicy(client, graph, ws, now);
+    for (const sync of active) {
+      if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+    }
+  }
+  return { revoked, invalidGraphs };
+}
+
 export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
-  const due = await withScopedClient(deps.db, { kind: "system" }, client =>
-    client.query<{ workspace_id: string; id: string }>(`
+  const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
+    const { revoked, invalidGraphs } = await checkSyncPolicies(client, now);
+    const { rows } = await client.query<{ workspace_id: string; id: string }>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
         WHERE o.status='pending' AND o.next_attempt_at<=$1
+          AND (o.action='remove' OR ${published('s.workspace_id')})
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
             OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
+        UNION ALL
+        SELECT workspace_id,id,'urgent',$1::timestamptz
+        FROM jsonb_to_recordset($3::jsonb) AS revoked(workspace_id uuid, id uuid)
         UNION ALL
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
         SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
-        WHERE EXISTS (
-          SELECT 1 FROM (${scheduledMembers}) m
-          LEFT JOIN (${scheduledCandidates}) c USING(profile_id)
-          WHERE c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest
-        )
+        WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
       )
-      SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations]),
-    { setupSql: ["SET LOCAL jit = off"] },
-  );
+      SELECT workspace_id,id FROM candidates WHERE workspace_id <> ALL($4::uuid[]) GROUP BY workspace_id,id
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
+    return { rows, invalidCount: invalidGraphs.length };
+  }, { setupSql: ["SET LOCAL jit = off"] });
   let failed = 0;
   for (const sync of due.rows) {
     try {
@@ -441,7 +523,10 @@ export async function runDueCohortSyncs(deps: Deps) {
       failed++;
     }
   }
-  return { attempted: due.rows.length, failed };
+  const result = { attempted: due.rows.length, failed };
+  if (!due.invalidCount) return result;
+  deps.log?.({ level: "warn", msg: "cohort sync held for invalid data graph", invalid_graph_workspaces: due.invalidCount });
+  return { ...result, invalid_graph_workspaces: due.invalidCount };
 }
 
 const matchTarget = z.strictObject({
@@ -631,9 +716,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
       const { graph } = await loadDataGraph(tx.db, w.id);
       const [allow_email, allow_phone, external_id_field] = columns(graph, type, config);
       if (!allow_email && !allow_phone && !external_id_field) return c.json({ error: "identifiers_disallowed" }, 400);
-      const definitions = await tx.db.execute<SavedAudienceRow>(sql`
-        SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${w.id} AND graph_usable`);
-      if (!permittedAudiences(definitions.rows, graph, w.id, nowOf(tx).toISOString()).has(body.audience_id.toLowerCase())) {
+      if (!(await canActivateAudience(tx, graph, w.id, body.audience_id))) {
         return c.json({ error: "audience_disallowed" }, 400);
       }
       const publicConfig = { allow_email, allow_phone, external_id_field };
@@ -670,9 +753,16 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!body.success) return c.json({ error: "invalid_sync" }, 400);
     const runPatch = async () => {
       const updated = await inTransaction(deps, async (tx) => {
+        if (body.data.enabled !== undefined && !await canChangeSyncSet(tx, w.id, body.data.enabled)) {
+          return "audiences_busy";
+        }
         const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
         const sync = found.rows[0];
         if (!sync) return null;
+        if (body.data.enabled === true) {
+          const { graph } = await loadDataGraph(tx.db, w.id);
+          if (!(await canActivateAudience(tx, graph, w.id, sync.audience_id))) return "audience_disallowed";
+        }
         let sealed = sync.sealed_credentials;
         if (body.data.credentials) {
           let config: Record<string, unknown>;
@@ -694,6 +784,8 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
         return result.rows[0]!;
       });
       if (!updated) return c.json({ error: "not_found" }, 404);
+      if (updated === "audiences_busy") return c.json({ error: updated }, 409);
+      if (updated === "audience_disallowed") return c.json({ error: updated }, 400);
       if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
       return c.json(publicSync(updated));
     };
@@ -718,6 +810,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     const id = c.req.param("syncId");
     if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
     const result = await inTransaction(deps, async (tx) => {
+      if (!await canChangeSyncSet(tx, w.id, false)) return "audiences_busy";
       const sync = await tx.db.execute(sql`SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
       if (!sync.rowCount) return 404;
       const active = await tx.db.execute(sql`SELECT 1 FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}
@@ -726,6 +819,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
       await tx.db.execute(sql`DELETE FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id}`);
       return 200;
     });
+    if (result === "audiences_busy") return c.json({ error: result }, 409);
     return result === 200 ? c.json({ deleted: true }) : c.json({ error: result === 404 ? "not_found" : "drain_required" }, result);
   });
   admin.post(`${path}/:syncId/run`, async (c) => {

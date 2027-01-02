@@ -6,17 +6,21 @@ import {
   assertAudienceIrBounds,
   AudienceCompileError,
   AudienceIRSchema,
+  audienceParentModel,
   classifyPortabilityTier,
   evaluateColumnAccess,
   filterRowByPrivacy,
   filterTraitsByPrivacy,
   JourneyGraphSchema,
+  LIST_LABEL_HIDDEN,
+  LIST_LABEL_SPACES,
+  listLabelKey,
   PostgresJourneyRunner,
   PostgresWarehouseDriver,
   resolveConsentState,
   validateJourneyGraph,
 } from "@archwayai/connections-cdp";
-import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
+import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp, SchemaGraph } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
 import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
@@ -37,7 +41,7 @@ import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateData
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend, reserveFrequencyCapSend } from "./frequency-cap-runtime.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
-import { revokeCohorts } from "./cohort-sync.ts";
+import { revokeCohorts, syncReviewLockKey } from "./cohort-sync.ts";
 import { liveJourneysStartingOn } from "./journey-enroll.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
@@ -62,8 +66,13 @@ const AUDIENCE_REVISION_SQL = `encode(sha256(convert_to(jsonb_build_array(
 
 const revisionDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const revisionRequest = z.strictObject({
+  editor: z.literal("single_rule").optional(),
   action: z.enum(["preview", "apply"]),
   expected_revision: revisionDigest,
+  expected_lists: z.array(z.strictObject({
+    list_id: z.string().uuid().transform(canonicalUuid),
+    name: CdpListSchema.shape.name,
+  })).max(2).refine(lists => new Set(lists.map(list => list.list_id)).size === lists.length).optional(),
   preview_id: revisionDigest.optional(),
   name: z.string().trim().min(1).max(200),
   ir: AudienceIRSchema,
@@ -72,6 +81,32 @@ const revisionRequest = z.strictObject({
 function editableRules(node: AudienceCondition): boolean {
   if (node.kind === "group") return node.children.every(editableRules);
   return ["object", "event", "property", "trait", "consent", "list_ref"].includes(node.kind);
+}
+
+// A string in the IR can still be coerced to a number, boolean or timestamp by the compiler.
+const textPredicate = z.object({
+  kind: z.literal("property"), op: z.literal("eq"), property: z.string(), value: z.string().regex(/^[^\r\n]*$/),
+});
+const catalogPredicate = z.object({
+  parentModel: z.literal("customers"),
+  root: z.object({ kind: z.literal("group"), children: z.tuple([textPredicate]) }),
+});
+
+function isTextField(graph: SchemaGraph, field: string): boolean {
+  const columns = graph.models[audienceParentModel(graph, "customers")]?.columns;
+  return !!columns && Object.hasOwn(columns, field) && columns[field]?.valueType === "string";
+}
+
+function supportsSingleRule(graph: SchemaGraph, root: AudienceCondition): boolean {
+  if (root.kind !== "group" || root.op !== "and" || root.negated || root.children.length !== 1) return false;
+  const node = root.children[0]!;
+  if (node.kind === "list_ref" || node.kind === "event") return true;
+  return node.kind === "property" && textPredicate.safeParse(node).success && isTextField(graph, node.property);
+}
+
+function referencedListIds(node: AudienceCondition): string[] {
+  if (node.kind === "group") return node.children.flatMap(referencedListIds);
+  return node.kind === "list_ref" ? [canonicalUuid(node.listId)] : [];
 }
 
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
@@ -737,9 +772,20 @@ export function mountAdminCdpCrudRoutes(
     return c.json({ endpoint_id: out.endpointId, profile_id: profileId, channel: body.data.channel, status: body.data.status }, 201);
   });
 
+  // A row lock cannot cover a new list or the future name of an existing one.
+  // Config and asset imports already take the materializer lock used by apply.
+  // Direct writers share a lock on the proposed label. Only apply needs it exclusively.
+  const labelLock = (workspaceId: string, label: string) => `cdp:list-label:${workspaceId}:${label}`;
+  const reserveName = async (tx: Deps, workspaceId: string, name: string) => {
+    const key = labelLock(workspaceId, listLabelKey(name));
+    const lock = await tx.db.execute<{ acquired: boolean }>(sql`
+      SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) AS acquired`);
+    return lock.rows[0]?.acquired === true;
+  };
+
   const listFields = sql`list_id, name, description, created_at, updated_at`;
   // Use the database timestamp at full precision. A JavaScript Date truncates microseconds.
-  const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string) => {
+  const catalogPage = async (workspaceId: string, kind: "lists" | "audiences", cursor?: string, editor = false) => {
     const id = kind === "lists" ? sql`list_id` : sql`audience_id`;
     const columns = kind === "lists" ? listFields : sql`audience_id, name, portability_tier, ir_json, priority_list_id,
       priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable, ${sql.raw(AUDIENCE_REVISION_SQL)} AS revision`;
@@ -761,7 +807,31 @@ export function mountAdminCdpCrudRoutes(
     const next = rows.length > 200 && last ? encodeCursor([
       workspaceId, kind, last.page_time, kind === "lists" ? last.list_id : last.audience_id,
     ].join("|")) : undefined;
-    return { workspace_id: workspaceId, [kind]: rows.slice(0, 200).map(({ page_time: _, ...row }) => row),
+    const graph = editor && kind === "audiences" ? (await loadDataGraph(deps.db, workspaceId)).graph : null;
+    const visible = rows.slice(0, 200);
+    // Two spellings can look identical. A client comparing only this page cannot
+    // disambiguate a group whose counterpart is on another page.
+    const offPage = new Set<string>();
+    if (graph && visible.length && (cursor || next)) {
+      const keys = visible.map(row => listLabelKey(String(row.name)));
+      const ids = visible.map(row => row.audience_id);
+      const matches = await deps.db.execute<{ label: string }>(sql`
+        SELECT DISTINCT label FROM (
+          SELECT btrim(regexp_replace(normalize(regexp_replace(name COLLATE "C", ${LIST_LABEL_HIDDEN}, '', 'g'), NFKC),
+            ${LIST_LABEL_SPACES}, ' ', 'g')) AS label
+          FROM cdp_audiences WHERE workspace_id=${workspaceId}::uuid
+            AND NOT (audience_id = ANY(${sql.param(ids)}::uuid[]))
+        ) others WHERE label = ANY(${sql.param(keys)}::text[])`);
+      for (const { label } of matches.rows) offPage.add(label);
+    }
+    const records = visible.map(({ page_time: _, ...row }) => {
+      if (!graph) return row;
+      if (offPage.has(listLabelKey(String(row.name)))) row.name_conflict_off_page = true;
+      const parsed = catalogPredicate.safeParse(row.ir_json);
+      const field = parsed.success && parsed.data.root.children[0].property;
+      return field && isTextField(graph, field) ? { ...row, text_equality_field: field } : row;
+    });
+    return { workspace_id: workspaceId, [kind]: records,
       ...(next ? { next_cursor: next } : {}) };
   };
 
@@ -777,13 +847,16 @@ export function mountAdminCdpCrudRoutes(
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = CdpListSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body" }, 400);
-    const now = nowOf(deps).toISOString();
-    const { rows } = await deps.db.execute(sql`
-      INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
-      VALUES (${w.id}::uuid, ${body.data.name}, ${body.data.description}, ${now}, ${now})
-      ON CONFLICT (workspace_id, name) DO NOTHING RETURNING ${listFields}`);
-    if (!rows[0]) return c.json({ error: "list_name_exists" }, 409);
-    return c.json(rows[0], 201);
+    return await inTransaction(deps, async (tx) => {
+      if (!await reserveName(tx, w.id, body.data.name)) return c.json({ error: "audiences_busy" }, 409);
+      const now = nowOf(deps).toISOString();
+      const { rows } = await tx.db.execute(sql`
+        INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
+        VALUES (${w.id}::uuid, ${body.data.name}, ${body.data.description}, ${now}, ${now})
+        ON CONFLICT (workspace_id, name) DO NOTHING RETURNING ${listFields}`);
+      if (!rows[0]) return c.json({ error: "list_name_exists" }, 409);
+      return c.json(rows[0], 201);
+    });
   });
 
   admin.get("/workspaces/:ws/cdp/lists/:listId", async (c) => {
@@ -806,13 +879,16 @@ export function mountAdminCdpCrudRoutes(
     if (!body.success || !Object.keys(body.data).length) return c.json({ error: "invalid_body" }, 400);
     const { name, description } = body.data;
     try {
-      const { rows } = await deps.db.execute(sql`
-        UPDATE cdp_lists SET name = ${name ?? sql`name`},
-          description = ${description === undefined ? sql`description` : description},
-          updated_at = ${nowOf(deps).toISOString()}
-        WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid RETURNING ${listFields}`);
-      if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
-      return c.json(rows[0]);
+      return await inTransaction(deps, async (tx) => {
+        if (name !== undefined && !await reserveName(tx, w.id, name)) return c.json({ error: "audiences_busy" }, 409);
+        const { rows } = await tx.db.execute(sql`
+          UPDATE cdp_lists SET name = ${name ?? sql`name`},
+            description = ${description === undefined ? sql`description` : description},
+            updated_at = ${nowOf(deps).toISOString()}
+          WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid RETURNING ${listFields}`);
+        if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
+        return c.json(rows[0]);
+      });
     } catch (err) {
       const facts = errorFacts(err);
       if ((facts.code ?? facts.cause_code) === "23505") return c.json({ error: "list_name_exists" }, 409);
@@ -891,7 +967,7 @@ export function mountAdminCdpCrudRoutes(
   admin.get("/workspaces/:ws/cdp/audiences", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const page = await catalogPage(w.id, "audiences", c.req.query("cursor"));
+    const page = await catalogPage(w.id, "audiences", c.req.query("cursor"), c.req.query("editor") === "single_rule");
     return page ? c.json(page) : c.json({ error: "invalid_query" }, 400);
   });
 
@@ -984,7 +1060,15 @@ export function mountAdminCdpCrudRoutes(
     try {
       const response = await withScopedClient(deps.db, { kind: "workspace", workspaceId: w.id }, async (client) => {
         if (apply) {
-          await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(w.id)]);
+          // Coordinate with creation and activation under the materializer lock.
+          // Pauses and removals use a separate shared lock so they can proceed during
+          // unrelated rebuilds. Never take the delivery worker’s sync row locks here.
+          const lock = await client.query<{ acquired: boolean }>(
+            `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))
+               AND pg_try_advisory_xact_lock(hashtextextended($2, 0)) AS acquired`,
+            [materializerLockKey(w.id), syncReviewLockKey(w.id)],
+          );
+          if (!lock.rows[0]?.acquired) return c.json({ error: "revision_conflict" }, 409);
         }
         const saved = await client.query(
           `SELECT ${AUDIENCE_REVISION_SQL} AS revision, ir_json, priority_list_id, priority_rank, holdout_pct,
@@ -1008,7 +1092,43 @@ export function mountAdminCdpCrudRoutes(
           return c.json({ error: "protected_audience" }, 409);
         }
 
+        // A list can change its name without changing the audience revision or its members.
+        const expectedNames = input.expected_lists &&
+          Object.fromEntries(input.expected_lists.map(({ list_id, name }) => [list_id, name]));
+        if (expectedNames) {
+          const ids = new Set([prior.data.root, ir.root].flatMap(referencedListIds));
+          // A second, visually identical name may be on another catalog page or have appeared since preview.
+          // Check the workspace snapshot, returning at most the two expected rows plus one collision.
+          const labels = Object.values(expectedNames).map(listLabelKey);
+          if (ids.size !== labels.length || new Set(labels).size !== labels.length || labels.includes("") ||
+              [...ids].some(id => expectedNames[id] === undefined)) {
+            return c.json({ error: "list_changed" }, 409);
+          }
+          // Take these before the catalog read. A separate READ COMMITTED statement
+          // then sees every name change committed before we acquired the locks.
+          if (apply) {
+            for (const label of labels) {
+              const lock = await client.query<{ acquired: boolean }>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired",
+                [labelLock(w.id, label)],
+              );
+              if (!lock.rows[0]?.acquired) return c.json({ error: "list_changed" }, 409);
+            }
+          }
+          const lists = await client.query<{ list_id: string; name: string }>(
+            `SELECT list_id, name FROM cdp_lists WHERE workspace_id=$1 AND
+               btrim(regexp_replace(normalize(regexp_replace(name COLLATE "C", $3, '', 'g'), NFKC), $4, ' ', 'g')) = ANY($2::text[])
+             ORDER BY list_id LIMIT 3 ${apply ? "FOR SHARE" : ""}`, [w.id, labels, LIST_LABEL_HIDDEN, LIST_LABEL_SPACES],
+          );
+          if (lists.rows.length !== ids.size || lists.rows.some(list => expectedNames[list.list_id] !== list.name)) {
+            return c.json({ error: "list_changed" }, 409);
+          }
+        }
+
         const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+        if (input.editor && (!supportsSingleRule(graph, prior.data.root) || !supportsSingleRule(graph, ir.root))) {
+          return c.json({ error: "protected_audience" }, 409);
+        }
         const driver = new PostgresWarehouseDriver();
         const nowIso = nowOf(deps).toISOString();
         const compile = (definition: AudienceIR) => driver.compileAudience(definition, graph, {
@@ -1017,6 +1137,49 @@ export function mountAdminCdpCrudRoutes(
         });
         const before = compile(prior.data);
         const after = compile(ir);
+        // The next materialization replans every definition, including temporarily
+        // unusable dependents whose referenced group has just been restored.
+        const consumers = await client.query<{ id: string; audience_id: string; enabled: boolean }>(
+          `SELECT s.id, s.audience_id, s.enabled FROM cdp_audience_syncs s
+           JOIN cdp_audiences a USING (workspace_id, audience_id)
+           WHERE s.workspace_id=$1 AND
+             (s.audience_id=$2 OR a.ir_json @? '$.root.** ? (@.kind == "audience_ref")')
+           ORDER BY s.id`, [w.id, id],
+        );
+        // As editable rules cannot reference other audiences, plan the proposal on its own.
+        const proposal = { audience_id: id, name: input.name, ir_json: ir };
+        const exportable = !consumers.rows.length ||
+          !!planWorkspaceAudiences([proposal], graph, w.id, nowIso, "external_sync")[0]?.compiled;
+        const affected = new Set([id]);
+        if (consumers.rows.some(sync => sync.audience_id !== id)) {
+          // Removing this rule from the export plan identifies its downstream syncs.
+          // Use the proposal to include resumed syncs, or the saved rule to detect losses.
+          const others = await client.query<SavedAudienceRow>(
+            "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND audience_id<>$2",
+            [w.id, id],
+          );
+          const permitted = (rows: SavedAudienceRow[]) => new Set(
+            planWorkspaceAudiences(rows, graph, w.id, nowIso, "external_sync")
+              .filter(rule => rule.compiled).map(rule => rule.audienceId),
+          );
+          const target = exportable ? proposal : { ...proposal, ir_json: prior.data };
+          const withTarget = permitted([...others.rows, target]);
+          const independent = permitted(others.rows);
+          for (const { audience_id } of consumers.rows) {
+            if (withTarget.has(audience_id) && !independent.has(audience_id)) affected.add(audience_id);
+          }
+        }
+        // Pausing must not allow a rule edit that makes the sync impossible to resume.
+        // Only active syncs can act on this edit and belong in the reviewed count.
+        const linked = consumers.rows.filter(sync => affected.has(sync.audience_id));
+        if (linked.length && !exportable) return c.json({ error: "sync_incompatible" }, 409);
+        const syncs = linked.filter(sync => sync.enabled).map(({ id }) => ({ id }));
+        // A saved graph holds additions across every enabled sync until the
+        // next rebuild. Bind the exact set so a newly enabled sync requires a
+        // fresh review. Older workers can still remove members in this window.
+        const rebuildSyncs = version > 0 ? (await client.query<{ id: string }>(
+          "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled ORDER BY id", [w.id],
+        )).rows : [];
         // Both compilers start bind parameters at $1. Keep all values bound.
         const shifted = after.sql.replace(/\$(\d+)/g, (_, n) => "$" + (Number(n) + before.params.length));
         const delta = await client.query(`
@@ -1030,13 +1193,11 @@ export function mountAdminCdpCrudRoutes(
         // Select live versions and entry nodes exactly as enrollment does.
         const journeys = (await liveJourneysStartingOn(drizzle(client), w.id, ["audience_enter", "audience_exit"]))
           .filter(({ entry }) => entry.audienceId === id);
-        const syncs = await client.query<{ id: string }>(
-          "SELECT id FROM cdp_audience_syncs WHERE workspace_id=$1 AND audience_id=$2 AND enabled ORDER BY id", [w.id, id],
-        );
         const usage = {
           entry_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_enter").length,
           exit_journeys: journeys.filter(({ entry }) => entry.triggerKind === "audience_exit").length,
-          active_syncs: syncs.rows.length,
+          active_syncs: syncs.length,
+          rebuild_syncs: rebuildSyncs.length,
         };
         // Bind the review to the proposal and its impact, including same-sized
         // changes in membership. Return counts only, never profile identifiers.
@@ -1044,7 +1205,9 @@ export function mountAdminCdpCrudRoutes(
         const journeyVersions = journeys.map(({ graph }) => graph.versionId).sort();
         const preview_id = sha256Hex(canonicalJson({
           id, version, revision: row.revision, name: input.name, ir, counts, usage,
-          prior_set, proposed_set, journeyVersions, syncs: syncs.rows,
+          prior_set, proposed_set, journeyVersions, syncs, rebuildSyncs,
+          ...(input.editor && { editor: input.editor }),
+          ...(expectedNames && { expected_lists: expectedNames }),
         }));
         const impact = { audience_id: id, preview_id, ...counts, ...usage };
         if (!apply) return c.json({ ...impact, revision: row.revision });
@@ -1058,7 +1221,7 @@ export function mountAdminCdpCrudRoutes(
         }
         return c.json({ ...impact, revision: changed.rows[0].revision });
       }, {
-        beginSql: apply ? "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ" : "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        beginSql: apply ? "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED" : "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
         setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
       });
       if (apply && response.ok) invalidateProfileDecisionCache(w.id, { settle: false });

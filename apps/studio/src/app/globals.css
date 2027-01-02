@@ -214,7 +214,7 @@ textarea:not([aria-invalid="true"]):not(:focus) {
     font-size: 0.875rem;
   }
 
-  .aui-table[aria-label='Group syncs'] td[data-phone='actions'] {
+  .aui-table:is([aria-label='Groups'], [aria-label='Group syncs']) td[data-phone='actions'] {
     grid-area: auto / 1 / auto / -1;
     margin: 0.25rem 0 0;
   }

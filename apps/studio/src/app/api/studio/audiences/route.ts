@@ -5,13 +5,19 @@ import {
   studioJsonResponse,
 } from "../../../../lib/studio-backend.ts";
 import type {
-  AudienceRecord,
+  AudiencesResponse,
   CohortOutboxResponse,
   JourneyRecord,
-  StaticListRecord,
 } from "../../../../lib/types.ts";
 
 export const dynamic = "force-dynamic";
+
+type Collection = "audiences" | "lists";
+type CatalogPage = Partial<Pick<AudiencesResponse, Collection>> & { readonly next_cursor?: string };
+
+function validCursor(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 400 && value.trim() === value;
+}
 
 export async function GET(request: Request): Promise<Response> {
   const auth = await authorizeStudioRequest(request);
@@ -19,15 +25,33 @@ export async function GET(request: Request): Promise<Response> {
     return studioErrorResponse(auth.error, auth.status);
   }
 
+  const load = (collection: Collection, cursor?: string) =>
+    fetchConnectionsBackendJson<CatalogPage>(auth, `/cdp/${collection}`, {
+      query: { editor: collection === "audiences" ? "single_rule" : undefined, cursor },
+    });
+
+  const query = new URL(request.url).searchParams;
+  const audiences = query.getAll("audiences_cursor");
+  const lists = query.getAll("lists_cursor");
+  if (audiences.length || lists.length) {
+    const cursor = audiences[0] ?? lists[0];
+    if (audiences.length + lists.length !== 1 || !validCursor(cursor)) {
+      return studioErrorResponse("invalid_cursor", 400);
+    }
+    const collection = audiences.length ? "audiences" : "lists";
+    const page = await load(collection, cursor);
+    if (!page.ok) return studioErrorResponse(page.error, page.status);
+    const rows = page.data?.[collection];
+    const next = page.data?.next_cursor;
+    if (!Array.isArray(rows) || next === cursor || (next !== undefined && !validCursor(next))) {
+      return studioErrorResponse("connections_backend_invalid_response", 502);
+    }
+    return studioJsonResponse({ [collection]: rows, [`${collection}_next_cursor`]: next });
+  }
+
   const [audiencesRes, listsRes, journeysRes, outboxRes] = await Promise.all([
-    fetchConnectionsBackendJson<{ readonly audiences?: readonly AudienceRecord[] }>(
-      auth,
-      "/cdp/audiences",
-    ),
-    fetchConnectionsBackendJson<{ readonly lists?: readonly StaticListRecord[] }>(
-      auth,
-      "/cdp/lists",
-    ),
+    load("audiences"),
+    load("lists"),
     fetchConnectionsBackendJson<{ readonly journeys?: readonly JourneyRecord[] }>(
       auth,
       "/cdp/journeys",
@@ -62,7 +86,9 @@ export async function GET(request: Request): Promise<Response> {
     {
       cdpDisabled: false,
       audiences: audiencesRes.ok ? (audiencesRes.data.audiences ?? []) : [],
+      audiences_next_cursor: audiencesRes.ok ? audiencesRes.data.next_cursor : undefined,
       lists: listsRes.ok ? (listsRes.data.lists ?? []) : [],
+      lists_next_cursor: listsRes.ok ? listsRes.data.next_cursor : undefined,
       journeys: journeysRes.ok ? (journeysRes.data.journeys ?? []) : [],
       journeysUnavailable: !journeysRes.ok,
       cohort_outbox: outboxRes.ok ? outboxRes.data : null,

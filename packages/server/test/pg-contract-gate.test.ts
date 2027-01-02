@@ -29,6 +29,7 @@ import {
 } from "../src/db/client.ts";
 import { lookupWorkspacesByRef } from "../src/db/preauth-lookups.ts";
 import { createTestDb, TEST_OWNER_PASSWORD, TEST_OWNER_ROLE } from "./helpers.ts";
+import { cdpMigrationNames as migrations, cdpPrefixes as prefixes } from "./cdp-migration-catalog.ts";
 import { assertNoLegacy, assertNoLegacyInTx } from "./scope-catalog.ts";
 import { composeLogins, preflight, smoke } from "./privilege-smoke.ts";
 import { cleanup } from "../../../scripts/privilege-fixture.mjs";
@@ -206,7 +207,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         },
       ]);
 
-      // Narrow SECURITY DEFINER lookup functions must pin search_path=pg_catalog and never grant EXECUTE to PUBLIC.
+      // Narrow SECURITY DEFINER lookup functions must pin search_path=pg_catalog, pg_temp and never grant EXECUTE to PUBLIC.
       const lookupRes = await t.pool.query<{
         proname: string;
         prosecdef: boolean;
@@ -247,8 +248,8 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         assert.equal(fn.runtime_exec, true, `${fn.proname} must be executable by runtime`);
         assert.equal(fn.worker_exec, true, `${fn.proname} must be executable by worker`);
         assert.ok(
-          fn.proconfig?.includes("search_path=pg_catalog"),
-          `${fn.proname} must pin search_path=pg_catalog`,
+          fn.proconfig?.includes("search_path=pg_catalog, pg_temp"),
+          `${fn.proname} must pin search_path=pg_catalog, pg_temp`,
         );
       }
     });
@@ -715,14 +716,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
     await assertCatalogCanonical(cdpDb.pool, "core+CDP fresh install", 70);
   });
 
-  it("preserves the ledger and scope routines across all 512 CDP replay schedules", { timeout: 3_600_000 }, async () => {
-    const migrations = [
-      "0011_cdp_v1_1a_composable_core.sql", "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
-      "0013_cdp_cohort_consent.sql", "0014_cdp_lists.sql", "0027_cdp_campaigns_parity.sql",
-      "0028_cdp_identities_lower_uuid_idx.sql", "0029_frequency_caps_and_stripe_idx.sql",
-      "0031_cdp_object_feeds.sql", "0038_cdp_klaviyo_test_jobs.sql",
-    ] as const;
-    const prefixes = ["0011", "0012", "0013", "0014", "0027", "0028", "0029", "0031", "0038"] as const;
+  it("preserves the ledger and scope routines across every CDP replay schedule", { timeout: 3_600_000 }, async () => {
     const ledger = async (db: Db | DbTx) => (await db.execute<{ name: string; applied_at: Date }>(sql`
       SELECT name, applied_at FROM public.cdp_schema_migrations ORDER BY name
     `)).rows;
@@ -736,7 +730,7 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
            'archway_workspace_id', 'archway_is_system_scope', 'archway_list_workspaces',
            'archway_create_workspace', 'archway_apply_workspace_rls', 'archway_force_workspace_rls'
          ))
-       ORDER BY proname
+       ORDER BY proname, arguments
     `)).rows;
 
     // createTestDb ensures the unprivileged owner exists; the template has no open
@@ -863,10 +857,13 @@ describe("PostgreSQL 18 Wave 2B/2E behavioral & catalog contract gate", () => {
         await Promise.allSettled(subtrees);
         throw error;
       }
-      assert.equal(seenMasks.size, 512);
-      for (let mask = 0; mask < 512; mask++) assert.ok(seenMasks.has(mask));
-      assert.equal(advances, 767);
-      assert.equal(idempotentFinalCalls, 256);
+      // Every prefix is taken or skipped. Half the leaves already include
+      // the final prefix. The others advance once more on completion.
+      const schedules = 2 ** prefixes.length;
+      assert.equal(seenMasks.size, schedules);
+      for (let mask = 0; mask < schedules; mask++) assert.ok(seenMasks.has(mask));
+      assert.equal(advances, schedules - 1 + schedules / 2);
+      assert.equal(idempotentFinalCalls, schedules / 2);
       console.log(`CDP replay schedules: ${seenMasks.size} (2-db savepoint tree); ledger-advancing transitions: ${advances}; idempotent completions: ${idempotentFinalCalls}`);
     } finally {
       await cleanup([

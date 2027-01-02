@@ -2,7 +2,7 @@
 
 `@archwayai/connections-studio` (`packages/studio`) is the standalone operator UI for Connections. It is a Tier 1 surface for `archway.console-app.v1`, and it can run inside a Console frame (`archway.console-frame.v1`).
 
-The Studio is one HTML document. It has one nonce-guarded `<style>`, one JSON config block and one nonce-guarded `<script>`. It has no runtime dependencies. It reads and writes only through the Admin API (`/admin/v1`) on its own origin.
+The Node.js package depends on `@archwayai/connections-links` and `@archwayai/connections-spec`. It serves one HTML document with a JSON config block, a script, and a stylesheet. A fresh nonce protects the inline script and styles. The page uses the Admin API on the same origin, at `/admin/v1` by default.
 
 ## Mounting
 
@@ -93,13 +93,7 @@ Behavior to know:
   - `operations.ts`: event stream merge and filter, health cards, reconciliation and the replay window.
 - `src/views/`: one renderer per surface, built on `src/dom.ts`.
 - `src/app.ts`: the shell (connect form, session, tabs, theme, embed handshake).
-- `src/bundle.ts`: strips types with Node's own stripper, wires the modules by name, and writes `src/client-bundle.generated.ts`. Client modules may import only named bindings from relative `.ts` siblings. The bundler refuses anything else.
-
-Rebuild after any client change:
-
-```sh
-node packages/studio/src/bundle.ts --write
-```
+- `src/bundle.ts`: strips types with Node's own stripper, wires the modules by name, and writes `src/client-bundle.generated.ts`. The bundler accepts named imports from relative `.ts` files. It resolves `@archwayai/connections-spec` to the money helpers in `packages/spec/src/money.ts`.
 
 The design tokens in `src/tokens.ts` are Archway New v3 Warm Stone, in light and dark. The theme follows the system and can be switched in the header.
 
@@ -109,13 +103,39 @@ The design tokens in `src/tokens.ts` are Archway New v3 Warm Stone, in light and
 - **Push events.** The server has no event stream endpoint, so the inspector polls every 5 seconds behind an `EventFeed` interface. A push transport needs a server-issued stream ticket, because `EventSource` cannot send an Authorization header and the Studio never puts a credential in a URL.
 - **Journey graphs.** No route returns a saved journey's graph or its node statuses. The canvas edits graph JSON locally, starting from a sample that uses all 12 tile types. Status changes apply to the journey chosen in the saved journeys table. The canvas shows only the statuses changed in the current session.
 
-## Integration checklist (Wave 3B)
+## Verify a Studio change
 
-These steps are outside this package and still need doing:
+The [API server](../packages/server/src/app.ts) mounts `@archwayai/connections-studio` at `/studio` and `/studio/*`. The [Next.js app](../apps/studio/package.json) has its own screens and build.
 
-1. Mount the router in `packages/server/src/app.ts` at `/studio` and `/studio/*`.
-2. Add `packages/studio: {}` to the `importers` section of `pnpm-lock.yaml`. A frozen install adds exactly this line and no dependency entries.
-3. Add `"studio"` to `PACKAGES` in `scripts/build-packages.mjs`, after `links`.
-4. Add `"packages/studio/src/**/*.test.ts"` to the root `test:unit` script. `pnpm test` already picks it up.
-5. Add `COPY packages/studio/package.json packages/studio/package.json` to the Dockerfile before `pnpm install`, if the server image should serve the Studio.
-6. Optionally point `console-app.manifest.json` `surfaces.studioUrl` at the `/studio` mount.
+Use a [source checkout](../CONTRIBUTING.md#local-workflow) with the workspace dependencies installed. Run the commands for the Studio you changed from the repository root.
+
+### Studio served by the API
+
+If you changed the browser code in `packages/studio/src`, regenerate the bundled script. Include the updated `client-bundle.generated.ts` in your change.
+
+```sh
+node packages/studio/src/bundle.ts --write
+```
+
+Run the unit tests, build the packages, and verify the archives.
+
+```sh
+pnpm test:unit
+pnpm build
+pnpm pack:check
+```
+
+The render test compares the generated script with the client source. The package check imports the router and renders the page from the unpacked archive.
+
+### Next.js Studio
+
+For changes in `apps/studio`, run the app checks and verify the standalone build.
+
+```sh
+pnpm --dir apps/studio typecheck
+pnpm --dir apps/studio test
+pnpm --dir apps/studio build
+node scripts/check-single-host-deploy.mjs --verify-studio-stage
+```
+
+See [the local preview instructions](../DESIGN.md#look-at-it) for sign-in setup and the development server.

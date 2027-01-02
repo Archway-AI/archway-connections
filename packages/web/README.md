@@ -47,9 +47,9 @@ const connections = await createOfflineWebClient({
 });
 ```
 
-This opt-in writes permitted events and identifiers to `localStorage` in plain text. Never include secrets or sensitive data in properties, URLs or page titles. Calls containing traits stay in memory. The offline client waits for fresh permission after each restart. Call `reset()` at logout. Use a single active client per collector and storage key. See [offline delivery limits](../../docs/web-sdk.md#offline-restart) before enabling it.
+This opt-in writes permitted events and identifiers to `localStorage` in plain text. Never include secrets or sensitive data in properties, URLs or page titles. Calls containing traits stay in memory. The offline client waits for fresh permission after each restart. Call `reset()` at logout. Use a single active client per collector and storage key. See [offline delivery limits](https://github.com/Archway-AI/archway-connections/blob/main/docs/web-sdk.md#offline-restart) before enabling it.
 
-See [docs/web-sdk.md](../../docs/web-sdk.md) for the wire format, the consent rules, delivery and the proxy's security model.
+See [docs/web-sdk.md](https://github.com/Archway-AI/archway-connections/blob/main/docs/web-sdk.md) for the wire format, the consent rules, delivery and the proxy's security model.
 
 ## Run a browser action alongside the collector
 

@@ -1040,4 +1040,78 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     assert.equal(out.structuredContent.totals.leads, 3);
     assert.equal(calls[0], "https://ingest.example.com/admin/v1/workspaces/archwayai-com/analytics/overview?days=14&environment=production");
   });
+
+  it("declares the connections-mcp bin alias in package.json bin and publishConfig.bin", () => {
+    const manifest = JSON.parse(readFileSync(resolve(import.meta.dirname, "..", "package.json"), "utf8")) as {
+      bin?: Record<string, string>;
+      publishConfig?: { bin?: Record<string, string> };
+    };
+    assert.equal(manifest.bin?.["connections-mcp"], "./src/mcp-main.ts");
+    assert.equal(manifest.bin?.["archway-connections-mcp"], "./src/mcp-main.ts");
+    assert.equal(manifest.bin?.["archway-connections"], "./src/cli-main.ts");
+    assert.equal(manifest.publishConfig?.bin?.["connections-mcp"], "./dist/mcp-main.js");
+    assert.equal(manifest.publishConfig?.bin?.["archway-connections-mcp"], "./dist/mcp-main.js");
+    assert.equal(manifest.publishConfig?.bin?.["archway-connections"], "./dist/cli-main.js");
+  });
+
+  it("prints stdio MCP usage on --help/-h and version on --version/-v while preserving stdio JSON-RPC", () => {
+    const manifest = JSON.parse(readFileSync(resolve(import.meta.dirname, "..", "package.json"), "utf8")) as {
+      version: string;
+    };
+
+    for (const flag of ["--help", "-h"]) {
+      const proc = spawnSync(process.execPath, ["mcp-main.ts", flag], {
+        cwd: import.meta.dirname,
+        env: {},
+        input: "",
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(proc.status, 0, `${flag} stderr: ${proc.stderr}`);
+      assert.equal(proc.stderr, "");
+      assert.ok(proc.stdout.trim().length > 0, `${flag} produced empty stdout`);
+      assert.match(proc.stdout, /MCP/);
+      assert.match(proc.stdout, /stdio/i);
+      assert.match(proc.stdout, /connections-mcp/);
+      assert.match(proc.stdout, /archway-connections/);
+    }
+
+    for (const flag of ["--version", "-v"]) {
+      const proc = spawnSync(process.execPath, ["mcp-main.ts", flag], {
+        cwd: import.meta.dirname,
+        env: {},
+        input: "",
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(proc.status, 0, `${flag} stderr: ${proc.stderr}`);
+      assert.equal(proc.stderr, "");
+      assert.equal(proc.stdout.trim(), manifest.version);
+    }
+
+    const rpcInput = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    ].join("\n") + "\n";
+
+    for (const extraArgs of [[], ["mcp"]]) {
+      const proc = spawnSync(process.execPath, ["mcp-main.ts", ...extraArgs], {
+        cwd: import.meta.dirname,
+        env: {},
+        input: rpcInput,
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(proc.status, 0, `args=${JSON.stringify(extraArgs)} stderr: ${proc.stderr}`);
+      assert.equal(proc.stderr, "");
+      const replies = proc.stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { id: number; result: Record<string, unknown> });
+      assert.equal(replies.length, 2);
+      assert.equal(replies[0]!.id, 1);
+      assert.deepEqual(replies[0]!.result.serverInfo, { name: "@archwayai/connections-mcp", version: manifest.version });
+      assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 2, result: {} });
+    }
+  });
 });

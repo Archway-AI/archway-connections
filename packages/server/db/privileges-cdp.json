@@ -28787,7 +28787,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -28887,7 +28887,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -28923,7 +28923,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -28959,7 +28959,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -28995,7 +28995,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29031,7 +29031,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29067,7 +29067,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29103,7 +29103,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29139,7 +29139,7 @@
       "owner": "<owner>",
       "definer": true,
       "config": [
-        "search_path=pg_catalog"
+        "search_path=pg_catalog, pg_temp"
       ],
       "acl_null": false,
       "acl": [
@@ -29394,6 +29394,62 @@
       "name": "cdp_sync_candidates",
       "kind": "f",
       "arguments": "ws uuid, audience uuid, as_of timestamp with time zone, allow_email boolean, allow_phone boolean, external_field text, sid uuid",
+      "owner": "<owner>",
+      "definer": false,
+      "config": null,
+      "acl_null": true,
+      "acl": [
+        {
+          "grantee": "<owner>",
+          "grantor": "<owner>",
+          "grantable": false,
+          "privilege": "EXECUTE"
+        },
+        {
+          "grantee": "PUBLIC",
+          "grantor": "<owner>",
+          "grantable": false,
+          "privilege": "EXECUTE"
+        }
+      ],
+      "effective": {
+        "connections_worker": true,
+        "connections_runtime": true
+      }
+    },
+    {
+      "schema": "public",
+      "name": "cdp_sync_candidates",
+      "kind": "f",
+      "arguments": "ws uuid, audience uuid, as_of timestamp with time zone, allow_email boolean, allow_phone boolean, external_field text, sid uuid, recheck_only boolean",
+      "owner": "<owner>",
+      "definer": false,
+      "config": null,
+      "acl_null": true,
+      "acl": [
+        {
+          "grantee": "<owner>",
+          "grantor": "<owner>",
+          "grantable": false,
+          "privilege": "EXECUTE"
+        },
+        {
+          "grantee": "PUBLIC",
+          "grantor": "<owner>",
+          "grantable": false,
+          "privilege": "EXECUTE"
+        }
+      ],
+      "effective": {
+        "connections_worker": true,
+        "connections_runtime": true
+      }
+    },
+    {
+      "schema": "public",
+      "name": "cdp_sync_consent_inputs",
+      "kind": "f",
+      "arguments": "ws uuid, audience uuid",
       "owner": "<owner>",
       "definer": false,
       "config": null,

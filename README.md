@@ -16,6 +16,56 @@ Open-source Apache-2.0 alternative to Segment and RudderStack. A source sends an
 
 Apache-2.0. Node 24 LTS or Node 26, pnpm, Hono, Drizzle, PostgreSQL 18.
 
+## Try a change that should be rejected
+
+You reviewed an audience of one. Ada leaves and Bea joins before you save. The count still says one. Should the old review count?
+
+On macOS or Linux, use Node.js 24.11+ (24.x) or 26, pnpm 11 and PostgreSQL 18 with ICU. From the source root, run as a regular user.
+
+```sh
+./scripts/demo-audience.sh
+```
+
+The [example](packages/server/test/cdp-audience-revision.test.ts) calls the real Connections API in process. It first removes Ada and puts her back, then repeats the same two writes with Bea taking her place. Watch the count stay at one both times. Only the substitution changes the review ID. The demo compares the IDs without printing them.
+
+| Action | Outcome |
+| --- | --- |
+| Remove Ada and add Ada back | The count and review ID stay the same. |
+| Swap Ada for Bea and apply the original review | HTTP 409 `review_changed`. The definition stays unchanged. |
+| Review again and save | HTTP 200. The new revision matches only Bea. |
+| Repeat the same save | HTTP 409 `revision_conflict`. The saved revision is unchanged. |
+
+The script installs locked dependencies if needed, starts a temporary database on a private Unix socket, then stops it and removes its temporary files. No running database, Docker, Console account or destination is required. If PostgreSQL is outside the usual locations, set `PG_BIN` to its `bin` directory. This example protects a saved audience edit. It sends no messages.
+
+## Try a delivery with a lost reply
+
+You sent a page view to two destinations. Both received it. Neither reply reached your worker. Would you retry both?
+
+```sh
+./scripts/demo-audience.sh --delivery
+```
+
+Use the same prerequisites as above. The [delivery example](packages/server/test/delivery-recovery.test.ts) runs the worker, Meta and GA4 adapters, Studio counts and settlement API against a temporary database. Synthetic receivers run in memory. No provider credentials or external delivery are involved.
+
+- **One outage.** Meta returns HTTP 503. Only Meta retries after backoff.
+- **Two lost replies.** Meta retries with the original event ID. A GA4 page view stays uncertain until the operator matches a receipt. Settling that delivery twice records one decision and sends no further request.
+
+These checks verify local retry decisions. A provider still controls deduplication. Without a matching receipt, leave an uncertain delivery unresolved.
+
+## Stop the worker after receipt
+
+What happens if the worker dies before it can record success?
+
+```sh
+./scripts/demo-audience.sh --crash
+```
+
+The [interruption test](packages/server/test/delivery-interruption.test.ts) runs with the same prerequisites. A synthetic GA4 receiver records a page view, then stops the child worker before it can acknowledge delivery. The database still says `in_flight`.
+
+The test advances the clock past the lease deadline. A new worker marks the delivery `maybe_delivered` and sends nothing. Match the receipt and the first settlement changes one row. Repeat it and zero rows change. A third worker leaves the receiver at **one request**.
+
+Only the child worker stops. The test keeps the receiver and temporary PostgreSQL instance running. It makes no external requests to GA4.
+
 ## Architecture
 
 ```mermaid
@@ -54,9 +104,9 @@ flowchart LR
 
 ## Quickstart
 
-### 60-second Docker Compose quickstart
+### Docker Compose quickstart
 
-One command generates local `.env` secrets with `umask 077` (mode `0600`), provisions PostgreSQL 18 with least-privilege roles, and starts the API on `http://127.0.0.1:8787` alongside the background worker.
+Install Docker with Compose, Bash and OpenSSL. Run the first command below from a clean checkout. It generates local `.env` secrets with `umask 077` (mode `0600`), provisions PostgreSQL 18 with least-privilege roles, and starts the API on `http://127.0.0.1:8787` alongside the background worker.
 
 ```sh
 ./scripts/quickstart.sh               # Postgres 18 + db-init + API + Worker (default CONNECTIONS_CDP_ENABLED=0)
@@ -66,7 +116,7 @@ One command generates local `.env` secrets with `umask 077` (mode `0600`), provi
 
 ### Send a test event and inspect deliveries
 
-Run these five lines against the running stack to create a workspace and HTTP source, track a consent-scoped event, and read it back from the event and delivery inspectors.
+Leave Compose running. In a second terminal at the repository root, use Node.js 24 or 26 and curl to create a workspace and source, then track a page view. The event inspector should show `evt_quickstart_1`. On a fresh workspace the delivery list is empty until you connect a destination.
 
 ```sh
 set -a && . ./.env && set +a
@@ -115,7 +165,7 @@ Connections ships TypeScript browser and Node.js packages in `packages/` alongsi
 | Runtime | Package / artifact | Path | Highlights |
 | --- | --- | --- | --- |
 | TypeScript (Browser) | `@archwayai/connections-web` | [`packages/web`](packages/web) | Under 8 KB gzipped, ITP-resilient first-party storage, CMP adapters, edge proxy handler |
-| TypeScript (Node.js) | `@archwayai/connections-node` | [`packages/node`](packages/node) | Zero-dependency server client, batching, `Retry-After` backoff, HMAC webhook verification |
+| TypeScript (Node.js) | `@archwayai/connections-node` | [`packages/node`](packages/node) | Server client, batching, `Retry-After` backoff, HMAC webhook verification |
 | Rust (Server) | `archway-connections-sdk` | [`crates/archway-connections-sdk`](crates/archway-connections-sdk) | Rust 2024 client, typed events, SHA-256 idempotency keys, bounded queue and custom transport |
 | Python (Server) | `archway-connections` | [`sdks/python`](sdks/python) | Python 3.11+, zero runtime dependencies, per-request socket deadlines, bounded retries |
 | Go (Server) | `sdks/go` | [`sdks/go`](sdks/go) | Go standard library only, bounded queue, context-aware `Flush` and `Close`, redirect refusal |
@@ -130,9 +180,9 @@ Connections ships TypeScript browser and Node.js packages in `packages/` alongsi
 | `@archwayai/connections-spec` | `packages/spec` | Published on npm (`0.3.0`) | Event envelope (`zod` + `./schema.json`), consent gate, Shopify/Pixel/Segment normalizer, person keys, 5-level `ColumnPrivacy` |
 | `@archwayai/connections-sdk` | `packages/sdk` | Published on npm (`0.3.0`) | Destination adapter contract (`map`, `send`, `classify`), declarative Actions, Filter AST/DSL, read-only SQL guard, SSRF guard, credential sources, bounded HTTP helper, contract-test kit (`./testing`) |
 | `@archwayai/connections-destinations` | `packages/destinations` | Published on npm (`0.3.0`) | All 26 first-party destination adapters, recorded vendor fixtures, ClickHouse DDL, and Parquet/Iceberg/Delta encoders |
-| `@archwayai/connections-node` | `packages/node` | Published on npm (`0.2.0`) | Zero-dependency server-side Node.js SDK (`ConnectionsClient`, batching, retries, HMAC webhook verification) |
+| `@archwayai/connections-node` | `packages/node` | Published on npm (`0.2.0`) | Server-side Node.js SDK (`ConnectionsClient`, batching, retries, HMAC webhook verification) |
 | `@archwayai/connections-web` | `packages/web` | Published on npm (`0.1.0`) | Zero-dependency browser SDK, CMP adapters (OneTrust, Cookiebot, Consent Mode v2, Shopify), and first-party edge proxy |
-| `@archwayai/connections-mcp` | `packages/mcp` | Published on npm (`0.2.0`) | Zero-dependency 133-tool MCP stdio server (`io.github.Archway-AI/connections-mcp`) and operator CLI with two-key Decision Card write gates |
+| `@archwayai/connections-mcp` | `packages/mcp` | Published on npm (`0.2.0`) | 133-tool MCP stdio server (`io.github.Archway-AI/connections-mcp`) and operator CLI with two-key Decision Card write gates |
 | `@archwayai/connections-cdp` | `packages/cdp` | Published on npm (`0.1.1`) | Optional Composable CDP core: dual Postgres 18 / ClickHouse `WarehouseDriver`, `AudienceIR`, 5-level Privacy Firewall, Profiles/IDR, Unified `JourneyEngine`, Rust/WASM scoring, and Bell Inbox |
 | `@archwayai/connections-links` | `packages/links` | Published on npm (`0.1.0`) | Owned Universal Links (AASA), Android App Links, branded short URLs, SVG QR codes, and deterministic deferred deep links |
 | `@archwayai/connections-studio` | `packages/studio` | Published on npm (`0.1.0`) | Self-contained operator Studio served as one CSP-nonce HTML document for inspection, replay, governance, audiences, and journeys |

@@ -508,6 +508,11 @@ export interface SchemasResponse {
 }
 
 export interface AudienceRecord {
+  readonly name_conflict_off_page?: boolean;
+  readonly text_equality_field?: string;
+  readonly revision?: string;
+  readonly priority_list_id?: string | null;
+  readonly priority_rank?: number | null;
   readonly audience_id: string;
   readonly name: string;
   readonly portability_tier: string;
@@ -564,7 +569,9 @@ export interface CohortOutboxResponse {
 export interface AudiencesResponse {
   readonly cdpDisabled?: boolean | undefined;
   readonly audiences: readonly AudienceRecord[];
+  readonly audiences_next_cursor?: string;
   readonly lists: readonly StaticListRecord[];
+  readonly lists_next_cursor?: string;
   readonly journeys: readonly JourneyRecord[];
   readonly journeysUnavailable?: boolean;
   readonly cohort_outbox: CohortOutboxResponse | null;

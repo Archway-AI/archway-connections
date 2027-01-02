@@ -52,7 +52,7 @@ What the delivery throughput figures mean. The 1 million run and the 100,000 run
 - Producers (8) send through real HTTP `POST /v1/batch` and retry every failure until accepted. This is the path a source uses.
 - A sampler reads queue gauges and vendor counters every 10 s: lag per destination, pending, processed.
 - At the end it reconciles: counts rows and statuses in Postgres, compares each vendor's ledger with the delivery rows, and checks per-person order in the vendor ledger (a profile call must arrive before that person's events). The process exits non-zero if any invariant fails.
-- Postgres is a container you start yourself: `docker run -d --name connections-chaos-pg -p 127.0.0.1:54419:5432 -e POSTGRES_PASSWORD=... postgres:18`, with `-c shared_buffers=1GB -c max_wal_size=8GB -c checkpoint_timeout=15min -c max_connections=200` as the settings used here, then `pnpm chaos -- --events N --pg-container connections-chaos-pg`. Remove it afterwards. Output goes to `~/Projects/artifacts/archway-connections/chaos-<label>-<time>/` (summary, timeline, process logs).
+- Postgres is a container you start yourself: `docker run -d --name connections-chaos-pg -p 127.0.0.1:54419:5432 -e POSTGRES_PASSWORD=... postgres:18`, with `-c shared_buffers=1GB -c max_wal_size=8GB -c checkpoint_timeout=15min -c max_connections=200` as the settings used here, then `pnpm chaos -- --events N --pg-container connections-chaos-pg --out <output-dir>`. Remove it afterwards. Output goes to `<output-dir>/` (summary, timeline, process logs).
 
 ## Limits of this proof
 

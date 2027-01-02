@@ -14,6 +14,8 @@ on:
           - mcp
           - cdp
           - links
+          - studio
+          - web
           - react-native
           - all
         default: all
@@ -46,6 +48,7 @@ jobs:
       - run: pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm pack:check
       - name: Publish package(s) (OIDC Trusted Publisher or optional NPM_TOKEN)
         env:
+          PACKAGE: ${{ inputs.package }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           publish_one() {
@@ -56,28 +59,10 @@ jobs:
               (cd "$dir" && pnpm publish --access public --no-git-checks --provenance)
             fi
           }
-          if [ "${{ inputs.package }}" = "spec" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/spec
-          fi
-          if [ "${{ inputs.package }}" = "sdk" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/sdk
-          fi
-          if [ "${{ inputs.package }}" = "destinations" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/destinations
-          fi
-          if [ "${{ inputs.package }}" = "node" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/node
-          fi
-          if [ "${{ inputs.package }}" = "mcp" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/mcp
-          fi
-          if [ "${{ inputs.package }}" = "cdp" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/cdp
-          fi
-          if [ "${{ inputs.package }}" = "links" ] || [ "${{ inputs.package }}" = "all" ]; then
-            publish_one packages/links
-          fi
-          if [ "${{ inputs.package }}" = "react-native" ] || [ "${{ inputs.package }}" = "all" ]; then
-            (cd sdks/react-native && node scripts/build.mjs)
-            publish_one sdks/react-native
-          fi
+          directories="$(node scripts/npm-release-plan.mjs "$PACKAGE")"
+          while IFS= read -r dir; do
+            if [ "$dir" = "sdks/react-native" ]; then
+              (cd "$dir" && node scripts/build.mjs)
+            fi
+            publish_one "$dir"
+          done <<< "$directories"
