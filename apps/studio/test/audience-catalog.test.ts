@@ -187,3 +187,48 @@ describe("Studio group and list paging", () => {
     assert.equal(view.state, beforeSwitch);
   });
 });
+
+it("revalidates only loaded group pages with fresh cursors and never publishes a partial refresh", async () => {
+  const view = await opened();
+  const second = view.more("audiences");
+  view.requests[1]!.resolve({ audiences: [group(201)], audiences_next_cursor: "old" });
+  await second;
+  const previous = view.state.data;
+  const refresh = view.refreshSyncGroups();
+  view.requests[2]!.resolve({ ...first, audiences: [group(30)], audiences_next_cursor: "new" });
+  await Promise.resolve();
+  assert.equal(view.requests[3]!.url, "/api/studio/audiences?audiences_cursor=new");
+  assert.equal(view.state.data, previous);
+  view.requests[3]!.reject(new Error("Unavailable"));
+  await refresh;
+  assert.equal(view.state.data, previous);
+  assert.equal(view.state.error, "Unavailable");
+
+  const retry = view.refreshSyncGroups();
+  view.requests[4]!.resolve({ ...first, audiences: [group(40)], audiences_next_cursor: "again" });
+  await Promise.resolve();
+  view.requests[5]!.resolve({ audiences: [group(60)], audiences_next_cursor: "stop" });
+  await retry;
+  assert.equal(view.requests.length, 6);
+  assert.equal(view.state.error, null);
+  assert.deepEqual(view.state.data!.audiences, [group(40), group(60)]);
+  assert.equal(view.state.data!.audiences_next_cursor, "stop");
+});
+
+it("discards late refresh pages after a newer catalog has replaced them", async () => {
+  const view = await opened();
+  const second = view.more("audiences");
+  view.requests[1]!.resolve({ audiences: [group(201)] });
+  await second;
+  const older = view.refreshSyncGroups();
+  view.requests[2]!.resolve(first);
+  await Promise.resolve();
+  const latest = view.reload();
+  assert.equal(view.requests[3]!.signal?.aborted, true);
+  view.requests[4]!.resolve({ ...first, audiences: [group(9)] });
+  await latest;
+  view.requests[3]!.resolve({ audiences: [group(50)] });
+  await older;
+  assert.deepEqual(view.state.data!.audiences, [group(9)]);
+  assert.equal(view.state.error, null);
+});

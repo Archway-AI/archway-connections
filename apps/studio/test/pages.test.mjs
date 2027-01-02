@@ -834,6 +834,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   const writes = [];
   let catalogReads = 0;
   let outbox = null;
+  let lastGroup = group(401);
   await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
     canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
   } }));
@@ -853,7 +854,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   } }));
   await p.route("**/api/studio/audiences?audiences_cursor=last", route => route.fulfill(++attempts === 1
     ? { status: 503, json: { error: "unavailable" } }
-    : { json: { audiences: [group(401), { ...group(402), name_conflict_off_page: true }] } }));
+    : { json: { audiences: [{ ...group(201), name_conflict_off_page: true }, lastGroup, { ...group(402), name_conflict_off_page: true }] } }));
   await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
     cdpDisabled: false, syncs: created ? [created, sync] : [sync], outbox,
   } }));
@@ -878,6 +879,9 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await button(dialog, "Try again").press("Enter");
   await picker.and(p.locator(":focus")).waitFor();
   assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
+  assert.equal(await picker.inputValue(), "");
+  await visible(dialog, "Choose another group. This one is no longer available for syncing.");
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
   assert.equal(await picker.locator("option", { hasText: "Group 402" }).isDisabled(), true);
   const search = dialog.getByRole("searchbox", { name: "Search loaded groups" });
   await search.fill("Group 999");
@@ -908,20 +912,28 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await p.getByRole("tabpanel").waitFor();
   assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
   await p.getByRole("tab", { name: /^Syncs/ }).click();
+  assert.equal(catalogReads, 1);
+  assert.equal(attempts, 2);
+  lastGroup = { ...lastGroup, name: "Renamed group", graph_usable: false };
   outbox = { rows: [], counts: { pending: 733, leased: 0, delivered: 0, dead_letter: 0 } };
   await button(p, "More").click();
   const manual = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
   await button(p, "Refresh").click();
   await manual;
   await p.locator('button:not(:disabled)').filter({ hasText: /^New sync$/ }).waitFor();
-  assert.equal(catalogReads, 1);
-  await visible(p, "Group 401");
+  assert.equal(catalogReads, 2);
+  await visible(p, "Renamed group");
+  assert.equal(await p.getByText("Group 401", { exact: true }).count(), 0);
+  await button(p, "New sync").click();
+  assert.equal(await picker.locator("option", { hasText: "Renamed group" }).isDisabled(), true);
+  await p.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
   await p.getByRole("tab", { name: /^Journeys/ }).click();
   await visible(p, "Sends waiting");
   await visible(p, "733");
   assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
-  assert.equal(catalogReads, 1);
-  assert.equal(attempts, 2);
+  assert.equal(catalogReads, 2);
+  assert.equal(attempts, 3);
 });
 
 test("A workspace without a group cannot open the new sync form", async () => {

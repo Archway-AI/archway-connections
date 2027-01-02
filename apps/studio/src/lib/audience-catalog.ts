@@ -32,20 +32,44 @@ function keepRestriction(earlier: AudienceRecord, later: AudienceRecord) {
 export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: Catalog) => void) {
   let state = initialCatalog;
   let controller = new AbortController();
+  let groupPages = 1;
 
   function update(changes: Partial<Catalog>) {
     state = { ...state, ...changes };
     publish(state);
   }
 
-  async function reload() {
+  async function reload(depth = 1) {
     controller.abort();
     controller = new AbortController();
     const { signal } = controller;
     update({ loading: true, error: null, audiences: "idle", lists: "idle" });
     try {
-      const data = await fetchJson<AudiencesResponse>("/api/studio/audiences", signal);
-      if (!signal.aborted) update({ data, loading: false });
+      let data = await fetchJson<AudiencesResponse>("/api/studio/audiences", signal);
+      if (signal.aborted) return;
+
+      // Start from fresh cursors. Publish one snapshot so a partial refresh
+      // cannot mix old labels with new eligibility or discard later pages.
+      let cursor = data.audiences_next_cursor;
+      const seen = new Set<string>();
+      const rows: AudienceRecord[] = [];
+      while (cursor && seen.size + 1 < depth) {
+        seen.add(cursor);
+        const query = new URLSearchParams({ audiences_cursor: cursor });
+        const page = await fetchJson<Partial<AudiencesResponse>>(`/api/studio/audiences?${query}`, signal);
+        if (signal.aborted) return;
+        cursor = page.audiences_next_cursor;
+        if (!Array.isArray(page.audiences) || (cursor && seen.has(cursor))) {
+          throw new Error("Could not refresh groups.");
+        }
+        rows.push(...page.audiences);
+      }
+      if (seen.size) data = { ...data,
+        audiences: append(data.audiences, rows, group => group.audience_id, keepRestriction),
+        audiences_next_cursor: cursor,
+      };
+      groupPages = seen.size + 1;
+      update({ data, loading: false });
     } catch (cause) {
       if (!signal.aborted) update({ loading: false, error: cause instanceof Error ? cause.message : "Could not load groups." });
     }
@@ -63,6 +87,7 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
       if (signal.aborted || !data) return;
       if (page[`${section}_next_cursor`] === cursor) throw new Error("Cursor did not advance.");
       if (section === "audiences" && Array.isArray(page.audiences)) {
+        groupPages++;
         update({ audiences: "idle", data: { ...data,
           audiences: append(data.audiences, page.audiences, group => group.audience_id, keepRestriction),
           audiences_next_cursor: page.audiences_next_cursor,
@@ -80,5 +105,5 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
     }
   }
 
-  return { reload, more, cancel: () => controller.abort() };
+  return { reload: () => reload(), refreshSyncGroups: () => reload(groupPages), more, cancel: () => controller.abort() };
 }

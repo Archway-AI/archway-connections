@@ -53,7 +53,7 @@ function WorkspaceAudiences() {
   const keyboardPage = useRef<{
     section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
   } | null>(null);
-  const { reload: loadCatalog, more, cancel } = useMemo(
+  const { reload: loadCatalog, refreshSyncGroups, more, cancel } = useMemo(
     () => createAudienceCatalog(fetchJson, setCatalog), [fetchJson],
   );
 
@@ -328,6 +328,9 @@ function WorkspaceAudiences() {
             </p>)}
           </Disclosure>
         )}
+        {syncs.error && !data?.journeysUnavailable && (
+          <ErrorAlert message="Could not load delivery totals. Refresh to try again." />
+        )}
         {outbox && !data?.journeysUnavailable && (
           <>
             <MetricStrip label="Group membership deliveries" items={[
@@ -356,7 +359,7 @@ function WorkspaceAudiences() {
         <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs}
           groups={{ ...groups, available: !!data && !loading && !error, page: catalog.audiences,
             loadMore: data?.audiences_next_cursor ? () => void more("audiences") : undefined }}
-          {...(error ? { onRetryGroups: loadCatalog } : {})} onOpenGroups={() => setActiveTab("audiences")} />
+          onRefreshGroups={refreshSyncGroups} onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
     </Tabs>
   );
