@@ -114,8 +114,12 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
     onRefreshGroups();
   };
 
-  const audienceName = (id: string): string =>
-    groups.names.get(id) ?? (!groups.available || groups.loadMore ? "Group not loaded" : "Group unavailable");
+  const ready = groups.available && !!data && !loading && !error;
+  const canDeliver = (sync: CohortSyncRecord) => ready && groups.names.has(sync.audience_id);
+  const audienceName = (id: string): string => {
+    if (!groups.available) return "Group not loaded";
+    return groups.names.get(id) ?? (groups.loadMore ? "Group not loaded" : "Group unavailable");
+  };
 
   const start = (id: string) => {
     if (busy.current.has(id)) return false;
@@ -130,7 +134,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
   };
 
   const runNow = async (sync: CohortSyncRecord) => {
-    if (!start(sync.sync_id)) return;
+    if (!canDeliver(sync) || !start(sync.sync_id)) return;
     try {
       const result = await cdpWrite<RunResult>(
         `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/run`,
@@ -146,7 +150,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
   };
 
   const resume = async (sync: CohortSyncRecord) => {
-    if (!start(sync.sync_id)) return;
+    if (!canDeliver(sync) || !start(sync.sync_id)) return;
     try {
       await cdpWrite(`/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}`, {
         method: "PATCH",
@@ -168,7 +172,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
     <div className={`grid min-w-0 gap-4 ${Object.values(rowErrors).some(Boolean) ? "md:[--aui-table-actions-width:22%]" : ""}`}>
       <PageActions>
         {(!noGroups || syncs.length > 0) && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={refresh} refreshing={loading} />}
-        <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={loading || !data || !groups.available || noGroups}
+        <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={!ready || noGroups}
           onClick={() => setDialog({ kind: "create" })}>
           {(noGroups || !access.canWrite) && <LockKeyhole aria-hidden="true" className="size-3.5" />}
           New sync
@@ -199,13 +203,13 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
                   <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
                   <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
                     <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
-                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || loading} />}
+                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || !canDeliver(sync)} />}
                     {access.canWrite && <>
-                    <Button variant="ghost" size="sm" onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
+                    <Button variant="ghost" size="sm" disabled={!ready} onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
                     {sync.enabled ? (
                       <Button variant="ghost" size="sm" onClick={() => pick({ kind: "pause", sync })}>Pause</Button>
                     ) : (
-                      <Button variant="ghost" size="sm" onClick={() => { setMenuId(null); void runNow(sync); }}>Run now</Button>
+                      <Button variant="ghost" size="sm" disabled={!canDeliver(sync)} onClick={() => { setMenuId(null); void runNow(sync); }}>Run now</Button>
                     )}
                     <Button variant="ghost" size="sm" onClick={() => pick({ kind: "delete", sync })}>Delete</Button>
                     </>}
@@ -229,7 +233,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
                   <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
                   {rowErrors[sync.sync_id]}
                 </p>}
-                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending}
+                {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending || !canDeliver(sync)}
                   onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
                   {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
                 </Button>}
