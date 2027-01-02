@@ -880,6 +880,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await button(dialog, "Load more groups").press("Enter");
   await dialog.getByRole("alert").filter({ hasText: "Could not load more groups" }).waitFor();
   assert.equal(await picker.inputValue(), group(201).audience_id);
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
   await button(dialog, "Try again").press("Enter");
   await picker.and(p.locator(":focus")).waitFor();
   assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
@@ -1077,6 +1078,12 @@ test("A sync draft survives failed refreshes and rechecks the selected revision 
   pending.resolve();
   const retry = button(dialog, "Retry refresh");
   await retry.waitFor({ timeout: 5000 });
+  const field = dialog.locator("#sync-schedule");
+  await field.focus();
+  assert.ok(await field.evaluate(input => {
+    const bounds = input.getBoundingClientRect();
+    return document.elementFromPoint(bounds.left + bounds.width / 2, bounds.bottom - 2) === input;
+  }), "The footer must not cover the focused schedule field");
   assert.equal(await submit.isDisabled(), true);
   assert.equal(await picker.isDisabled(), true);
   const failedRefresh = p.waitForResponse(response => response.url().endsWith("audiences_cursor=next"));
@@ -1096,6 +1103,63 @@ test("A sync draft survives failed refreshes and rechecks the selected revision 
   await picker.selectOption({ label: "East coast" });
   assert.equal(await submit.isEnabled(), true);
   assert.equal(writes, 0);
+});
+
+test("A sync cannot send while another group page is pending or failed", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const east = { ...group, audience_id: "00000000-0000-4000-8000-000000000002", name: "East coast" };
+  const weekly = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  const daily = { ...weekly, sync_id: "daily", audience_id: east.audience_id, name: "Daily", enabled: true };
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group, east], lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "more",
+  } }));
+  let reads = 0;
+  await p.route("**/api/studio/audiences?audiences_cursor=more", async route => {
+    if (++reads === 1) {
+      await pending.promise;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    return route.fulfill({ json: { audiences: [{ ...group, name_conflict_off_page: true }] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [daily, weekly], outbox: null,
+  } }));
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  await dialog.locator("#sync-audience").selectOption({ label: "West coast" });
+  await button(dialog, "Load more groups").click();
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  await button(dialog, "Cancel").click();
+  const assertHeld = async () => {
+    assert.equal(await button(p, "Run now").isDisabled(), true);
+    assert.equal(await button(p, "Resume").isDisabled(), true);
+    await button(p, "More for Weekly").click();
+    const actions = p.getByRole("button", { name: "Run now", exact: true });
+    assert.equal(await actions.count(), 2);
+    assert.ok(await actions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+    await p.keyboard.press("Escape");
+  };
+  await assertHeld();
+  pending.resolve();
+  await visible(p, "Could not load more groups.");
+  await assertHeld();
+  await button(p, "Try again").click();
+  await visible(p, "Resolve the similar group names before sending.");
+  assert.equal(reads, 2);
+  assert.equal(await button(p, "Run now").isEnabled(), true);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
 });
 
 test("A workspace without a group cannot open the new sync form", async () => {

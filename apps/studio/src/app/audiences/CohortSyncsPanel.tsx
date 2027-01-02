@@ -30,7 +30,7 @@ import {
   useStudioWriteAccess,
 } from "../../lib/cdp-write-client.ts";
 import { KlaviyoListComparison } from "./KlaviyoListComparison.tsx";
-import { CohortSyncDialog, GroupPages, type SyncGroups } from "./CohortSyncDialog.tsx";
+import { CohortSyncDialog, GroupPages, syncGroupsReady, type SyncGroups } from "./CohortSyncDialog.tsx";
 import {
   ConfirmDialog,
   ErrorAlert,
@@ -113,7 +113,7 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
     groups.refresh();
   };
 
-  const ready = groups.status === "ready" && !!data && !loading && !error;
+  const ready = syncGroupsReady(groups) && !!data && !loading && !error;
   const canDeliver = (sync: CohortSyncRecord) =>
     ready && groups.names.has(sync.audience_id) && !groups.blocked.has(sync.audience_id);
   const audienceName = (id: string): string => {

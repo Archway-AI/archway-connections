@@ -232,3 +232,22 @@ it("discards late refresh pages after a newer catalog has replaced them", async 
   assert.deepEqual(view.state.data!.audiences, [group(9)]);
   assert.equal(view.state.error, null);
 });
+
+it("keeps a failed group page in the next sync refresh without counting retries twice", async () => {
+  const view = await opened();
+  for (let i = 1; i <= 2; i++) {
+    const failed = view.more("audiences");
+    view.requests[i]!.reject(new Error("Unavailable"));
+    await failed;
+    assert.equal(view.state.audiences, "failed");
+  }
+  const refresh = view.refreshSyncGroups();
+  view.requests[3]!.resolve({ ...first, audiences: [group(1)], audiences_next_cursor: "fresh" });
+  await Promise.resolve();
+  assert.equal(view.requests[4]?.url, "/api/studio/audiences?audiences_cursor=fresh");
+  view.requests[4]!.resolve({ audiences: [{ ...group(1), name_conflict_off_page: true }], audiences_next_cursor: "stop" });
+  await refresh;
+  assert.equal(view.state.data?.audiences[0]?.name_conflict_off_page, true);
+  assert.equal(view.state.audiences, "idle");
+  assert.equal(view.requests.length, 5);
+});

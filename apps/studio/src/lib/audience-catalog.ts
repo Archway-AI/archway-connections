@@ -32,7 +32,9 @@ function keepRestriction(earlier: AudienceRecord, later: AudienceRecord) {
 export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: Catalog) => void) {
   let state = initialCatalog;
   let controller = new AbortController();
-  let groupPages = 1;
+  // A pending or failed page can still reveal a conflict on retry. A sync
+  // refresh must cover it, even if the operator closed the picker.
+  let requestedGroupPages = 1;
 
   function update(changes: Partial<Catalog>) {
     state = { ...state, ...changes };
@@ -68,7 +70,7 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
         audiences: append(data.audiences, rows, group => group.audience_id, keepRestriction),
         audiences_next_cursor: cursor,
       };
-      groupPages = seen.size + 1;
+      requestedGroupPages = seen.size + 1;
       update({ data, loading: false });
     } catch (cause) {
       if (!signal.aborted) update({ loading: false, error: cause instanceof Error ? cause.message : "Could not load groups." });
@@ -78,7 +80,8 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
   async function more(section: Section) {
     const { signal } = controller;
     const cursor = state.data?.[`${section}_next_cursor`];
-    if (!cursor || signal.aborted || state.loading || state[section] === "loading") return;
+    if (!cursor || signal.aborted || state.loading || state.error || state[section] === "loading") return;
+    if (section === "audiences" && state.audiences === "idle") requestedGroupPages++;
     update({ [section]: "loading" });
     try {
       const query = new URLSearchParams({ [`${section}_cursor`]: cursor });
@@ -87,7 +90,6 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
       if (signal.aborted || !data) return;
       if (page[`${section}_next_cursor`] === cursor) throw new Error("Cursor did not advance.");
       if (section === "audiences" && Array.isArray(page.audiences)) {
-        groupPages++;
         update({ audiences: "idle", data: { ...data,
           audiences: append(data.audiences, page.audiences, group => group.audience_id, keepRestriction),
           audiences_next_cursor: page.audiences_next_cursor,
@@ -105,5 +107,5 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
     }
   }
 
-  return { reload: () => reload(), refreshSyncGroups: () => reload(groupPages), more, cancel: () => controller.abort() };
+  return { reload: () => reload(), refreshSyncGroups: () => reload(requestedGroupPages), more, cancel: () => controller.abort() };
 }

@@ -139,7 +139,7 @@ function WorkspaceAudiences() {
       <>
         {failed ? "Could not load lists. " : "List not loaded. "}
         <button type="button" className="min-h-6 cursor-pointer font-medium text-ds-foreground underline underline-offset-2"
-          aria-label={`${action} for ${groupLabel(group)}`} disabled={loading} aria-busy={busy} aria-disabled={busy || loading}
+          aria-label={`${action} for ${groupLabel(group)}`} disabled={loading || !!error} aria-busy={busy} aria-disabled={busy || loading || !!error}
           onClick={event => {
             if (busy || loading) return;
             const button = event.currentTarget;
@@ -169,7 +169,7 @@ function WorkspaceAudiences() {
           <div className="mt-4 flex flex-col items-center gap-2">
             <ErrorAlert message={catalog[section] === "failed" ? `Could not load more ${label}. Try again.` : null} />
             <Button type="button" variant="secondary" className="w-full sm:w-auto"
-              disabled={loading} aria-busy={busy} aria-disabled={busy || loading}
+              disabled={loading || !!error} aria-busy={busy} aria-disabled={busy || loading || !!error}
               onClick={event => {
                 if (busy || loading) return;
                 const button = event.currentTarget;

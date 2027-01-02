@@ -30,6 +30,11 @@ export type SyncGroups = ReturnType<typeof syncGroupChoices> & {
   readonly loadMore: (() => void) | undefined;
 };
 
+// A later page can change the eligibility of an already selected group.
+export function syncGroupsReady(groups: SyncGroups): boolean {
+  return groups.status === "ready" && groups.page === "idle";
+}
+
 export function GroupPages({ groups, needed, picker = false }: {
   groups: SyncGroups; needed: boolean; picker?: boolean;
 }) {
@@ -39,7 +44,7 @@ export function GroupPages({ groups, needed, picker = false }: {
   const state = refreshing ? groups.status : groups.page;
   const busy = state === "loading";
   const failed = state === "failed";
-  const show = refreshing ? picker : needed && !!groups.loadMore;
+  const show = refreshing ? picker : (needed || busy || failed) && !!groups.loadMore;
   useLayoutEffect(() => {
     const button = keyboard.current;
     if (!button || busy) return;
@@ -106,7 +111,7 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
   const invalidGroup = !edit && !!selection && (
     changed || !audienceName || groups.blocked.has(audienceId) || !audienceName.toLowerCase().includes(query)
   );
-  const blocked = !edit && (groups.status !== "ready" || groups.page === "loading" || invalidGroup);
+  const blocked = !edit && (!syncGroupsReady(groups) || invalidGroup);
 
   const submit = async () => {
     if (blocked) return;
@@ -371,7 +376,7 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
         </div>
 
         <ErrorAlert code={formError ? null : action.code} message={formError ?? action.error} />
-        <DialogFooter className="max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:bg-ds-card">
+        <DialogFooter>
           <Button variant="secondary" size="sm" type="button" onClick={onClose} disabled={action.pending}>
             Cancel
           </Button>
