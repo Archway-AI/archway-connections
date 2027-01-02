@@ -310,12 +310,18 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, mode: "urgent" |
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
         AND (o.action='remove' OR ($4 AND ${published('$1')}))
-        AND ($5='all' OR o.priority='urgent' OR ($5='retry' AND o.attempts>0))
+        -- A withdrawal can promote one member of a failed removal batch.
+        -- Keep due retry companions eligible so the provider sees the same
+        -- members and idempotency key. Only an urgent row may lead this phase.
+        AND ($5='all' OR o.priority='urgent' OR (o.attempts>0 AND ($5='retry' OR o.action='remove')))
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
             AND prev.generation<o.generation AND prev.status IN ('pending','leased'))
       ORDER BY priority DESC, next_attempt_at, generation, id LIMIT 100 FOR UPDATE SKIP LOCKED
-    ), first_due AS (SELECT action,generation,attempts FROM due ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1)
+    ), first_due AS (
+      SELECT action,generation,attempts FROM due WHERE $5<>'urgent' OR priority='urgent'
+      ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1
+    )
     UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
     FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
     RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts,

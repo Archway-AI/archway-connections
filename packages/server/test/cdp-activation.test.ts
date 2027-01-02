@@ -505,6 +505,38 @@ async function competingWithdrawals(ctx: TestContext, shareWorkspace: boolean) {
   }
 }
 
+it("retries a due removal batch with the original key when only one member becomes urgent", async ctx => {
+  const f = await fixture(ctx);
+  const a = await f.profile("first@example.test");
+  const b = await f.profile("second@example.test");
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 2);
+  for (const id of [a, b]) {
+    const move = await f.api("PATCH", "/profiles/" + id, {
+      ops: [{ op: "set", key: "country", value: "CA" }],
+    });
+    assert.equal(move.status, 200, move.text);
+  }
+  await f.materialize();
+  f.fail(true);
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  const failed = f.calls[1]!;
+  assert.equal(JSON.parse(failed.body).action, "remove");
+  f.fail(false);
+  f.tick(1);
+  const consent = await f.api("POST", "/profiles/" + a + "/consent", { channel: "email", status: "unsubscribed" });
+  assert.equal(consent.status, 201, consent.text);
+  const pending = (await f.rows()).filter(row => row.action === "remove");
+  assert.deepEqual(pending.map(row => row.priority).sort(), ["normal", "urgent"]);
+  assert.ok(pending.every(row => row.status === "pending" && row.attempts === 1));
+  assert.deepEqual(await runDueCohortSyncs(f.t.deps), { attempted: 1, failed: 0 });
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls[2]!.key, failed.key);
+  assert.deepEqual(JSON.parse(f.calls[2]!.body), JSON.parse(failed.body));
+  assert.deepEqual(await runDueCohortSyncs(f.t.deps), { attempted: 0, failed: 0 });
+});
+
 it("keeps the interval available for normal delivery after an urgent withdrawal at the due time", async ctx => {
   const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
   f.tick();
