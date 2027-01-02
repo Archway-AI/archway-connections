@@ -1406,8 +1406,8 @@ function SettingsTab({
           {(!disabling || changes.length > 1) && <DataTable label="Settings changes" rows={changes} rowId={(change) => change.label}
             columns={[
               { id: "field", label: "Field", width: "44%", phone: "primary", cell: (change) => change.label },
-              { id: "before", label: "Before", phone: "secondary", cell: (change) => change.before },
-              { id: "after", label: "After", phone: "value", cell: (change) => change.after },
+              { id: "before", label: "Before", phone: "extra", cell: (change) => change.before },
+              { id: "after", label: "After", phone: "extra", cell: (change) => change.after },
             ]} />}
           <DialogFooter>
             <Button variant="secondary" onClick={() => setReview(false)}>

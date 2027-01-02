@@ -292,6 +292,7 @@ export interface StudioDeliveryItem {
 
 export interface DeliveryLogEntry {
   readonly id: number;
+  readonly attempt?: number | null | undefined;
   readonly deliveryId?: string | undefined;
   readonly delivery_id?: string | undefined;
   readonly eventId?: string | undefined;

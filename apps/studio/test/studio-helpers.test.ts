@@ -89,7 +89,7 @@ describe("OIDC silent passthrough & auth state helpers", () => {
       action: "auto_sign_in",
       storeId: STORE_A,
       targetKey: STORE_A,
-      returnTo: "/profiles?search=maya",
+      returnTo: `/profiles?search=maya&org_id=org_fieldwork&store_id=${STORE_A}&connections_org_return=1`,
     });
   });
 

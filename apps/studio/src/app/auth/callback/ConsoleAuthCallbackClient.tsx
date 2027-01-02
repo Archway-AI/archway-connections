@@ -1,15 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { OpeningConnections } from "../../../components/OpeningConnections.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import Link from "next/link";
 import { LINK_BUTTON } from "../../../components/AddDestinationModal.tsx";
 import {
   clearAutoStartConsoleLaunch,
   clearOidcSignedOut,
+  consoleAppsUrl,
   type ClientOidcConfig,
 } from "../../../lib/oidc-session.ts";
-import { StoreRefusedError, completeOidcCallback, isStandaloneOidcContext } from "../../../lib/oidc-sso.ts";
+import { StoreRefusedError, cancelledLaunchHref, completeOidcCallback, isStandaloneOidcContext } from "../../../lib/oidc-sso.ts";
 
 export function ConsoleAuthCallbackClient({
   oidcConfig,
@@ -18,6 +20,8 @@ export function ConsoleAuthCallbackClient({
 }) {
   const callback = useRef<ReturnType<typeof completeOidcCallback> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retryHref, setRetryHref] = useState<string | null>(null);
+  const [appsUrl, setAppsUrl] = useState<string | null>(null);
   const [storesUrl, setStoresUrl] = useState<string | null>(null);
   const [storeRefused, setStoreRefused] = useState(false);
 
@@ -41,6 +45,7 @@ export function ConsoleAuthCallbackClient({
       window.history.replaceState(window.history.state, "", url.pathname);
       const code = codes.length === 1 ? codes[0] : null;
       const state = states.length === 1 ? states[0] : null;
+      if (!codes.length) setRetryHref(cancelledLaunchHref(url, { issuerUrl, clientId }));
       callback.current =
         code && state && !url.searchParams.has("error")
           ? completeOidcCallback({
@@ -61,7 +66,8 @@ export function ConsoleAuthCallbackClient({
       },
       (failure: unknown) => {
         if (!active) return;
-        setError(failure instanceof Error ? failure.message : "Console sign-in failed.");
+        setAppsUrl(consoleAppsUrl(issuerUrl));
+        setError(failure instanceof Error && failure.message.trim() ? failure.message : "Console sign-in failed.");
         if (failure instanceof StoreRefusedError) setStoreRefused(true);
         if (failure instanceof StoreRefusedError && issuerUrl) {
           try {
@@ -82,7 +88,7 @@ export function ConsoleAuthCallbackClient({
 
   if (storeRefused) {
     return (
-      <main className="grid min-h-dvh place-items-center px-4 py-10 text-center">
+      <main className="connections-entry grid min-h-dvh place-items-center px-4 py-10 text-center">
         <section className="grid max-w-md justify-items-center gap-3" aria-labelledby="store-refused-title">
           <span className="grid size-10 place-items-center rounded-ds-sm bg-ds-foreground text-ds-background">
             <ArchwayMark size={24} />
@@ -92,38 +98,58 @@ export function ConsoleAuthCallbackClient({
           <p className="text-sm text-ds-muted" role="alert">{error}</p>
           <div className="flex flex-wrap justify-center gap-2">
             {storesUrl && <a href={storesUrl} className={LINK_BUTTON.primary}>Choose another store in Console</a>}
-            <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            {appsUrl ? (
+              <a href={appsUrl} className={LINK_BUTTON.secondary}>Back to Console</a>
+            ) : (
+              <Link href="/?auth_error=1" className={LINK_BUTTON.secondary}>Back to Connections</Link>
+            )}
           </div>
         </section>
       </main>
     );
   }
 
+  if (error === null) return <OpeningConnections recovery="connections" />;
+
+  const keepSelection = retryHref !== null;
+  const consoleLink = appsUrl && (
+    <a href={appsUrl} className={keepSelection ? LINK_BUTTON.secondary : LINK_BUTTON.primary}>Back to Console</a>
+  );
+  const connectionsLink = (
+    <Link
+      href={retryHref ?? "/?auth_error=1"}
+      prefetch={false}
+      className={keepSelection || !appsUrl ? LINK_BUTTON.primary : LINK_BUTTON.secondary}
+    >
+      Back to Connections
+    </Link>
+  );
+
   return (
-    <main className="grid min-h-dvh place-items-center px-4 py-10">
+    <main className="connections-entry grid min-h-dvh place-items-center px-4 py-10">
       <section className="grid w-full max-w-md justify-items-center gap-3 text-center" aria-labelledby="console-callback-title">
         <span className="grid size-10 place-items-center rounded-ds-sm bg-ds-foreground text-ds-background">
           <ArchwayMark size={24} />
         </span>
         <h1 className="text-lg font-semibold tracking-tight text-ds-foreground" id="console-callback-title">
-          {error ? "Sign-in did not finish" : "Finishing sign-in"}
+          Sign-in did not finish
         </h1>
-        {error ? (
-          <div className="space-y-3">
-            <p role="alert" className="text-sm text-ds-muted">
-              {error}
-            </p>
-            <div className="flex flex-wrap items-center justify-center gap-4">
-              <Link href="/?auth_error=1" className={LINK_BUTTON.primary}>
-                Back to Connections
-              </Link>
-            </div>
-          </div>
-        ) : (
-          <p role="status" className="text-sm text-ds-muted">
-            Waiting for Console…<span className="mx-auto mt-3 block h-1.5 w-[180px] max-w-full rounded-full bg-ds-line motion-safe:animate-pulse" />
+        <div className="space-y-3">
+          <p role="alert" className="text-sm text-ds-muted">
+            {error}
           </p>
-        )}
+          {appsUrl && (
+            <p className="text-sm text-ds-muted">
+              {keepSelection
+                ? "Keep your selection in Connections or choose another organization or store in Console."
+                : "To choose an organization or store, go back to Console."}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            {keepSelection ? connectionsLink : consoleLink}
+            {keepSelection ? consoleLink : connectionsLink}
+          </div>
+        </div>
       </section>
     </main>
   );

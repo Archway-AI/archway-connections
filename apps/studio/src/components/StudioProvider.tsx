@@ -15,6 +15,8 @@ import {
   clearAutoStartConsoleLaunch,
   clearOidcSession,
   clearOidcSignedOut,
+  consoleAppsUrl,
+  consoleSignInReturnTo,
   getActiveOidcSession,
   isOidcSignedOut,
   isStandaloneOidcContext,
@@ -51,6 +53,7 @@ export interface StudioContextValue {
   readonly authStatus: StudioAuthStatus;
   readonly authReason: ConsoleLaunchReason;
   readonly authError: string | null;
+  readonly appsUrl: string | null;
   readonly launchStoreId: string | null;
   readonly consoleSession: ConsoleSessionView | null;
   readonly activeWorkspaceId: string | null;
@@ -136,7 +139,7 @@ export function StudioProvider({
       clearOidcSignedOut();
       const returnTo =
         returnToOverride ??
-        stripConsoleAuthParams(window.location.pathname, window.location.search);
+        consoleSignInReturnTo(window.location.pathname, window.location.search);
       const url = await buildConsoleSignInUrl({
         oidcConfig: resolvedOidcConfig,
         returnTo,
@@ -368,6 +371,7 @@ export function StudioProvider({
       authStatus,
       authReason,
       authError,
+      appsUrl: consoleAppsUrl(resolvedOidcConfig?.issuerUrl),
       launchStoreId,
       consoleSession,
       activeWorkspaceId,
@@ -384,6 +388,7 @@ export function StudioProvider({
       mutateJson,
     }),
     [
+      resolvedOidcConfig,
       authStatus,
       authReason,
       authError,

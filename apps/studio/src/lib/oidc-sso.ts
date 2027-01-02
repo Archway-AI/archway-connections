@@ -4,10 +4,12 @@ import {
   SELECTED_WORKSPACE_KEY,
   asOidcRecord,
   bumpOidcSessionEpoch,
+  consoleSignInReturnTo,
   extractOidcDisplayName,
   getOidcSessionEpoch,
   oidcDisplayString,
   oidcStoreId,
+  parseConsoleLaunchHint,
   readJwtDisplayClaims,
   readStoredOidc,
   standaloneWindow,
@@ -269,6 +271,56 @@ export async function buildConsoleSignInUrl(options: {
     ...(options.returnTo !== undefined ? { returnTo: options.returnTo } : {}),
     expectedEpoch: epoch,
   });
+}
+
+/** Keep only the original workspace choice for a manual return. Never follow a callback URL or start sign-in here. */
+export function cancelledLaunchHref(url: URL, client: ClientOidcConfig): string | null {
+  const errors = url.searchParams.getAll("error");
+  const states = url.searchParams.getAll("state");
+  if (
+    errors.length !== 1 ||
+    (errors[0] !== "cancelled" && errors[0] !== "access_denied") ||
+    states.length !== 1 ||
+    !states[0] ||
+    url.searchParams.has("code")
+  ) return null;
+
+  try {
+    const browser = standaloneWindow();
+    const pending = readStoredOidc(browser.sessionStorage, OIDC_ATTEMPT_KEY);
+    const startedAt = pending["startedAt"];
+    const now = Date.now();
+    const origin = browser.location.origin;
+    if (
+      pending["state"] !== states[0] ||
+      !client.issuerUrl || client.issuerUrl !== pending["issuerUrl"] ||
+      !client.clientId || client.clientId !== pending["clientId"] ||
+      pending["redirectUri"] !== new URL("/auth/callback", origin).href ||
+      typeof startedAt !== "number" || !Number.isFinite(startedAt) ||
+      startedAt > now || now - startedAt >= ATTEMPT_TTL_MS
+    ) return null;
+
+    const original = pending["returnTo"];
+    if (typeof original !== "string" || safeReturnTo(original, origin) !== original) return null;
+    const target = new URL(original, origin);
+    const hint = parseConsoleLaunchHint(target.search);
+    const store = oidcStoreId(pending["storeId"]);
+    // Only the Studio launch planner writes organization hints. A store-only launch
+    // keeps its store in the pending request, outside the return path.
+    if (hint.launchedFromConsole && (
+      !hint.orgId || hint.invalidStoreId || hint.storeId !== store ||
+      consoleSignInReturnTo(target.pathname, target.search) !== original
+    )) return null;
+    if (!hint.orgId && !store) return null;
+
+    const params = new URLSearchParams({ auth_error: "1" });
+    if (hint.orgId) params.set("org_id", hint.orgId);
+    if (store) params.set("store_id", store);
+    return `/?${params.toString()}`;
+  } catch {
+    // Storage can be unavailable. Keep the ordinary return to Connections.
+    return null;
+  }
 }
 
 export async function completeOidcCallback({
