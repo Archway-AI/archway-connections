@@ -1,0 +1,39 @@
+{
+  "name": "Archway Connections",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "postCreateCommand": "(corepack enable || sudo corepack enable) && pnpm install --frozen-lockfile",
+  "forwardPorts": [
+    8787,
+    4450,
+    9464,
+    54418
+  ],
+  "portsAttributes": {
+    "8787": {
+      "label": "Archway Connections API",
+      "onAutoForward": "notify"
+    },
+    "4450": {
+      "label": "Archway Connections Studio",
+      "onAutoForward": "openPreview"
+    },
+    "9464": {
+      "label": "Connections Worker Metrics",
+      "onAutoForward": "silent"
+    },
+    "54418": {
+      "label": "PostgreSQL 18 (Quickstart)",
+      "onAutoForward": "silent"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "dbaeumer.vscode-eslint"
+      ]
+    }
+  }
+}
