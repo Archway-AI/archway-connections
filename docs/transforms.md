@@ -116,19 +116,31 @@ To check a spec without compiling it, `parseTransformSpec(raw)` returns `{ ok: t
 
 ### Config-as-code
 
-Destinations accept an optional `config.transform` field using the `archway.transform/1` spec above. WASM modules are stored by digest outside the config (and supplied to the runtime via `deps.transformWasmModules`), so the config stays small and reviewable, and a module cannot change without its digest changing:
+Destinations accept an optional `config.transform` field using the `archway.transform/1` spec above. Copy-pasteable example using `archway.connections.config/1`:
 
-```yaml
-destinations:
-  - type: ga4
-    config:
-      measurementId: G-EXAMPLE123
-      transform:
-        version: archway.transform/1
-        ops:
-          - { op: allowlist_properties, keys: [value_cents, currency, plan] }
-          - { op: wasm, module_sha256: 3f5a...e9, timeout_ms: 30 }
+```json
+{
+  "schemaVersion": "archway.connections.config/1",
+  "destinations": [
+    {
+      "type": "ga4",
+      "name": "GA4 Production",
+      "enabled": true,
+      "config": {
+        "measurementId": "G-EXAMPLE123",
+        "transform": {
+          "version": "archway.transform/1",
+          "ops": [
+            { "op": "allowlist_properties", "keys": ["value_cents", "currency", "plan"] }
+          ]
+        }
+      }
+    }
+  ]
+}
 ```
+
+For Tier 2 WASM steps, add `{ "op": "wasm", "module_sha256": "<64-char lowercase hex SHA-256>", "timeout_ms": 30 }` and register the matching module bytes with the runtime via `deps.transformWasmModules`. Storing modules by digest outside config keeps config small and reviewable, and ensures a module cannot change without its digest changing.
 
 `TransformSpecInput` is the type an author writes (`when` may be a DSL string). `TransformSpec` is the parsed type (`when` is always an AST).
 

@@ -238,53 +238,79 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
  * Erasure, a consent withdrawal, a cancel and a re-claim after lease expiry all change the row, so a row they touched is not returned and is not sent. Because the check and the marker are one
  * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
  */
-async function markSending(deps: Deps, rows: Claimed[], now: Date, opts: { setSendStarted?: boolean } = {}): Promise<Set<string>> {
-  if (rows.length === 0) return new Set();
+async function markSending(
+  deps: Deps,
+  rows: Claimed[],
+  now: Date,
+  opts: { setSendStarted?: boolean; expectedConsentCategory: DestinationRow["consentCategory"] },
+): Promise<{ held: Set<string>; consentChanged: boolean }> {
+  if (rows.length === 0) return { held: new Set(), consentChanged: false };
   const ids = rows.map((r) => r.id);
   const token = rows[0]!.leaseToken;
   const destId = rows[0]!.destinationId;
   const nowIso = now.toISOString();
   const setSendStarted = opts.setSendStarted ?? true;
-  // A source may have been disconnected after the claim. Check the current list in the same statement as the send marker.
-  // Shadow-fenced waves run the same lease and source-filter check without writing send_started_at so an interrupted shadow
+  const expectedConsent = opts.expectedConsentCategory;
+  // A source may have been disconnected or consent_category tightened after the claim. Check both in the same statement as the send marker.
+  // Shadow-fenced waves run the same lease, consent-category, and source-filter check without writing send_started_at so an interrupted shadow
   // attempt never poisons a later real delivery as maybe_delivered.
-  const res = await retryTransient(() => deps.db.execute<{ id: string }>(
+  const res = await retryTransient(() => deps.db.execute<{ consent_ok: boolean; ids: string[] }>(
     setSendStarted
       ? sql`
-        with dest_filter as (
-          select event_filter -> 'source_ids' as allowed
+        with dest_state as (
+          select
+            event_filter -> 'source_ids' as allowed,
+            (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
           from destinations
           where id = ${destId}::uuid
+        ),
+        marked as (
+          update deliveries
+          set send_started_at = ${nowIso}::timestamptz
+          where id = any(${sql.param(ids)}::uuid[])
+            and lease_token = ${token}::uuid
+            and status = 'in_flight'
+            and exists (
+              select 1 from dest_state ds
+              where ds.consent_ok
+                and (ds.allowed is null
+                  or ds.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id))
+            )
+          returning id
         )
-        update deliveries
-        set send_started_at = ${nowIso}::timestamptz
-        where id = any(${sql.param(ids)}::uuid[])
-          and lease_token = ${token}::uuid
-          and status = 'in_flight'
-          and exists (
-            select 1 from dest_filter df
-            where df.allowed is null
-               or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
-          )
-        returning id`
+        select
+          coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+          coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`
       : sql`
-        with dest_filter as (
-          select event_filter -> 'source_ids' as allowed
+        with dest_state as (
+          select
+            event_filter -> 'source_ids' as allowed,
+            (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
           from destinations
           where id = ${destId}::uuid
+        ),
+        marked as (
+          select d.id
+          from deliveries d
+          where d.id = any(${sql.param(ids)}::uuid[])
+            and d.lease_token = ${token}::uuid
+            and d.status = 'in_flight'
+            and exists (
+              select 1 from dest_state ds
+              where ds.consent_ok
+                and (ds.allowed is null
+                  or ds.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id))
+            )
         )
-        select d.id
-        from deliveries d
-        where d.id = any(${sql.param(ids)}::uuid[])
-          and d.lease_token = ${token}::uuid
-          and d.status = 'in_flight'
-          and exists (
-            select 1 from dest_filter df
-            where df.allowed is null
-               or df.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id)
-          )`,
+        select
+          coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+          coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`,
   ));
-  return new Set(res.rows.map((d) => d.id));
+  const row = res.rows[0];
+  return {
+    held: new Set(row?.ids ?? []),
+    consentChanged: row ? !row.consent_ok : true,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -307,6 +333,7 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
       .from(destinations).where(and(
         eq(destinations.id, dest.id), eq(destinations.enabled, true), eq(destinations.config, dest.config),
         eq(destinations.testMode, dest.testMode), sql`${destinations.credentialRef} is not distinct from ${dest.credentialRef}`,
+        sql`${destinations.consentCategory} is not distinct from ${dest.consentCategory}`,
       )).for("share");
     if (!current) return { rows: [], token };
     const batch = Math.max(1, adapter.limits.maxBatchSize);
@@ -680,15 +707,28 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       const originalName = rawEvent.event_name;
       const preparedEvent = await applyDestinationTransform(rawEvent, transformPipeline, category);
       if (preparedEvent.kind === "blocked_consent") {
-        early.push({
-          row,
-          f: {
-            status: "blocked_consent",
-            outcome: "blocked_consent",
-            counter: "skipped",
-            error: `needs ${preparedEvent.category} consent, event scope is ${preparedEvent.scope}`,
-          },
-        });
+        if (row.sendStartedAt) {
+          early.push({
+            row,
+            f: {
+              status: "maybe_delivered",
+              outcome: "maybe_delivered",
+              counter: "maybe_delivered",
+              error: "an earlier send of this event may have reached the vendor before consent block; not sent again",
+              errorClass: "ambiguous",
+            },
+          });
+        } else {
+          early.push({
+            row,
+            f: {
+              status: "blocked_consent",
+              outcome: "blocked_consent",
+              counter: "skipped",
+              error: `needs ${preparedEvent.category} consent, event scope is ${preparedEvent.scope}`,
+            },
+          });
+        }
         continue;
       }
       if (preparedEvent.kind === "drop") {
@@ -787,8 +827,15 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
     }
     const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
     const waveRows = waveChunks.flatMap((c) => c.map((p) => p.row));
-    // One markSending statement for the whole wave. Shadow-fenced waves verify lease + source filter without marking a live send.
-    const held = await markSending(deps, waveRows, nowFn(), { setSendStarted: !fenced });
+    // One markSending statement for the whole wave. Shadow-fenced waves verify lease, consent_category, and source filter without marking a live send.
+    const { held, consentChanged } = await markSending(deps, waveRows, nowFn(), {
+      setSendStarted: !fenced,
+      expectedConsentCategory: dest.consentCategory,
+    });
+    if (consentChanged) {
+      await handBack(activeChunks.slice(waveStart).flatMap((c) => c.map((p) => p.row)), 0);
+      break;
+    }
     const waveDisconnected: Fin[] = [];
     const readyChunks: Prepared[][] = [];
     for (const planned of waveChunks) {

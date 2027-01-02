@@ -12,8 +12,9 @@ const DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/123456789012345678
 
 describe("live router & worker transform pipeline + discord destination", () => {
   it("shapes delivered payloads, suppresses drop_event without retry loops, enforces post-transform consent re-gating, and rejects invalid transform configs", async (ctx) => {
+    const fastDiscord = { ...discordAdapter, limits: { maxBatchSize: 1, requestsPerSecond: 10 } };
     const app = await createTestApp({
-      adapters: { ...ADAPTERS, webhook: webhookAdapter, discord: discordAdapter },
+      adapters: { ...ADAPTERS, webhook: webhookAdapter, discord: fastDiscord },
       credentials: fixtureCredentials({
         CONNECTIONS_TRWS_WEBHOOK_SIGNING_SECRET: "whsec_transform_test_secret_123456",
         CONNECTIONS_TRWS_DISCORD_WEBHOOK_URL: DISCORD_WEBHOOK_URL,
@@ -21,7 +22,7 @@ describe("live router & worker transform pipeline + discord destination", () => 
       now: () => NOW,
     });
     ctx.after(() => app.drop());
-    app.vendor.respond = () => ({ status: 204, body: "" });
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
 
     const ws = await seedWorkspace(app, { slug: "trws", scope: "marketing" });
     const destRoot = `/admin/v1/workspaces/${ws.slug}/destinations`;
@@ -228,7 +229,8 @@ describe("live router & worker transform pipeline + discord destination", () => 
     assert.equal(discordKeep.embeds[0]?.title, "[Growth] sign_up");
     assert.equal(discordReqs[0]!.body.includes("Buyer@Example.COM"), false);
 
-    // Verify worker consent re-gate blocks delivery if destination consent_category is tightened after queueing.
+    // Verify worker consent re-gate blocks delivery if destination consent_category is tightened after queueing,
+    // and preserves maybe_delivered for a reclaimed row whose earlier send already started.
     await app.call("POST", "/v1/b", {
       key: ws.writeKey,
       body: {
@@ -241,9 +243,21 @@ describe("live router & worker transform pipeline + discord destination", () => 
             consent: { scope: "analytics" },
             properties: { value_minor: 500 },
           },
+          {
+            event_id: "evt_tightened_started_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:59:40Z",
+            identity: { instance_id: "iid_5" },
+            consent: { scope: "analytics" },
+            properties: { value_minor: 600 },
+          },
         ],
       },
     });
+    await app.db
+      .update(deliveries)
+      .set({ sendStartedAt: new Date("2026-12-23T11:59:45Z") })
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_tightened_started_1")));
     await app.db
       .update(destinations)
       .set({ consentCategory: "marketing" })
@@ -254,5 +268,93 @@ describe("live router & worker transform pipeline + discord destination", () => 
       .from(deliveries)
       .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_tightened_1")));
     assert.equal(tightenedRow?.status, "blocked_consent");
+    const [startedRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_tightened_started_1")));
+    assert.equal(startedRow?.status, "maybe_delivered");
+  });
+
+  it("rechecks consent_category atomically in markSending and hands rows back without sending when tightened mid-cycle", async (ctx) => {
+    let tightenOnCredRead: (() => Promise<void>) | undefined;
+    const baseCreds = fixtureCredentials({
+      CONNECTIONS_RACEWS_WEBHOOK_SIGNING_SECRET: "whsec_race_test_secret_123456",
+    });
+    const app = await createTestApp({
+      adapters: { webhook: webhookAdapter },
+      credentials: {
+        async get(req) {
+          const creds = await baseCreds.get(req);
+          if (tightenOnCredRead) {
+            const fn = tightenOnCredRead;
+            tightenOnCredRead = undefined;
+            await fn();
+          }
+          return creds;
+        },
+      },
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
+
+    const ws = await seedWorkspace(app, { slug: "racews", scope: "analytics" });
+    const destRes = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Race Hook",
+        enabled: true,
+        credential_ref: "racews",
+        config: { url: "https://hooks.example.com/race", mode: "single" },
+      },
+    });
+    assert.equal(destRes.status, 201, destRes.text);
+
+    const ingestRes = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_midcycle_tighten_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:59:50Z",
+            identity: { instance_id: "iid_race" },
+            consent: { scope: "analytics" },
+          },
+        ],
+      },
+    });
+    assert.equal(ingestRes.status, 202, ingestRes.text);
+
+    // Simulate operator tightening consent_category to marketing after claim() loaded the destination snapshot, right before markSending().
+    tightenOnCredRead = async () => {
+      await app.db
+        .update(destinations)
+        .set({ consentCategory: "marketing" })
+        .where(eq(destinations.id, destRes.json.id));
+    };
+
+    const r1 = await runWorkerOnce(app.deps);
+    assert.equal(r1.delivered, 0);
+    assert.equal(r1.deferred, 1);
+    assert.equal(app.vendor.requests.length, 0);
+
+    const [afterHandBack] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_midcycle_tighten_1")));
+    assert.equal(afterHandBack?.status, "pending");
+    assert.equal(afterHandBack?.sendStartedAt, null);
+
+    // Next cycle reloads the tightened destination consent_category and blocks without sending.
+    const r2 = await runWorkerOnce(app.deps);
+    assert.equal(r2.delivered, 0);
+    assert.equal(app.vendor.requests.length, 0);
+    const [afterBlock] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, destRes.json.id), eq(deliveries.eventId, "evt_midcycle_tighten_1")));
+    assert.equal(afterBlock?.status, "blocked_consent");
   });
 });

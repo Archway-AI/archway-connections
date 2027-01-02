@@ -138,13 +138,17 @@ export function escapeDiscordMentions(raw: string): string {
     .replace(/<([@#&])/g, "<\u200b$1");
 }
 
-function truncateCodePoints(text: string, maxLen: number): string {
-  if (maxLen <= 0) return "";
-  if (text.length <= maxLen) return text;
-  if (maxLen === 1) return "…";
-  const chars = Array.from(text);
-  if (chars.length <= maxLen) return text;
-  return `${chars.slice(0, maxLen - 1).join("")}…`;
+function truncateUtf16Safe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  if (maxUnits === 1) return "…";
+  const limit = maxUnits - 1;
+  let out = "";
+  for (const ch of text) {
+    if (out.length + ch.length > limit) break;
+    out += ch;
+  }
+  return `${out}…`;
 }
 
 function makeEmbedField(
@@ -152,17 +156,17 @@ function makeEmbedField(
   rawValue: string,
   opts: { code?: boolean; inline?: boolean; maxValueChars?: number } = {},
 ): { name: string; value: string; inline?: boolean } {
-  const safeName = truncateCodePoints(escapeDiscordMentions(label.replace(/[\r\n\t]+/g, " ").trim() || "Field"), MAX_DISCORD_FIELD_NAME_CHARS);
+  const safeName = truncateUtf16Safe(escapeDiscordMentions(label.replace(/[\r\n\t]+/g, " ").trim() || "Field"), MAX_DISCORD_FIELD_NAME_CHARS);
   const sanitized = escapeDiscordMentions(opts.code ? rawValue.replaceAll("`", "'") : rawValue).trim() || "-";
   const valueCap = Math.min(MAX_DISCORD_FIELD_VALUE_CHARS, opts.maxValueChars ?? MAX_DISCORD_FIELD_VALUE_CHARS);
   if (opts.code) {
     const innerBudget = Math.max(1, valueCap - 2);
-    const bounded = truncateCodePoints(sanitized, innerBudget);
+    const bounded = truncateUtf16Safe(sanitized, innerBudget);
     return { name: safeName, value: `\`${bounded}\``, ...(opts.inline !== undefined ? { inline: opts.inline } : {}) };
   }
   return {
     name: safeName,
-    value: truncateCodePoints(sanitized, Math.max(1, valueCap)),
+    value: truncateUtf16Safe(sanitized, Math.max(1, valueCap)),
     ...(opts.inline !== undefined ? { inline: opts.inline } : {}),
   };
 }
@@ -199,10 +203,9 @@ function discordRetryDelayMs(headers: Headers | undefined, text: string): number
 function safeDiscordExcerpt(status: number | undefined, text: string): string {
   if (status === 204 || !text) return "";
   try {
-    const parsed = JSON.parse(text) as { code?: unknown; message?: unknown; retry_after?: unknown; global?: unknown };
+    const parsed = JSON.parse(text) as { code?: unknown; retry_after?: unknown; global?: unknown };
     return JSON.stringify({
       ...(typeof parsed.code === "number" ? { code: parsed.code } : {}),
-      ...(typeof parsed.message === "string" ? { message: parsed.message.slice(0, 160) } : {}),
       ...(typeof parsed.retry_after === "number" ? { retry_after: parsed.retry_after } : {}),
       ...(typeof parsed.global === "boolean" ? { global: parsed.global } : {}),
     });
@@ -245,7 +248,7 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
         if (money.kind === "skip") return money;
 
         const rawHeadline = `${config.titlePrefix ? `${config.titlePrefix} ` : ""}${mappedName}`.replace(/[\r\n\t]+/g, " ").trim();
-        const title = truncateCodePoints(escapeDiscordMentions(rawHeadline || event.event_name), MAX_DISCORD_TITLE_CHARS);
+        const title = truncateUtf16Safe(escapeDiscordMentions(rawHeadline || event.event_name), MAX_DISCORD_TITLE_CHARS);
 
         const rawFields: Array<{ label: string; value: string; code?: boolean; inline?: boolean }> = [
           { label: "Source", value: `${event.source} (${event.environment})`, inline: true },
@@ -301,11 +304,10 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
 
         const matchInputs: string[] = [];
         if (event.identity.user_id) matchInputs.push("uid");
-        if (event.identity.instance_id) matchInputs.push("iid");
         if (config.includeUserEmail && event.traits.email) matchInputs.push("em");
 
         const safeUsername = config.username
-          ? truncateCodePoints(escapeDiscordMentions(config.username.replace(/[\r\n\t]+/g, " ").trim()), 80)
+          ? truncateUtf16Safe(escapeDiscordMentions(config.username.replace(/[\r\n\t]+/g, " ").trim()), 80)
           : undefined;
 
         const payload: DiscordWebhookPayload = {
@@ -375,7 +377,20 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
         res.record.url = redactedUrl;
         res.record.responseExcerpt = safeDiscordExcerpt(res.status, res.text);
 
-        if (res.error) return { http: [res.record], outcomes: [{ ok: false, error: res.error }] };
+        if (res.error) {
+          return {
+            http: [res.record],
+            outcomes: [
+              {
+                ok: false,
+                error: {
+                  ...res.error,
+                  message: "Discord webhook request failed",
+                },
+              },
+            ],
+          };
+        }
         if (res.status !== undefined && res.status >= 300 && res.status < 400) {
           return {
             http: [res.record],

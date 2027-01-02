@@ -131,10 +131,12 @@ describe("discord incoming webhook destination", () => {
     const cfgEmail = discordConfig.parse({ includeUserEmail: true });
     const m2 = discordAdapter.map(ev, { config: cfgEmail, testMode: false, now: NOW });
     assert.equal(m2.kind, "item");
+    assert.deepEqual(m1.matchInputs, ["uid"]);
+    assert.deepEqual(m2.matchInputs, ["uid", "em"]);
     assert.ok(JSON.stringify(m2.item).includes("private@example.com"));
   });
 
-  it("enforces embed limits (title <= 256, field value <= 1024, max 12 fields) and marks items non-idempotent", () => {
+  it("enforces embed limits (title <= 256, field value <= 1024 UTF-16 units including emoji, max 12 fields) and marks items non-idempotent", () => {
     const props: Record<string, unknown> = {
       order_id: "ord_" + "x".repeat(1500),
       currency: "USD",
@@ -144,7 +146,7 @@ describe("discord incoming webhook destination", () => {
     for (let i = 1; i <= 12; i++) {
       const k = `prop_${i}`;
       extraKeys.push(k);
-      props[k] = "v".repeat(1500);
+      props[k] = i === 1 ? "🎉".repeat(600) : "v".repeat(1500);
     }
 
     const ev = makeEvent({
@@ -152,7 +154,7 @@ describe("discord incoming webhook destination", () => {
       properties: props,
     });
     const cfg = discordConfig.parse({
-      titlePrefix: "[PREFIX]" + "p".repeat(72),
+      titlePrefix: "🔥".repeat(40),
       includeProperties: extraKeys,
     });
     const mapped = discordAdapter.map(ev, { config: cfg, testMode: false, now: NOW });
@@ -168,12 +170,14 @@ describe("discord incoming webhook destination", () => {
     const payload = (mapped.item as { payload: DiscordWebhookPayload }).payload;
     const embed = payload.embeds[0]!;
     assert.ok(embed.title.length <= 256);
+    assert.equal(embed.title.isWellFormed(), true);
     assert.ok(embed.fields.length <= 12);
     assert.ok(embed.fields.length >= 4);
     let totalChars = embed.title.length + (embed.footer?.text.length ?? 0);
     for (const f of embed.fields) {
       assert.ok(f.name.length >= 1 && f.name.length <= 256);
-      assert.ok(f.value.length >= 1 && f.value.length <= 1024, `field ${f.name} exceeded 1024 chars: ${f.value.length}`);
+      assert.ok(f.value.length >= 1 && f.value.length <= 1024, `field ${f.name} exceeded 1024 UTF-16 units: ${f.value.length}`);
+      assert.equal(f.value.isWellFormed(), true, `field ${f.name} split a surrogate pair`);
       totalChars += f.name.length + f.value.length;
     }
     assert.ok(totalChars <= 6000, `embed exceeded 6000 chars: ${totalChars}`);
@@ -278,9 +282,11 @@ describe("discord incoming webhook destination", () => {
       }
     }
 
-    // 400 -> drop
+    // 400 -> drop, and echoed response message never leaks into diagnostics
     {
-      const { fetch } = recordingFetch([{ status: 400, body: { code: 50035, message: "Invalid Form Body" } }]);
+      const { fetch } = recordingFetch([
+        { status: 400, body: { code: 50035, message: "Invalid Form Body: private@example.com secretWebhookTokenXYZ" } },
+      ]);
       const res = await discordAdapter.send([item], {
         config: cfg,
         credentials: { webhook_url: VALID_WEBHOOK_URL },
@@ -293,6 +299,32 @@ describe("discord incoming webhook destination", () => {
         assert.equal(res.outcomes[0].error.status, 400);
         assert.equal(discordAdapter.classify(res.outcomes[0].error), "drop");
       }
+      assert.equal(JSON.stringify(res).includes("private@example.com"), false);
+      assert.equal(JSON.stringify(res).includes("secretWebhookTokenXYZ"), false);
+      assert.equal(res.http[0]?.responseExcerpt, JSON.stringify({ code: 50035 }));
+    }
+
+    // Transport error -> fixed safe message preserving retry & ambiguity flags, never leaking webhook URL/token
+    {
+      const failingFetch: typeof fetch = async () => {
+        const err = new TypeError(`fetch failed for ${VALID_WEBHOOK_URL}`);
+        throw err;
+      };
+      const res = await discordAdapter.send([item], {
+        config: cfg,
+        credentials: { webhook_url: VALID_WEBHOOK_URL },
+        testMode: false,
+        fetch: failingFetch,
+        now: NOW,
+      });
+      assert.equal(res.outcomes[0]?.ok, false);
+      if (!res.outcomes[0]?.ok) {
+        assert.equal(res.outcomes[0].error.message, "Discord webhook request failed");
+        assert.equal(res.outcomes[0].error.network, true);
+        assert.equal(res.outcomes[0].error.ambiguous, true);
+        assert.equal(discordAdapter.classify(res.outcomes[0].error), "retry");
+      }
+      assert.equal(JSON.stringify(res).includes("secretWebhookTokenXYZ"), false);
     }
   });
 });
