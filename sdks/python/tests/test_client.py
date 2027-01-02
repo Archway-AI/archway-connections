@@ -631,6 +631,75 @@ class DeliveryTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_context_manager_flushes_and_closes_on_normal_exit(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                received.append(json.loads(raw))
+                self.send_response(202)
+                self.end_headers()
+                self.wfile.write(b'{"results":[{"status":"accepted"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with ArchwayClient(f'http://127.0.0.1:{server.server_port}', 'key', flush_interval=0) as client:
+                client.track('checkout_started', idempotency_key='ctx-normal-1', consent={'scope': 'analytics'})
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]['events'][0]['event_name'], 'checkout_started')
+            with self.assertRaises(RuntimeError):
+                client.track('after_with_exit')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_context_manager_propagates_body_exception_even_when_shutdown_fails(self):
+        class BoomError(RuntimeError):
+            pass
+
+        class FailingHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), FailingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(BoomError) as ctx:
+                with ArchwayClient(
+                    f'http://127.0.0.1:{server.server_port}',
+                    'key',
+                    flush_interval=0,
+                    max_retries=0,
+                    timeout=1,
+                ) as client:
+                    client.track('will_fail_flush', consent={'scope': 'analytics'})
+                    raise BoomError('body error must not be swallowed')
+            self.assertEqual(str(ctx.exception), 'body error must not be swallowed')
+            with self.assertRaises(RuntimeError):
+                client.track('after_exception_exit')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_py_typed_marker_is_present(self):
+        import importlib.resources
+
+        self.assertTrue(importlib.resources.files('archway_connections').joinpath('py.typed').is_file())
+
     def test_real_connections_loopback_when_configured(self):
         import os
 

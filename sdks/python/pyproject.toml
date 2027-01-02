@@ -20,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
 ]
 
 [project.urls]
@@ -29,3 +30,6 @@ Issues = "https://github.com/Archway-AI/archway-connections/issues"
 
 [tool.setuptools.packages.find]
 include = ["archway_connections*"]
+
+[tool.setuptools.package-data]
+archway_connections = ["py.typed"]
