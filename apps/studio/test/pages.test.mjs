@@ -800,12 +800,104 @@ test("Events keeps the observed field and sampled count associated with its sele
   await p.close();
 });
 
+test("Sync picker shares group pages, keeps the draft on retry and runs the newly created sync", async (t) => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const group = n => ({
+    audience_id: "00000000-0000-4000-8000-" + String(n).padStart(12, "0"), name: "Group " + n,
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  });
+  const page = start => Array.from({ length: 200 }, (_, i) => group(start + i));
+  const sync = { sync_id: "weekly", audience_id: group(201).audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  let created;
+  let attempts = 0;
+  const runs = [];
+  const writes = [];
+  let catalogReads = 0;
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => {
+    catalogReads++;
+    return route.fulfill({ json: {
+      audiences: page(1), audiences_next_cursor: "second", lists: [], listsUnavailable: true, journeys: [],
+      cohort_outbox: { rows: [], counts: { pending: 4567, leased: 0, delivered: 0, dead_letter: 0 } },
+    } });
+  });
+  await p.route("**/api/studio/audience-syncs/*/run", route => {
+    runs.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
+  });
+  await p.route("**/api/studio/audiences?audiences_cursor=second", route => route.fulfill({ json: {
+    audiences: page(201), audiences_next_cursor: "last",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=last", route => route.fulfill(++attempts === 1
+    ? { status: 503, json: { error: "unavailable" } }
+    : { json: { audiences: [group(401), { ...group(402), name_conflict_off_page: true }] } }));
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: created ? [created, sync] : [sync], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs", route => {
+    const { audience_id, name, enabled, schedule_minutes } = route.request().postDataJSON();
+    writes.push(audience_id);
+    created = { ...sync, sync_id: "daily", audience_id, name, enabled, schedule_minutes };
+    return route.fulfill({ status: 201, json: created });
+  });
+  await go(p, "/audiences");
+  await button(p, "Load more groups").click();
+  await visible(p, "Group 400");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  await dialog.locator("#sync-name").fill("Daily");
+  await picker.selectOption({ label: "Group 201" });
+  await button(dialog, "Load more groups").press("Enter");
+  await dialog.getByRole("alert").filter({ hasText: "Could not load more groups" }).waitFor();
+  assert.equal(await picker.inputValue(), group(201).audience_id);
+  await button(dialog, "Try again").press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
+  assert.equal(await picker.locator("option", { hasText: "Group 402" }).isDisabled(), true);
+  const search = dialog.getByRole("searchbox", { name: "Search loaded groups" });
+  await search.fill("Group 999");
+  assert.equal(await picker.inputValue(), "");
+  await visible(dialog, "No matching groups.");
+  await search.fill("  gRoUp 401 ");
+  await search.press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(await picker.locator("option").count(), 2);
+  assert.deepEqual(writes, []);
+  await picker.selectOption({ label: "Group 401" });
+  await dialog.locator("#sync-destination").selectOption("signed_webhook");
+  await dialog.locator("#sync-config-url").fill("https://example.test/events");
+  await dialog.locator("#sync-cred-secret").fill("synthetic");
+  await dialog.locator("#sync-schedule").fill("1440");
+  await button(dialog, "Create sync").click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(writes, [group(401).audience_id]);
+  await visible(p, "Daily");
+  await visible(p, "Group 401");
+  const refreshed = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Run now").click();
+  await refreshed;
+  assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
+  await visible(p, "Sent in this run");
+  await visible(p, "Group 401");
+  await p.getByRole("tab", { name: /^Journeys/ }).click();
+  await p.getByRole("tabpanel").waitFor();
+  assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
+  assert.equal(catalogReads, 1);
+  assert.equal(attempts, 2);
+});
+
 test("A workspace without a group cannot open the new sync form", async () => {
   const p = await open(browser);
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {
     audiences: [], lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", (route) => route.fulfill({ json: {
+  await p.route("**/api/studio/audience-syncs?view=syncs", (route) => route.fulfill({ json: {
     cdpDisabled: false, audiences: [], syncs: [], outbox: null,
   } }));
   await p.route("**/api/studio/csrf", (route) => route.fulfill({ json: {
@@ -1416,7 +1508,7 @@ test("A sync awaiting removals cannot be deleted again from the refusal", async 
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {
     audiences: [], lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", (route) => route.fulfill({ json: {
+  await p.route("**/api/studio/audience-syncs?view=syncs", (route) => route.fulfill({ json: {
     audiences: [{ audience_id: "a", name: "Shoppers" }], outbox: null,
     syncs: [{ sync_id: "s", audience_id: "a", name: "Shoppers", destination_type: "meta_custom_audience",
       enabled: true, schedule_minutes: 1440, last_synced_at: now, last_generation: 2 }],
@@ -2188,7 +2280,7 @@ test("A paused sync keeps its status visible and offers list comparison in More"
   await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
     audiences: [], lists: [], journeys: [], cohort_outbox: null,
   } }));
-  await p.route("**/api/studio/audience-syncs", route => route.fulfill({ json: {
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
     audiences: [{ audience_id: "a", name: "Shoppers" }], outbox: null,
     syncs: [{ sync_id: "s", audience_id: "a", name: "Shoppers", destination_type: "klaviyo_list",
       enabled: false, schedule_minutes: 60, last_synced_at: now, last_generation: 2 }],

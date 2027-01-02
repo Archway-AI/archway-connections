@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createAudienceCatalog, initialCatalog } from "../src/lib/audience-catalog.ts";
-import { canLoadListName, catalogLabels, editableGroup, groupActionId, groupDescription } from "../src/lib/group-review.ts";
+import { canLoadListName, catalogLabels, editableGroup, groupActionId, groupDescription, syncGroupChoices } from "../src/lib/group-review.ts";
 import type { AudienceRecord, AudiencesResponse, StaticListRecord } from "../src/lib/types.ts";
 
 const workspaceId = "studio-a";
@@ -44,6 +44,25 @@ async function opened() {
 }
 
 describe("Studio group and list paging", () => {
+  it("explains why lookalike groups and rules awaiting rebuild cannot sync", async () => {
+    const view = await opened();
+    const page = view.more("audiences");
+    view.requests[1]!.resolve({ audiences: [
+      { ...group(201), name: "Group  1" },
+      { ...group(202), name_conflict_off_page: true },
+      group(203),
+      { ...group(204), graph_usable: false },
+    ] });
+    await page;
+    const choices = syncGroupChoices(view.state.data!.audiences);
+    assert.equal(choices.names.get("group-201"), "Group␣␣1");
+    assert.equal(choices.names.get("group-203"), "Group 203");
+    assert.deepEqual(choices.blocked, new Map([
+      ["group-1", "similar name"], ["group-201", "similar name"],
+      ["group-202", "similar name"], ["group-204", "needs rebuild"],
+    ]));
+  });
+
   it("offers more list names from a group through failure and duplicate pages until the exact ID arrives", async () => {
     const view = await opened();
     const row = group(1);

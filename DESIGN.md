@@ -25,6 +25,8 @@ Offer exact property edits only for verified text fields with single-line values
 
 When someone uses the keyboard to load more groups or lists below a table, focus the first new row. If no rows were added, keep focus on the button or move it to the last row if the button disappeared. Leave focus alone if the person moved it while waiting.
 
+Groups and Syncs share the same pages. In New sync, let the operator load more groups or retry without losing any fields. Return keyboard focus to the group picker after a successful request unless the operator moved on. Disable choices with similar names and require a new selection if a later page reveals a conflict. For existing syncs, offer to load a missing name while there are more pages. Show “Group unavailable” after the last page. In long lists, search the loaded groups by name and keep the option to load more. Explain which groups need a rebuild or have similar names before the operator starts a sync. Never show the internal group ID as a name.
+
 ## Where it is in the code
 
 | Part                       | Path                                                   |

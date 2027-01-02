@@ -571,6 +571,7 @@ export interface AudiencesResponse {
   readonly audiences_next_cursor?: string;
   readonly lists: readonly StaticListRecord[];
   readonly lists_next_cursor?: string;
+  readonly listsUnavailable?: boolean;
   readonly journeys: readonly JourneyRecord[];
   readonly journeysUnavailable?: boolean;
   readonly cohort_outbox: CohortOutboxResponse | null;

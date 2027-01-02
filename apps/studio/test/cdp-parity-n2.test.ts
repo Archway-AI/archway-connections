@@ -735,6 +735,18 @@ describe("read handlers", () => {
     });
   });
 
+  it("loads syncs and their outbox without reading the first group page again", async () => {
+    const stub = stubBackend(call => call.url.includes("/cdp/audience-syncs")
+      ? jsonRes([{ sync_id: SYNC_ID }], 200)
+      : call.url.includes("/cdp/cohort-outbox") ? jsonRes({ rows: [] }, 200) : jsonRes({}, 503));
+    const res = await handleSyncsGet(getRequest("/api/studio/audience-syncs?view=syncs"), {
+      env: ENV, verifier, fetchImpl: stub.fetchImpl,
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { cdpDisabled: false, syncs: [{ sync_id: SYNC_ID }], outbox: { rows: [] } });
+    assert.equal(stub.calls.length, 2);
+  });
+
   describe("Klaviyo membership", () => {
     const path = `/api/studio/audience-syncs/${SYNC_ID}/klaviyo-membership`;
     const context = { params: Promise.resolve({ syncId: SYNC_ID }) };

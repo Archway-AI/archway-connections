@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DialogFooter, Button, Checkbox, Input } from "@archwayai/ui/ui";
 import {
   COHORT_ADAPTER_TYPES,
@@ -16,23 +16,70 @@ import {
   type CohortSyncUpdateBody,
 } from "../../lib/cdp-types.ts";
 import { cdpWrite, newIdempotencyKey } from "../../lib/cdp-write-client.ts";
+import type { syncGroupChoices } from "../../lib/group-review.ts";
+import { formatCount } from "../../lib/format.ts";
 import { ErrorAlert, Field, Modal, NativeSelect, useAction } from "./write-ui.tsx";
 
 const DEFAULT_SCHEDULE_MINUTES = 60;
 const GROUPS = ["Ads", "CRM", "Email", "Webhook"] as const;
 
+export type SyncGroups = ReturnType<typeof syncGroupChoices> & {
+  readonly available: boolean;
+  readonly page: "idle" | "loading" | "failed";
+  readonly loadMore: (() => void) | undefined;
+};
+
+export function GroupPages({ groups, needed, picker = false }: {
+  groups: SyncGroups; needed: boolean; picker?: boolean;
+}) {
+  const keyboard = useRef<HTMLButtonElement | null>(null);
+  const status = useRef<HTMLSpanElement>(null);
+  const busy = groups.page === "loading";
+  const failed = groups.page === "failed";
+  const show = needed && !!groups.loadMore;
+  useLayoutEffect(() => {
+    const button = keyboard.current;
+    if (!button || busy) return;
+    keyboard.current = null;
+    if (failed || !groups.available) return;
+    if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) {
+      if (picker) document.getElementById("sync-audience")?.focus();
+      else if (!button.isConnected) status.current?.focus();
+    }
+  }, [busy, failed, groups, picker]);
+  return (
+    <div className={show ? "flex flex-wrap items-center gap-2 text-sm" : "sr-only focus-within:not-sr-only"}>
+      <span role="status" ref={status} tabIndex={-1} className="text-ds-muted">
+        {groups.available && `${formatCount(groups.names.size)} ${groups.names.size === 1 ? "group" : "groups"} loaded`}
+      </span>
+      {show && <>
+        <ErrorAlert message={failed ? "Could not load more groups." : null} />
+        <Button type="button" variant="secondary" size="sm" aria-busy={busy} aria-disabled={busy}
+          disabled={!groups.available} onClick={event => {
+            if (busy) return;
+            keyboard.current = event.detail === 0 ? event.currentTarget : null;
+            groups.loadMore?.();
+          }}>
+          {busy ? "Loading more groups…" : failed ? "Try again" : "Load more groups"}
+        </Button>
+      </>}
+    </div>
+  );
+}
+
 interface Props {
   readonly mode: "create" | "edit";
   readonly sync?: CohortSyncRecord | undefined;
-  readonly audiences: readonly { readonly audience_id: string; readonly name: string }[];
+  readonly groups: SyncGroups;
   readonly workspaceId: string | null;
   readonly onClose: () => void;
   readonly onSaved: () => void;
 }
 
-export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, onSaved }: Props) {
+export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onSaved }: Props) {
   const action = useAction();
   const [name, setName] = useState(sync?.name ?? "");
+  const [groupQuery, setGroupQuery] = useState("");
   const [audienceId, setAudienceId] = useState(sync?.audience_id ?? "");
   const [destinationType, setDestinationType] = useState(sync?.destination_type ?? "");
   const [config, setConfig] = useState<Readonly<Record<string, string>>>({});
@@ -45,12 +92,15 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
 
   const adapter = cohortAdapter(destinationType);
   const edit = mode === "edit";
-  const audienceName = useMemo(
-    () => audiences.find((a) => a.audience_id === audienceId)?.name ?? audienceId,
-    [audiences, audienceId],
-  );
+  const audienceName = groups.names.get(audienceId);
+  const query = groupQuery.trim().toLowerCase();
+  const choices = useMemo(() => Array.from(groups.names).filter(([, label]) =>
+    label.toLowerCase().includes(query)), [groups.names, query]);
+  const invalidGroup = !edit && !!audienceId && (!audienceName || groups.blocked.has(audienceId));
+  const blocked = !edit && (!groups.available || groups.page === "loading" || invalidGroup);
 
   const submit = async () => {
+    if (blocked) return;
     const schedule = Number(scheduleText);
     const draft = {
       audience_id: audienceId,
@@ -168,25 +218,48 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
         </Field>
 
         {edit ? (
-          <dl className="grid grid-cols-[auto_1fr] gap-2 text-[13px]">
-            <dt className="pl-4 text-ds-muted">Group</dt><dd className="text-right">{audienceName}</dd>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-2 text-[13px]">
+            <dt className="pl-4 text-ds-muted">Group</dt><dd className="min-w-0 break-words text-right">
+              {audienceName ?? (groups.loadMore ? "Group not loaded" : "Group unavailable")}
+              <GroupPages groups={groups} needed={!audienceName} />
+            </dd>
             <dt className="pl-4 text-ds-muted">Destination</dt><dd className="text-right">{serviceName(destinationType)}</dd>
           </dl>
         ) : (
           <div className="grid gap-3">
-            <Field label="Group" htmlFor="sync-audience" error={issues["audience_id"]}>
+            <Field label="Group" htmlFor="sync-audience" error={invalidGroup ? "Choose another group. This one is no longer available for syncing." : issues["audience_id"]}>
+              {(groups.names.size > 20 || groups.loadMore || groupQuery) && (
+                <Input type="search" aria-label="Search loaded groups" placeholder="Search loaded groups"
+                  value={groupQuery}
+                  onChange={event => {
+                    const value = event.target.value;
+                    setGroupQuery(value);
+                    if (!audienceName?.toLowerCase().includes(value.trim().toLowerCase())) setAudienceId("");
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      document.getElementById("sync-audience")?.focus();
+                    }
+                  }} />
+              )}
               <NativeSelect
                 id="sync-audience"
-                value={audienceId}
+                value={invalidGroup ? "" : audienceId}
                 onChange={(e) => setAudienceId(e.target.value)}
               >
                 <option value="">Choose a group…</option>
-                {audiences.map((a) => (
-                  <option key={a.audience_id} value={a.audience_id}>
-                    {a.name}
+                {choices.map(([id, label]) => (
+                  <option key={id} value={id} disabled={groups.blocked.has(id)}>
+                    {label}{groups.blocked.has(id) ? ` (${groups.blocked.get(id)})` : ""}
                   </option>
                 ))}
               </NativeSelect>
+              {query && <p role="status" className="text-sm text-ds-muted">
+                {choices.length ? `${formatCount(choices.length)} ${choices.length === 1 ? "match" : "matches"}`
+                  : groups.loadMore ? "No matches in the groups loaded so far." : "No matching groups."}
+              </p>}
+              <GroupPages groups={groups} needed picker />
             </Field>
             <Field label="Destination" htmlFor="sync-destination" error={issues["destination_type"]}>
               <NativeSelect
@@ -284,7 +357,7 @@ export function CohortSyncDialog({ mode, sync, audiences, workspaceId, onClose, 
           <Button variant="secondary" size="sm" type="button" onClick={onClose} disabled={action.pending}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" type="submit" disabled={action.pending}>
+          <Button variant="primary" size="sm" type="submit" disabled={action.pending || blocked}>
             {action.pending ? "Saving…" : edit ? "Save" : "Create sync"}
           </Button>
         </DialogFooter>

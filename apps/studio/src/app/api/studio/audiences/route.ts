@@ -77,7 +77,7 @@ export async function GET(request: Request): Promise<Response> {
 
   for (const res of [audiencesRes, listsRes, journeysRes, outboxRes]) {
     if (!res.ok && res.status !== 404) {
-      if (res === journeysRes && res.status >= 500 && audiencesRes.ok) continue;
+      if ((res === journeysRes || res === listsRes) && res.status >= 500 && audiencesRes.ok) continue;
       return studioErrorResponse(res.error, res.status);
     }
   }
@@ -88,6 +88,7 @@ export async function GET(request: Request): Promise<Response> {
       audiences: audiencesRes.ok ? (audiencesRes.data.audiences ?? []) : [],
       audiences_next_cursor: audiencesRes.ok ? audiencesRes.data.next_cursor : undefined,
       lists: listsRes.ok ? (listsRes.data.lists ?? []) : [],
+      ...(!listsRes.ok && listsRes.status >= 500 ? { listsUnavailable: true } : {}),
       lists_next_cursor: listsRes.ok ? listsRes.data.next_cursor : undefined,
       journeys: journeysRes.ok ? (journeysRes.data.journeys ?? []) : [],
       journeysUnavailable: !journeysRes.ok,

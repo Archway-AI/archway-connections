@@ -25,7 +25,7 @@ import { createAudienceCatalog, initialCatalog } from "../../lib/audience-catalo
 import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { getOidcSessionEpoch } from "../../lib/oidc-session.ts";
 import { CohortSyncsPanel, useCohortSyncs } from "./CohortSyncsPanel.tsx";
-import { canLoadListName, editableGroup, groupActionId, groupDescription, catalogLabels, type GroupEdit } from "../../lib/group-review.ts";
+import { canLoadListName, editableGroup, groupActionId, groupDescription, catalogLabels, syncGroupChoices, type GroupEdit } from "../../lib/group-review.ts";
 import { GroupEditDialog } from "./GroupEditDialog.tsx";
 import { ConfirmDialog, ErrorAlert, WriteButton } from "./write-ui.tsx";
 
@@ -49,6 +49,7 @@ function WorkspaceAudiences() {
   const syncCount = syncs.error || syncs.data?.cdpDisabled ? undefined : syncs.data?.syncs.length;
   const [catalog, setCatalog] = useState(initialCatalog);
   const { data, loading, error } = catalog;
+  const groups = useMemo(() => syncGroupChoices(data?.audiences ?? []), [data?.audiences]);
   const keyboardPage = useRef<{
     section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
   } | null>(null);
@@ -118,9 +119,9 @@ function WorkspaceAudiences() {
     );
   }
 
-  const outbox = data?.cohort_outbox ?? null;
+  const outbox = syncs.error ? null : syncs.data ? syncs.data.outbox : data?.cohort_outbox;
   const lists = data?.lists ?? [];
-  const groupNames = catalogLabels(data?.audiences ?? [], group => group.audience_id);
+  const groupNames = groups.names;
   const listNames = catalogLabels(lists, list => list.list_id);
   const groupLabel = (group: AudienceRecord) => groupNames.get(group.audience_id) ?? group.name;
   const state = loading && !data ? "loading" : error && !data ? "failed" : "ready";
@@ -188,15 +189,18 @@ function WorkspaceAudiences() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       {activeTab !== "lists" && activeTab !== "outbox" && !(activeTab === "journeys" && data?.journeysUnavailable) && (
-        <PageActions><MoreActions onRefresh={() => void loadAudiences()} refreshing={loading} /></PageActions>
+        <PageActions><MoreActions onRefresh={() => {
+          void loadAudiences();
+          if (activeTab === "journeys") void syncs.load();
+        }} refreshing={loading} /></PageActions>
       )}
       <TabsList variant="page">
         <TabsTrigger value="audiences" count={data?.audiences_next_cursor ? `${data.audiences.length}+` : data?.audiences.length}>Groups</TabsTrigger>
-        <TabsTrigger value="lists" count={data?.lists_next_cursor ? `${data.lists.length}+` : data?.lists.length}>Lists</TabsTrigger>
+        <TabsTrigger value="lists" count={data?.listsUnavailable ? undefined : data?.lists_next_cursor ? `${data.lists.length}+` : data?.lists.length}>Lists</TabsTrigger>
         <TabsTrigger value="journeys" count={data?.journeysUnavailable ? undefined : data?.journeys.length}>Journeys</TabsTrigger>
         <TabsTrigger value="outbox" count={syncCount}>Syncs</TabsTrigger>
       </TabsList>
-      <ErrorAlert message={exportError ?? (data ? error : null)} />
+      <ErrorAlert message={exportError ?? (data || activeTab === "outbox" ? error : null)} />
 
       {saved && <Toast tone="ok" title="Group rule saved." onDismiss={() => setSaved(false)} />}
       {groupExport && access.canWrite && groupExport.workspaceId === activeWorkspaceId &&
@@ -250,7 +254,7 @@ function WorkspaceAudiences() {
           {...(access.canWrite ? { rowActions: (group) => {
             const target = groupActionId(group);
             if (!target) return null;
-            const editable = editableGroup(group, activeWorkspaceId, lists);
+            const editable = data?.listsUnavailable ? null : editableGroup(group, activeWorkspaceId, lists);
             return (
               <div className="flex flex-wrap gap-2">
                 {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${groupLabel(group)}`}
@@ -267,9 +271,9 @@ function WorkspaceAudiences() {
         <DataTable<StaticListRecord>
           label="Lists"
           rows={data?.lists ?? []}
-          state={state}
+          state={data?.listsUnavailable ? (loading ? "loading" : "failed") : state}
           loadingRows={3}
-          message={error ?? undefined}
+          message={data?.listsUnavailable ? "Could not load lists. Try again." : error ?? undefined}
           onRetry={loadAudiences}
           rowId={(list) => list.list_id}
           columns={[
@@ -291,7 +295,7 @@ function WorkspaceAudiences() {
             role="alert"
             icon={<TriangleAlert aria-hidden="true" />}
             title="Could not load journeys"
-            description="Groups and lists are available."
+            description={data.listsUnavailable ? "Groups are available." : "Groups and lists are available."}
             {...(!loading ? { primaryLabel: "Try again", onPrimary: () => void loadAudiences() } : {})}
             secondaryLabel="Open groups"
             onSecondary={() => setActiveTab("audiences")}
@@ -347,7 +351,10 @@ function WorkspaceAudiences() {
       </TabsContent>
 
       <TabsContent value="outbox" className="m-0 space-y-5">
-        <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs} onChanged={() => void loadAudiences()} onOpenGroups={() => setActiveTab("audiences")} />
+        <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs}
+          groups={{ ...groups, available: !!data && !loading && !error, page: catalog.audiences,
+            loadMore: data?.audiences_next_cursor ? () => void more("audiences") : undefined }}
+          onRefreshGroups={() => void loadAudiences()} onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
     </Tabs>
   );
