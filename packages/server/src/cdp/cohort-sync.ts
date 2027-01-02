@@ -535,15 +535,18 @@ export async function runDueCohortSyncs(deps: Deps) {
           coalesce(min(next_attempt_at) FILTER (WHERE priority='urgent'), min(next_attempt_at), $1) AS due_at
         FROM candidates WHERE workspace_id <> ALL($4::uuid[])
         GROUP BY workspace_id, id
+      ), ranked AS (
+        -- A live consent check has no persisted due time. Reserve a turn
+        -- for each source so fresh queued work cannot crowd it out forever.
+        SELECT *, row_number() OVER (
+          PARTITION BY priority, queued_withdrawal ORDER BY due_at, id
+        ) = 1 AS reserved FROM due
       )
-      -- Reserve a turn for the oldest queued withdrawal and for a withdrawal
-      -- discovered on this scan. A live consent check has no persisted due
-      -- time and would otherwise sort behind every fresh batch forever.
-      -- Fill the remaining slots in workspace rounds within each priority.
-      SELECT workspace_id, id, priority, has_normal FROM due
-      ORDER BY priority DESC,
-        (row_number() OVER (PARTITION BY priority, queued_withdrawal ORDER BY due_at, id) = 1) DESC,
-        row_number() OVER (PARTITION BY workspace_id, priority ORDER BY due_at, id),
+      -- A reservation already uses that workspace's turn. Only a workspace
+      -- leading both sources can take two slots before other workspaces.
+      SELECT workspace_id, id, priority, has_normal FROM ranked
+      ORDER BY priority DESC, reserved DESC,
+        row_number() OVER (PARTITION BY workspace_id, priority ORDER BY reserved DESC, due_at, id),
         due_at, id
       LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
     return { rows, invalidCount: invalidGraphs.length };

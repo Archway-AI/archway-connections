@@ -436,15 +436,23 @@ async function deliveredMember(ctx: TestContext) {
   return { f, lastSynced, initial: await lastSynced(), withdraw, actions, cron };
 }
 
-it("includes a newly effective withdrawal in the first 25 slots despite earlier removals in 25 other workspaces", async ctx => {
+it("includes a newly effective withdrawal in the first 25 slots despite earlier removals in 25 other workspaces", ctx =>
+  competingWithdrawals(ctx, false));
+
+it("counts a reserved live withdrawal as that workspace's turn when its queued removal can wait", ctx =>
+  competingWithdrawals(ctx, true));
+
+async function competingWithdrawals(ctx: TestContext, shareWorkspace: boolean) {
   const { f, withdraw, cron } = await deliveredMember(ctx);
   const peers = [];
   for (let i = 1; i <= 25; i++) {
-    const { slug, workspaceId } = await seedWorkspace(f.t, { slug: "market-" + i, scope: "marketing" });
+    const shared = shareWorkspace && i === 2;
+    const { slug, workspaceId } = shared ? f.w : await seedWorkspace(f.t, { slug: "market-" + i, scope: "marketing" });
+    const country = shared ? "CA" : "US";
     const audience = await f.api("POST", "/audiences", {
-      name: "US", ir: {
+      name: country, ir: {
         version: "audience-ir/1", workspaceId, parentModel: "customers",
-        root: { kind: "property", property: "country", op: "eq", value: "US" },
+        root: { kind: "property", property: "country", op: "eq", value: country },
       },
     }, slug);
     assert.equal(audience.status, 201);
@@ -453,16 +461,23 @@ it("includes a newly effective withdrawal in the first 25 slots despite earlier 
       config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
     }, slug);
     assert.equal(sync.status, 201);
-    peers.push({ slug, member: await f.profile(slug + "@example.test", slug) });
+    const profile = await f.api("POST", "/profiles", {
+      email: slug + "@example.test", attributes: { country },
+      consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+    }, slug);
+    assert.equal(profile.status, 201);
+    peers.push({ slug, member: profile.json.profile_id });
     assert.equal((await f.api("POST", "/materialize", {}, slug)).status, 200);
   }
   assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
-  await withdraw("2026-12-11T18:17:00Z");
+  await withdraw("2026-12-11T18:19:00Z");
   assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
   const before = f.calls.length;
   assert.equal(before, 26);
   f.tick(1);
-  for (const { slug, member } of peers) {
+  // The shared workspace queues a removal after the oldest peer but before the others.
+  for (const [index, { slug, member }] of peers.entries()) {
+    if (index === 1 || index === 2) f.tick(1);
     const result = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed" }, slug);
     assert.equal(result.status, 201);
   }
@@ -476,6 +491,8 @@ it("includes a newly effective withdrawal in the first 25 slots despite earlier 
   assert.ok(f.calls.slice(before).some(call => call.body.includes(original)));
   const quiet = (await f.rows()).filter(row => row.action === "remove");
   assert.deepEqual(quiet.map(row => [row.priority, row.status]), [["urgent", "delivered"]]);
+  const served = await f.pool.query("SELECT DISTINCT workspace_id FROM cdp_cohort_outbox WHERE action='remove' AND status='delivered'");
+  assert.equal(served.rowCount, 25);
   assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
   assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
   const sent = f.calls.slice(before);
@@ -486,7 +503,7 @@ it("includes a newly effective withdrawal in the first 25 slots despite earlier 
     const hash = createHash("sha256").update(slug + "@example.test").digest("hex");
     assert.ok(sent.some(call => call.body.includes(hash)));
   }
-});
+}
 
 it("keeps the interval available for normal delivery after an urgent withdrawal at the due time", async ctx => {
   const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);
