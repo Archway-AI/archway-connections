@@ -285,7 +285,7 @@ const published = (workspace: string) =>
 // The transaction holds the sync lock through one bounded request. Revocation
 // either wins before the claim or follows this send with an ordered removal.
 // A crash rolls the lease back and replays with the same idempotency key.
-async function sendNext(client: Client, deps: Deps, sync: Sync, mode: "urgent" | "retry" | "all") {
+async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: boolean, urgentOnly: boolean) {
   const ws = sync.workspace_id;
   const now = nowOf(deps).toISOString();
   const { graph } = await loadDataGraphSnapshot(client, ws);
@@ -310,23 +310,22 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, mode: "urgent" |
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
         AND (o.action='remove' OR ($4 AND ${published('$1')}))
-        -- A withdrawal can promote one member of a failed removal batch.
-        -- Keep due retry companions eligible so the provider sees the same
-        -- members and idempotency key. Only an urgent row may lead this phase.
-        AND ($5='all' OR o.priority='urgent' OR (o.attempts>0 AND ($5='retry' OR o.action='remove')))
+        -- Keep the same eligible batch for the first send and every retry.
+        -- Urgency decides which batch can start, not which members it contains.
+        AND ($5 OR o.priority='urgent' OR o.attempts>0)
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
             AND prev.generation<o.generation AND prev.status IN ('pending','leased'))
       ORDER BY priority DESC, next_attempt_at, generation, id LIMIT 100 FOR UPDATE SKIP LOCKED
     ), first_due AS (
-      SELECT action,generation,attempts FROM due WHERE $5<>'urgent' OR priority='urgent'
+      SELECT action,generation,attempts FROM due WHERE NOT $6 OR priority='urgent'
       ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1
     )
     UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
     FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
     RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts,
       o.payload_json @> '{"tiktok_email_accepted":true}'::jsonb AS tiktok_email_accepted`,
-    [ws, sync.id, now, sync.enabled, mode],
+    [ws, sync.id, now, sync.enabled, regularDue, urgentOnly],
   );
   if (!rows.length) return null;
   rows.sort((a, b) => a.id.localeCompare(b.id));
@@ -405,7 +404,8 @@ async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "man
   return runWithWorkspaceScope(ws, async () => {
     // A due run can span multiple transactions. An urgent-only wake-up never
     // advances the regular schedule or sends newly queued normal work early.
-    let mode: "urgent" | "retry" | "all" | undefined = trigger === "urgent" ? "urgent" : undefined;
+    const urgentOnly = trigger === "urgent";
+    let regularDue: boolean | undefined;
     const counts = { delivered: 0, pending: 0, dead_letter: 0 };
     const scopeSql = rlsScopeSql({ kind: "workspace", workspaceId: ws });
     const client = await (deps.db.$client as Pool).connect();
@@ -430,10 +430,10 @@ async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "man
           return found.rowCount ? { counts, remaining: 0 } : null;
         }
         const checkedAt = nowOf(deps);
-        mode ??= (trigger === "manual" || !sync.last_synced_at ||
-          sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime()) ? "all" : "retry";
-        const sent = await sendNext(client, deps, sync, mode);
-        if (mode === "all") {
+        regularDue ??= trigger === "manual" || !sync.last_synced_at ||
+          sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
+        const sent = await sendNext(client, deps, sync, regularDue, urgentOnly);
+        if (regularDue && !urgentOnly) {
           await client.query(`UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2 AND ${published('$1')}`, [ws, id, checkedAt]);
         }
         await client.query("COMMIT");
