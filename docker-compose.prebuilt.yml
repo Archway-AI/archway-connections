@@ -132,7 +132,7 @@ services:
       CONSOLE_STORE_BINDINGS_JSON: "${CONSOLE_STORE_BINDINGS_JSON:-}"
       CONSOLE_ORG_GRANTS_JSON: "${CONSOLE_ORG_GRANTS_JSON:-}"
       CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "${CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP:-true}"
-      STUDIO_CSRF_SECRET: "${STUDIO_CSRF_SECRET:?Run ./scripts/quickstart.sh or set STUDIO_CSRF_SECRET using openssl rand -hex 32}"
+      STUDIO_CSRF_SECRET: "${STUDIO_CSRF_SECRET:-}"
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4450/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 5s
