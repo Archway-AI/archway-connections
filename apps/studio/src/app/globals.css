@@ -28,6 +28,18 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+@media (width < 40rem), (pointer: coarse) {
+  .connections-entry :is(a, button, summary) {
+    min-height: 2.75rem;
+  }
+
+  .connections-entry a {
+    height: auto;
+    padding-block: 0.5rem;
+    white-space: normal;
+  }
+}
+
 [data-studio-input='pointer'] [data-slot='tabs-trigger']:focus,
 [data-slot='tabs-trigger']:focus:not(:focus-visible) {
   outline: none;

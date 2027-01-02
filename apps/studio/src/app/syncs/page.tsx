@@ -157,6 +157,15 @@ function WorkspaceSyncs() {
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
   const [deletedName, setDeletedName] = useState<string | null>(null);
 
+  const draftPanel = useRef<HTMLElement>(null);
+
+  // Returning to the Syncs tab remounts its contents. Only an explicit draft selection should move focus.
+  useEffect(() => {
+    if (draftScope === null) return;
+    draftPanel.current?.focus({ preventScroll: true });
+    draftPanel.current?.scrollIntoView({ block: "center" });
+  }, [draftScope]);
+
   const loadSyncs = useCallback(async () => {
     const request = ++latestLoad.current;
     setLoading(true);
@@ -281,7 +290,7 @@ function WorkspaceSyncs() {
             </Button>
           </div>
         </div>
-        {draftScope === "workspace" && <SyncDrafts syncs={syncs} refresh={loadSyncs} />}
+        {draftScope === "workspace" && <SyncDrafts panel={draftPanel} syncs={syncs} refresh={loadSyncs} />}
         {canWrite && <KlaviyoSetup refresh={loadSyncs} open={setupOpen} onClose={() => setSetupOpen(false)} />}
 
         {!loading && !error && !syncs.length && (
@@ -482,7 +491,7 @@ function WorkspaceSyncs() {
               {summary && <RunComparison latest={summary} />}
 
               {draftScope === sync.id && sync.klaviyo_test_revision && (
-                <SyncDrafts sync={sync} syncs={syncs} refresh={loadSyncs} />
+                <SyncDrafts panel={draftPanel} sync={sync} syncs={syncs} refresh={loadSyncs} />
               )}
 
               {sqlOpen ? (

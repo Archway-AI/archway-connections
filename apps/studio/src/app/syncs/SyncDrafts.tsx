@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { Badge, Button, Checkbox, Input } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatTimestamp } from "../../lib/format.ts";
@@ -258,7 +258,8 @@ function DraftReview({ review, disabled, choose, decide, download, inspectQuery,
   );
 }
 
-export function SyncDrafts({ sync, syncs, refresh }: {
+export function SyncDrafts({ sync, syncs, refresh, panel }: {
+  panel: RefObject<HTMLElement | null>;
   sync?: RetlSyncRecord;
   syncs: readonly RetlSyncRecord[];
   refresh: () => Promise<void>;
@@ -274,12 +275,6 @@ export function SyncDrafts({ sync, syncs, refresh }: {
   const [receipt, setReceipt] = useState<string | null>(null);
   const latest = useRef(0);
   const syncId = sync?.id;
-  const panel = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    panel.current?.focus({ preventScroll: true });
-    panel.current?.scrollIntoView({ block: "center" });
-  }, [syncId]);
 
   const load = useCallback(async (filter: Filter, cursors: string[], previous?: { revision: string; sql: string }) => {
     const request = ++latest.current;

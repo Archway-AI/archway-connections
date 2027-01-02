@@ -2,6 +2,7 @@
 
 import { LoadingList } from "../../components/LoadingList.tsx";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { deliveryCount, deliveryFilter } from "./delivery-filter.ts";
 import { InventoryControls } from "../../components/InventoryControls.tsx";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -23,6 +24,9 @@ import { MoreActions } from "../../components/MoreActions.tsx";
 import { ProviderName } from "../../components/ProviderMark.tsx";
 import { DestinationStatus, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
+import { DeliveryLogDetails } from "../../components/DeliveryLogDetails.tsx";
+import { currentLog, deliveryLogFacts, readDeliveryLog, type DeliveryLog } from "../../lib/delivery-log.ts";
+import { currentQueue, deliveryQueueQuery, queueLimitNotice, queueRows, type QueueSelection } from "../../lib/delivery-queue.ts";
 import {
   eventLabel,
   formatCount,
@@ -32,7 +36,6 @@ import {
   humanizeSourceName,
 } from "../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
   DeliveryLogResponse,
   DestinationHealthResponse,
   DestinationRecord,
@@ -45,7 +48,7 @@ function deliveryResult(status: string): string {
   switch (status) {
     case "delivered": return "Accepted";
     case "dead": return "Failed";
-    case "pending": return "Waiting";
+    case "pending": return "Pending";
     case "reauth": return "Sign-in needed";
     case "blocked_consent": return "No consent";
     case "maybe_delivered": return "Unconfirmed";
@@ -53,12 +56,14 @@ function deliveryResult(status: string): string {
   }
 }
 
+type DestinationFlags = Pick<StudioDestinationSummary, "enabled" | "paused_reason" | "needs_reauth">;
+
 const STATUS_FILTERS = [
   { value: "all", label: "All statuses", test: () => true },
-  { value: "enabled", label: "Enabled", test: (d: StudioDestinationSummary) => d.enabled },
-  { value: "disabled", label: "Disabled", test: (d: StudioDestinationSummary) => !d.enabled },
-  { value: "paused", label: "Paused", test: (d: StudioDestinationSummary) => d.paused_reason !== null },
-  { value: "reauth", label: "Needs sign-in", test: (d: StudioDestinationSummary) => d.needs_reauth },
+  { value: "enabled", label: "Enabled", test: (d: DestinationFlags) => d.enabled },
+  { value: "disabled", label: "Disabled", test: (d: DestinationFlags) => !d.enabled },
+  { value: "paused", label: "Paused", test: (d: DestinationFlags) => d.paused_reason !== null },
+  { value: "reauth", label: "Needs sign-in", test: (d: DestinationFlags) => d.needs_reauth },
 ] as const;
 
 type DestinationConnectionTab = "all" | "event_streams" | "storage" | "bridge";
@@ -137,7 +142,7 @@ function DestinationsInner() {
   const searchParams = useSearchParams();
   const initialSelected = searchParams.get("selected");
 
-  const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
+  const { overview, overviewLoading, overviewError, fetchJson, refreshOverview, canWrite, activeWorkspaceId } = useStudio();
   const requestedTab = searchParams.get("tab");
   const tabFromQuery = requestedTab === "dlq" || requestedTab === "queue"
     ? "dlq" : requestedTab === "log" ? "log" : "connected";
@@ -161,9 +166,13 @@ function DestinationsInner() {
   // Delivery queue / DLQ
   const [dlqFilter, setDlqFilter] = useState("failed");
   const [dlqDestFilter, setDlqDestFilter] = useState("all");
-  const [deliveries, setDeliveries] = useState<readonly StudioDeliveryItem[]>([]);
-  const [dlqLoading, setDlqLoading] = useState(false);
-  const [dlqError, setDlqError] = useState<string | null>(null);
+  const [queueResult, setQueueResult] = useState<QueueSelection & {
+    rows: readonly StudioDeliveryItem[];
+    error?: string;
+  } | null>(null);
+  const queue = currentQueue(queueResult, { workspaceId: activeWorkspaceId, destination: dlqDestFilter, status: dlqFilter });
+  const deliveries = queue?.rows ?? [];
+  const limitNotice = queueLimitNotice(deliveries.length);
   const dlqRead = useRef(0);
 
   // Delivery log
@@ -171,10 +180,20 @@ function DestinationsInner() {
   const [logStatusFilter, setLogStatusFilter] = useState("all");
   const [logEventFilter, setLogEventFilter] = useState("");
   const [logEventSearch, setLogEventSearch] = useState("");
-  const [logEntries, setLogEntries] = useState<readonly DeliveryLogEntry[]>([]);
-  const [logLoading, setLogLoading] = useState(false);
-  const [logError, setLogError] = useState<string | null>(null);
+  const [logResult, setLogResult] = useState<DeliveryLog<string> | null>(null);
   const logRead = useRef(0);
+  const logQuery = useMemo(() => {
+    const params = new URLSearchParams({ limit: "100" });
+    if (logDestFilter !== "all") params.set("destination_id", logDestFilter);
+    if (logStatusFilter !== "all") params.set("status", logStatusFilter);
+    if (logEventFilter.trim()) params.set("event_id", logEventFilter.trim());
+    return params.toString();
+  }, [logDestFilter, logStatusFilter, logEventFilter]);
+  const logKey = JSON.stringify([activeWorkspaceId, logQuery]);
+  const log = currentLog(logResult, logKey, logEventSearch, logEventFilter);
+  const logEntries = useMemo(() => log?.entries.map((entry, index) => ({ ...entry, rowNumber: index + 1 })) ?? [], [log?.entries]);
+  const logLoading = !log || log.loading;
+  const logError = log?.error;
 
   useEffect(() => setActiveTab(tabFromQuery), [tabFromQuery, searchParams]);
   const addRequested = searchParams.get("add") === "1";
@@ -236,10 +255,10 @@ function DestinationsInner() {
     void refreshOverview();
   };
 
-  const enrichedDestinations: readonly StudioDestinationSummary[] = useMemo(() => {
-    const summaryMap = new Map(
-      (overview?.destinations_summary ?? []).map((item) => [item.id, item] as const),
-    );
+  const summaryMap = useMemo(() => new Map(
+    (overview?.destinations_summary ?? []).map((item) => [item.id, item] as const),
+  ), [overview?.destinations_summary]);
+  const enrichedDestinations = useMemo(() => {
     const list = dests ?? overview?.destinations_summary ?? [];
     return list.map((d) => {
       const s = summaryMap.get(d.id);
@@ -253,16 +272,16 @@ function DestinationsInner() {
         paused_reason: d.paused_reason,
         needs_reauth: d.needs_reauth,
         breaker_state: s?.breaker_state ?? "closed",
-        delivered_24h: s?.delivered_24h ?? 0,
-        uncertain_24h: s?.uncertain_24h ?? 0,
-        failed_24h: s?.failed_24h ?? 0,
-        pending: s?.pending ?? 0,
-        blocked_consent_24h: s?.blocked_consent_24h ?? 0,
+        delivered_24h: deliveryCount(s?.delivered_24h),
+        uncertain_24h: deliveryCount(s?.uncertain_24h),
+        failed_24h: deliveryCount(s?.failed_24h),
+        pending: deliveryCount(s?.pending),
         success_rate_24h: s?.success_rate_24h ?? null,
-        last_delivered_at: s?.last_delivered_at ?? null,
+        last_delivered_at: typeof s?.last_delivered_at === "string" && Number.isFinite(Date.parse(s.last_delivered_at))
+          ? s.last_delivered_at : null,
       };
     });
-  }, [dests, overview?.destinations_summary]);
+  }, [dests, overview?.destinations_summary, summaryMap]);
 
   useEffect(() => {
     if (!selectedDestId && enrichedDestinations.length > 0) {
@@ -308,46 +327,36 @@ function DestinationsInner() {
 
   const loadDeliveries = useCallback(async () => {
     const read = ++dlqRead.current;
-    setDlqLoading(true);
-    setDlqError(null);
+    const selection = { workspaceId: activeWorkspaceId, destination: dlqDestFilter, status: dlqFilter };
+    setQueueResult(null);
     try {
-      const params = new URLSearchParams({ limit: "100" });
-      if (dlqFilter !== "all") params.set("status", dlqFilter);
-      if (dlqDestFilter !== "all") params.set("destination_id", dlqDestFilter);
+      const params = deliveryQueueQuery(dlqFilter, dlqDestFilter);
       const data = await fetchJson<{ readonly deliveries?: readonly StudioDeliveryItem[] }>(
         `/api/studio/deliveries?${params.toString()}`,
       );
-      if (dlqRead.current === read) setDeliveries(data.deliveries ?? []);
+      if (dlqRead.current === read) setQueueResult({ ...selection, rows: queueRows(data) });
     } catch (err) {
-      if (dlqRead.current === read) setDlqError(err instanceof Error ? err.message : "Failed to load deliveries.");
-    } finally {
-      if (dlqRead.current === read) setDlqLoading(false);
+      if (dlqRead.current !== read) return;
+      const error = err instanceof Error && err.message ? err.message : "Failed to load deliveries.";
+      setQueueResult({ ...selection, rows: [], error });
     }
-  }, [fetchJson, dlqFilter, dlqDestFilter]);
+  }, [fetchJson, dlqFilter, dlqDestFilter, activeWorkspaceId]);
 
   useEffect(() => {
-    if (activeTab === "dlq") {
-      void loadDeliveries();
+    if (activeTab !== "dlq") {
+      setQueueResult(null);
+      return;
     }
+    void loadDeliveries();
+    return () => { dlqRead.current++; };
   }, [activeTab, loadDeliveries]);
 
-  const loadLog = useCallback(async () => {
-    const read = ++logRead.current;
-    setLogLoading(true);
-    setLogError(null);
-    try {
-      const params = new URLSearchParams({ limit: "100" });
-      if (logDestFilter !== "all") params.set("destination_id", logDestFilter);
-      if (logStatusFilter !== "all") params.set("status", logStatusFilter);
-      if (logEventFilter.trim()) params.set("event_id", logEventFilter.trim());
-      const data = await fetchJson<DeliveryLogResponse>(`/api/studio/log?${params.toString()}`);
-      if (logRead.current === read) setLogEntries(data.entries ?? []);
-    } catch (err) {
-      if (logRead.current === read) setLogError(err instanceof Error ? err.message : "Failed to load delivery log.");
-    } finally {
-      if (logRead.current === read) setLogLoading(false);
-    }
-  }, [fetchJson, logDestFilter, logStatusFilter, logEventFilter]);
+  const loadLog = useCallback(() => readDeliveryLog<string>(
+    logKey, logRead,
+    () => fetchJson<DeliveryLogResponse>(`/api/studio/log?${logQuery}`),
+    setLogResult,
+    err => err instanceof Error && err.message ? err.message : "Failed to load delivery log.",
+  ), [fetchJson, logKey, logQuery]);
 
   useEffect(() => {
     const apply = setTimeout(() => setLogEventFilter(logEventSearch), 250);
@@ -355,9 +364,12 @@ function DestinationsInner() {
   }, [logEventSearch]);
 
   useEffect(() => {
-    if (activeTab === "log") {
-      void loadLog();
+    if (activeTab !== "log") {
+      setLogResult(null);
+      return;
     }
+    void loadLog();
+    return () => { logRead.current++; };
   }, [activeTab, loadLog]);
 
   const destOptions = useMemo(
@@ -380,10 +392,9 @@ function DestinationsInner() {
   const selectedDest = enrichedDestinations.find((d) => d.id === selectedDestId) ?? null;
 
   const [delivery, setDelivery] = useState("all");
-  const measured = (d: StudioDestinationSummary) => overview?.destinations_summary.find((r) => r.id === d.id);
+  const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
   const visibleDestinations = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
     return enrichedDestinations.filter(
       (d) =>
         (connectionTab === "all" || classifyDestinationConnection(d.type) === connectionTab) &&
@@ -394,19 +405,29 @@ function DestinationsInner() {
           humanizeDestinationType(d.type).toLowerCase().includes(q) ||
           destinationConnectionLabel(d.type).toLowerCase().includes(q)),
     );
-  }, [enrichedDestinations, connectionTab, search, statusFilter]);
+  }, [enrichedDestinations, connectionTab, search, status]);
 
-  const shown = visibleDestinations.filter(
-    (d) => delivery === "all" || (delivery === "pending" ? d.pending : d.delivered_24h) > 0,
-  );
+  const deliveryMatches = deliveryFilter(visibleDestinations, summaryMap, delivery);
+  const shown = deliveryMatches.rows;
+  const unknownMatches = delivery === "pending" ? deliveryMatches.pending === undefined
+    : delivery === "sent" && deliveryMatches.sent === undefined;
+  const incomplete = delivery !== "all" && visibleDestinations.length > 0 &&
+    (unknownMatches || Boolean(overviewError));
+  const partialCounts = visibleDestinations.some((d) =>
+    d.pending === undefined || d.delivered_24h === undefined || d.failed_24h === undefined || d.uncertain_24h === undefined);
+  const hasFigures = visibleDestinations.some((d) =>
+    d.pending !== undefined || d.delivered_24h !== undefined || d.failed_24h !== undefined ||
+    d.uncertain_24h !== undefined || d.success_rate_24h !== null || d.last_delivered_at !== null);
+  const loadingDeliveryData = delivery !== "all" && visibleDestinations.length > 0 && overviewLoading;
   const locked = !canWrite || destsLoading;
   const showCounts = !destsLoading && !destsError;
+  const showDeliveryCounts = showCounts && !overviewLoading && !overviewError;
   const primaryAdd = !locked && !destsError && (activeTab !== "connected" || shown.length > 0 || !enrichedDestinations.length);
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <PageActions>
         <MoreActions
-          refreshing={activeTab === "dlq" ? dlqLoading : activeTab === "log" ? logLoading : destsLoading}
+          refreshing={activeTab === "dlq" ? !queue : activeTab === "log" ? logLoading : destsLoading}
           onRefresh={() => {
             void loadDestinations();
             void loadSources();
@@ -470,7 +491,7 @@ function DestinationsInner() {
           }
           appliedFilters={[
             ...(statusFilter !== "all"
-              ? [{ id: "status", label: statusFilter, onRemove: () => setStatusFilter("all") }]
+              ? [{ id: "status", label: status.label, onRemove: () => setStatusFilter("all") }]
               : []),
             ...(connectionTab !== "all"
               ? [
@@ -484,16 +505,41 @@ function DestinationsInner() {
           ]}
         >
           <FilterChips
-            label="Deliveries"
+            label="Destinations by delivery status"
             value={delivery}
             onValueChange={setDelivery}
             options={[
-              { label: "All", value: "all", count: showCounts ? enrichedDestinations.length : undefined },
-              { label: "Waiting to send", value: "pending", count: showCounts ? overview?.counts.deliveries_pending : undefined },
-              { label: "Sent", value: "sent" },
+              { label: "All", value: "all", count: showCounts ? visibleDestinations.length : undefined },
+              { label: "Waiting to send", value: "pending", count: showDeliveryCounts ? deliveryMatches.pending : undefined },
+              { label: "Sent, 24 h", value: "sent", count: showDeliveryCounts ? deliveryMatches.sent : undefined },
             ]}
           />
         </InventoryControls>
+        {showCounts && enrichedDestinations.length > 0 && (
+          <p className="text-[13px] text-ds-muted">
+            Filter counts show destinations. Waiting includes pending and in-progress deliveries of any age.
+            The acceptance rate counts only accepted and failed deliveries created in the last 24 hours.
+            {delivery === "sent" && " Sent shows destinations that accepted a delivery created in the last 24 hours."}
+          </p>
+        )}
+        {showCounts && visibleDestinations.length > 0 && (
+          <>
+            {overviewLoading ? (
+              <p role="status">Updating delivery data…{hasFigures && " Previous figures may be out of date."}</p>
+            ) : overviewError && hasFigures ? (
+              <p role="status">Delivery figures reflect the last successful update.</p>
+            ) : null}
+            {!overviewLoading && partialCounts && (
+              <p role="status">
+                {!hasFigures ? "No delivery data is available for these destinations."
+                  : deliveryMatches.missing ? "Some destinations have no delivery data."
+                  : "Some delivery counts are unavailable."}
+                {delivery === "all" && deliveryMatches.missing > 0 && " Delivery filter counts are unavailable."}
+                {unknownMatches && " Choose All to see destinations without this count."}
+              </p>
+            )}
+          </>
+        )}
         {destsError ? (
           <EmptyState icon={<TriangleAlert className="text-ds-warning" />} title="Could not load destinations"
             description={["unavailable", "The request failed. Try again.", "Failed to load destinations."].includes(destsError) ? "Try loading the destinations list again." : destsError}
@@ -504,9 +550,11 @@ function DestinationsInner() {
             title="No destinations yet"
             description="Add a destination to send events."
           />
+        ) : loadingDeliveryData && !shown.length ? (
+          <LoadingList label="Destinations" />
         ) : !destsLoading && !shown.length ? (
-          <EmptyState icon={<Search />} title="No matching destinations"
-            description="Check the spelling or clear a filter." primaryLabel="Clear filters"
+          <EmptyState icon={<Search />} title={incomplete ? "Delivery data incomplete" : "No matching destinations"}
+            description={incomplete ? "No known matches. Clear filters to see all destinations." : "Check the spelling or clear a filter."} primaryLabel="Clear filters"
             onPrimary={() => { setSearch(""); setDelivery("all"); setStatusFilter("all"); setConnectionTab("all"); }} />
         ) : destsLoading ? <LoadingList label="Destinations" /> : <DataTable
           label="Destinations"
@@ -541,39 +589,48 @@ function DestinationsInner() {
             },
             {
               id: "rate",
-              label: "Success, 24 h",
-              width: "7rem",
+              label: "Acceptance rate",
+              width: "8rem",
               phone: "value",
               align: "right",
-              cell: (d) => <>{formatRate(d.success_rate_24h)}{d.uncertain_24h > 0 && <div>{formatCount(d.uncertain_24h)} uncertain</div>}</>,
+              cell: (d) => <>{formatRate(d.success_rate_24h)}{d.uncertain_24h !== undefined && d.uncertain_24h > 0 && <div>{formatCount(d.uncertain_24h)} uncertain</div>}</>,
             },
             {
               id: "failed",
-              label: "Failed",
+              label: "Failed, 24 h",
               phone: "extra",
               align: "right",
-              cell: (d) => (measured(d) ? formatCount(d.failed_24h) : "—"),
+              cell: (d) => (d.failed_24h !== undefined ? formatCount(d.failed_24h) : "—"),
             },
             {
               id: "waiting",
               label: "Waiting",
               phone: "extra",
               align: "right",
-              cell: (d) => (measured(d) ? formatCount(d.pending) : "—"),
+              cell: (d) => (d.pending !== undefined ? formatCount(d.pending) : "—"),
             },
             {
               id: "status",
               label: "Status",
               width: "12%",
-              phone: "state",
-              cell: (d) => <DestinationStatus destination={d} />,
+              phone: "extra",
+              cell: (d) => (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <DestinationStatus destination={d} />
+                  <span className="whitespace-normal text-[13px] text-ds-muted">
+                    Last accepted {d.last_delivered_at
+                      ? <time dateTime={d.last_delivered_at}>{formatTimestamp(d.last_delivered_at)}</time>
+                      : "—"}
+                  </span>
+                </div>
+              ),
             },
           ]}
           rowActions={(d) => (
             <div className="flex flex-wrap items-center justify-end gap-1 xl:flex-nowrap">
               {d.needs_reauth && <Link className="whitespace-nowrap px-2 py-1 text-[13px]! font-medium! text-ds-muted! hover:underline"
                 href={`/destinations/${encodeURIComponent(d.id)}?tab=settings`}>Review connection</Link>}
-              {!d.needs_reauth && measured(d) && d.failed_24h > 0 && (
+              {!d.needs_reauth && d.failed_24h !== undefined && d.failed_24h > 0 && (
                 <Button variant="ghost" size="sm" onClick={() => {
                   setDlqDestFilter(d.id);
                   setDlqFilter("failed");
@@ -634,11 +691,14 @@ function DestinationsInner() {
               ) : health && health.destination_id === selectedDestId ? (
                 <>
                   <dl className="grid grid-cols-2 divide-x divide-ds-line rounded-ds-md border border-ds-line text-[13px] text-ds-muted [&>div]:p-4 [&_dd]:text-2xl [&_dd]:font-semibold [&_dd]:text-ds-foreground">
-                    <div><dt>Success, 24 h</dt><dd>{formatRate(health.success_rate)}</dd></div>
-                    <div><dt>Waiting</dt><dd>{formatCount(health.queue.pending + health.queue.in_flight)}</dd></div>
+                    <div><dt>Acceptance rate, 24 h</dt><dd>{formatRate(health.success_rate)}</dd></div>
+                    <div><dt>Waiting, 24 h</dt><dd>{formatCount(health.queue.pending + health.queue.in_flight)}</dd></div>
                   </dl>
+                  <p className="px-4 text-[13px] text-ds-muted">
+                    Only accepted and failed deliveries count toward the rate. Waiting includes deliveries created in the last 24 hours that are pending or in progress.
+                  </p>
                   <dl className="grid grid-cols-[1fr_auto] gap-2 px-4 text-[13px] text-ds-muted [&_dd]:text-right [&_dd]:text-ds-foreground">
-                    <dt>Last success</dt><dd>{formatTimestamp(health.last_success_at)}</dd>
+                    <dt>Last accepted</dt><dd>{formatTimestamp(health.last_success_at)}</dd>
                     <dt>Sendable events, 24 h</dt><dd>{formatCount(health.match_inputs.events)}</dd>
                     {Object.entries(health.match_inputs.present).map(([key, count]) => (
                       <div key={key} className="contents">
@@ -670,7 +730,7 @@ function DestinationsInner() {
                         ["Failed", week?.counts ? formatCount((week.counts["dead"] ?? 0) + (week.counts["dropped"] ?? 0)) : "—"],
                         ["Blocked by consent", week?.counts ? formatCount(week.counts["blocked_consent"] ?? 0) : "—"],
                         ["Waiting", week?.queue ? formatCount(week.queue.pending + week.queue.in_flight) : "—"],
-                        ["Success", formatRate(week?.success_rate ?? null)],
+                        ["Acceptance rate", formatRate(week?.success_rate ?? null)],
                         ["Marketing consent", "—"],
                       ].map(([label, value]) => <div key={label} className="flex justify-between px-4 py-1.5"><dt>{label}</dt><dd>{value}</dd></div>)}
                     </dl>
@@ -714,13 +774,10 @@ function DestinationsInner() {
               onValueChange={setDlqDestFilter} options={destOptions} />
           </div>
         </div>
-        {dlqError && deliveries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
-          <p className="text-sm text-ds-danger">{dlqError}</p>
-          <Button variant="secondary" size="sm" onClick={() => void loadDeliveries()}>Try again</Button>
-        </div>}
+        {limitNotice && <p role="status" className="text-[13px] text-ds-muted">{limitNotice}</p>}
         <DataTable label="Delivery queue & dead-letter queue" rows={deliveries} rowId={(item) => item.id}
-          state={deliveries.length ? "ready" : dlqLoading ? "loading" : dlqError ? "failed" : "empty"}
-          message={dlqError ?? "No deliveries match these filters."}
+          state={!queue ? "loading" : queue.error ? "failed" : deliveries.length ? "ready" : "empty"}
+          message={queue?.error ?? "No deliveries match these filters."}
           onRetry={() => void loadDeliveries()}
           columns={[
             { id: "event", label: "Event", width: "28%", phone: "primary", cell: (item) => item.event_name ? eventLabel(item.event_name) : "Event name unavailable" },
@@ -755,8 +812,14 @@ function DestinationsInner() {
             </form>
           </div>
         </div>
+        {logLoading && logEntries.length > 0 && <p role="status" className="text-sm text-ds-muted">
+          Updating the delivery log. Showing the last successful results.
+        </p>}
         {logError && logEntries.length > 0 && <div className="flex flex-wrap items-center gap-2" role="alert">
-          <p className="text-sm text-ds-danger">{logError}</p>
+          <div className="min-w-0 text-sm">
+            <p className="wrap-anywhere text-ds-danger">{logError}</p>
+            <p className="text-ds-muted">Showing the last successful results.</p>
+          </div>
           <Button variant="secondary" size="sm" onClick={() => void loadLog()}>Try again</Button>
         </div>}
         <Card>
@@ -770,22 +833,15 @@ function DestinationsInner() {
               const name = destNameById.get(entry.destination_id ?? entry.destinationId ?? "") ?? "Unknown destination";
               return <span className="block truncate" title={name} tabIndex={0}>{name}</span>;
             } },
-            { id: "event", label: "Event", width: "28%", phone: "secondary", cell: () => "—" },
+            { id: "event", label: "Event details", width: "28%", phone: "secondary", cell: (entry) =>
+              <DeliveryLogDetails facts={deliveryLogFacts(entry)} rowNumber={entry.rowNumber} showHttp /> },
             { id: "result", label: "Result", phone: "state", cell: (entry) => <StatusPill quiet status={entry.outcome} label={deliveryResult(entry.outcome)} /> },
-            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={entry.destination_id ?? entry.destinationId} /> },
+            { id: "issue", label: "Issue", phone: "extra", cell: (entry) => <DeliveryIssue reason={entry.error} destinationId={logLoading || logError ? undefined : entry.destination_id ?? entry.destinationId} /> },
           ]} />
-        {logEntries.length > 0 && <p className="aui-table__footer">Latest 100 attempts</p>}
+        {logEntries.length > 0 && <p className="aui-table__footer">
+          {logEntries.length === 100 ? "Latest 100 attempts" : logEntries.length === 1 ? "1 attempt shown" : logEntries.length + " attempts shown"}
+        </p>}
         </Card>
-        {logEntries.length > 0 && <>
-          <Disclosure summary="For developers">
-            <ul className="grid gap-2">
-              {logEntries.map((entry) => <li key={entry.id} className="break-all">
-                Attempt {entry.id} · Event {entry.event_id ?? entry.eventId ?? "unavailable"}
-                {(entry.response_status ?? entry.responseStatus) ? ` · HTTP ${entry.response_status ?? entry.responseStatus}` : ""}
-              </li>)}
-            </ul>
-          </Disclosure>
-        </>}
       </TabsContent>
       {/* Portals out of the tab layout. Opens from the header button, the empty state, or ?add=1. */}
       <AddDestinationModal open={addOpen} onOpenChange={closeAdd} onCreated={onCreated} />
