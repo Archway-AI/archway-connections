@@ -1,9 +1,15 @@
-export type ScheduledSync = { workspace_id: string; id: string; priority: "urgent" | "normal" };
+export type ScheduledSync = { workspace_id: string; id: string; priority: "urgent" | "normal"; has_normal?: boolean };
 
-export async function runCohortBatch(rows: readonly ScheduledSync[], run: (sync: ScheduledSync) => Promise<unknown>) {
+export const MAX_SYNC_BATCHES = 20;
+
+export async function runCohortBatch(
+  rows: readonly ScheduledSync[],
+  run: (sync: ScheduledSync, budget: number) => Promise<{ remaining: number } | void>,
+) {
+  const remaining = new Map<ScheduledSync, number>();
   let failed = 0;
   for (const priority of ["urgent", "normal"] as const) {
-    const pending = rows.filter(row => row.priority === priority);
+    const pending = rows.filter(row => row.priority === priority || remaining.has(row));
     if (!pending.length) continue;
     const busy = new Set<string>();
     async function drain() {
@@ -13,7 +19,11 @@ export async function runCohortBatch(rows: readonly ScheduledSync[], run: (sync:
         const sync = pending.splice(next, 1)[0]!;
         busy.add(sync.workspace_id);
         try {
-          await run(sync);
+          const budget = remaining.get(sync) ?? MAX_SYNC_BATCHES;
+          const result = await run({ ...sync, priority }, budget);
+          if (priority === "urgent" && sync.has_normal && result && result.remaining > 0) {
+            remaining.set(sync, result.remaining);
+          }
         } catch {
           failed++;
         } finally {

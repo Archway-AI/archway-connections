@@ -43,3 +43,23 @@ it("starts at most two workspaces at once and attempts every selected sync once"
   assert.equal(peak, 2);
   assert.deepEqual(seen, rows.map(row => row.id));
 });
+
+it("only resumes mixed syncs with capacity left after the urgent phase", async () => {
+  const seen: string[] = [];
+  const failed = await runCohortBatch([
+    { workspace_id: "first", id: "full", priority: "urgent", has_normal: true },
+    { workspace_id: "first", id: "part", priority: "urgent", has_normal: true },
+    { workspace_id: "first", id: "error", priority: "urgent", has_normal: true },
+    { workspace_id: "first", id: "only", priority: "urgent", has_normal: false },
+    { workspace_id: "first", id: "regular", priority: "normal", has_normal: true },
+  ], async ({ id, priority }, budget) => {
+    seen.push([id, priority, budget].join(" "));
+    if (id === "error") throw new Error("Offline");
+    return { remaining: id === "full" ? 0 : budget - 3 };
+  });
+  assert.equal(failed, 1);
+  assert.deepEqual(seen, [
+    "full urgent 20", "part urgent 20", "error urgent 20", "only urgent 20",
+    "part normal 17", "regular normal 20",
+  ]);
+});

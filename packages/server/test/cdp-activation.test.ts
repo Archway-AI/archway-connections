@@ -405,6 +405,19 @@ it("shares 25 urgent slots across workspaces before taking a second sync from on
   assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
 });
 
+it("finishes selected withdrawals before regular additions from the same syncs", async ctx => {
+  const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
+  await f.profile("later@example.test", f.other.slug);
+  const built = await f.api("POST", "/materialize", {}, f.other.slug);
+  assert.equal(built.status, 200, built.text);
+  f.tick();
+  assert.deepEqual(await cron(), { attempted: 3, failed: 0 });
+  assert.deepEqual(actions("legacy@example.test"), ["add", "add", "remove", "remove"]);
+  assert.deepEqual(actions("later@example.test"), ["add", "add"]);
+  assert.deepEqual(f.calls.slice(3).map(c => JSON.parse(c.body).action), ["remove", "remove", "remove", "add", "add"]);
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+});
+
 it("keeps one workspace serial while a second delivers past a stalled withdrawal", async ctx => {
   const { f, cron, actions } = await scheduledWithdrawals(ctx, 2);
   f.tick();
