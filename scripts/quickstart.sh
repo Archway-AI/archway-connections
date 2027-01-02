@@ -57,6 +57,17 @@ rand_hex_24() {
   fi
 }
 
+rand_hex_32() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32 | tr -d '\r\n'
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))'
+  else
+    echo "quickstart: openssl or node is required to generate random secrets" >&2
+    exit 1
+  fi
+}
+
 is_blank_env_value() {
   local v="${1//[$' \t\r\n']/}"
   [[ -z "${v}" || "${v}" == '""' || "${v}" == "''" ]]
@@ -81,6 +92,7 @@ ensure_env_file() {
   local has_secret=0
   local has_admin=0
   local has_cron=0
+  local has_studio_csrf=0
   local updated=0
 
   local line val
@@ -116,6 +128,16 @@ ensure_env_file() {
           printf '%s\n' "${line}" >> "${TMP_ENV_FILE}"
         fi
         ;;
+      STUDIO_CSRF_SECRET=*)
+        has_studio_csrf=1
+        val="${line#STUDIO_CSRF_SECRET=}"
+        if is_blank_env_value "${val}"; then
+          printf 'STUDIO_CSRF_SECRET=%s\n' "$(rand_hex_32)" >> "${TMP_ENV_FILE}"
+          updated=1
+        else
+          printf '%s\n' "${line}" >> "${TMP_ENV_FILE}"
+        fi
+        ;;
       *)
         printf '%s\n' "${line}" >> "${TMP_ENV_FILE}"
         ;;
@@ -132,6 +154,11 @@ ensure_env_file() {
   fi
   if [[ "${has_cron}" -eq 0 ]]; then
     printf 'CRON_SECRET=%s\n' "$(rand_hex_24)" >> "${TMP_ENV_FILE}"
+    updated=1
+  fi
+
+  if [[ "${has_studio_csrf}" -eq 0 ]]; then
+    printf 'STUDIO_CSRF_SECRET=%s\n' "$(rand_hex_32)" >> "${TMP_ENV_FILE}"
     updated=1
   fi
 
