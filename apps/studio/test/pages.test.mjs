@@ -1160,6 +1160,15 @@ test("A sync cannot send while another group page is pending or failed", async t
   assert.equal(reads, 2);
   assert.equal(await button(p, "Run now").isEnabled(), true);
   assert.equal(await button(p, "Resume").isDisabled(), true);
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  await button(p, "More").click();
+  const reloaded = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Refresh").click();
+  await reloaded;
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await p.locator("button:enabled").filter({ hasText: /^Run now$/ }).waitFor();
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  assert.equal(reads, 3);
 });
 
 test("A workspace without a group cannot open the new sync form", async () => {

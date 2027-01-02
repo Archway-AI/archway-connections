@@ -32,7 +32,7 @@ function keepRestriction(earlier: AudienceRecord, later: AudienceRecord) {
 export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: Catalog) => void) {
   let state = initialCatalog;
   let controller = new AbortController();
-  // A pending or failed page can still reveal a conflict on retry. A sync
+  // A pending or failed page can still reveal a conflict on retry. Every
   // refresh must cover it, even if the operator closed the picker.
   let requestedGroupPages = 1;
 
@@ -41,7 +41,8 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
     publish(state);
   }
 
-  async function reload(depth = 1) {
+  async function reload() {
+    const depth = requestedGroupPages;
     controller.abort();
     controller = new AbortController();
     const { signal } = controller;
@@ -107,5 +108,5 @@ export function createAudienceCatalog(fetchJson: FetchJson, publish: (catalog: C
     }
   }
 
-  return { reload: () => reload(), refreshSyncGroups: () => reload(requestedGroupPages), more, cancel: () => controller.abort() };
+  return { reload, more, cancel: () => controller.abort() };
 }

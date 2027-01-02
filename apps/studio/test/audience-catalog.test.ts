@@ -194,7 +194,7 @@ it("revalidates only loaded group pages with fresh cursors and never publishes a
   view.requests[1]!.resolve({ audiences: [group(201)], audiences_next_cursor: "old" });
   await second;
   const previous = view.state.data;
-  const refresh = view.refreshSyncGroups();
+  const refresh = view.reload();
   view.requests[2]!.resolve({ ...first, audiences: [group(30)], audiences_next_cursor: "new" });
   await Promise.resolve();
   assert.equal(view.requests[3]!.url, "/api/studio/audiences?audiences_cursor=new");
@@ -204,7 +204,7 @@ it("revalidates only loaded group pages with fresh cursors and never publishes a
   assert.equal(view.state.data, previous);
   assert.equal(view.state.error, "Unavailable");
 
-  const retry = view.refreshSyncGroups();
+  const retry = view.reload();
   view.requests[4]!.resolve({ ...first, audiences: [group(40)], audiences_next_cursor: "again" });
   await Promise.resolve();
   view.requests[5]!.resolve({ audiences: [group(60)], audiences_next_cursor: "stop" });
@@ -220,12 +220,15 @@ it("discards late refresh pages after a newer catalog has replaced them", async 
   const second = view.more("audiences");
   view.requests[1]!.resolve({ audiences: [group(201)] });
   await second;
-  const older = view.refreshSyncGroups();
+  const older = view.reload();
   view.requests[2]!.resolve(first);
   await Promise.resolve();
   const latest = view.reload();
   assert.equal(view.requests[3]!.signal?.aborted, true);
-  view.requests[4]!.resolve({ ...first, audiences: [group(9)] });
+  view.requests[4]!.resolve({ ...first, audiences: [group(9)], audiences_next_cursor: "fresh" });
+  await Promise.resolve();
+  assert.equal(view.requests[5]!.url, "/api/studio/audiences?audiences_cursor=fresh");
+  view.requests[5]!.resolve({ audiences: [] });
   await latest;
   view.requests[3]!.resolve({ audiences: [group(50)] });
   await older;
@@ -241,7 +244,7 @@ it("keeps a failed group page in the next sync refresh without counting retries 
     await failed;
     assert.equal(view.state.audiences, "failed");
   }
-  const refresh = view.refreshSyncGroups();
+  const refresh = view.reload();
   view.requests[3]!.resolve({ ...first, audiences: [group(1)], audiences_next_cursor: "fresh" });
   await Promise.resolve();
   assert.equal(view.requests[4]?.url, "/api/studio/audiences?audiences_cursor=fresh");

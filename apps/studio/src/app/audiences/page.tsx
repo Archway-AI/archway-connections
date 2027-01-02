@@ -53,7 +53,7 @@ function WorkspaceAudiences() {
   const keyboardPage = useRef<{
     section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
   } | null>(null);
-  const { reload: loadCatalog, refreshSyncGroups, more, cancel } = useMemo(
+  const { reload: loadCatalog, more, cancel } = useMemo(
     () => createAudienceCatalog(fetchJson, setCatalog), [fetchJson],
   );
 
@@ -358,7 +358,7 @@ function WorkspaceAudiences() {
       <TabsContent value="outbox" className="m-0 space-y-5">
         <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs}
           groups={{ ...groups, status: error ? "failed" : loading || !data ? "loading" : "ready",
-            refresh: refreshSyncGroups, page: catalog.audiences,
+            refresh: loadCatalog, page: catalog.audiences,
             loadMore: data?.audiences_next_cursor ? () => void more("audiences") : undefined }}
           onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
