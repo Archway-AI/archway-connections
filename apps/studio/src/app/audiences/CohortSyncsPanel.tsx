@@ -137,7 +137,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
         { method: "POST", workspaceId: activeWorkspaceId },
       );
       setDialog({ kind: "run", sync, result });
-      void load();
+      refresh();
     } catch (err) {
       setRowErrors((current) => ({ ...current, [sync.sync_id]: `Run now failed: ${errorText(err)}` }));
     } finally {
@@ -153,7 +153,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
         workspaceId: activeWorkspaceId,
         json: { enabled: true },
       });
-      void load();
+      refresh();
     } catch (err) {
       setRowErrors((current) => ({ ...current, [sync.sync_id]: `Resume failed: ${errorText(err)}` }));
     } finally {
@@ -187,7 +187,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
           rowId={(sync) => sync.sync_id}
           state={loading && !data ? "loading" : error && !data ? "failed" : "ready"}
           loadingRows={3}
-          onRetry={load}
+          onRetry={refresh}
           message={error ?? undefined}
           columns={[
             { id: "name", label: "Sync", width: "23%", phone: "primary", cell: (sync) => {
@@ -248,7 +248,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
           onClose={() => setDialog(null)}
           onSaved={() => {
             setDialog(null);
-            void load();
+            refresh();
           }}
         />
       ) : null}
@@ -266,7 +266,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
               workspaceId: activeWorkspaceId,
               json: { enabled: false },
             });
-            void load();
+            refresh();
           }}
         />
       ) : null}
@@ -276,7 +276,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
           sync={dialog.sync}
           workspaceId={activeWorkspaceId}
           onClose={() => setDialog(null)}
-          onDeleted={() => void load()}
+          onDeleted={refresh}
         />
       ) : null}
 

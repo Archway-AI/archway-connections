@@ -847,6 +847,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   });
   await p.route("**/api/studio/audience-syncs/*/run", route => {
     runs.push(new URL(route.request().url()).pathname);
+    lastGroup = { ...lastGroup, name: "Summer buyers" };
     return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
   });
   await p.route("**/api/studio/audiences?audiences_cursor=second", route => route.fulfill({ json: {
@@ -861,6 +862,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await p.route("**/api/studio/audience-syncs", route => {
     const { audience_id, name, enabled, schedule_minutes } = route.request().postDataJSON();
     writes.push(audience_id);
+    lastGroup = { ...lastGroup, name: "Spring buyers" };
     created = { ...sync, sync_id: "daily", audience_id, name, enabled, schedule_minutes };
     return route.fulfill({ status: 201, json: created });
   });
@@ -897,33 +899,39 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await dialog.locator("#sync-config-url").fill("https://example.test/events");
   await dialog.locator("#sync-cred-secret").fill("synthetic");
   await dialog.locator("#sync-schedule").fill("1440");
+  assert.equal(catalogReads, 1);
+  assert.equal(attempts, 2);
   await button(dialog, "Create sync").click();
   await dialog.waitFor({ state: "detached" });
   assert.deepEqual(writes, [group(401).audience_id]);
   await visible(p, "Daily");
-  await visible(p, "Group 401");
+  const newSyncReady = p.locator('button:not(:disabled)').filter({ hasText: /^New sync$/ });
+  await newSyncReady.waitFor();
+  assert.equal(catalogReads, 2);
+  await visible(p, "Spring buyers");
   const refreshed = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
   await button(p, "Run now").click();
   await refreshed;
   assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
   await visible(p, "Sent in this run");
-  await visible(p, "Group 401");
+  await newSyncReady.waitFor();
+  await visible(p, "Summer buyers");
   await p.getByRole("tab", { name: /^Journeys/ }).click();
   await p.getByRole("tabpanel").waitFor();
   assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
   await p.getByRole("tab", { name: /^Syncs/ }).click();
-  assert.equal(catalogReads, 1);
-  assert.equal(attempts, 2);
+  assert.equal(catalogReads, 3);
+  assert.equal(attempts, 4);
   lastGroup = { ...lastGroup, name: "Renamed group", graph_usable: false };
   outbox = { rows: [], counts: { pending: 733, leased: 0, delivered: 0, dead_letter: 0 } };
   await button(p, "More").click();
   const manual = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
   await button(p, "Refresh").click();
   await manual;
-  await p.locator('button:not(:disabled)').filter({ hasText: /^New sync$/ }).waitFor();
-  assert.equal(catalogReads, 2);
+  await newSyncReady.waitFor();
+  assert.equal(catalogReads, 4);
   await visible(p, "Renamed group");
-  assert.equal(await p.getByText("Group 401", { exact: true }).count(), 0);
+  assert.equal(await p.getByText("Summer buyers", { exact: true }).count(), 0);
   await button(p, "New sync").click();
   assert.equal(await picker.locator("option", { hasText: "Renamed group" }).isDisabled(), true);
   await p.keyboard.press("Escape");
@@ -932,8 +940,8 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await visible(p, "Sends waiting");
   await visible(p, "733");
   assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
-  assert.equal(catalogReads, 2);
-  assert.equal(attempts, 3);
+  assert.equal(catalogReads, 4);
+  assert.equal(attempts, 5);
 });
 
 test("A workspace without a group cannot open the new sync form", async () => {
