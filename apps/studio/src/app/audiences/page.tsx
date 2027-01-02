@@ -40,7 +40,7 @@ function WorkspaceAudiences() {
   const [editing, setEditing] = useState<{ group: GroupEdit; label: string; epoch: number } | null>(null);
   const [saved, setSaved] = useState(false);
   const [groupExport, setGroupExport] = useState<{
-    id: string; name: string; workspaceId: string | null; epoch: number;
+    id: string; name: string; workspaceId: string | null; epoch: number; snapshot: readonly AudienceRecord[];
   } | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -49,6 +49,11 @@ function WorkspaceAudiences() {
   const syncCount = syncs.error || syncs.data?.cdpDisabled ? undefined : syncs.data?.syncs.length;
   const [catalog, setCatalog] = useState(initialCatalog);
   const { data, loading, error } = catalog;
+  const currentCatalog = loading || error ? null : data;
+  // A new snapshot may rename a group or restrict it on a later page.
+  // Keep the old rows readable, but never reuse their export confirmation.
+  const currentGroups = catalog.audiences === "idle" ? currentCatalog?.audiences : undefined;
+  const exportCurrent = !!currentGroups && groupExport?.snapshot === currentGroups;
   const groups = useMemo(() => syncGroupChoices(data?.audiences ?? []), [data?.audiences]);
   const keyboardPage = useRef<{
     section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
@@ -103,11 +108,12 @@ function WorkspaceAudiences() {
       variant="secondary"
       size="sm"
       className="gap-1"
-      disabled={exportingId !== null}
+      disabled={exportingId !== null || (kind === "audience_id" ? !currentGroups : !currentCatalog)}
       aria-label={`Export ${name} as CSV`}
       onClick={() => {
+        if (exportingId !== null || !currentCatalog) return;
         if (kind === "list_id") void exportCsv(kind, id);
-        else setGroupExport({ id, name, workspaceId: activeWorkspaceId, epoch: getOidcSessionEpoch() });
+        else if (currentGroups) setGroupExport({ id, name, workspaceId: activeWorkspaceId, epoch: getOidcSessionEpoch(), snapshot: currentGroups });
       }}
     >
       <span>{exportingId === id ? "Exporting…" : "Export CSV"}</span>
@@ -126,7 +132,6 @@ function WorkspaceAudiences() {
 
   // An explicit empty sync result supersedes the catalog. A failed sync
   // request can fall back to the catalog only after every group page arrived.
-  const currentCatalog = loading || error ? null : data;
   const deliveryNames = currentCatalog ? groups.names : null;
   const outbox = syncs.loading ? null : syncs.error ? currentCatalog?.cohort_outbox : syncs.data?.outbox;
   const lists = data?.lists ?? [];
@@ -214,9 +219,11 @@ function WorkspaceAudiences() {
         <ConfirmDialog key={groupExport.id} open title="Export saved membership?"
           description={`The CSV uses saved membership for “${groupExport.name}”. It may include people who no longer qualify or omit new matches. Membership can change during download.`}
           confirmLabel="Download CSV"
+          blocked={!exportCurrent}
+          blockedLabel="The group list changed or is refreshing. Cancel and check the group again before exporting."
           onClose={() => setGroupExport((current) => current === groupExport ? null : current)}
           onConfirm={async () => {
-            if (groupExport.epoch !== getOidcSessionEpoch()) {
+            if (!exportCurrent || groupExport.epoch !== getOidcSessionEpoch()) {
               setGroupExport(null);
               return;
             }
@@ -264,7 +271,7 @@ function WorkspaceAudiences() {
             return (
               <div className="flex flex-wrap gap-2">
                 {editable && <WriteButton canWrite={access.canWrite} size="sm" variant="secondary" aria-label={`Edit ${groupLabel(group)}`}
-                  disabled={loading || !!error} onClick={() => { setSaved(false); setEditing({ group: editable, label: groupLabel(group), epoch: getOidcSessionEpoch() }); }}>Edit</WriteButton>}
+                  disabled={!currentGroups} onClick={() => { setSaved(false); setEditing({ group: editable, label: groupLabel(group), epoch: getOidcSessionEpoch() }); }}>Edit</WriteButton>}
                 {exportButton("audience_id", target, groupLabel(group))}
               </div>
             );

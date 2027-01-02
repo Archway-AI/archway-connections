@@ -1310,6 +1310,77 @@ test("Sync picker matches pasted group names and never restores a choice invalid
   assert.deepEqual(writes, [group.audience_id]);
 });
 
+test("Group CSV export requires a new confirmation after a partial refresh", async t => {
+  const p = await open(browser, 390);
+  const resume = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  t.after(() => { resume.resolve(); later.resolve(); return p.close(); });
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "Spring buyers",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const weekly = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  let reads = 0;
+  const downloads = [];
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [++reads === 1 ? group : { ...group, name: "Summer buyers" }],
+    lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "more",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=more", async route => {
+    if (reads === 2) {
+      await later.promise;
+      return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    }
+    return route.fulfill({ json: { audiences: [] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...weekly, enabled: reads > 1 }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await resume.promise;
+    await route.fulfill({ json: { ...weekly, enabled: true } });
+  });
+  await p.route("**/api/studio/profiles/export?*", route => {
+    downloads.push(new URL(route.request().url()).searchParams.get("audience_id"));
+    return route.fulfill({ contentType: "text/csv", body: "id\n" });
+  });
+  await go(p, "/audiences");
+  await button(p, "Load more groups").click();
+  await button(p, "Load more groups").waitFor({ state: "hidden" });
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await p.getByRole("tab", { name: /^Groups/ }).click();
+  const original = button(p, "Export Spring buyers as CSV");
+  await original.click();
+  const dialog = p.getByRole("dialog");
+  const confirm = button(dialog, "Download CSV");
+  assert.equal(await confirm.isEnabled(), true);
+  const refreshing = p.waitForRequest(request => request.url().endsWith("?audiences_cursor=more"));
+  resume.resolve();
+  await refreshing;
+  assert.equal(await confirm.isDisabled(), true);
+  later.resolve();
+  await button(dialog, "Cancel").click();
+  await dialog.waitFor({ state: "detached" });
+  await p.locator('main [role="alert"]').filter({ hasText: /\S/ }).first().waitFor();
+  assert.equal(await original.isDisabled(), true);
+  assert.deepEqual(downloads, []);
+  await button(p, "More").click();
+  await button(p, "Refresh").click();
+  await button(p, "Export Summer buyers as CSV").click();
+  await visible(dialog, /saved membership for “Summer buyers”/);
+  assert.deepEqual(downloads, []);
+  await confirm.click();
+  await dialog.waitFor({ state: "detached" });
+  assert.deepEqual(downloads, [group.audience_id]);
+});
+
 test("A workspace without a group cannot open the new sync form", async () => {
   const p = await open(browser);
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {
