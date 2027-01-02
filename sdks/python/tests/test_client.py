@@ -631,6 +631,122 @@ class DeliveryTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_context_manager_flushes_and_closes_on_normal_exit(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                received.append(json.loads(raw))
+                self.send_response(202)
+                self.end_headers()
+                self.wfile.write(b'{"results":[{"status":"accepted"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with ArchwayClient(f'http://127.0.0.1:{server.server_port}', 'key', flush_interval=0) as client:
+                client.track('checkout_started', idempotency_key='ctx-normal-1', consent={'scope': 'analytics'})
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]['events'][0]['event_name'], 'checkout_started')
+            with self.assertRaises(RuntimeError):
+                client.track('after_with_exit')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_context_manager_propagates_body_exception_even_when_shutdown_fails(self):
+        class BoomError(RuntimeError):
+            pass
+
+        class FailingHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), FailingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(BoomError) as ctx:
+                with ArchwayClient(
+                    f'http://127.0.0.1:{server.server_port}',
+                    'key',
+                    flush_interval=0,
+                    max_retries=0,
+                    timeout=1,
+                ) as client:
+                    client.track('will_fail_flush', consent={'scope': 'analytics'})
+                    raise BoomError('body error must not be swallowed')
+            self.assertEqual(str(ctx.exception), 'body error must not be swallowed')
+            self.assertTrue(
+                any('ArchwayClient.shutdown() failed during exception exit' in note for note in getattr(ctx.exception, '__notes__', ())),
+                'cleanup failure note should be attached to the active exception',
+            )
+            with self.assertRaises(RuntimeError):
+                client.track('after_exception_exit')
+
+            # BaseException (e.g. KeyboardInterrupt) during shutdown also must not replace the active exception.
+            with self.assertRaises(BoomError) as kb_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as kb_client:
+                    def interrupt_shutdown():
+                        raise KeyboardInterrupt('interrupted cleanup')
+                    kb_client.shutdown = interrupt_shutdown
+                    raise BoomError('body error survives KeyboardInterrupt')
+            self.assertEqual(str(kb_ctx.exception), 'body error survives KeyboardInterrupt')
+            self.assertTrue(
+                any('KeyboardInterrupt' in note for note in getattr(kb_ctx.exception, '__notes__', ())),
+            )
+
+            # Broken shutdown exception __repr__, metaclass __name__, or __notes__ = None must never mask the active exception.
+            class BrokenMeta(type):
+                @property
+                def __name__(cls) -> str:
+                    raise RuntimeError('metaclass __name__ exploded')
+
+            class BadReprError(RuntimeError, metaclass=BrokenMeta):
+                def __repr__(self) -> str:
+                    raise RuntimeError('repr exploded')
+
+            with self.assertRaises(BoomError) as notes_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as bad_client:
+                    def bad_repr_shutdown():
+                        raise BadReprError('cleanup failed')
+                    bad_client.shutdown = bad_repr_shutdown
+                    err = BoomError('body error survives broken notes')
+                    err.__notes__ = None  # type: ignore[assignment]
+                    raise err
+            self.assertEqual(str(notes_ctx.exception), 'body error survives broken notes')
+
+            with self.assertRaises(BoomError) as fallback_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as bad_client2:
+                    def bad_repr_shutdown2():
+                        raise BadReprError('cleanup failed')
+                    bad_client2.shutdown = bad_repr_shutdown2
+                    raise BoomError('body error survives broken metaclass')
+            self.assertEqual(str(fallback_ctx.exception), 'body error survives broken metaclass')
+            self.assertTrue(
+                any('<unprintable cleanup exception>' in note for note in getattr(fallback_ctx.exception, '__notes__', ())),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_py_typed_marker_is_present(self):
+        import importlib.resources
+
+        self.assertTrue(importlib.resources.files('archway_connections').joinpath('py.typed').is_file())
+
     def test_real_connections_loopback_when_configured(self):
         import os
 

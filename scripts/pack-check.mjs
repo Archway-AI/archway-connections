@@ -191,7 +191,7 @@ const order = { ...parsed.event, event_name: "purchase", properties: { value_min
 assert.equal(selectDestinationMoney(order, money).event.properties.value_minor, 2900);
 assert.equal(selectDestinationMoney(order).event.properties.value_minor, 3100);
 assert.deepEqual(Object.keys(ADAPTERS).filter(key => Object.hasOwn(ADAPTERS[key].configSchema.shape ?? {}, "money")).sort(),
-  ["amplitude", "braze", "customer_io", "ga4", "google_ads", "google_ads_data_manager", "klaviyo", "linkedin_ads", "meta", "microsoft_ads", "mixpanel", "pinterest_ads", "reddit_ads", "slack", "snapchat_ads", "tiktok", "x_ads"]);
+  ["amplitude", "braze", "customer_io", "discord", "ga4", "google_ads", "google_ads_data_manager", "klaviyo", "linkedin_ads", "meta", "microsoft_ads", "mixpanel", "pinterest_ads", "reddit_ads", "slack", "snapchat_ads", "tiktok", "x_ads"]);
 assert.equal(typeof sha256Hex("test"), "string");
 assert.equal(typeof recordingFetch([]).fetch, "function");
 assert.ok(new EnvCredentialSource({}) instanceof EnvCredentialSource);
@@ -200,6 +200,7 @@ assert.ok(Object.keys(ADAPTERS).includes("reddit_ads"));
 assert.ok(Object.keys(ADAPTERS).includes("x_ads"));
 assert.ok(Object.keys(ADAPTERS).includes("clickhouse"));
 assert.ok(Object.keys(ADAPTERS).includes("webhook"));
+assert.ok(Object.keys(ADAPTERS).includes("discord"));
 assert.ok(Object.keys(ADAPTERS).includes("tiktok"));
 assert.ok(Object.keys(ADAPTERS).includes("braze"));
 assert.ok(Object.keys(ADAPTERS).includes("bigquery_sink"));

@@ -17,7 +17,8 @@ import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Mapping, Sequence, TypedDict, Unpack
+from types import TracebackType
+from typing import Any, Literal, Mapping, Self, Sequence, TypedDict, Unpack
 
 LIBRARY_NAME = 'archway-connections-python'
 LIBRARY_VERSION = '0.1.0'
@@ -644,3 +645,29 @@ class ArchwayClient:
         if self._thread:
             self._thread.join()
         return self.flush()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]:
+        if exc_type is None:
+            self.shutdown()
+            return False
+        try:
+            self.shutdown()
+        except BaseException as shutdown_exc:
+            if exc_val is not None:
+                try:
+                    detail = repr(shutdown_exc)
+                except BaseException:
+                    detail = '<unprintable cleanup exception>'
+                try:
+                    exc_val.add_note(f'ArchwayClient.shutdown() failed during exception exit: {detail}')
+                except BaseException:
+                    pass
+        return False

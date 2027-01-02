@@ -11,6 +11,7 @@ First-party destination adapters for [Archway Connections](https://github.com/Ar
 - `webhook` — Signed generic HTTP Webhook (HMAC-SHA256 `t=<unix>,v1=<hex>`, SSRF guard, batch or single mode, `verifyWebhookSignature` helper)
 - `segment` — optional cloud forwarding during a migration
 - `slack` — Slack Block Kit notifications (`defineActionDestination` + live `dynamicFields.channel` lookup)
+- `discord` — Discord Incoming Webhook embed notifications (`defineActionDestination`, strict host/path validation, mention escaping, `allowed_mentions: { parse: [] }`)
 - `posthog` — PostHog product analytics (`identify`, `group_identify`, `alias`, `capture`, SSRF-guarded self-hosted/US/EU hosts)
 - `hubspot` — HubSpot CRM v3 (`upsert_contact`, `upsert_company`, `track_event`, `207 Multi-Status` handling, live `dynamicFields.ownerId` lookup)
 - `reddit_ads` — Reddit Conversions API v3 (`click_id` / `rdt_cid`, Reddit-normalized SHA-256 match keys, `conversion_id` dedup, `test_id` testing)
@@ -34,7 +35,7 @@ const check = verifyWebhookSignature(rawBody, req.headers["x-archway-signature"]
 
 ## Exports
 
-- `@archwayai/connections-destinations` — `ADAPTERS`, `metaAdapter`, `ga4Adapter`, `googleAdsDataManagerAdapter`, `googleAdsAdapter`, `klaviyoAdapter`, `clickhouseAdapter`, `webhookAdapter`, `slackAdapter`, `posthogAdapter`, `hubspotAdapter`, `segmentAdapter`, `segmentConfig`, `SEGMENT_TARGETS`, `signWebhookBody`, `verifyWebhookSignature`, `webhookUrlProblem`, `posthogUrlProblem`, `escapeSlackMrkdwn`, `applySchema`, `chQuery`, `chRows`, `SCHEMA_DIR`, and ClickHouse helpers.
+- `@archwayai/connections-destinations` — `ADAPTERS`, `metaAdapter`, `ga4Adapter`, `googleAdsDataManagerAdapter`, `googleAdsAdapter`, `klaviyoAdapter`, `clickhouseAdapter`, `webhookAdapter`, `slackAdapter`, `discordAdapter`, `posthogAdapter`, `hubspotAdapter`, `segmentAdapter`, `segmentConfig`, `SEGMENT_TARGETS`, `signWebhookBody`, `verifyWebhookSignature`, `webhookUrlProblem`, `discordWebhookUrlProblem`, `posthogUrlProblem`, `escapeSlackMrkdwn`, `escapeDiscordMentions`, `applySchema`, `chQuery`, `chRows`, `SCHEMA_DIR`, and ClickHouse helpers.
 - `@archwayai/connections-destinations/clickhouse/testing` — `createTestClickHouse`, `TEST_CLICKHOUSE_URL`, `SKIP_MESSAGE`.
 
 ## Temporary Segment forwarding

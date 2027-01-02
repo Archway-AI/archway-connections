@@ -1,5 +1,6 @@
 import type { DestinationAdapter } from "@archwayai/connections-sdk";
 import { clickhouseAdapter } from "./clickhouse/index.ts";
+import { discordAdapter } from "./discord/index.ts";
 import { ga4Adapter } from "./ga4/index.ts";
 import { googleAdsAdapter } from "./google-ads/index.ts";
 import { googleAdsDataManagerAdapter } from "./google-ads-data-manager/index.ts";
@@ -16,6 +17,7 @@ import { GROWTH_WAVE1_ADAPTERS } from "./growth-wave1.ts";
 import { WAREHOUSE_SINK_ADAPTERS } from "./warehouse-sinks/index.ts";
 
 export * from "./clickhouse/index.ts";
+export * from "./discord/index.ts";
 export * from "./hubspot/index.ts";
 export { klaviyoPreviewSkip, previewKlaviyoRequest, redactKlaviyoBody, type KlaviyoItem } from "./klaviyo/index.ts";
 export * from "./posthog/index.ts";
@@ -55,6 +57,7 @@ export const ADAPTERS: Record<string, DestinationAdapter<any>> = {
   [webhookAdapter.type]: webhookAdapter,
   [segmentAdapter.type]: segmentAdapter,
   [slackAdapter.type]: slackAdapter,
+  [discordAdapter.type]: discordAdapter,
   [posthogAdapter.type]: posthogAdapter,
   [hubspotAdapter.type]: hubspotAdapter,
   [redditAdsAdapter.type]: redditAdsAdapter,

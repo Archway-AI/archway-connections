@@ -59,12 +59,13 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(postRes.headers.get("allow"), "GET, HEAD");
   });
 
-  it("exposes all 26 adapters in /admin/v1/destinations/catalog (core + 9 growth + 4 warehouse sinks)", async () => {
+  it("exposes all 27 adapters in /admin/v1/destinations/catalog (core + discord + 9 growth + 4 warehouse sinks)", async () => {
     const res = await t.call("GET", "/admin/v1/destinations/catalog", { admin: true });
     assert.equal(res.status, 200);
     const types = (res.json.destinations as { type: string }[]).map((d) => d.type).sort();
-    assert.equal(types.length, 26);
+    assert.equal(types.length, 27);
     for (const expected of [
+      "discord",
       "tiktok", "pinterest_ads", "snapchat_ads", "linkedin_ads", "microsoft_ads",
       "braze", "amplitude", "mixpanel", "customer_io",
       "bigquery_sink", "snowflake_sink", "object_storage_sink", "databricks_sink",
