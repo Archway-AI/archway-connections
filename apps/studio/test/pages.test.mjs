@@ -1050,8 +1050,9 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   }
   await button(p, "More for Weekly").click();
   const runActions = p.getByRole("button", { name: "Run now", exact: true });
-  assert.equal(await runActions.count(), 2);
+  assert.equal(await runActions.count(), 1);
   assert.ok(await runActions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+  assert.equal(await button(p, "Send removals").isEnabled(), true);
   await p.keyboard.press("Escape");
   failRefresh = false;
   outbox = { rows: [], counts: { pending: 733, leased: 0, delivered: 0, dead_letter: 0 } };
@@ -1066,8 +1067,9 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   assert.equal(await button(p, "Resume").isDisabled(), true);
   await visible(p, "Rebuild this group to send new members. Scheduled removals can still run.");
   await button(p, "More for Weekly").click();
-  assert.equal(await runActions.count(), 2);
+  assert.equal(await runActions.count(), 1);
   assert.ok(await runActions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+  assert.equal(await button(p, "Send removals").isEnabled(), true);
   await p.keyboard.press("Escape");
   assert.equal(await p.getByText("Summer buyers", { exact: true }).count(), 0);
   await button(p, "New sync").click();
@@ -1217,6 +1219,39 @@ test("A sync draft survives failed refreshes and rechecks the selected revision 
   assert.equal(writes, 0);
 });
 
+test("A paused sync can send removals while its group rebuilds without sending additions", async t => {
+  const p = await open(browser, 390);
+  t.after(() => p.close());
+  const group = { audience_id: "00000000-0000-4000-8000-000000000001", name: "Buyers",
+    revision: "a".repeat(64), portability_tier: "standard", graph_usable: false, holdout_pct: 0, updated_at: now, created_at: now };
+  const sync = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly", enabled: false,
+    destination_type: "signed_webhook", schedule_minutes: 60, last_synced_at: now, last_generation: 2 };
+  const writes = [];
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group], lists: [], journeys: [], cohort_outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [sync], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly/run*", route => {
+    writes.push({ path: new URL(route.request().url()).pathname, method: route.request().method(), body: route.request().postData() });
+    return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  await visible(p, "Rebuild this group to send new members. Scheduled removals can still run.");
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  await button(p, "More for Weekly").click();
+  assert.equal(await p.getByRole("button", { name: "Run now", exact: true }).count(), 0);
+  await button(p, "Send removals").click();
+  await visible(p, "Sent in this run");
+  assert.deepEqual(writes, [{ path: "/api/studio/audience-syncs/weekly/run-removals", method: "POST", body: null }]);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+});
+
 test("A sync cannot send while another group page is pending or failed", async t => {
   const p = await open(browser, 390);
   const pending = Promise.withResolvers();
@@ -1259,8 +1294,9 @@ test("A sync cannot send while another group page is pending or failed", async t
     assert.equal(await button(p, "Resume").isDisabled(), true);
     await button(p, "More for Weekly").click();
     const actions = p.getByRole("button", { name: "Run now", exact: true });
-    assert.equal(await actions.count(), 2);
+    assert.equal(await actions.count(), 1);
     assert.ok(await actions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+    assert.equal(await button(p, "Send removals").isEnabled(), true);
     await p.keyboard.press("Escape");
   };
   await assertHeld();

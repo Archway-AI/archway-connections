@@ -12,6 +12,7 @@ import {
   PATCH as patchSync,
 } from "../src/app/api/studio/audience-syncs/[syncId]/route.ts";
 import { GET as getKlaviyoMembership } from "../src/app/api/studio/audience-syncs/[syncId]/klaviyo-membership/route.ts";
+import { POST as postSyncRunRemovals } from "../src/app/api/studio/audience-syncs/[syncId]/run-removals/route.ts";
 import { POST as postSyncRun } from "../src/app/api/studio/audience-syncs/[syncId]/run/route.ts";
 import { GET as getCsrf } from "../src/app/api/studio/csrf/route.ts";
 import { GET as getMetrics } from "../src/app/api/studio/metrics/route.ts";
@@ -168,6 +169,7 @@ const SAMPLES: Record<CdpWriteAction, Sample> = {
   syncUpdate: { params: { syncId: SYNC_ID }, contentType: "application/json", body: JSON.stringify({ enabled: false }) },
   syncDelete: { params: { syncId: SYNC_ID } },
   syncRun: { params: { syncId: SYNC_ID } },
+  syncRunRemovals: { params: { syncId: SYNC_ID } },
   warehouseRun: { params: { syncId: SYNC_ID } },
   objectTypeUpsert: { params: {}, contentType: "application/json", body: JSON.stringify({ slug: "order", name: "Order", fields: {} }) },
   objectRecordsUpsert: { params: { slug: "order" }, contentType: "application/json", body: JSON.stringify({ record_id: "o1" }) },
@@ -260,6 +262,17 @@ async function withEnv(overrides: Record<string, string | undefined>, fn: () => 
     }
   }
 }
+
+describe("removals-only sync route", () => {
+  it("forwards a no-input POST to the dedicated backend path", async () => {
+    const { response, calls } = await run("syncRunRemovals");
+    assert.equal(response.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.url, `${API}/admin/v1/workspaces/${WS_A}/cdp/audience-syncs/${SYNC_ID}/run-removals`);
+    assert.equal(calls[0]?.method, "POST");
+    assert.equal(calls[0]?.body, "{}");
+  });
+});
 
 describe("canWriteStudio", () => {
   const base = { actorKind: "person", orgRole: "owner", localRole: "operator" } as const;
@@ -875,6 +888,7 @@ describe("route files are wired to the guard", () => {
     ["PATCH audience-syncs/[syncId]", "PATCH", patchSync],
     ["DELETE audience-syncs/[syncId]", "DELETE", deleteSync],
     ["POST audience-syncs/[syncId]/run", "POST", postSyncRun],
+    ["POST audience-syncs/[syncId]/run-removals", "POST", postSyncRunRemovals],
     ["POST objects", "POST", postObjects],
     ["POST objects/[slug]/records", "POST", postObjectRecords],
     ["PATCH profiles/[profileId]/attributes", "PATCH", patchAttributes],

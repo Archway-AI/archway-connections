@@ -113,7 +113,8 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
     groups.refresh();
   };
 
-  const ready = syncGroupsReady(groups) && !!data && !loading && !error;
+  const syncsReady = !!data && !loading && !error;
+  const ready = syncGroupsReady(groups) && syncsReady;
   const canDeliver = (sync: CohortSyncRecord) =>
     ready && groups.names.has(sync.audience_id) && !groups.blocked.has(sync.audience_id);
   const audienceName = (id: string): string => {
@@ -133,17 +134,28 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
     setBusyIds(new Set(busy.current));
   };
 
+  const canRun = (sync: CohortSyncRecord) =>
+    sync.enabled ? canDeliver(sync) : syncsReady && data.syncs.includes(sync);
+
   const runNow = async (sync: CohortSyncRecord) => {
-    if (!canDeliver(sync) || !start(sync.sync_id)) return;
+    if (!canRun(sync) || !start(sync.sync_id)) return;
+    const operation = sync.enabled ? "run" : "run-removals";
     try {
       const result = await cdpWrite<RunResult>(
-        `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/run`,
+        `/api/studio/audience-syncs/${encodeURIComponent(sync.sync_id)}/${operation}`,
         { method: "POST", workspaceId: activeWorkspaceId },
       );
       setDialog({ kind: "run", sync, result });
       refresh();
     } catch (err) {
-      setRowErrors((current) => ({ ...current, [sync.sync_id]: `Run now failed: ${errorText(err)}` }));
+      const conflict = !sync.enabled && err instanceof StudioWriteError && err.status === 409;
+      if (conflict) refresh();
+      const message = conflict && err.code === "sync_not_paused"
+        ? "This sync has resumed. Check its current status before running it."
+        : conflict && err.code === "sync_busy"
+          ? "This sync is busy. Wait for the current run to finish, then try again."
+          : `${sync.enabled ? "Run now" : "Send removals"} failed: ${errorText(err)}`;
+      setRowErrors((current) => ({ ...current, [sync.sync_id]: message }));
     } finally {
       finish(sync.sync_id);
     }
@@ -211,7 +223,7 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
                     {sync.enabled ? (
                       <Button variant="ghost" size="sm" onClick={() => pick({ kind: "pause", sync })}>Pause</Button>
                     ) : (
-                      <Button variant="ghost" size="sm" disabled={!canDeliver(sync)} onClick={() => { setMenuId(null); void runNow(sync); }}>Run now</Button>
+                      <Button variant="ghost" size="sm" disabled={!canRun(sync)} onClick={() => { setMenuId(null); void runNow(sync); }}>Send removals</Button>
                     )}
                     <Button variant="ghost" size="sm" onClick={() => pick({ kind: "delete", sync })}>Delete</Button>
                     </>}
@@ -243,7 +255,7 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
                 </p>}
                 {access.canWrite && <Button variant={pending || rowErrors[sync.sync_id] ? "primary" : "secondary"} className="shrink-0 whitespace-nowrap max-sm:w-full" size="sm" disabled={pending || !canDeliver(sync)}
                   onClick={() => void (sync.enabled ? runNow(sync) : resume(sync))}>
-                  {pending ? sync.enabled ? "Running…" : "Resuming…" : sync.enabled ? "Run now" : "Resume"}
+                  {pending ? sync.enabled ? "Running…" : "Working…" : sync.enabled ? "Run now" : "Resume"}
                 </Button>}
               </div>
             );

@@ -91,6 +91,10 @@ export const CDP_WRITE_ROUTES = {
     params: ["syncId"],
     body: "none",
   }),
+  syncRunRemovals: spec("POST", (p) => `/cdp/audience-syncs/${p["syncId"]}/run-removals`, {
+    params: ["syncId"],
+    body: "none",
+  }),
   warehouseRun: spec("POST", (p) => `/retl/syncs/${p["syncId"]}/run`, {
     params: ["syncId"],
     body: "none",
