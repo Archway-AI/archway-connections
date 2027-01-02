@@ -215,7 +215,7 @@ export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
               <>
                 <Popover open={menuId === sync.sync_id} onOpenChange={(open) => setMenuId(open ? sync.sync_id : null)}>
                   <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
-                  <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
+                  <PopoverContent align="start" className="grid w-auto min-w-36 gap-1 p-1">
                     <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
                     {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || !ready} />}
                     {access.canWrite && <>
