@@ -427,14 +427,66 @@ async function deliveredMember(ctx: TestContext) {
     const result = await f.pool.query<{ last_synced_at: Date }>("SELECT last_synced_at FROM cdp_audience_syncs WHERE id=$1", [f.sync]);
     return result.rows[0]!.last_synced_at.getTime();
   };
-  const withdraw = async () => {
-    const consent = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed" });
+  const withdraw = async (effective_at?: string) => {
+    const consent = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed", effective_at });
     assert.equal(consent.status, 201, consent.text);
   };
   const actions = () => f.calls.map(call => JSON.parse(call.body).action);
   const cron = () => runDueCohortSyncs(f.t.deps);
   return { f, lastSynced, initial: await lastSynced(), withdraw, actions, cron };
 }
+
+it("includes a newly effective withdrawal in the first 25 slots despite earlier removals in 25 other workspaces", async ctx => {
+  const { f, withdraw, cron } = await deliveredMember(ctx);
+  const peers = [];
+  for (let i = 1; i <= 25; i++) {
+    const { slug, workspaceId } = await seedWorkspace(f.t, { slug: "market-" + i, scope: "marketing" });
+    const audience = await f.api("POST", "/audiences", {
+      name: "US", ir: {
+        version: "audience-ir/1", workspaceId, parentModel: "customers",
+        root: { kind: "property", property: "country", op: "eq", value: "US" },
+      },
+    }, slug);
+    assert.equal(audience.status, 201);
+    const sync = await f.api("POST", "/audience-syncs", {
+      audience_id: audience.json.audience_id, name: "Retail", destination_type: "signed_webhook",
+      config: { url: f.t.deps.cohortLoopbackOrigin + "/diff" }, credentials: { secret: f.secret },
+    }, slug);
+    assert.equal(sync.status, 201);
+    peers.push({ slug, member: await f.profile(slug + "@example.test", slug) });
+    assert.equal((await f.api("POST", "/materialize", {}, slug)).status, 200);
+  }
+  assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+  await withdraw("2026-12-11T18:17:00Z");
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  const before = f.calls.length;
+  assert.equal(before, 26);
+  f.tick(1);
+  for (const { slug, member } of peers) {
+    const result = await f.api("POST", "/profiles/" + member + "/consent", { channel: "email", status: "unsubscribed" }, slug);
+    assert.equal(result.status, 201);
+  }
+  const waiting = await f.pool.query("SELECT 1 FROM cdp_cohort_outbox WHERE status='pending' AND action='remove' AND priority='urgent'");
+  assert.equal(waiting.rowCount, 25);
+
+  f.tick(1);
+  assert.deepEqual(await cron(), { attempted: 25, failed: 0 });
+  assert.equal(f.calls.length - before, 25);
+  const original = createHash("sha256").update("original@example.test").digest("hex");
+  assert.ok(f.calls.slice(before).some(call => call.body.includes(original)));
+  const quiet = (await f.rows()).filter(row => row.action === "remove");
+  assert.deepEqual(quiet.map(row => [row.priority, row.status]), [["urgent", "delivered"]]);
+  assert.deepEqual(await cron(), { attempted: 1, failed: 0 });
+  assert.deepEqual(await cron(), { attempted: 0, failed: 0 });
+  const sent = f.calls.slice(before);
+  assert.equal(sent.length, 26);
+  assert.equal(new Set(sent.map(call => call.key)).size, 26);
+  assert.ok(sent.every(call => JSON.parse(call.body).action === "remove"));
+  for (const { slug } of peers) {
+    const hash = createHash("sha256").update(slug + "@example.test").digest("hex");
+    assert.ok(sent.some(call => call.body.includes(hash)));
+  }
+});
 
 it("keeps the interval available for normal delivery after an urgent withdrawal at the due time", async ctx => {
   const { f, lastSynced, initial, withdraw, actions, cron } = await deliveredMember(ctx);

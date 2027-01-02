@@ -522,20 +522,29 @@ export async function runDueCohortSyncs(deps: Deps) {
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
             OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
         UNION ALL
-        SELECT workspace_id,id,'urgent',$1::timestamptz
+        SELECT workspace_id,id,'urgent',NULL::timestamptz
         FROM jsonb_to_recordset($3::jsonb) AS revoked(workspace_id uuid, id uuid)
         UNION ALL
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
-        SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
+        SELECT s.workspace_id,s.id,'urgent',NULL::timestamptz FROM cdp_audience_syncs s
         WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
+      ), due AS (
+        SELECT workspace_id, id, max(priority) AS priority, bool_or(priority='normal') AS has_normal,
+          bool_or(priority='urgent' AND next_attempt_at IS NOT NULL) AS queued_withdrawal,
+          coalesce(min(next_attempt_at) FILTER (WHERE priority='urgent'), min(next_attempt_at), $1) AS due_at
+        FROM candidates WHERE workspace_id <> ALL($4::uuid[])
+        GROUP BY workspace_id, id
       )
-      SELECT workspace_id, id, max(priority) AS priority, bool_or(priority='normal') AS has_normal
-      FROM candidates WHERE workspace_id <> ALL($4::uuid[])
-      GROUP BY workspace_id, id
-      ORDER BY max(priority) DESC,
-        row_number() OVER (PARTITION BY workspace_id, max(priority) ORDER BY min(next_attempt_at), id),
-        min(next_attempt_at), id
+      -- Reserve a turn for the oldest queued withdrawal and for a withdrawal
+      -- discovered on this scan. A live consent check has no persisted due
+      -- time and would otherwise sort behind every fresh batch forever.
+      -- Fill the remaining slots in workspace rounds within each priority.
+      SELECT workspace_id, id, priority, has_normal FROM due
+      ORDER BY priority DESC,
+        (row_number() OVER (PARTITION BY priority, queued_withdrawal ORDER BY due_at, id) = 1) DESC,
+        row_number() OVER (PARTITION BY workspace_id, priority ORDER BY due_at, id),
+        due_at, id
       LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
     return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
