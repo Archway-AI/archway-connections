@@ -665,7 +665,7 @@ class ArchwayClient:
                 try:
                     detail = repr(shutdown_exc)
                 except BaseException:
-                    detail = type(shutdown_exc).__name__
+                    detail = '<unprintable cleanup exception>'
                 try:
                     exc_val.add_note(f'ArchwayClient.shutdown() failed during exception exit: {detail}')
                 except BaseException:

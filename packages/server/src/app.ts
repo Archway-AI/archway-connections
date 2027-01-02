@@ -53,7 +53,7 @@ import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecy
 import { replayRange } from "./replay.ts";
 import { isPlainRecord } from "./plain-record.ts";
 import { stricter } from "./consent-withdrawal.ts";
-import { applyDestinationTransform, decide } from "./router.ts";
+import { applyDestinationTransform, decide, INVALID_TRANSFORM_REASON } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
@@ -2464,6 +2464,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!parsed.ok) return c.json({ error: "invalid_event", ...(preview ? {} : { issues: parsed.issues }) }, 400);
     const testMode = b.data.live ? d.testMode : true;
     const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
+    if (decision.kind === "skipped" && decision.reason === INVALID_TRANSFORM_REASON) {
+      return c.json({ error: "invalid_transform" }, 422);
+    }
     if (preview && decision.kind === "skipped") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(decision.reason) } });
     if (decision.kind !== "pending") return c.json({ decision });
     const { transform: rawTransform, ...adapterConfigRaw } = (d.config ?? {}) as Record<string, unknown>;

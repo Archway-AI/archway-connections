@@ -707,8 +707,13 @@ class DeliveryTests(unittest.TestCase):
                 any('KeyboardInterrupt' in note for note in getattr(kb_ctx.exception, '__notes__', ())),
             )
 
-            # Broken shutdown exception __repr__ or __notes__ = None must never mask the active exception.
-            class BadReprError(RuntimeError):
+            # Broken shutdown exception __repr__, metaclass __name__, or __notes__ = None must never mask the active exception.
+            class BrokenMeta(type):
+                @property
+                def __name__(cls) -> str:
+                    raise RuntimeError('metaclass __name__ exploded')
+
+            class BadReprError(RuntimeError, metaclass=BrokenMeta):
                 def __repr__(self) -> str:
                     raise RuntimeError('repr exploded')
 
@@ -721,6 +726,17 @@ class DeliveryTests(unittest.TestCase):
                     err.__notes__ = None  # type: ignore[assignment]
                     raise err
             self.assertEqual(str(notes_ctx.exception), 'body error survives broken notes')
+
+            with self.assertRaises(BoomError) as fallback_ctx:
+                with ArchwayClient('', '', flush_interval=0, dry_run=True) as bad_client2:
+                    def bad_repr_shutdown2():
+                        raise BadReprError('cleanup failed')
+                    bad_client2.shutdown = bad_repr_shutdown2
+                    raise BoomError('body error survives broken metaclass')
+            self.assertEqual(str(fallback_ctx.exception), 'body error survives broken metaclass')
+            self.assertTrue(
+                any('<unprintable cleanup exception>' in note for note in getattr(fallback_ctx.exception, '__notes__', ())),
+            )
         finally:
             server.shutdown()
             server.server_close()

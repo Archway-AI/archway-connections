@@ -200,6 +200,11 @@ The output is refused (`wasm_invalid_output`) when it is not valid UTF-8 or JSON
 - The timeout is `timeout_ms` (default 25 ms, clamped to 1 to 100 ms). It starts when the input is posted to a running worker, so worker start-up does not count. On timeout the host calls `worker.terminate()`, which stops V8 even inside `(loop (br 0))`, and returns `wasm_timeout`. The next call starts a fresh worker. The host's event loop is never blocked.
 - Idle workers are unref'd and never keep a process alive. A call in flight holds the process open.
 
+### Performance and `eventFilter` best practices
+
+- Always pair Tier 2 `wasm` transforms with a destination `eventFilter` (`include`, `exclude`, or `when`) and/or per-step `when` predicates so high-volume events (such as `page_view`) are filtered out at routing time before queueing or invoking a WASM worker thread.
+- When every op in `config.transform` carries a `when` filter and none match the gated event, `router.ts` proves the transform is a no-op and evaluates `adapter.route`/`map` immediately instead of deferring unmappable events to the worker.
+
 Error codes: `wasm_input_too_large`, `wasm_timeout`, `wasm_trap` (the module trapped), `wasm_crashed` (the worker died, for example out of memory), `wasm_abi_violation` (bad pointer, bad return type), `wasm_invalid_output`. Each one makes the pipeline return `{ kind: "error", code, message, step }`, and the event is not delivered to that destination.
 
 Determinism caveat: WebAssembly float NaN bit patterns are not fully specified. A module that serializes NaN payloads byte for byte may differ across CPUs. JSON has no NaN, so this matters only to modules that print raw bits.

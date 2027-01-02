@@ -7,7 +7,7 @@ import { applyConsentGate, effectiveScope, parseEvent } from "@archwayai/connect
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { applyDestinationTransform, decide, planBatchDeliveries } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
-import { MARK_SENDING_MAX_LOCK_KEYS, partitionMarkSendingGroups } from "./worker.ts";
+import { chunkPreparedByLockCap, MARK_SENDING_MAX_LOCK_KEYS, partitionChunkGroups } from "./worker.ts";
 
 const NOW = new Date("2026-12-23T12:00:00Z");
 
@@ -236,18 +236,54 @@ describe("router & delivery transform pipeline", () => {
     }
   });
 
-  it("bounds distinct advisory lock keys per markSending transaction group", () => {
+  it("bounds distinct advisory lock keys per HTTP chunk and per markSendingSubWave group", () => {
+    const wsId = "00000000-0000-4000-8000-000000000001";
     const items = Array.from({ length: 1_200 }, (_, i) => ({
       row: { personKeys: [`iid:inst_${i}`, `uid:user_${i}`] },
     }));
-    const groups = partitionMarkSendingGroups("00000000-0000-4000-8000-000000000001", items);
-    assert.ok(groups.length >= 5, `expected bounded lock groups, got ${groups.length}`);
+    const boundedChunks = chunkPreparedByLockCap(wsId, items, 2_000);
+    assert.ok(boundedChunks.length >= 5, `expected lock-bounded chunks, got ${boundedChunks.length}`);
+    assert.equal(boundedChunks.reduce((acc, c) => acc + c.length, 0), items.length);
+
+    const subWaves = partitionChunkGroups(wsId, boundedChunks);
+    assert.ok(subWaves.length >= 5);
     let totalItems = 0;
-    for (const g of groups) {
-      totalItems += g.items.length;
-      assert.ok(g.lockKeys.length <= MARK_SENDING_MAX_LOCK_KEYS, `group exceeded lock cap: ${g.lockKeys.length}`);
+    for (const sw of subWaves) {
+      assert.ok(sw.lockKeys.length <= MARK_SENDING_MAX_LOCK_KEYS, `sub-wave exceeded lock cap: ${sw.lockKeys.length}`);
+      for (const c of sw.chunks) totalItems += c.length;
     }
     assert.equal(totalItems, items.length);
+  });
+
+  it("short-circuits no-op conditional transforms at routing time to prevent unmappable event and WASM fanout", () => {
+    const ga4Dest = makeDestination(
+      {
+        measurementId: "G-FANOUT123",
+        transform: {
+          version: "archway.transform/1",
+          ops: [
+            { op: "wasm", module_sha256: "a".repeat(64), timeout_ms: 25, when: 'event_name == "purchase"' },
+          ],
+        },
+      },
+      { type: "ga4", name: "GA4 Conditional WASM" },
+    );
+    // Missing _ga client_id and event_name != "purchase" -> transform is a guaranteed no-op, so router skips directly without queueing or spawning WASM.
+    const unmappablePageView = makeEvent({
+      event_name: "page_view",
+      context: { click_ids: {} },
+    });
+    const skipped = decide(ga4Adapter, ga4Dest, unmappablePageView, NOW);
+    assert.equal(skipped.kind, "skipped");
+
+    // Matching purchase event -> transform may mutate, so router queues pending for worker execution.
+    const matchingPurchase = makeEvent({
+      event_name: "purchase",
+      context: { click_ids: {} },
+      properties: { order_id: "ord_fanout_1", currency: "USD", value_minor: 1000 },
+    });
+    const pending = decide(ga4Adapter, ga4Dest, matchingPurchase, NOW);
+    assert.equal(pending.kind, "pending");
   });
 
   it("fails closed in router decide() and planBatchDeliveries() on invalid transform configs", () => {

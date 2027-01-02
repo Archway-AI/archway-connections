@@ -20,9 +20,9 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
-import { loadWithdrawalTimesSnapshot, normalizedWithdrawalKey, stricter, WITHDRAWN } from "./consent-withdrawal.ts";
+import { normalizedWithdrawalKey, stricter, WITHDRAWN } from "./consent-withdrawal.ts";
 import { acquireErasureLocks, erasureGuardsForKeys } from "./lifecycle.ts";
-import { applyDestinationTransform, effectiveDeliveryScope, hasActiveEngineSource, isDeliveryConsentCapped, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
+import { applyDestinationTransform, hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
 import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
@@ -64,7 +64,7 @@ export type WorkerOptions = {
   sendSignal?: AbortSignal;
 };
 
-type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null; personKeys: string[]; occurredAt: Date };
+type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null; personKeys: string[]; occurredAt: Date; withdrawnScope: ConsentScope | null };
 type OutcomeLog = (typeof LOG_OUTCOMES)[number];
 type Counter = Exclude<keyof WorkerResult, "claimed">;
 
@@ -237,12 +237,6 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
 
 export const MARK_SENDING_MAX_LOCK_KEYS = 500;
 
-type MarkSendingItem = {
-  readonly row: Claimed;
-  readonly effectiveScope: ConsentScope;
-  readonly consentCapped: boolean;
-};
-
 type MarkSendingResult = {
   readonly held: Set<string>;
   readonly staleConsent: Set<string>;
@@ -250,239 +244,306 @@ type MarkSendingResult = {
   readonly consentChanged: boolean;
 };
 
-export type MarkSendingGroup<T extends { readonly row: Pick<Claimed, "personKeys"> }> = {
-  readonly items: T[];
-  readonly personKeys: string[];
+function lockKeysForPersonKeys(workspaceId: string, personKeys: readonly string[]): string[] {
+  if (personKeys.length === 0) return [];
+  const expanded = [...new Set(personKeys.flatMap((k) => {
+    const norm = normalizedWithdrawalKey(k);
+    return norm === k ? [k] : [k, norm];
+  }))];
+  return erasureGuardsForKeys(workspaceId, expanded).lockKeys;
+}
+
+/**
+ * Splits a group of prepared items into HTTP chunks respecting both `maxBatch` and `maxLockKeys`
+ * distinct PostgreSQL shared advisory locks per chunk (a single event exceeding `maxLockKeys` gets its own 1-item chunk).
+ */
+export function chunkPreparedByLockCap<T extends { readonly row: Pick<Claimed, "personKeys"> }>(
+  workspaceId: string,
+  list: readonly T[],
+  maxBatch: number,
+  maxLockKeys = MARK_SENDING_MAX_LOCK_KEYS,
+): T[][] {
+  const out: T[][] = [];
+  let cur: T[] = [];
+  let curLocks = new Set<string>();
+  const flushChunk = () => {
+    if (cur.length === 0) return;
+    out.push(cur);
+    cur = [];
+    curLocks = new Set();
+  };
+  for (const item of list) {
+    const itemLocks = lockKeysForPersonKeys(workspaceId, item.row.personKeys);
+    let added = 0;
+    for (const lk of itemLocks) {
+      if (!curLocks.has(lk)) added++;
+    }
+    if (cur.length > 0 && (cur.length >= maxBatch || curLocks.size + added > maxLockKeys)) {
+      flushChunk();
+    }
+    cur.push(item);
+    for (const lk of itemLocks) curLocks.add(lk);
+  }
+  flushChunk();
+  return out;
+}
+
+export type ChunkLockGroup<T extends { readonly row: Pick<Claimed, "personKeys"> }> = {
+  readonly chunks: T[][];
   readonly lockKeys: string[];
 };
 
 /**
- * Partitions wave items into lock-bounded groups so no single marking transaction acquires more than
- * `maxLockKeys` distinct PostgreSQL shared advisory locks (unless a single event alone exceeds the cap).
+ * Partitions complete HTTP chunks into lock-bounded sub-waves so each sub-wave executes ONE marking
+ * transaction holding at most `maxLockKeys` distinct shared advisory locks and immediately starts sending
+ * its HTTP requests as soon as its send markers commit.
  */
-export function partitionMarkSendingGroups<T extends { readonly row: Pick<Claimed, "personKeys"> }>(
+export function partitionChunkGroups<T extends { readonly row: Pick<Claimed, "personKeys"> }>(
   workspaceId: string,
-  items: readonly T[],
+  waveChunks: readonly T[][],
   maxLockKeys = MARK_SENDING_MAX_LOCK_KEYS,
-): MarkSendingGroup<T>[] {
-  const groups: MarkSendingGroup<T>[] = [];
-  let curItems: T[] = [];
-  let curPersonKeys = new Set<string>();
-  let curLockKeys = new Set<string>();
+): ChunkLockGroup<T>[] {
+  const groups: ChunkLockGroup<T>[] = [];
+  let curChunks: T[][] = [];
+  let curLocks = new Set<string>();
   const flushGroup = () => {
-    if (curItems.length === 0) return;
-    groups.push({
-      items: curItems,
-      personKeys: [...curPersonKeys],
-      lockKeys: [...curLockKeys].sort(),
-    });
-    curItems = [];
-    curPersonKeys = new Set();
-    curLockKeys = new Set();
+    if (curChunks.length === 0) return;
+    groups.push({ chunks: curChunks, lockKeys: [...curLocks].sort() });
+    curChunks = [];
+    curLocks = new Set();
   };
-  for (const item of items) {
-    const rawKeys = item.row.personKeys;
-    const expanded = rawKeys.length > 0
-      ? [...new Set(rawKeys.flatMap((k) => {
-          const norm = normalizedWithdrawalKey(k);
-          return norm === k ? [k] : [k, norm];
-        }))]
-      : [];
-    const itemLocks = expanded.length > 0 ? erasureGuardsForKeys(workspaceId, expanded).lockKeys : [];
-    let addedLocks = 0;
-    for (const lk of itemLocks) {
-      if (!curLockKeys.has(lk)) addedLocks++;
+  for (const chunk of waveChunks) {
+    const chunkLocks = new Set<string>();
+    for (const item of chunk) {
+      for (const lk of lockKeysForPersonKeys(workspaceId, item.row.personKeys)) chunkLocks.add(lk);
     }
-    if (curItems.length > 0 && curLockKeys.size + addedLocks > maxLockKeys) {
+    let added = 0;
+    for (const lk of chunkLocks) {
+      if (!curLocks.has(lk)) added++;
+    }
+    if (curChunks.length > 0 && curLocks.size + added > maxLockKeys) {
       flushGroup();
     }
-    curItems.push(item);
-    for (const pk of rawKeys) curPersonKeys.add(pk);
-    for (const lk of itemLocks) curLockKeys.add(lk);
+    curChunks.push(chunk);
+    for (const lk of chunkLocks) curLocks.add(lk);
   }
   flushGroup();
   return groups;
 }
 
 /**
- * The last check before a request leaves: per lock-bounded group, inside one transaction holding shared person advisory locks (matching ingest's
- * withdrawal lock order), re-reads per-scope consent withdrawals, atomically releases any rows whose effective consent scope or withdrawal cap changed
- * since mapping, verifies `destinations.consent_category` and `event_filter.source_ids`, and (on live waves) writes `send_started_at` on the rows
- * this worker still holds. Because withdrawal recheck, stale-row release, and send-marker writes commit atomically per group under shared person
- * locks, a concurrent withdrawal or erasure either commits first (excluding the row) or waits until `send_started_at` is recorded, and a release
- * failure can never leave unsent eligible rows stranded with `send_started_at`.
+ * The last check before a sub-wave's HTTP requests leave: inside one transaction holding shared person advisory locks (matching ingest's
+ * withdrawal lock order), re-checks `consent_withdrawal_times`, atomically releases any rows whose covering withdrawal changed since claim,
+ * verifies `destinations.consent_category` and `event_filter.source_ids`, and (on live waves) writes `send_started_at` on held eligible rows.
+ * If the marking transaction fails with an unknown commit outcome, clears `send_started_at` via the lease token for every row in the sub-wave
+ * that was unmarked at claim time so unsent non-idempotent rows are never stranded as `maybe_delivered`.
  */
-async function markSending(
+async function markSendingSubWave(
   deps: Deps,
-  items: readonly MarkSendingItem[],
+  rows: readonly Claimed[],
+  lockKeys: readonly string[],
   now: Date,
   opts: { setSendStarted?: boolean; expectedConsentCategory: DestinationRow["consentCategory"] },
 ): Promise<MarkSendingResult> {
-  if (items.length === 0) return { held: new Set(), staleConsent: new Set(), releasedStale: 0, consentChanged: false };
-  const first = items[0]!.row;
-  const workspaceId = first.workspaceId;
+  if (rows.length === 0) return { held: new Set(), staleConsent: new Set(), releasedStale: 0, consentChanged: false };
+  const first = rows[0]!;
   const token = first.leaseToken;
   const destId = first.destinationId;
   const nowIso = now.toISOString();
   const setSendStarted = opts.setSendStarted ?? true;
   const expectedConsent = opts.expectedConsentCategory;
-  const groups = partitionMarkSendingGroups(workspaceId, items);
+  const itemIds = rows.map((r) => r.id);
+  const expectedWithdrawns = rows.map((r) => r.withdrawnScope ?? "");
+  const initiallyUnmarkedIds = rows.filter((r) => r.sendStartedAt === null).map((r) => r.id);
 
-  const held = new Set<string>();
-  const staleConsent = new Set<string>();
-  let releasedStale = 0;
-  const newlyMarkedIds: string[] = [];
-  const hadSendStarted = new Map<string, boolean>();
-  for (const item of items) hadSendStarted.set(item.row.id, item.row.sendStartedAt !== null);
-
-  const rollbackNewlyMarked = async (): Promise<void> => {
-    if (!setSendStarted || newlyMarkedIds.length === 0) return;
-    await retryTransient(() =>
-      deps.db.execute(sql`
-        update deliveries
-        set send_started_at = null
-        where id = any(${sql.param(newlyMarkedIds)}::uuid[])
-          and lease_token = ${token}::uuid
-          and status = 'in_flight'`),
+  const runMarkQuery = (execDb: Db) =>
+    execDb.execute<{ consent_ok: boolean; held_ids: string[]; released_stale_ids: string[] }>(
+      setSendStarted
+        ? sql`
+          with dest_state as materialized (
+            select
+              event_filter -> 'source_ids' as allowed,
+              (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+            from destinations
+            where id = ${destId}::uuid
+            for share
+          ),
+          req as (
+            select r.id, nullif(r.expected_withdrawn, '') as expected_withdrawn
+            from unnest(${sql.param(itemIds)}::uuid[], ${sql.param(expectedWithdrawns)}::text[]) as r(id, expected_withdrawn)
+          ),
+          evaluated as materialized (
+            select
+              r.id,
+              d.event_row_id,
+              (
+                (
+                  select w.scope
+                  from consent_withdrawal_times w
+                  where w.workspace_id = d.workspace_id
+                    and cardinality(e.person_keys) > 0
+                    and w.effective_at > coalesce(e.occurred_at, d.created_at)
+                    and (
+                      w.person_key = any(e.person_keys)
+                      or exists (
+                        select 1
+                        from unnest(e.person_keys) pk
+                        where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+                           or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+                      )
+                    )
+                  order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+                  limit 1
+                ) is distinct from r.expected_withdrawn
+              ) as is_stale
+            from req r
+            join deliveries d on d.id = r.id
+            left join events e on e.id = d.event_row_id
+            where d.lease_token = ${token}::uuid
+              and d.status = 'in_flight'
+          ),
+          released_stale as (
+            update deliveries d
+            set status = 'pending',
+                lease_token = null,
+                locked_until = null,
+                next_attempt_at = ${nowIso}::timestamptz,
+                updated_at = ${nowIso}::timestamptz,
+                attempts = greatest(0, d.attempts - 1)
+            from evaluated ev
+            where d.id = ev.id
+              and ev.is_stale
+              and d.lease_token = ${token}::uuid
+              and d.status = 'in_flight'
+              and exists (select 1 from dest_state ds where ds.consent_ok)
+            returning d.id
+          ),
+          marked as (
+            update deliveries d
+            set send_started_at = ${nowIso}::timestamptz
+            from evaluated ev
+            where d.id = ev.id
+              and not ev.is_stale
+              and d.lease_token = ${token}::uuid
+              and d.status = 'in_flight'
+              and exists (
+                select 1 from dest_state ds
+                where ds.consent_ok
+                  and (ds.allowed is null
+                    or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
+              )
+            returning d.id
+          )
+          select
+            coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+            coalesce((select array_agg(id::text) from marked), '{}'::text[]) as held_ids,
+            coalesce((select array_agg(id::text) from released_stale), '{}'::text[]) as released_stale_ids`
+        : sql`
+          with dest_state as materialized (
+            select
+              event_filter -> 'source_ids' as allowed,
+              (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+            from destinations
+            where id = ${destId}::uuid
+            for share
+          ),
+          req as (
+            select r.id, nullif(r.expected_withdrawn, '') as expected_withdrawn
+            from unnest(${sql.param(itemIds)}::uuid[], ${sql.param(expectedWithdrawns)}::text[]) as r(id, expected_withdrawn)
+          ),
+          evaluated as materialized (
+            select
+              r.id,
+              d.event_row_id,
+              (
+                (
+                  select w.scope
+                  from consent_withdrawal_times w
+                  where w.workspace_id = d.workspace_id
+                    and cardinality(e.person_keys) > 0
+                    and w.effective_at > coalesce(e.occurred_at, d.created_at)
+                    and (
+                      w.person_key = any(e.person_keys)
+                      or exists (
+                        select 1
+                        from unnest(e.person_keys) pk
+                        where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+                           or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+                      )
+                    )
+                  order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+                  limit 1
+                ) is distinct from r.expected_withdrawn
+              ) as is_stale
+            from req r
+            join deliveries d on d.id = r.id
+            left join events e on e.id = d.event_row_id
+            where d.lease_token = ${token}::uuid
+              and d.status = 'in_flight'
+          ),
+          released_stale as (
+            update deliveries d
+            set status = 'pending',
+                lease_token = null,
+                locked_until = null,
+                next_attempt_at = ${nowIso}::timestamptz,
+                updated_at = ${nowIso}::timestamptz,
+                attempts = greatest(0, d.attempts - 1)
+            from evaluated ev
+            where d.id = ev.id
+              and ev.is_stale
+              and d.lease_token = ${token}::uuid
+              and d.status = 'in_flight'
+              and exists (select 1 from dest_state ds where ds.consent_ok)
+            returning d.id
+          ),
+          marked as (
+            select ev.id
+            from evaluated ev
+            where not ev.is_stale
+              and exists (
+                select 1 from dest_state ds
+                where ds.consent_ok
+                  and (ds.allowed is null
+                    or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
+              )
+          )
+          select
+            coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+            coalesce((select array_agg(id::text) from marked), '{}'::text[]) as held_ids,
+            coalesce((select array_agg(id::text) from released_stale), '{}'::text[]) as released_stale_ids`,
     );
-  };
 
   try {
-    for (const group of groups) {
-      const groupRes = await retryTransient(() =>
-        deps.db.transaction(async (tx) => {
-          const txDb = tx as unknown as Db;
-          if (group.lockKeys.length > 0) {
-            await acquireErasureLocks(txDb, group.lockKeys, { shared: true });
-          }
-          const latestWithdrawals = await loadWithdrawalTimesSnapshot(txDb, workspaceId, group.personKeys);
-          const groupStaleIds: string[] = [];
-          const groupEligibleIds: string[] = [];
-          for (const item of group.items) {
-            const latestWithdrawn = latestWithdrawals.forEvent(item.row.personKeys, item.row.occurredAt);
-            const latestScope = effectiveDeliveryScope(storedEvent(item.row.payload).consent, latestWithdrawn);
-            const latestCapped = isDeliveryConsentCapped(latestScope, latestWithdrawn);
-            if (latestScope !== item.effectiveScope || latestCapped !== item.consentCapped) {
-              groupStaleIds.push(item.row.id);
-            } else {
-              groupEligibleIds.push(item.row.id);
-            }
-          }
-
-          let consentOk: boolean;
-          let heldIds: string[] = [];
-          if (groupEligibleIds.length === 0) {
-            const destRes = await txDb.execute<{ consent_ok: boolean }>(sql`
-              select (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-              from destinations
-              where id = ${destId}::uuid
-              for share`);
-            consentOk = destRes.rows[0]?.consent_ok === true;
-          } else {
-            const res = await txDb.execute<{ consent_ok: boolean; ids: string[] }>(
-              setSendStarted
-                ? sql`
-                  with dest_state as (
-                    select
-                      event_filter -> 'source_ids' as allowed,
-                      (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-                    from destinations
-                    where id = ${destId}::uuid
-                    for share
-                  ),
-                  marked as (
-                    update deliveries
-                    set send_started_at = ${nowIso}::timestamptz
-                    where id = any(${sql.param(groupEligibleIds)}::uuid[])
-                      and lease_token = ${token}::uuid
-                      and status = 'in_flight'
-                      and exists (
-                        select 1 from dest_state ds
-                        where ds.consent_ok
-                          and (ds.allowed is null
-                            or ds.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id))
-                      )
-                    returning id
-                  )
-                  select
-                    coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-                    coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`
-                : sql`
-                  with dest_state as (
-                    select
-                      event_filter -> 'source_ids' as allowed,
-                      (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-                    from destinations
-                    where id = ${destId}::uuid
-                    for share
-                  ),
-                  marked as (
-                    select d.id
-                    from deliveries d
-                    where d.id = any(${sql.param(groupEligibleIds)}::uuid[])
-                      and d.lease_token = ${token}::uuid
-                      and d.status = 'in_flight'
-                      and exists (
-                        select 1 from dest_state ds
-                        where ds.consent_ok
-                          and (ds.allowed is null
-                            or ds.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id))
-                      )
-                  )
-                  select
-                    coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-                    coalesce((select array_agg(id::text) from marked), '{}'::text[]) as ids`,
-            );
-            const row = res.rows[0];
-            consentOk = row ? row.consent_ok : false;
-            heldIds = row?.ids ?? [];
-          }
-
-          if (!consentOk) {
-            return { consentChanged: true, heldIds: [] as string[], staleIds: groupStaleIds, releasedStale: 0 };
-          }
-
-          let groupReleased = 0;
-          if (groupStaleIds.length > 0) {
-            const relRes = await txDb.execute<{ n: number }>(sql`
-              with released as (
-                update deliveries
-                set status = 'pending',
-                    lease_token = null,
-                    locked_until = null,
-                    next_attempt_at = ${nowIso}::timestamptz,
-                    updated_at = ${nowIso}::timestamptz,
-                    attempts = greatest(0, attempts - 1)
-                where id = any(${sql.param(groupStaleIds)}::uuid[])
-                  and lease_token = ${token}::uuid
-                  and status = 'in_flight'
-                returning id
-              )
-              select count(*)::int as n from released`);
-            groupReleased = Number(relRes.rows[0]?.n ?? 0);
-          }
-
-          return { consentChanged: false, heldIds, staleIds: groupStaleIds, releasedStale: groupReleased };
-        }),
-      );
-
-      for (const id of groupRes.staleIds) staleConsent.add(id);
-      releasedStale += groupRes.releasedStale;
-      if (groupRes.consentChanged) {
-        await rollbackNewlyMarked();
-        return { held: new Set(), staleConsent, releasedStale, consentChanged: true };
-      }
-      for (const id of groupRes.heldIds) {
-        held.add(id);
-        if (setSendStarted && !hadSendStarted.get(id)) newlyMarkedIds.push(id);
-      }
-    }
+    const res = await retryTransient(async () => {
+      if (lockKeys.length === 0) return runMarkQuery(deps.db);
+      return deps.db.transaction(async (tx) => {
+        const txDb = tx as unknown as Db;
+        await acquireErasureLocks(txDb, lockKeys, { shared: true });
+        return runMarkQuery(txDb);
+      });
+    });
+    const row = res.rows[0];
+    const releasedIds = row?.released_stale_ids ?? [];
+    return {
+      held: new Set(row?.held_ids ?? []),
+      staleConsent: new Set(releasedIds),
+      releasedStale: releasedIds.length,
+      consentChanged: row ? !row.consent_ok : true,
+    };
   } catch (err) {
-    await rollbackNewlyMarked().catch(() => {});
+    if (setSendStarted && initiallyUnmarkedIds.length > 0) {
+      await retryTransient(() =>
+        deps.db.execute(sql`
+          update deliveries
+          set send_started_at = null
+          where id = any(${sql.param(initiallyUnmarkedIds)}::uuid[])
+            and lease_token = ${token}::uuid
+            and status = 'in_flight'`),
+      ).catch(() => {});
+    }
     throw err;
   }
-
-  return { held, staleConsent, releasedStale, consentChanged: false };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -551,7 +612,7 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
       : sql``;
     // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
     // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
-    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null; person_keys: string[] | null; occurred_at: Date | null }>(sql`
+    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null; person_keys: string[] | null; occurred_at: Date | null; withdrawn_scope: ConsentScope | null }>(sql`
       with picked as materialized (
         select id from deliveries
         where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
@@ -564,18 +625,30 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
         where d.id = picked.id
         returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at, d.event_row_id, d.send_started_at
       )
-      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust, e.person_keys, e.occurred_at
+      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust, e.person_keys, e.occurred_at,
+        (
+          select w.scope
+          from consent_withdrawal_times w
+          where w.workspace_id = c.workspace_id
+            and cardinality(e.person_keys) > 0
+            and w.effective_at > coalesce(e.occurred_at, c.created_at)
+            and (
+              w.person_key = any(e.person_keys)
+              or exists (
+                select 1
+                from unnest(e.person_keys) pk
+                where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+                   or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
+              )
+            )
+          order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+          limit 1
+        ) as withdrawn_scope
       from claimed c
       left join events e on e.id = c.event_row_id`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
-    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null, personKeys: r.person_keys ?? [], occurredAt: r.occurred_at ? new Date(r.occurred_at) : new Date(r.created_at) })) };
+    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null, personKeys: r.person_keys ?? [], occurredAt: r.occurred_at ? new Date(r.occurred_at) : new Date(r.created_at), withdrawnScope: r.withdrawn_scope ?? null })) };
   });
-}
-
-function chunks<T>(list: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
-  return out;
 }
 
 export type CycleOutcome = { result: WorkerResult; waitMs?: number; gone?: boolean };
@@ -744,7 +817,7 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
     from picked
     where d.id = picked.id
     returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at`);
-  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null, personKeys: [], occurredAt: new Date(r.created_at) })) };
+  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null, personKeys: [], occurredAt: new Date(r.created_at), withdrawnScope: null })) };
 }
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {
@@ -866,7 +939,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 
   // Map every claimed row and retain each row's raw personal values so each outbound HTTP chunk builds a tightly scoped scrubber (credentials + that chunk's rows only).
   const credValues = Object.values(credentials);
-  type Prepared = { row: Claimed; mapped: MappedItem; pii: (string | undefined)[]; effectiveScope: ConsentScope; consentCapped: boolean };
+  type Prepared = { row: Claimed; mapped: MappedItem; pii: (string | undefined)[] };
   const prepared: Prepared[] = [];
   const early: Fin[] = [];
   const now0 = nowFn();
@@ -878,13 +951,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   });
   let hasActiveEngine: boolean | undefined;
   try {
-    const withdrawals = await loadWithdrawalTimesSnapshot(deps.db, dest.workspaceId, rows.flatMap((r) => r.personKeys));
     for (const row of rows) {
       const rawEvent = storedEvent(row.payload);
       const originalName = rawEvent.event_name;
-      const withdrawn = withdrawals.forEvent(row.personKeys, row.occurredAt);
-      const effectiveScope = effectiveDeliveryScope(rawEvent.consent, withdrawn);
-      const consentCapped = isDeliveryConsentCapped(effectiveScope, withdrawn);
+      const withdrawn = row.withdrawnScope;
       if (withdrawn && !satisfies(withdrawn, category)) {
         if (row.sendStartedAt) {
           early.push(maybeDeliveredFin(row, "an earlier send of this event may have reached the vendor before consent block; not sent again"));
@@ -976,7 +1046,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
       // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
       if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
-      prepared.push({ row, mapped: item, pii, effectiveScope, consentCapped });
+      prepared.push({ row, mapped: item, pii });
     }
   } finally {
     await transformPipeline?.dispose();
@@ -997,7 +1067,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const chunkList: Prepared[][] = [];
   const maxBatch = Math.max(1, adapter.limits.maxBatchSize);
   for (const list of groups.values()) {
-    for (const chunk of chunks(list, maxBatch)) chunkList.push(chunk);
+    for (const chunk of chunkPreparedByLockCap(dest.workspaceId, list, maxBatch)) chunkList.push(chunk);
   }
   if (chunkList.length === 0) return;
 
@@ -1015,154 +1085,173 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   if (activeChunks.length === 0) return;
 
   const conc = Math.max(1, dest.maxConcurrency ?? s.concurrency);
-  for (let waveStart = 0; waveStart < activeChunks.length; waveStart += conc) {
+  let stopAllWaves = false;
+  for (let waveStart = 0; waveStart < activeChunks.length && !stopAllWaves; waveStart += conc) {
     if (state.halted || opts.signal?.aborted) {
       await handBack(activeChunks.slice(waveStart).flatMap((c) => c.map((p) => p.row)), 1000);
       break;
     }
     const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
-    const waveItems = waveChunks.flatMap((c) => c);
-    // Lock-bounded markSending transactions atomically verify withdrawals, release stale-consent rows, verify lease/consent_category/source filter,
-    // and mark send_started_at on live waves only.
-    const { held, staleConsent, releasedStale, consentChanged } = await markSending(deps, waveItems, nowFn(), {
-      setSendStarted: !fenced,
-      expectedConsentCategory: dest.consentCategory,
-    });
-    if (releasedStale > 0) count("deferred", releasedStale);
-    if (consentChanged) {
-      await handBack(activeChunks.slice(waveStart).flatMap((c) => c.map((p) => p.row)), 0);
-      break;
-    }
-    const waveDisconnected: Fin[] = [];
-    const readyChunks: Prepared[][] = [];
-    for (const planned of waveChunks) {
-      const chunk = planned.filter((c) => held.has(c.row.id));
-      if (chunk.length !== planned.length) {
-        for (const { row } of planned) {
-          if (!held.has(row.id) && !staleConsent.has(row.id)) {
-            waveDisconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
-          }
-        }
+    const subWaves = partitionChunkGroups(dest.workspaceId, waveChunks);
+    for (let subIdx = 0; subIdx < subWaves.length; subIdx++) {
+      if (state.halted || opts.signal?.aborted) {
+        const remainingRows = [
+          ...subWaves.slice(subIdx).flatMap((g) => g.chunks.flatMap((c) => c.map((p) => p.row))),
+          ...activeChunks.slice(waveStart + conc).flatMap((c) => c.map((p) => p.row)),
+        ];
+        await handBack(remainingRows, 1000);
+        stopAllWaves = true;
+        break;
       }
-      if (chunk.length > 0) readyChunks.push(chunk);
-    }
-
-    const waveResults = await Promise.all(readyChunks.map(async (chunk) => {
-      const list = chunk.map((c) => c.row);
-      const started = performance.now();
-      let http: HttpRecord[] = [];
-      let outcomes: ItemOutcome[];
-      let dryRun = false;
-      try {
-        if (fenced) {
-          const summary: Record<string, unknown> = {
-            shadow_mode: true,
-            source: "worker",
-            workspace_id: dest.workspaceId,
-            destination_id: dest.id,
-            destination_name: dest.name,
-            destination_type: dest.type,
-            test_mode: dest.testMode,
-            batch_size: chunk.length,
-            events: chunk.map((c) => ({
-              event_id: c.mapped.eventId,
-              vendor_event_name: c.mapped.vendorEventName,
-              match_inputs: c.mapped.matchInputs,
-            })),
-            recorded_at: nowFn().toISOString(),
-          };
-          if (fence.shadowSinkUrl) {
-            const sunk = await sendShadowSinkSummary({
-              baseUrl: fence.shadowSinkUrl,
-              destinationKind: dest.type,
-              payload: summary,
-              fetchImpl: deps.fetch,
-              signal: opts.sendSignal,
-            });
-            if (sunk.error) {
-              deps.log?.({ level: "warn", msg: "shadow sink delivery failed", destination: dest.name, type: dest.type, error: sunk.error });
+      const subWave = subWaves[subIdx]!;
+      const subRows = subWave.chunks.flatMap((c) => c.map((p) => p.row));
+      // One lock-bounded markSendingSubWave transaction atomically verifies withdrawals, releases stale rows, checks lease/consent_category/source filter,
+      // and marks send_started_at on live waves; HTTP requests for this sub-wave start immediately once its markers commit.
+      const { held, staleConsent, releasedStale, consentChanged } = await markSendingSubWave(deps, subRows, subWave.lockKeys, nowFn(), {
+        setSendStarted: !fenced,
+        expectedConsentCategory: dest.consentCategory,
+      });
+      if (releasedStale > 0) count("deferred", releasedStale);
+      if (consentChanged) {
+        const remainingRows = [
+          ...subWaves.slice(subIdx).flatMap((g) => g.chunks.flatMap((c) => c.map((p) => p.row))),
+          ...activeChunks.slice(waveStart + conc).flatMap((c) => c.map((p) => p.row)),
+        ];
+        await handBack(remainingRows, 0);
+        stopAllWaves = true;
+        break;
+      }
+      const waveDisconnected: Fin[] = [];
+      const readyChunks: Prepared[][] = [];
+      for (const planned of subWave.chunks) {
+        const chunk = planned.filter((c) => held.has(c.row.id));
+        if (chunk.length !== planned.length) {
+          for (const { row } of planned) {
+            if (!held.has(row.id) && !staleConsent.has(row.id)) {
+              waveDisconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
             }
-            http = [sunk.record];
+          }
+        }
+        if (chunk.length > 0) readyChunks.push(chunk);
+      }
+
+      const waveResults = await Promise.all(readyChunks.map(async (chunk) => {
+        const list = chunk.map((c) => c.row);
+        const started = performance.now();
+        let http: HttpRecord[] = [];
+        let outcomes: ItemOutcome[];
+        let dryRun = false;
+        try {
+          if (fenced) {
+            const summary: Record<string, unknown> = {
+              shadow_mode: true,
+              source: "worker",
+              workspace_id: dest.workspaceId,
+              destination_id: dest.id,
+              destination_name: dest.name,
+              destination_type: dest.type,
+              test_mode: dest.testMode,
+              batch_size: chunk.length,
+              events: chunk.map((c) => ({
+                event_id: c.mapped.eventId,
+                vendor_event_name: c.mapped.vendorEventName,
+                match_inputs: c.mapped.matchInputs,
+              })),
+              recorded_at: nowFn().toISOString(),
+            };
+            if (fence.shadowSinkUrl) {
+              const sunk = await sendShadowSinkSummary({
+                baseUrl: fence.shadowSinkUrl,
+                destinationKind: dest.type,
+                payload: summary,
+                fetchImpl: deps.fetch,
+                signal: opts.sendSignal,
+              });
+              if (sunk.error) {
+                deps.log?.({ level: "warn", msg: "shadow sink delivery failed", destination: dest.name, type: dest.type, error: sunk.error });
+              }
+              http = [sunk.record];
+            } else {
+              http = [buildDryRunHttpRecord(dest.type, summary)];
+            }
+            outcomes = chunk.map(() => ({ ok: true as const }));
+            dryRun = true;
           } else {
-            http = [buildDryRunHttpRecord(dest.type, summary)];
+            const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
+            http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
+            if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
           }
-          outcomes = chunk.map(() => ({ ok: true as const }));
-          dryRun = true;
-        } else {
-          const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
-          http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
-          if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
-        }
-      } catch (e) {
-        outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
-      }
-      const tookMs = Math.round(performance.now() - started);
-      m?.observeSeconds("connections_send_duration_seconds", "Time to send one request to the vendor, including the answer.", labels, tookMs / 1000);
-      const last = http.at(-1);
-      m?.inc("connections_requests_total", "Requests sent to the vendor, by status class.", { ...labels, status: last?.status === undefined ? "error" : `${Math.floor(last.status / 100)}xx` });
-      const verdict = verdictOf(outcomes);
-      const firstError = outcomes.find((o) => !o.ok) as { error: DeliveryError } | undefined;
-      if (last?.status === 429 || firstError?.error.status === 429) m?.inc("connections_http_429_total", "Requests the vendor answered with 429.", labels);
-
-      const chunkNeedles: (string | undefined)[] = [...credValues];
-      for (const c of chunk) {
-        for (const v of c.pii) chunkNeedles.push(v);
-      }
-      const scrub = makeScrubber(chunkNeedles);
-      const safeHttp: unknown[] = scrubDeep(http, scrub);
-      const base: Partial<Finish> = { http: safeHttp, httpKey: String(++httpSeq), responseStatus: last?.status, responseExcerpt: last?.responseExcerpt ? scrub(last.responseExcerpt) : undefined, durationMs: tookMs };
-
-      // A batch the vendor rejected as a whole with a permanent error: resend its items alone, so one bad event cannot take down its neighbours.
-      const classes = outcomes.map((o) => (o.ok ? null : adapter.classify(o.error)));
-      if (chunk.length > 1 && classes.every((c) => c === "drop")) {
-        const msg = scrub((outcomes[0] as { error: DeliveryError }).error.message).slice(0, 300);
-        return {
-          verdict,
-          retryAfterMs: firstError?.error.retryAfterMs,
-          fins: list.map((row): Fin => ({ row, f: { status: "pending", outcome: "isolated", counter: "isolated", error: msg, isolate: true, attemptsDelta: -1, ...base } })),
-        };
-      }
-      const fins: Fin[] = [];
-      for (const [i, p] of chunk.entries()) {
-        const o = outcomes[i]!;
-        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...(dryRun ? { errorClass: "dry_run" } : {}), ...base } }); continue; }
-        // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
-        if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
-        fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));
-      }
-      return { verdict, retryAfterMs: firstError?.error.retryAfterMs, fins };
-    }));
-
-    const recordWave = async () => {
-      if (waveResults.length === 0) return;
-      if (waveResults.every((r) => r.verdict === "ok")) {
-        try {
-          const after = await recordRequest(deps.db, dest.id, "ok", nowFn(), { breaker: s.breaker });
-          if (after.state !== "closed") state.halted = true;
         } catch (e) {
-          deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
+          outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
         }
-        return;
-      }
+        const tookMs = Math.round(performance.now() - started);
+        m?.observeSeconds("connections_send_duration_seconds", "Time to send one request to the vendor, including the answer.", labels, tookMs / 1000);
+        const last = http.at(-1);
+        m?.inc("connections_requests_total", "Requests sent to the vendor, by status class.", { ...labels, status: last?.status === undefined ? "error" : `${Math.floor(last.status / 100)}xx` });
+        const verdict = verdictOf(outcomes);
+        const firstError = outcomes.find((o) => !o.ok) as { error: DeliveryError } | undefined;
+        if (last?.status === 429 || firstError?.error.status === 429) m?.inc("connections_http_429_total", "Requests the vendor answered with 429.", labels);
+
+        const chunkNeedles: (string | undefined)[] = [...credValues];
+        for (const c of chunk) {
+          for (const v of c.pii) chunkNeedles.push(v);
+        }
+        const scrub = makeScrubber(chunkNeedles);
+        const safeHttp: unknown[] = scrubDeep(http, scrub);
+        const base: Partial<Finish> = { http: safeHttp, httpKey: String(++httpSeq), responseStatus: last?.status, responseExcerpt: last?.responseExcerpt ? scrub(last.responseExcerpt) : undefined, durationMs: tookMs };
+
+        // A batch the vendor rejected as a whole with a permanent error: resend its items alone, so one bad event cannot take down its neighbours.
+        const classes = outcomes.map((o) => (o.ok ? null : adapter.classify(o.error)));
+        if (chunk.length > 1 && classes.every((c) => c === "drop")) {
+          const msg = scrub((outcomes[0] as { error: DeliveryError }).error.message).slice(0, 300);
+          return {
+            verdict,
+            retryAfterMs: firstError?.error.retryAfterMs,
+            fins: list.map((row): Fin => ({ row, f: { status: "pending", outcome: "isolated", counter: "isolated", error: msg, isolate: true, attemptsDelta: -1, ...base } })),
+          };
+        }
+        const fins: Fin[] = [];
+        for (const [i, p] of chunk.entries()) {
+          const o = outcomes[i]!;
+          if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...(dryRun ? { errorClass: "dry_run" } : {}), ...base } }); continue; }
+          // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
+          if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
+          fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));
+        }
+        return { verdict, retryAfterMs: firstError?.error.retryAfterMs, fins };
+      }));
+
+      const recordWave = async () => {
+        if (waveResults.length === 0) return;
+        if (waveResults.every((r) => r.verdict === "ok")) {
+          try {
+            const after = await recordRequest(deps.db, dest.id, "ok", nowFn(), { breaker: s.breaker });
+            if (after.state !== "closed") state.halted = true;
+          } catch (e) {
+            deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
+          }
+          return;
+        }
+        for (const r of waveResults) {
+          try {
+            const after = await recordRequest(deps.db, dest.id, r.verdict, nowFn(), { retryAfterMs: r.retryAfterMs, breaker: s.breaker });
+            if (after.opened) {
+              m?.inc("connections_breaker_opened_total", "Times the circuit breaker opened.", labels);
+              deps.log?.({ level: "warn", msg: "circuit breaker opened", destination: dest.name, type: dest.type });
+            }
+            if (after.state !== "closed" || r.verdict === "throttled") state.halted = true;
+          } catch (e) {
+            deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
+          }
+        }
+      };
+
+      const allWaveFins: Fin[] = [...waveDisconnected];
       for (const r of waveResults) {
-        try {
-          const after = await recordRequest(deps.db, dest.id, r.verdict, nowFn(), { retryAfterMs: r.retryAfterMs, breaker: s.breaker });
-          if (after.opened) {
-            m?.inc("connections_breaker_opened_total", "Times the circuit breaker opened.", labels);
-            deps.log?.({ level: "warn", msg: "circuit breaker opened", destination: dest.name, type: dest.type });
-          }
-          if (after.state !== "closed" || r.verdict === "throttled") state.halted = true;
-        } catch (e) {
-          deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
-        }
+        for (const fin of r.fins) allWaveFins.push(fin);
       }
-    };
-
-    const allWaveFins: Fin[] = [...waveDisconnected];
-    for (const r of waveResults) {
-      for (const fin of r.fins) allWaveFins.push(fin);
+      await Promise.all([recordWave(), flush(allWaveFins)]);
     }
-    await Promise.all([recordWave(), flush(allWaveFins)]);
   }
 }
 

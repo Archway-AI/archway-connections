@@ -7,7 +7,7 @@
 import { allowsIntegration, applyConsentGate, effectiveScope, personKeys, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { evaluateFilter, parseTransformSpec, runTransformPipeline } from "@archwayai/connections-sdk";
-import type { CompiledTransformPipeline, TransformErrorCode, TransformStepTrace } from "@archwayai/connections-sdk";
+import type { CompiledTransformPipeline, TransformErrorCode, TransformSpec, TransformStepTrace } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
@@ -64,19 +64,37 @@ export type RouteDecision =
   | { kind: "skipped"; reason: string }
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
+export const INVALID_TRANSFORM_REASON = "invalid destination transform config";
+
 type ParsedDestConfig =
-  | { ok: true; data: unknown; hasTransform: boolean }
+  | { ok: true; data: unknown; transformSpec?: TransformSpec }
   | { ok: false; reason: string };
 
 function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
   const rec = rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig) ? (rawConfig as Record<string, unknown>) : undefined;
   const hasTransform = Boolean(rec && Object.hasOwn(rec, "transform") && rec.transform !== undefined);
-  if (hasTransform && !parseTransformSpec(rec!.transform).ok) {
-    return { ok: false, reason: "invalid destination transform config" };
+  let transformSpec: TransformSpec | undefined;
+  if (hasTransform) {
+    const parsedTransform = parseTransformSpec(rec!.transform);
+    if (!parsedTransform.ok) return { ok: false, reason: INVALID_TRANSFORM_REASON };
+    transformSpec = parsedTransform.spec;
   }
   const candidate = hasTransform && rec ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "transform")) : rawConfig;
   const parsed = adapter.configSchema.safeParse(candidate);
-  return parsed.success ? { ok: true, data: parsed.data, hasTransform } : { ok: false, reason: "invalid destination config" };
+  return parsed.success ? { ok: true, data: parsed.data, transformSpec } : { ok: false, reason: "invalid destination config" };
+}
+
+/**
+ * Returns false when every op in `spec` carries a `when` filter and none match the gated event.
+ * Because no earlier op runs, the event is guaranteed unchanged, so routing can evaluate `adapter.route`/`map`
+ * immediately instead of queueing unmappable events or fanning out to worker/WASM execution.
+ */
+function transformMayMutate(spec: TransformSpec, gated: ArchwayEvent): boolean {
+  for (const op of spec.ops) {
+    if (!("when" in op) || !op.when) return true;
+    if (evaluateFilter(op.when, gated)) return true;
+  }
+  return false;
 }
 
 export type DestinationTransformOutcome =
@@ -178,8 +196,11 @@ function decideWithGated(
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
   const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
   if (!parsed.ok) return { kind: "skipped", reason: parsed.reason };
-  // A destination with a post-consent transform may rename or reshape the event into a mappable event, so defer adapter mapping to the worker/test-send.
-  if (parsed.hasTransform) return { kind: "pending", matchInputs: [], vendorEventName: gated.event_name };
+  // A destination with a post-consent transform may rename or reshape the event into a mappable event, so defer adapter mapping to the worker/test-send
+  // unless every step's `when` predicate is guaranteed false on the gated event (avoiding unnecessary queue/WASM fanout).
+  if (parsed.transformSpec && transformMayMutate(parsed.transformSpec, gated)) {
+    return { kind: "pending", matchInputs: [], vendorEventName: gated.event_name };
+  }
   const checked = adapter.route
     ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
     : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });

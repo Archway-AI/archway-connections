@@ -146,23 +146,34 @@ describe("discord incoming webhook destination", () => {
     assert.ok(JSON.stringify(m2.item).includes("customer-private@example.com"));
     assert.ok(JSON.stringify(m2.item).includes("inline-private@example.com"));
 
-    // Email-shaped identity.user_id must also be withheld from both User field and uid matchInputs unless includeUserEmail is true.
+    // Email-shaped identity.user_id and built-in fields (Order, Group, Reverse ETL) must also be withheld unless includeUserEmail is true.
     const emailUidEvent = {
       ...makeEvent({
         identity: { instance_id: "iid_email_uid", user_id: "uid-email@example.com" },
         traits: {},
       }),
-      properties: { long_safe: `${"a".repeat(50_000)} !@example.com` },
+      properties: {
+        order_id: "ord_alice@example.com",
+        group_id: "team@example.com",
+        retl_sync: "sync_bob@example.com",
+        "owner@example.com": "non-email-value",
+        long_safe: `${"a".repeat(50_000)} !@example.com`,
+      },
     };
     const m3 = discordAdapter.map(emailUidEvent, {
-      config: discordConfig.parse({ includeProperties: ["long_safe"] }),
+      config: discordConfig.parse({ includeProperties: ["owner@example.com", "long_safe"] }),
       testMode: false,
       now: NOW,
     });
     assert.equal(m3.kind, "item");
     assert.deepEqual(m3.matchInputs, []);
-    assert.equal(JSON.stringify(m3.item).includes("uid-email@example.com"), false);
-    assert.ok(JSON.stringify(m3.item).includes("long_safe"));
+    const serialized3 = JSON.stringify(m3.item);
+    assert.equal(serialized3.includes("uid-email@example.com"), false);
+    assert.equal(serialized3.includes("alice@example.com"), false);
+    assert.equal(serialized3.includes("team@example.com"), false);
+    assert.equal(serialized3.includes("bob@example.com"), false);
+    assert.equal(serialized3.includes("owner@example.com"), false);
+    assert.ok(serialized3.includes("long_safe"));
     const m4 = discordAdapter.map(emailUidEvent, {
       config: discordConfig.parse({ includeUserEmail: true }),
       testMode: false,
@@ -171,6 +182,26 @@ describe("discord incoming webhook destination", () => {
     assert.equal(m4.kind, "item");
     assert.deepEqual(m4.matchInputs, ["uid"]);
     assert.ok(JSON.stringify(m4.item).includes("uid-email@example.com"));
+  });
+
+  it("formats large safe-integer minor currency amounts exactly and ignores invalid currency/minor values", () => {
+    const exactEvent = {
+      ...makeEvent(),
+      properties: { order_id: "ord_big", currency: "usd", value_minor: 9007199254740990 },
+    };
+    const exactMapped = discordAdapter.map(exactEvent, { config: discordConfig.parse({}), testMode: false, now: NOW });
+    assert.equal(exactMapped.kind, "item");
+    const exactFields = (exactMapped.item as { payload: DiscordWebhookPayload }).payload.embeds[0]!.fields;
+    assert.equal(exactFields.find((f) => f.name === "Value")?.value, "USD 90071992547409.90");
+
+    const invalidMoneyEvent = {
+      ...makeEvent(),
+      properties: { order_id: "ord_bad_money", currency: "123", value_minor: 12.5 },
+    };
+    const badMapped = discordAdapter.map(invalidMoneyEvent, { config: discordConfig.parse({}), testMode: false, now: NOW });
+    assert.equal(badMapped.kind, "item");
+    const badFields = (badMapped.item as { payload: DiscordWebhookPayload }).payload.embeds[0]!.fields;
+    assert.equal(badFields.find((f) => f.name === "Value"), undefined);
   });
 
   it("enforces embed limits (title <= 256, field value <= 1024 UTF-16 units including emoji, max 12 fields) and marks items non-idempotent", () => {

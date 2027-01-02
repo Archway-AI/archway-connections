@@ -9,7 +9,7 @@
 //   Rate limits: HTTP 429 carries `Retry-After` and/or `X-RateLimit-Reset-After` (seconds, may be fractional) plus JSON `retry_after`.
 //   Invalid/revoked webhooks return HTTP 401, 403, or 404 (Unknown Webhook -> `reauth`).
 //   Discord has no sandbox endpoint, so `ctx.testMode` performs a dry run (`dryRun: true`).
-import { currencyExponent, toMajor } from "@archwayai/connections-spec";
+import { formatMinor } from "@archwayai/connections-spec";
 import {
   classifyByStatus,
   defineActionDestination,
@@ -33,6 +33,7 @@ const DISCORD_FOOTER_TEXT = "Archway Connections";
 const DISCORD_ALLOWED_HOSTS = new Set(["discord.com", "discordapp.com"]);
 const DISCORD_WEBHOOK_PATH_RE = /^\/api\/webhooks\/([0-9]{17,22})\/([A-Za-z0-9_-]{24,128})$/;
 const DISCORD_FORBIDDEN_URL_SYNTAX_RE = /[\s?#\\%]/;
+const CURRENCY_CODE_RE = /^[A-Za-z]{3}$/;
 
 function hasForbiddenUrlChars(raw: string): boolean {
   if (DISCORD_FORBIDDEN_URL_SYNTAX_RE.test(raw) || raw.includes("..")) return true;
@@ -295,10 +296,9 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
         if (typeof props.order_id === "string" && props.order_id) {
           rawFields.push({ label: "Order", value: props.order_id, code: true, inline: true });
         }
-        if (typeof props.value_minor === "number" && typeof props.currency === "string" && props.currency.length === 3) {
+        if (typeof props.value_minor === "number" && Number.isSafeInteger(props.value_minor) && typeof props.currency === "string" && CURRENCY_CODE_RE.test(props.currency)) {
           const cur = props.currency.toUpperCase();
-          const amount = toMajor(props.value_minor, cur).toFixed(currencyExponent(cur));
-          rawFields.push({ label: "Value", value: `${cur} ${amount}`, inline: true });
+          rawFields.push({ label: "Value", value: `${cur} ${formatMinor(props.value_minor, cur)}`, inline: true });
         }
         if (typeof props.retl_sync === "string" && props.retl_sync) {
           const change = typeof props.retl_change === "string" ? ` (${props.retl_change})` : "";
@@ -309,7 +309,6 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
         }
 
         for (const key of config.includeProperties ?? []) {
-          if (rawFields.length >= MAX_DISCORD_EMBED_FIELDS) break;
           if (!config.includeUserEmail && isEmailPropertyKey(key)) continue;
           if (!Object.hasOwn(props, key)) continue;
           const val = formatScalarRaw(props[key]);
@@ -320,7 +319,11 @@ export const discordAdapter: ActionDestinationAdapter<DiscordConfig> = defineAct
 
         const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
         let remainingTotal = MAX_DISCORD_EMBED_TOTAL_CHARS - title.length - DISCORD_FOOTER_TEXT.length;
-        for (const entry of rawFields.slice(0, MAX_DISCORD_EMBED_FIELDS)) {
+        for (const entry of rawFields) {
+          if (fields.length >= MAX_DISCORD_EMBED_FIELDS) break;
+          if (!config.includeUserEmail && (containsEmailAddress(entry.label) || containsEmailAddress(entry.value))) {
+            continue;
+          }
           const probe = makeEmbedField(entry.label, entry.value, { code: entry.code, inline: entry.inline });
           const minNeeded = probe.name.length + (entry.code ? 3 : 1);
           if (remainingTotal < minNeeded) break;

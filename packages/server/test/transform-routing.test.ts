@@ -218,16 +218,18 @@ describe("live router & worker transform pipeline + discord destination", () => 
     const marketingReqs = app.vendor.requests.filter((r) => r.url === "https://hooks.example.com/marketing");
     assert.equal(marketingReqs.some((r) => r.body.includes("evt_shape_gpc_1")), false);
 
-    // Verify Discord received shaped embed with ?wait=true, allowed_mentions: { parse: [] }, and no raw email.
+    // Verify Discord received shaped embed with ?wait=true, allowed_mentions: { parse: [] }, and no raw email (selected by event_id independent of claim order).
     const discordReqs = app.vendor.requests.filter((r) => r.url === `${DISCORD_WEBHOOK_URL}?wait=true`);
     assert.equal(discordReqs.length, 2);
-    const discordKeep = JSON.parse(discordReqs[0]!.body) as {
+    const discordKeepReq = discordReqs.find((r) => r.body.includes("evt_shape_keep_1"));
+    assert.ok(discordKeepReq, "expected Discord request for evt_shape_keep_1");
+    const discordKeep = JSON.parse(discordKeepReq.body) as {
       allowed_mentions: { parse: string[] };
       embeds: Array<{ title: string; fields: Array<{ name: string; value: string }> }>;
     };
     assert.deepEqual(discordKeep.allowed_mentions, { parse: [] });
     assert.equal(discordKeep.embeds[0]?.title, "[Growth] sign_up");
-    assert.equal(discordReqs[0]!.body.includes("Buyer@Example.COM"), false);
+    assert.equal(discordKeepReq.body.includes("Buyer@Example.COM"), false);
 
     // Verify worker consent re-gate blocks delivery if destination consent_category is tightened after queueing,
     // and preserves maybe_delivered for a reclaimed row whose earlier send already started.
@@ -540,11 +542,37 @@ describe("live router & worker transform pipeline + discord destination", () => 
     const r = await runWorkerOnce(app.deps);
     assert.ok(r.delivered >= 1);
     const req = app.vendor.requests
-      .map((entry) => JSON.parse(entry.body) as { consent_scope: string; event: { event_id: string; context: { click_ids: Record<string, unknown> } } })
+      .map((entry) => JSON.parse(entry.body) as { event: { event_id: string; consent_scope: string; context: { click_ids: Record<string, unknown> } } })
       .find((entry) => entry.event.event_id === "evt_marketing_1100");
-    assert.ok(req, "11:00 event must still be delivered to analytics destination under 12:00 analytics withdrawal");
-    assert.equal(req.consent_scope, "analytics");
+    assert.ok(req, "11:00 event must still be delivered to analytics destination under 11:55 analytics withdrawal");
+    assert.equal(req.event.consent_scope, "analytics");
     assert.deepEqual(req.event.context.click_ids, { ga: "GA1.1.7.8" });
+
+    // Verify /test-send translates a malformed stored transform to 422 invalid_transform (not 200 skipped).
+    await app.db
+      .update(destinations)
+      .set({
+        config: {
+          url: "https://hooks.example.com/per-scope",
+          mode: "single",
+          transform: { version: "archway.transform/999", ops: [] },
+        },
+      })
+      .where(eq(destinations.id, destRes.json.id));
+    const testSendBad = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations/${destRes.json.id}/test-send`, {
+      admin: true,
+      body: {
+        event: {
+          event_id: "evt_testsend_bad_tr",
+          event_name: "signup_completed",
+          occurred_at: "2026-12-23T11:59:00Z",
+          identity: { instance_id: "iid_ts_bad" },
+          consent: { scope: "marketing" },
+        },
+      },
+    });
+    assert.equal(testSendBad.status, 422, testSendBad.text);
+    assert.equal(testSendBad.json.error, "invalid_transform");
   });
 
   it("rechecks withdrawals under shared person locks in markSending and hands back stale-consent rows without sending", async (ctx) => {
@@ -651,10 +679,10 @@ describe("live router & worker transform pipeline + discord destination", () => 
     const r2 = await runWorkerOnce(app.deps);
     assert.ok(r2.delivered >= 1);
     const wave1Body = app.vendor.requests
-      .map((entry) => JSON.parse(entry.body) as { consent_scope: string; event: { event_id: string; context: { click_ids: Record<string, unknown> } } })
+      .map((entry) => JSON.parse(entry.body) as { event: { event_id: string; consent_scope: string; context: { click_ids: Record<string, unknown> } } })
       .find((entry) => entry.event.event_id === deferredCandidate!.eventId);
     assert.ok(wave1Body);
-    assert.equal(wave1Body.consent_scope, "analytics");
+    assert.equal(wave1Body.event.consent_scope, "analytics");
     assert.deepEqual(wave1Body.event.context.click_ids, { ga: deferredCandidate.ga });
   });
 });
