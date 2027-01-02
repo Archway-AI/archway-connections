@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import { ADAPTERS, discordAdapter, webhookAdapter } from "@archwayai/connections-destinations";
-import { and, eq } from "drizzle-orm";
+import { ADAPTERS, discordAdapter, ga4Adapter, webhookAdapter } from "@archwayai/connections-destinations";
+import { and, eq, sql } from "drizzle-orm";
 import { deliveries, destinations } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, fixtureCredentials, seedWorkspace } from "./helpers.ts";
@@ -684,5 +684,206 @@ describe("live router & worker transform pipeline + discord destination", () => 
     assert.ok(wave1Body);
     assert.equal(wave1Body.event.consent_scope, "analytics");
     assert.deepEqual(wave1Body.event.context.click_ids, { ga: deferredCandidate.ga });
+  });
+
+  it("applies legacy bare 10-digit phone withdrawals in claim and markSending, caps GPC for GA4, and clears retry send markers", async (ctx) => {
+    const fastDiscord = { ...discordAdapter, limits: { maxBatchSize: 1, requestsPerSecond: 10 } };
+    const app = await createTestApp({
+      adapters: { webhook: webhookAdapter, ga4: ga4Adapter, discord: fastDiscord },
+      credentials: fixtureCredentials({
+        CONNECTIONS_LPH_WEBHOOK_SIGNING_SECRET: "whsec_lph_test_secret_123456",
+        CONNECTIONS_LPH_GA4_API_SECRET: "ga4_lph_secret_123456",
+        CONNECTIONS_LPH_DISCORD_WEBHOOK_URL: DISCORD_WEBHOOK_URL,
+      }),
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 200, body: { ok: true } });
+
+    const ws = await seedWorkspace(app, { slug: "lph", scope: "marketing" });
+    const hookDest = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Legacy Phone Hook",
+        enabled: true,
+        credential_ref: "lph",
+        config: { url: "https://hooks.example.com/lph", mode: "single" },
+      },
+    });
+    assert.equal(hookDest.status, 201, hookDest.text);
+
+    const ga4Dest = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "ga4",
+        name: "GPC & Legacy Phone GA4",
+        enabled: true,
+        credential_ref: "lph",
+        config: { measurementId: "G-LPH12345", includeUserData: true },
+      },
+    });
+    assert.equal(ga4Dest.status, 201, ga4Dest.text);
+
+    const discordDest = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "discord",
+        name: "Retry Marker Discord",
+        enabled: true,
+        credential_ref: "lph",
+        config: { titlePrefix: "[Alert]" },
+      },
+    });
+    assert.equal(discordDest.status, 201, discordDest.text);
+
+    // 1. Ingest a marketing event carrying canonical phone "+1 (555) 123-4567" and a GPC marketing event with explicit ad grants.
+    const ingest = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_lph_claim_1",
+            event_name: "sign_up",
+            occurred_at: "2026-12-23T11:30:00Z",
+            identity: { instance_id: "iid_lph_1", user_id: "usr_lph_1" },
+            traits: { email: "lph@example.com", phone: "+1 (555) 123-4567" },
+            context: { click_ids: { gclid: "gclid_lph_strip", ga: "GA1.1.10.20" } },
+            consent: {
+              scope: "marketing",
+              analytics_storage: "granted",
+              ad_storage: "granted",
+              ad_user_data: "granted",
+              ad_personalization: "granted",
+            },
+          },
+          {
+            event_id: "evt_lph_gpc_1",
+            event_name: "sign_up",
+            occurred_at: "2026-12-23T11:31:00Z",
+            identity: { instance_id: "iid_lph_gpc", user_id: "usr_lph_gpc" },
+            traits: { email: "gpc-ga4@example.com", phone: "+1 (555) 999-0000" },
+            context: { click_ids: { gclid: "gclid_gpc_strip", ga: "GA1.1.30.40" } },
+            consent: {
+              scope: "marketing",
+              gpc: true,
+              analytics_storage: "granted",
+              ad_storage: "granted",
+              ad_user_data: "granted",
+              ad_personalization: "granted",
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(ingest.status, 202, ingest.text);
+
+    // Record an analytics-only withdrawal ONLY under the legacy bare 10-digit phone hash AFTER queueing.
+    const legacyPhoneKey = `ph:${createHash("sha256").update("5551234567", "utf8").digest("hex")}`;
+    await app.db.execute(sql`
+      INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      VALUES (${ws.workspaceId}::uuid, ${legacyPhoneKey}, 'analytics', '2026-12-23T11:45:00Z')
+    `);
+
+    const r1 = await runWorkerOnce(app.deps);
+    assert.ok(r1.delivered >= 4);
+
+    // Webhook must see consent_scope = analytics and stripped gclid for the legacy-phone event.
+    const lphHook = app.vendor.requests
+      .filter((req) => req.url === "https://hooks.example.com/lph")
+      .map((req) => JSON.parse(req.body) as { event: { event_id: string; consent_scope: string; context: { click_ids: Record<string, unknown> } } })
+      .find((entry) => entry.event.event_id === "evt_lph_claim_1");
+    assert.ok(lphHook);
+    assert.equal(lphHook.event.consent_scope, "analytics");
+    assert.deepEqual(lphHook.event.context.click_ids, { ga: "GA1.1.10.20" });
+
+    // GA4 must deny ad consent and omit hashed user_data for BOTH the legacy-phone-withdrawn event AND the GPC event.
+    const ga4Payloads = app.vendor.requests
+      .filter((req) => req.url.startsWith("https://www.google-analytics.com/mp/collect"))
+      .map((req) => JSON.parse(req.body) as { client_id: string; consent?: Record<string, string>; user_data?: unknown });
+    const lphGa4 = ga4Payloads.find((p) => p.client_id === "10.20");
+    assert.ok(lphGa4, "expected GA4 payload for legacy-phone event");
+    assert.deepEqual(lphGa4.consent, { ad_user_data: "DENIED", ad_personalization: "DENIED" });
+    assert.equal(lphGa4.user_data, undefined);
+
+    const gpcGa4 = ga4Payloads.find((p) => p.client_id === "30.40");
+    assert.ok(gpcGa4, "expected GA4 payload for GPC event");
+    assert.deepEqual(gpcGa4.consent, { ad_user_data: "DENIED", ad_personalization: "DENIED" });
+    assert.equal(gpcGa4.user_data, undefined);
+
+    // 2. Simulate lost commit response on markSendingSubWave attempt 1 followed by a legacy-phone denial before retry:
+    //    attempt 2 must clear this sub-wave's marker before retrying so Discord never becomes maybe_delivered.
+    await app.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, hookDest.json.id));
+    await app.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, ga4Dest.json.id));
+    app.vendor.requests.length = 0;
+
+    const retryEvtRes = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_discord_lost_commit_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:50:00Z",
+            identity: { instance_id: "iid_lost_commit_1" },
+            traits: { phone: "+1 (555) 777-8888" },
+            consent: { scope: "marketing" },
+          },
+        ],
+      },
+    });
+    assert.equal(retryEvtRes.status, 202, retryEvtRes.text);
+
+    const legacyRetryPhoneKey = `ph:${createHash("sha256").update("5557778888", "utf8").digest("hex")}`;
+    let simulatedLostCommit = false;
+    const baseDb = app.deps.db;
+    const flakyDb = new Proxy(baseDb, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof baseDb.transaction>) => {
+            const out = await target.transaction(...args);
+            if (!simulatedLostCommit) {
+              const [markedRow] = await app.db
+                .select({ sendStartedAt: deliveries.sendStartedAt })
+                .from(deliveries)
+                .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_lost_commit_1")));
+              if (markedRow?.sendStartedAt) {
+                simulatedLostCommit = true;
+                await app.db.execute(sql`
+                  INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+                  VALUES (${ws.workspaceId}::uuid, ${legacyRetryPhoneKey}, 'denied', '2026-12-23T11:55:00Z')
+                `);
+                throw Object.assign(new Error("connection reset after commit"), { code: "ECONNRESET" });
+              }
+            }
+            return out;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const flakyCycle = await runWorkerOnce({ ...app.deps, db: flakyDb });
+    assert.equal(simulatedLostCommit, true);
+    assert.equal(flakyCycle.delivered, 0);
+    assert.equal(flakyCycle.deferred, 1);
+    assert.equal(app.vendor.requests.length, 0);
+
+    const [afterRetryRelease] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_lost_commit_1")));
+    assert.equal(afterRetryRelease?.status, "pending");
+    assert.equal(afterRetryRelease?.sendStartedAt, null, "retry must clear sub-wave send_started_at before releasing stale row");
+
+    const nextCycle = await runWorkerOnce(app.deps);
+    assert.equal(nextCycle.maybe_delivered, 0);
+    assert.equal(app.vendor.requests.length, 0);
+    const [finalRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, discordDest.json.id), eq(deliveries.eventId, "evt_discord_lost_commit_1")));
+    assert.equal(finalRow?.status, "blocked_consent");
   });
 });

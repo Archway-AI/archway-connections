@@ -7,11 +7,11 @@
 //   * Finishing is batched: one UPDATE and one log INSERT per group of rows with the same end state, in one transaction, retried on connection errors.
 // A destination's cycle never waits for another destination's: `workerLoop` runs one loop per destination.
 import { randomUUID } from "node:crypto";
-import { satisfies } from "@archwayai/connections-spec";
+import { legacyPhonePersonKeys, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { compileTransformPipeline, MissingCredentials, makeScrubber, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
@@ -64,7 +64,7 @@ export type WorkerOptions = {
   sendSignal?: AbortSignal;
 };
 
-type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null; personKeys: string[]; occurredAt: Date; withdrawnScope: ConsentScope | null };
+type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null; personKeys: string[]; withdrawalKeys: string[]; occurredAt: Date; withdrawnScope: ConsentScope | null };
 type OutcomeLog = (typeof LOG_OUTCOMES)[number];
 type Counter = Exclude<keyof WorkerResult, "claimed">;
 
@@ -244,20 +244,93 @@ type MarkSendingResult = {
   readonly consentChanged: boolean;
 };
 
+/**
+ * Returns every person key that can match a consent withdrawal for this stored event:
+ * its stored canonical `person_keys` plus ingest's legacy phone-hash aliases (never stored in `events.person_keys`).
+ */
+export function withdrawalKeysForEvent(
+  personKeys: readonly string[],
+  rawPayload: Record<string, unknown>,
+): string[] {
+  const ev = storedEvent(rawPayload);
+  const isGroup = ev.type === "group" || ev.event_name === "group";
+  const phone = !isGroup && typeof ev.traits?.phone === "string" ? ev.traits.phone : undefined;
+  const legacyPhones = phone ? legacyPhonePersonKeys(phone) : [];
+  if (legacyPhones.length === 0) return [...personKeys];
+  return [...new Set([...personKeys, ...legacyPhones])];
+}
+
+function normalizedLookupKeys(keys: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const k of keys) {
+    out.add(k);
+    const norm = normalizedWithdrawalKey(k);
+    if (norm !== k) out.add(norm);
+  }
+  return [...out];
+}
+
+function trimmedPrefixedKeys(keys: readonly string[], prefix: "iid:" | "uid:"): string[] {
+  return [...new Set(keys.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).trim()).filter(Boolean))];
+}
+
+/**
+ * Resolves batch withdrawal rows via separate indexed lookups on `consent_withdrawals_pkey`,
+ * `consent_withdrawals_iid_ix`, and `consent_withdrawals_uid_ix` rather than scanning the
+ * workspace's withdrawal history per delivery.
+ */
+function matchedWithdrawalsCte(
+  workspaceId: string,
+  exactKeysExpr: SQL,
+  trimmedIidsExpr: SQL,
+  trimmedUidsExpr: SQL,
+  opts?: { hasExact?: boolean; hasIid?: boolean; hasUid?: boolean },
+): SQL {
+  const branches: SQL[] = [];
+  if (opts?.hasExact ?? true) {
+    branches.push(sql`
+      select w.person_key as match_key, w.scope, w.effective_at
+      from consent_withdrawal_times w
+      where w.workspace_id = ${workspaceId}::uuid
+        and w.person_key = any(${exactKeysExpr})
+    `);
+  }
+  if (opts?.hasIid ?? true) {
+    branches.push(sql`
+      select ('iid:' || btrim(substring(w.person_key from 5))) as match_key, w.scope, w.effective_at
+      from consent_withdrawal_times w
+      where w.workspace_id = ${workspaceId}::uuid
+        and w.person_key like 'iid:%'
+        and btrim(substring(w.person_key from 5)) = any(${trimmedIidsExpr})
+    `);
+  }
+  if (opts?.hasUid ?? true) {
+    branches.push(sql`
+      select ('uid:' || btrim(substring(w.person_key from 5))) as match_key, w.scope, w.effective_at
+      from consent_withdrawal_times w
+      where w.workspace_id = ${workspaceId}::uuid
+        and w.person_key like 'uid:%'
+        and btrim(substring(w.person_key from 5)) = any(${trimmedUidsExpr})
+    `);
+  }
+  if (branches.length === 0) {
+    return sql`select null::text as match_key, null::text as scope, null::timestamptz as effective_at where false`;
+  }
+  return sql.join(branches, sql` union all `);
+}
+
 function lockKeysForPersonKeys(workspaceId: string, personKeys: readonly string[]): string[] {
   if (personKeys.length === 0) return [];
-  const expanded = [...new Set(personKeys.flatMap((k) => {
-    const norm = normalizedWithdrawalKey(k);
-    return norm === k ? [k] : [k, norm];
-  }))];
-  return erasureGuardsForKeys(workspaceId, expanded).lockKeys;
+  return erasureGuardsForKeys(workspaceId, normalizedLookupKeys(personKeys)).lockKeys;
 }
+
+type LockablePrepared = { readonly row: Pick<Claimed, "personKeys"> & { readonly withdrawalKeys?: readonly string[] } };
 
 /**
  * Splits a group of prepared items into HTTP chunks respecting both `maxBatch` and `maxLockKeys`
  * distinct PostgreSQL shared advisory locks per chunk (a single event exceeding `maxLockKeys` gets its own 1-item chunk).
  */
-export function chunkPreparedByLockCap<T extends { readonly row: Pick<Claimed, "personKeys"> }>(
+export function chunkPreparedByLockCap<T extends LockablePrepared>(
   workspaceId: string,
   list: readonly T[],
   maxBatch: number,
@@ -273,7 +346,7 @@ export function chunkPreparedByLockCap<T extends { readonly row: Pick<Claimed, "
     curLocks = new Set();
   };
   for (const item of list) {
-    const itemLocks = lockKeysForPersonKeys(workspaceId, item.row.personKeys);
+    const itemLocks = lockKeysForPersonKeys(workspaceId, item.row.withdrawalKeys ?? item.row.personKeys);
     let added = 0;
     for (const lk of itemLocks) {
       if (!curLocks.has(lk)) added++;
@@ -288,7 +361,7 @@ export function chunkPreparedByLockCap<T extends { readonly row: Pick<Claimed, "
   return out;
 }
 
-export type ChunkLockGroup<T extends { readonly row: Pick<Claimed, "personKeys"> }> = {
+export type ChunkLockGroup<T extends LockablePrepared> = {
   readonly chunks: T[][];
   readonly lockKeys: string[];
 };
@@ -298,7 +371,7 @@ export type ChunkLockGroup<T extends { readonly row: Pick<Claimed, "personKeys">
  * transaction holding at most `maxLockKeys` distinct shared advisory locks and immediately starts sending
  * its HTTP requests as soon as its send markers commit.
  */
-export function partitionChunkGroups<T extends { readonly row: Pick<Claimed, "personKeys"> }>(
+export function partitionChunkGroups<T extends LockablePrepared>(
   workspaceId: string,
   waveChunks: readonly T[][],
   maxLockKeys = MARK_SENDING_MAX_LOCK_KEYS,
@@ -315,7 +388,7 @@ export function partitionChunkGroups<T extends { readonly row: Pick<Claimed, "pe
   for (const chunk of waveChunks) {
     const chunkLocks = new Set<string>();
     for (const item of chunk) {
-      for (const lk of lockKeysForPersonKeys(workspaceId, item.row.personKeys)) chunkLocks.add(lk);
+      for (const lk of lockKeysForPersonKeys(workspaceId, item.row.withdrawalKeys ?? item.row.personKeys)) chunkLocks.add(lk);
     }
     let added = 0;
     for (const lk of chunkLocks) {
@@ -333,10 +406,10 @@ export function partitionChunkGroups<T extends { readonly row: Pick<Claimed, "pe
 
 /**
  * The last check before a sub-wave's HTTP requests leave: inside one transaction holding shared person advisory locks (matching ingest's
- * withdrawal lock order), re-checks `consent_withdrawal_times`, atomically releases any rows whose covering withdrawal changed since claim,
- * verifies `destinations.consent_category` and `event_filter.source_ids`, and (on live waves) writes `send_started_at` on held eligible rows.
- * If the marking transaction fails with an unknown commit outcome, clears `send_started_at` via the lease token for every row in the sub-wave
- * that was unmarked at claim time so unsent non-idempotent rows are never stranded as `maybe_delivered`.
+ * withdrawal lock order, including legacy phone aliases), re-checks `consent_withdrawal_times` via indexed batch lookups, atomically releases
+ * any rows whose covering withdrawal changed since claim, verifies `destinations.consent_category` and `event_filter.source_ids`, and (on live
+ * waves) writes `send_started_at` on held eligible rows. Before any retry or on failure with an unknown commit outcome, clears `send_started_at`
+ * under the current lease ONLY for rows unmarked at claim time so unsent non-idempotent rows are never stranded as `maybe_delivered`.
  */
 async function markSendingSubWave(
   deps: Deps,
@@ -347,175 +420,135 @@ async function markSendingSubWave(
 ): Promise<MarkSendingResult> {
   if (rows.length === 0) return { held: new Set(), staleConsent: new Set(), releasedStale: 0, consentChanged: false };
   const first = rows[0]!;
+  const workspaceId = first.workspaceId;
   const token = first.leaseToken;
   const destId = first.destinationId;
   const nowIso = now.toISOString();
   const setSendStarted = opts.setSendStarted ?? true;
   const expectedConsent = opts.expectedConsentCategory;
-  const itemIds = rows.map((r) => r.id);
-  const expectedWithdrawns = rows.map((r) => r.withdrawnScope ?? "");
   const initiallyUnmarkedIds = rows.filter((r) => r.sendStartedAt === null).map((r) => r.id);
+  const reqPayload = JSON.stringify(
+    rows.map((r) => ({
+      id: r.id,
+      expected_withdrawn: r.withdrawnScope ?? "",
+      match_keys: normalizedLookupKeys(r.withdrawalKeys),
+    })),
+  );
+  const exactKeys = [...new Set(rows.flatMap((r) => r.withdrawalKeys))];
+  const trimmedIids = trimmedPrefixedKeys(exactKeys, "iid:");
+  const trimmedUids = trimmedPrefixedKeys(exactKeys, "uid:");
+  const withdrawalsCte = matchedWithdrawalsCte(
+    workspaceId,
+    sql`${sql.param(exactKeys)}::text[]`,
+    sql`${sql.param(trimmedIids)}::text[]`,
+    sql`${sql.param(trimmedUids)}::text[]`,
+    { hasExact: exactKeys.length > 0, hasIid: trimmedIids.length > 0, hasUid: trimmedUids.length > 0 },
+  );
+  const markedCte = setSendStarted
+    ? sql`
+      marked as (
+        update deliveries d
+        set send_started_at = ${nowIso}::timestamptz
+        from evaluated ev
+        where d.id = ev.id
+          and not ev.is_stale
+          and d.lease_token = ${token}::uuid
+          and d.status = 'in_flight'
+          and exists (
+            select 1 from dest_state ds
+            where ds.consent_ok
+              and (ds.allowed is null
+                or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
+          )
+        returning d.id
+      )`
+    : sql`
+      marked as (
+        select ev.id
+        from evaluated ev
+        where not ev.is_stale
+          and exists (
+            select 1 from dest_state ds
+            where ds.consent_ok
+              and (ds.allowed is null
+                or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
+          )
+      )`;
 
   const runMarkQuery = (execDb: Db) =>
-    execDb.execute<{ consent_ok: boolean; held_ids: string[]; released_stale_ids: string[] }>(
-      setSendStarted
-        ? sql`
-          with dest_state as materialized (
-            select
-              event_filter -> 'source_ids' as allowed,
-              (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-            from destinations
-            where id = ${destId}::uuid
-            for share
-          ),
-          req as (
-            select r.id, nullif(r.expected_withdrawn, '') as expected_withdrawn
-            from unnest(${sql.param(itemIds)}::uuid[], ${sql.param(expectedWithdrawns)}::text[]) as r(id, expected_withdrawn)
-          ),
-          evaluated as materialized (
-            select
-              r.id,
-              d.event_row_id,
-              (
-                (
-                  select w.scope
-                  from consent_withdrawal_times w
-                  where w.workspace_id = d.workspace_id
-                    and cardinality(e.person_keys) > 0
-                    and w.effective_at > coalesce(e.occurred_at, d.created_at)
-                    and (
-                      w.person_key = any(e.person_keys)
-                      or exists (
-                        select 1
-                        from unnest(e.person_keys) pk
-                        where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-                           or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-                      )
-                    )
-                  order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
-                  limit 1
-                ) is distinct from r.expected_withdrawn
-              ) as is_stale
-            from req r
-            join deliveries d on d.id = r.id
-            left join events e on e.id = d.event_row_id
-            where d.lease_token = ${token}::uuid
-              and d.status = 'in_flight'
-          ),
-          released_stale as (
-            update deliveries d
-            set status = 'pending',
-                lease_token = null,
-                locked_until = null,
-                next_attempt_at = ${nowIso}::timestamptz,
-                updated_at = ${nowIso}::timestamptz,
-                attempts = greatest(0, d.attempts - 1)
-            from evaluated ev
-            where d.id = ev.id
-              and ev.is_stale
-              and d.lease_token = ${token}::uuid
-              and d.status = 'in_flight'
-              and exists (select 1 from dest_state ds where ds.consent_ok)
-            returning d.id
-          ),
-          marked as (
-            update deliveries d
-            set send_started_at = ${nowIso}::timestamptz
-            from evaluated ev
-            where d.id = ev.id
-              and not ev.is_stale
-              and d.lease_token = ${token}::uuid
-              and d.status = 'in_flight'
-              and exists (
-                select 1 from dest_state ds
-                where ds.consent_ok
-                  and (ds.allowed is null
-                    or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
-              )
-            returning d.id
-          )
-          select
-            coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-            coalesce((select array_agg(id::text) from marked), '{}'::text[]) as held_ids,
-            coalesce((select array_agg(id::text) from released_stale), '{}'::text[]) as released_stale_ids`
-        : sql`
-          with dest_state as materialized (
-            select
-              event_filter -> 'source_ids' as allowed,
-              (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
-            from destinations
-            where id = ${destId}::uuid
-            for share
-          ),
-          req as (
-            select r.id, nullif(r.expected_withdrawn, '') as expected_withdrawn
-            from unnest(${sql.param(itemIds)}::uuid[], ${sql.param(expectedWithdrawns)}::text[]) as r(id, expected_withdrawn)
-          ),
-          evaluated as materialized (
-            select
-              r.id,
-              d.event_row_id,
-              (
-                (
-                  select w.scope
-                  from consent_withdrawal_times w
-                  where w.workspace_id = d.workspace_id
-                    and cardinality(e.person_keys) > 0
-                    and w.effective_at > coalesce(e.occurred_at, d.created_at)
-                    and (
-                      w.person_key = any(e.person_keys)
-                      or exists (
-                        select 1
-                        from unnest(e.person_keys) pk
-                        where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-                           or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-                      )
-                    )
-                  order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
-                  limit 1
-                ) is distinct from r.expected_withdrawn
-              ) as is_stale
-            from req r
-            join deliveries d on d.id = r.id
-            left join events e on e.id = d.event_row_id
-            where d.lease_token = ${token}::uuid
-              and d.status = 'in_flight'
-          ),
-          released_stale as (
-            update deliveries d
-            set status = 'pending',
-                lease_token = null,
-                locked_until = null,
-                next_attempt_at = ${nowIso}::timestamptz,
-                updated_at = ${nowIso}::timestamptz,
-                attempts = greatest(0, d.attempts - 1)
-            from evaluated ev
-            where d.id = ev.id
-              and ev.is_stale
-              and d.lease_token = ${token}::uuid
-              and d.status = 'in_flight'
-              and exists (select 1 from dest_state ds where ds.consent_ok)
-            returning d.id
-          ),
-          marked as (
-            select ev.id
-            from evaluated ev
-            where not ev.is_stale
-              and exists (
-                select 1 from dest_state ds
-                where ds.consent_ok
-                  and (ds.allowed is null
-                    or ds.allowed ? (select e.source_id::text from events e where e.id = ev.event_row_id))
-              )
-          )
-          select
-            coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
-            coalesce((select array_agg(id::text) from marked), '{}'::text[]) as held_ids,
-            coalesce((select array_agg(id::text) from released_stale), '{}'::text[]) as released_stale_ids`,
-    );
+    execDb.execute<{ consent_ok: boolean; held_ids: string[]; released_stale_ids: string[] }>(sql`
+      with dest_state as materialized (
+        select
+          event_filter -> 'source_ids' as allowed,
+          (consent_category is not distinct from ${expectedConsent}::text) as consent_ok
+        from destinations
+        where id = ${destId}::uuid
+        for share
+      ),
+      req as (
+        select r.id, nullif(r.expected_withdrawn, '') as expected_withdrawn, r.match_keys
+        from jsonb_to_recordset(${reqPayload}::jsonb) as r(id uuid, expected_withdrawn text, match_keys text[])
+      ),
+      matched_withdrawals as materialized (
+        ${withdrawalsCte}
+      ),
+      evaluated as materialized (
+        select
+          r.id,
+          d.event_row_id,
+          (
+            (
+              select mw.scope
+              from matched_withdrawals mw
+              where mw.match_key = any(r.match_keys)
+                and mw.effective_at > coalesce(e.occurred_at, d.created_at)
+              order by case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+              limit 1
+            ) is distinct from r.expected_withdrawn
+          ) as is_stale
+        from req r
+        join deliveries d on d.id = r.id
+        left join events e on e.id = d.event_row_id
+        where d.lease_token = ${token}::uuid
+          and d.status = 'in_flight'
+      ),
+      released_stale as (
+        update deliveries d
+        set status = 'pending',
+            lease_token = null,
+            locked_until = null,
+            next_attempt_at = ${nowIso}::timestamptz,
+            updated_at = ${nowIso}::timestamptz,
+            attempts = greatest(0, d.attempts - 1)
+        from evaluated ev
+        where d.id = ev.id
+          and ev.is_stale
+          and d.lease_token = ${token}::uuid
+          and d.status = 'in_flight'
+          and exists (select 1 from dest_state ds where ds.consent_ok)
+        returning d.id
+      ),
+      ${markedCte}
+      select
+        coalesce((select bool_and(consent_ok) from dest_state), false) as consent_ok,
+        coalesce((select array_agg(id::text) from marked), '{}'::text[]) as held_ids,
+        coalesce((select array_agg(id::text) from released_stale), '{}'::text[]) as released_stale_ids`);
 
+  const clearSubWaveSendMarkers = (execDb: Db) =>
+    execDb.execute(sql`
+      update deliveries
+      set send_started_at = null
+      where id = any(${sql.param(initiallyUnmarkedIds)}::uuid[])
+        and lease_token = ${token}::uuid
+        and status = 'in_flight'`);
+
+  let attempt = 0;
   try {
     const res = await retryTransient(async () => {
+      const isRetry = attempt++ > 0;
+      if (isRetry && setSendStarted && initiallyUnmarkedIds.length > 0) {
+        await clearSubWaveSendMarkers(deps.db);
+      }
       if (lockKeys.length === 0) return runMarkQuery(deps.db);
       return deps.db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -533,14 +566,7 @@ async function markSendingSubWave(
     };
   } catch (err) {
     if (setSendStarted && initiallyUnmarkedIds.length > 0) {
-      await retryTransient(() =>
-        deps.db.execute(sql`
-          update deliveries
-          set send_started_at = null
-          where id = any(${sql.param(initiallyUnmarkedIds)}::uuid[])
-            and lease_token = ${token}::uuid
-            and status = 'in_flight'`),
-      ).catch(() => {});
+      await retryTransient(() => clearSubWaveSendMarkers(deps.db)).catch(() => {});
     }
     throw err;
   }
@@ -610,6 +636,12 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
     const ordered = adapter.ordering === "person"
       ? sql`and (${deliveries.orderingKey} is null or not exists (select 1 from deliveries p where p.destination_id = ${deliveries.destinationId} and p.ordering_key = ${deliveries.orderingKey} and p.seq < ${deliveries.seq} and p.status in ('pending', 'in_flight')))`
       : sql``;
+    const claimWithdrawalsCte = matchedWithdrawalsCte(
+      dest.workspaceId,
+      sql`(select exact_keys from batch_keys)`,
+      sql`(select trimmed_iids from batch_keys)`,
+      sql`(select trimmed_uids from batch_keys)`,
+    );
     // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
     // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
     const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null; person_keys: string[] | null; occurred_at: Date | null; withdrawn_scope: ConsentScope | null }>(sql`
@@ -618,36 +650,115 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
         where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
         order by next_attempt_at, id limit ${limit} for update skip locked
       ),
-      claimed as (
+      claimed as materialized (
         update deliveries d
         set status = 'in_flight', attempts = d.attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
         from picked
         where d.id = picked.id
         returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at, d.event_row_id, d.send_started_at
+      ),
+      claimed_events as materialized (
+        select
+          c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at,
+          e.payload, e.trust, e.person_keys, e.occurred_at,
+          coalesce(e.person_keys, '{}'::text[]) || coalesce(lp.legacy_keys, '{}'::text[]) as lookup_keys,
+          (
+            select coalesce(array_agg(distinct norm.mk), '{}'::text[])
+            from unnest(coalesce(e.person_keys, '{}'::text[]) || coalesce(lp.legacy_keys, '{}'::text[])) as k
+            cross join lateral (
+              select k as mk
+              union all
+              select ('iid:' || btrim(substring(k from 5))) where k like 'iid:%' and btrim(substring(k from 5)) <> ''
+              union all
+              select ('uid:' || btrim(substring(k from 5))) where k like 'uid:%' and btrim(substring(k from 5)) <> ''
+            ) norm
+          ) as match_keys
+        from claimed c
+        left join events e on e.id = c.event_row_id
+        left join lateral (
+          select
+            case
+              when e.id is null or e.type = 'group' or e.event_name = 'group'
+                or jsonb_typeof(e.payload -> 'traits' -> 'phone') is distinct from 'string'
+                then '{}'::text[]
+              else coalesce((
+                select array_agg('ph:' || encode(sha256(convert_to(cand, 'utf8')), 'hex'))
+                from (
+                  select
+                    left(regexp_replace(e.payload -> 'traits' ->> 'phone', '^[[:space:]]+', ''), 1) = '+' as has_plus,
+                    regexp_replace(e.payload -> 'traits' ->> 'phone', '[^0-9]', '', 'g') as written
+                ) p
+                cross join lateral (
+                  select
+                    case
+                      when p.has_plus then p.written
+                      when left(p.written, 2) = '00' then substring(p.written from 3)
+                      when p.written ~ '^[2-9][0-9]{9}$' then '1' || p.written
+                      else p.written
+                    end as digits
+                ) d0
+                cross join lateral (
+                  select
+                    case
+                      when length(d0.digits) < 7 then
+                        case when length(p.written) >= 7 then array[p.written] else '{}'::text[] end
+                      else
+                        array['00' || d0.digits]
+                        || case when d0.digits ~ '^1[2-9][0-9]{9}$' then array[substring(d0.digits from 2)] else '{}'::text[] end
+                        || case when d0.digits ~ '^1[2-9][0-9]{9}$' and p.written = substring(d0.digits from 2) then array['00' || substring(d0.digits from 2)] else '{}'::text[] end
+                    end as raw_cands
+                ) c0
+                cross join lateral unnest(c0.raw_cands) as cand
+              ), '{}'::text[])
+            end as legacy_keys
+        ) lp on true
+      ),
+      batch_keys as materialized (
+        select
+          coalesce(array_agg(distinct k), '{}'::text[]) as exact_keys,
+          coalesce(array_agg(distinct btrim(substring(k from 5))) filter (where k like 'iid:%' and btrim(substring(k from 5)) <> ''), '{}'::text[]) as trimmed_iids,
+          coalesce(array_agg(distinct btrim(substring(k from 5))) filter (where k like 'uid:%' and btrim(substring(k from 5)) <> ''), '{}'::text[]) as trimmed_uids
+        from claimed_events ce
+        cross join lateral unnest(ce.lookup_keys) as k
+      ),
+      matched_withdrawals as materialized (
+        ${claimWithdrawalsCte}
       )
-      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust, e.person_keys, e.occurred_at,
+      select ce.id, ce.workspace_id, ce.event_id, ce.attempts, ce.isolate, ce.created_at, ce.send_started_at, ce.payload, ce.trust, ce.person_keys, ce.occurred_at,
         (
-          select w.scope
-          from consent_withdrawal_times w
-          where w.workspace_id = c.workspace_id
-            and cardinality(e.person_keys) > 0
-            and w.effective_at > coalesce(e.occurred_at, c.created_at)
-            and (
-              w.person_key = any(e.person_keys)
-              or exists (
-                select 1
-                from unnest(e.person_keys) pk
-                where (pk like 'iid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'iid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-                   or (pk like 'uid:%' and btrim(substring(pk from 5)) <> '' and w.person_key like 'uid:%' and btrim(substring(w.person_key from 5)) = btrim(substring(pk from 5)))
-              )
-            )
-          order by case w.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
+          select mw.scope
+          from matched_withdrawals mw
+          where mw.match_key = any(ce.match_keys)
+            and mw.effective_at > coalesce(ce.occurred_at, ce.created_at)
+          order by case mw.scope when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end
           limit 1
         ) as withdrawn_scope
-      from claimed c
-      left join events e on e.id = c.event_row_id`);
+      from claimed_events ce`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
-    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null, personKeys: r.person_keys ?? [], occurredAt: r.occurred_at ? new Date(r.occurred_at) : new Date(r.created_at), withdrawnScope: r.withdrawn_scope ?? null })) };
+    return {
+      token,
+      rows: rows.rows.map((r) => {
+        const personKeys = r.person_keys ?? [];
+        const payload = r.payload ?? {};
+        return {
+          id: r.id,
+          destinationId: dest.id,
+          workspaceId: r.workspace_id,
+          eventId: r.event_id,
+          attempts: r.attempts,
+          isolate: r.isolate,
+          createdAt: new Date(r.created_at),
+          leaseToken: token,
+          payload,
+          trust: Number(r.trust ?? 0),
+          sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null,
+          personKeys,
+          withdrawalKeys: withdrawalKeysForEvent(personKeys, payload),
+          occurredAt: r.occurred_at ? new Date(r.occurred_at) : new Date(r.created_at),
+          withdrawnScope: r.withdrawn_scope ?? null,
+        };
+      }),
+    };
   });
 }
 
@@ -817,7 +928,7 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
     from picked
     where d.id = picked.id
     returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at`);
-  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null, personKeys: [], occurredAt: new Date(r.created_at), withdrawnScope: null })) };
+  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null, personKeys: [], withdrawalKeys: [], occurredAt: new Date(r.created_at), withdrawnScope: null })) };
 }
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {

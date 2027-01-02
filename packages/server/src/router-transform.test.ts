@@ -7,7 +7,7 @@ import { applyConsentGate, effectiveScope, parseEvent } from "@archwayai/connect
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { applyDestinationTransform, decide, planBatchDeliveries } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
-import { chunkPreparedByLockCap, MARK_SENDING_MAX_LOCK_KEYS, partitionChunkGroups } from "./worker.ts";
+import { chunkPreparedByLockCap, MARK_SENDING_MAX_LOCK_KEYS, partitionChunkGroups, withdrawalKeysForEvent } from "./worker.ts";
 
 const NOW = new Date("2026-12-23T12:00:00Z");
 
@@ -163,21 +163,62 @@ describe("router & delivery transform pipeline", () => {
         assert.equal(res.event.tenant_id, gatedRef.tenant_id);
       }
 
-      // 2. GPC caps marketing -> analytics: marketing destination is blocked, and analytics destination has gclid stripped before & after transform.
-      const gpcEvent = makeEvent({ consent: { scope: "marketing", gpc: true } });
-      const blockedMarketing = await applyDestinationTransform(gpcEvent, piiPipeline, "marketing");
-      assert.equal(blockedMarketing.kind, "blocked_consent");
-      if (blockedMarketing.kind === "blocked_consent") {
-        assert.equal(blockedMarketing.category, "marketing");
-        assert.equal(blockedMarketing.scope, "analytics");
-      }
+      // 2. GPC caps marketing -> analytics: marketing destination is blocked, and analytics/GA4 destinations cap ad grants & strip user_data and gclid with or without a transform.
+      const gpcEvents = [
+        makeEvent({ event_name: "sign_up", consent: { scope: "marketing", gpc: true } }),
+        makeEvent({
+          event_name: "sign_up",
+          consent: {
+            scope: "marketing",
+            gpc: true,
+            analytics_storage: "granted",
+            ad_storage: "granted",
+            ad_user_data: "granted",
+            ad_personalization: "granted",
+          },
+        }),
+      ];
+      const ga4UserDataDest = makeDestination(
+        { measurementId: "G-TEST1234", includeUserData: true },
+        { type: "ga4", name: "GA4 UserData" },
+      );
+      for (const gpcEvent of gpcEvents) {
+        const blockedMarketing = await applyDestinationTransform(gpcEvent, piiPipeline, "marketing");
+        assert.equal(blockedMarketing.kind, "blocked_consent");
+        if (blockedMarketing.kind === "blocked_consent") {
+          assert.equal(blockedMarketing.category, "marketing");
+          assert.equal(blockedMarketing.scope, "analytics");
+        }
 
-      const analyticsGpc = await applyDestinationTransform(gpcEvent, piiPipeline, "analytics");
-      assert.equal(analyticsGpc.kind, "keep");
-      if (analyticsGpc.kind === "keep") {
-        assert.deepEqual(analyticsGpc.event.context.click_ids, { ga: "GA1.1.123.456" });
-        assert.equal(analyticsGpc.event.context.page_url?.includes("gclid"), false);
-        assert.equal(analyticsGpc.event.consent.gpc, true);
+        const routeDecision = decide(ga4Adapter, ga4UserDataDest, gpcEvent, NOW);
+        assert.equal(routeDecision.kind, "pending");
+        if (routeDecision.kind === "pending") {
+          assert.deepEqual(routeDecision.matchInputs, ["ga", "user_id"]);
+        }
+
+        for (const pipe of [piiPipeline, undefined] as const) {
+          const analyticsGpc = await applyDestinationTransform(gpcEvent, pipe, "analytics");
+          assert.equal(analyticsGpc.kind, "keep");
+          if (analyticsGpc.kind === "keep") {
+            assert.deepEqual(analyticsGpc.event.context.click_ids, { ga: "GA1.1.123.456" });
+            assert.equal(analyticsGpc.event.context.page_url?.includes("gclid"), false);
+            assert.equal(analyticsGpc.event.consent.gpc, true);
+            assert.equal(analyticsGpc.event.consent.scope, "analytics");
+            assert.equal(analyticsGpc.event.consent.ad_storage, "denied");
+            assert.equal(analyticsGpc.event.consent.ad_user_data, "denied");
+            assert.equal(analyticsGpc.event.consent.ad_personalization, "denied");
+
+            const ga4Mapped = ga4Adapter.map(analyticsGpc.event, {
+              config: ga4Adapter.configSchema.parse({ measurementId: "G-TEST1234", includeUserData: true }),
+              testMode: false,
+              now: NOW,
+            });
+            assert.equal(ga4Mapped.kind, "item");
+            const ga4Req = (ga4Mapped.item as { request: { consent?: Record<string, string>; user_data?: unknown } }).request;
+            assert.deepEqual(ga4Req.consent, { ad_user_data: "DENIED", ad_personalization: "DENIED" });
+            assert.equal(ga4Req.user_data, undefined);
+          }
+        }
       }
 
       // 3. Withdrawal from marketing -> analytics lowers the delivery-only consent block and ad purposes for both webhook and GA4,
@@ -253,22 +294,39 @@ describe("router & delivery transform pipeline", () => {
       for (const c of sw.chunks) totalItems += c.length;
     }
     assert.equal(totalItems, items.length);
+
+    // Verify legacy phone-hash aliases are derived for non-group events and included in advisory lock keys.
+    const legacyBareHash = createHash("sha256").update("5551234567", "utf8").digest("hex");
+    const phoneEvent = makeEvent({ traits: { phone: "+1 (555) 123-4567" } });
+    const phoneKeys = withdrawalKeysForEvent(["iid:inst_phone"], phoneEvent as unknown as Record<string, unknown>);
+    assert.ok(phoneKeys.includes(`ph:${legacyBareHash}`));
+    const phoneSubWaves = partitionChunkGroups(wsId, [[{ row: { personKeys: ["iid:inst_phone"], withdrawalKeys: phoneKeys } }]]);
+    assert.ok(phoneSubWaves[0]!.lockKeys.some((lk) => lk.includes(legacyBareHash)));
+
+    const groupEvent = makeEvent({ type: "group", event_name: "group", traits: { phone: "+1 (555) 123-4567" } });
+    const groupKeys = withdrawalKeysForEvent(["iid:inst_group"], groupEvent as unknown as Record<string, unknown>);
+    assert.equal(groupKeys.includes(`ph:${legacyBareHash}`), false);
   });
 
-  it("short-circuits no-op conditional transforms at routing time to prevent unmappable event and WASM fanout", () => {
+  it("short-circuits only on consent-invariant no-op predicates and defers consent-dependent predicates to the worker", () => {
     const ga4Dest = makeDestination(
       {
         measurementId: "G-FANOUT123",
         transform: {
           version: "archway.transform/1",
           ops: [
-            { op: "wasm", module_sha256: "a".repeat(64), timeout_ms: 25, when: 'event_name == "purchase"' },
+            {
+              op: "wasm",
+              module_sha256: "a".repeat(64),
+              timeout_ms: 25,
+              when: 'event_name == "purchase" && consent.scope == "analytics"',
+            },
           ],
         },
       },
       { type: "ga4", name: "GA4 Conditional WASM" },
     );
-    // Missing _ga client_id and event_name != "purchase" -> transform is a guaranteed no-op, so router skips directly without queueing or spawning WASM.
+    // Missing _ga client_id and invariant conjunct event_name != "purchase" -> guaranteed no-op even after re-gating, so router skips directly.
     const unmappablePageView = makeEvent({
       event_name: "page_view",
       context: { click_ids: {} },
@@ -284,6 +342,27 @@ describe("router & delivery transform pipeline", () => {
     });
     const pending = decide(ga4Adapter, ga4Dest, matchingPurchase, NOW);
     assert.equal(pending.kind, "pending");
+
+    // A predicate on consent.scope can flip from false -> true under a covering withdrawal in the worker,
+    // so an event whose original name GA4 rejects MUST NOT be skipped at routing time.
+    const consentConditionalGa4 = makeDestination(
+      {
+        measurementId: "G-CONSENT123",
+        transform: {
+          version: "archway.transform/1",
+          ops: [
+            { op: "rename_event", to: "sign_up", when: 'consent.scope == "analytics"' },
+          ],
+        },
+      },
+      { type: "ga4", name: "GA4 Consent Rename" },
+    );
+    const marketingCustomEvent = makeEvent({
+      event_name: "raw_signup",
+      consent: { scope: "marketing" },
+    });
+    const deferredToWorker = decide(ga4Adapter, consentConditionalGa4, marketingCustomEvent, NOW);
+    assert.equal(deferredToWorker.kind, "pending");
   });
 
   it("fails closed in router decide() and planBatchDeliveries() on invalid transform configs", () => {

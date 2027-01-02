@@ -157,11 +157,13 @@ describe("discord incoming webhook destination", () => {
         group_id: "team@example.com",
         retl_sync: "sync_bob@example.com",
         "owner@example.com": "non-email-value",
-        long_safe: `${"a".repeat(50_000)} !@example.com`,
+        long_safe: `${"a".repeat(50_000)} @example.com`,
+        price_note: "price@1.50",
+        at_flood: "a@".repeat(2_000),
       },
     };
     const m3 = discordAdapter.map(emailUidEvent, {
-      config: discordConfig.parse({ includeProperties: ["owner@example.com", "long_safe"] }),
+      config: discordConfig.parse({ includeProperties: ["owner@example.com", "long_safe", "price_note", "at_flood"] }),
       testMode: false,
       now: NOW,
     });
@@ -173,7 +175,39 @@ describe("discord incoming webhook destination", () => {
     assert.equal(serialized3.includes("team@example.com"), false);
     assert.equal(serialized3.includes("bob@example.com"), false);
     assert.equal(serialized3.includes("owner@example.com"), false);
+    assert.equal(serialized3.includes("at_flood"), false);
     assert.ok(serialized3.includes("long_safe"));
+    assert.ok(serialized3.includes("price@1.50"));
+
+    // Internationalized domains and accented/apostrophe local parts must be filtered in both user_id and allowlisted properties when includeUserEmail is false.
+    const intlAddresses = [
+      "josé@example.com",
+      "jose\u0301@example.com",
+      "o'connor'@example.com",
+      "alice@bücher.de",
+      "alice@παράδειγμα.δοκιμή",
+      "alice@例え.xn--p1ai",
+      "ALICE@EXAMPLE.XN--P1AI",
+    ];
+    for (const addr of intlAddresses) {
+      const intlEvent = {
+        ...makeEvent({
+          identity: { instance_id: "iid_intl", user_id: addr },
+          traits: {},
+        }),
+        properties: { contact_note: `reach ${addr} here` },
+      };
+      const mappedIntl = discordAdapter.map(intlEvent, {
+        config: discordConfig.parse({ includeProperties: ["contact_note"] }),
+        testMode: false,
+        now: NOW,
+      });
+      assert.equal(mappedIntl.kind, "item");
+      assert.deepEqual(mappedIntl.matchInputs, [], `expected email-shaped user_id ${addr} omitted from matchInputs`);
+      const serializedIntl = JSON.stringify(mappedIntl.item);
+      assert.equal(serializedIntl.includes(addr), false, `expected ${addr} filtered from user_id and allowlisted properties`);
+      assert.equal(serializedIntl.includes("contact_note"), false, `expected contact_note carrying ${addr} filtered`);
+    }
     const m4 = discordAdapter.map(emailUidEvent, {
       config: discordConfig.parse({ includeUserEmail: true }),
       testMode: false,

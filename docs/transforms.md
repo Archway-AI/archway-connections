@@ -203,7 +203,7 @@ The output is refused (`wasm_invalid_output`) when it is not valid UTF-8 or JSON
 ### Performance and `eventFilter` best practices
 
 - Always pair Tier 2 `wasm` transforms with a destination `eventFilter` (`include`, `exclude`, or `when`) and/or per-step `when` predicates so high-volume events (such as `page_view`) are filtered out at routing time before queueing or invoking a WASM worker thread.
-- When every op in `config.transform` carries a `when` filter and none match the gated event, `router.ts` proves the transform is a no-op and evaluates `adapter.route`/`map` immediately instead of deferring unmappable events to the worker.
+- When every op in `config.transform` carries a `when` filter proven false using only consent-invariant envelope fields (`event_name`, `type`, `source`, `environment`, `event_id`, `tenant_id`, `occurred_at`), `router.ts` proves the transform cannot run even after consent re-gating and evaluates `adapter.route`/`map` immediately instead of deferring unmappable events to the worker. Predicates referencing fields that re-gating or a covering withdrawal can change (such as `consent.scope`, `traits.*`, `context.*`, or `properties.*`) are conservatively deferred to the worker.
 
 Error codes: `wasm_input_too_large`, `wasm_timeout`, `wasm_trap` (the module trapped), `wasm_crashed` (the worker died, for example out of memory), `wasm_abi_violation` (bad pointer, bad return type), `wasm_invalid_output`. Each one makes the pipeline return `{ kind: "error", code, message, step }`, and the event is not delivered to that destination.
 

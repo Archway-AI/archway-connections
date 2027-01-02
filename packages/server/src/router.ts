@@ -7,7 +7,7 @@
 import { allowsIntegration, applyConsentGate, effectiveScope, personKeys, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { evaluateFilter, parseTransformSpec, runTransformPipeline } from "@archwayai/connections-sdk";
-import type { CompiledTransformPipeline, TransformErrorCode, TransformSpec, TransformStepTrace } from "@archwayai/connections-sdk";
+import type { CompiledTransformPipeline, FilterNode, TransformErrorCode, TransformSpec, TransformStepTrace } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
@@ -84,15 +84,52 @@ function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestCon
   return parsed.success ? { ok: true, data: parsed.data, transformSpec } : { ok: false, reason: "invalid destination config" };
 }
 
+/** Envelope fields that consent gating and covering withdrawals can never alter. */
+const REGATE_INVARIANT_FILTER_PATHS: ReadonlySet<string> = new Set([
+  "event_name",
+  "type",
+  "source",
+  "environment",
+  "event_id",
+  "tenant_id",
+  "occurred_at",
+]);
+
+function isRegateInvariantFilter(node: FilterNode): boolean {
+  switch (node.op) {
+    case "and":
+    case "or":
+      return node.children.every(isRegateInvariantFilter);
+    case "not":
+      return isRegateInvariantFilter(node.child);
+    default:
+      return REGATE_INVARIANT_FILTER_PATHS.has(node.path);
+  }
+}
+
+function isGuaranteedFalseUnderRegate(node: FilterNode, gated: ArchwayEvent): boolean {
+  switch (node.op) {
+    case "and":
+      return node.children.some((child) => isGuaranteedFalseUnderRegate(child, gated));
+    case "or":
+      return node.children.every((child) => isGuaranteedFalseUnderRegate(child, gated));
+    case "not":
+      return isRegateInvariantFilter(node.child) && !evaluateFilter(node, gated);
+    default:
+      return REGATE_INVARIANT_FILTER_PATHS.has(node.path) && !evaluateFilter(node, gated);
+  }
+}
+
 /**
- * Returns false when every op in `spec` carries a `when` filter and none match the gated event.
- * Because no earlier op runs, the event is guaranteed unchanged, so routing can evaluate `adapter.route`/`map`
- * immediately instead of queueing unmappable events or fanning out to worker/WASM execution.
+ * Returns false when every op in `spec` carries a `when` filter proven false using only fields
+ * that consent re-gating and covering withdrawals cannot change (e.g. `event_name`, `type`, `source`).
+ * Because no step can run even after re-gating, routing can evaluate `adapter.route`/`map` immediately
+ * instead of queueing unmappable events or fanning out to worker/WASM execution.
  */
 function transformMayMutate(spec: TransformSpec, gated: ArchwayEvent): boolean {
   for (const op of spec.ops) {
     if (!("when" in op) || !op.when) return true;
-    if (evaluateFilter(op.when, gated)) return true;
+    if (!isGuaranteedFalseUnderRegate(op.when, gated)) return true;
   }
   return false;
 }
@@ -105,7 +142,7 @@ export type DestinationTransformOutcome =
 
 const CONSENT_SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 
-/** Lowers an event's delivery-only consent block so downstream adapters (webhooks, GA4) never see stale marketing grants after a withdrawal. */
+/** Lowers an event's delivery-only consent block so downstream adapters (webhooks, GA4) never see stale marketing grants after a withdrawal or GPC signal. */
 export function capConsentForDelivery(consent: ArchwayEvent["consent"], scope: ConsentScope): ArchwayEvent["consent"] {
   if (scope === "marketing") return consent;
   if (scope === "analytics") {
@@ -119,25 +156,32 @@ export function capConsentForDelivery(consent: ArchwayEvent["consent"], scope: C
     };
   }
   const purpose = scope === "denied" ? "denied" : "unknown";
+  const adPurpose = scope === "denied" || consent.gpc ? "denied" : "unknown";
   return {
     ...consent,
     scope,
     analytics_storage: consent.analytics_storage === "denied" ? "denied" : purpose,
-    ad_storage: consent.ad_storage === "denied" ? "denied" : purpose,
-    ad_user_data: consent.ad_user_data === "denied" ? "denied" : purpose,
-    ad_personalization: consent.ad_personalization === "denied" ? "denied" : purpose,
+    ad_storage: consent.ad_storage === "denied" ? "denied" : adPurpose,
+    ad_user_data: consent.ad_user_data === "denied" ? "denied" : adPurpose,
+    ad_personalization: consent.ad_personalization === "denied" ? "denied" : adPurpose,
   };
 }
 
-/** Resolves the strictest effective consent scope and whether a covering withdrawal caps ad purposes. */
+/** Resolves the strictest effective consent scope across stated consent, GPC, and any covering withdrawal. */
 export function effectiveDeliveryScope(consent: ArchwayEvent["consent"], withdrawn?: ConsentScope | null): ConsentScope {
   const stated = effectiveScope(consent);
   return withdrawn && CONSENT_SCOPE_RANK[withdrawn] < CONSENT_SCOPE_RANK[stated] ? withdrawn : stated;
 }
 
-/** True when a covering withdrawal lowers or caps the delivery consent block below marketing. */
-export function isDeliveryConsentCapped(scope: ConsentScope, withdrawn?: ConsentScope | null): boolean {
-  return Boolean(withdrawn && scope !== "marketing" && CONSENT_SCOPE_RANK[withdrawn] <= CONSENT_SCOPE_RANK[scope]);
+/** True when a covering withdrawal or Global Privacy Control caps the delivery consent block below marketing. */
+export function isDeliveryConsentCapped(
+  consent: ArchwayEvent["consent"],
+  scope: ConsentScope,
+  withdrawn?: ConsentScope | null,
+): boolean {
+  if (scope === "marketing") return false;
+  if (consent.gpc) return true;
+  return Boolean(withdrawn && CONSENT_SCOPE_RANK[withdrawn] <= CONSENT_SCOPE_RANK[scope]);
 }
 
 /**
@@ -152,7 +196,7 @@ export async function applyDestinationTransform(
   withdrawn?: ConsentScope | null,
 ): Promise<DestinationTransformOutcome> {
   const scope = effectiveDeliveryScope(rawEvent.consent, withdrawn);
-  const deliveryInput: ArchwayEvent = isDeliveryConsentCapped(scope, withdrawn)
+  const deliveryInput: ArchwayEvent = isDeliveryConsentCapped(rawEvent.consent, scope, withdrawn)
     ? { ...rawEvent, consent: capConsentForDelivery(rawEvent.consent, scope) }
     : rawEvent;
   const gated = applyConsentGate(deliveryInput, scope);
@@ -201,10 +245,13 @@ function decideWithGated(
   if (parsed.transformSpec && transformMayMutate(parsed.transformSpec, gated)) {
     return { kind: "pending", matchInputs: [], vendorEventName: gated.event_name };
   }
+  const routeInput = isDeliveryConsentCapped(gated.consent, scope)
+    ? { ...gated, consent: capConsentForDelivery(gated.consent, scope) }
+    : gated;
   const checked = adapter.route
-    ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
-    : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
-  if (checked.kind === "skip") return { kind: "skipped", reason: scrubDeliveryReason(checked.reason, gated) };
+    ? adapter.route(routeInput, { config: parsed.data, testMode: dest.testMode, now })
+    : adapter.map(routeInput, { config: parsed.data, testMode: dest.testMode, now });
+  if (checked.kind === "skip") return { kind: "skipped", reason: scrubDeliveryReason(checked.reason, routeInput) };
   return { kind: "pending", matchInputs: checked.matchInputs, vendorEventName: checked.vendorEventName };
 }
 

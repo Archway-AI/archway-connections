@@ -183,17 +183,39 @@ function isEmailPropertyKey(rawKey: string): boolean {
   return normalized.split("_").some((part) => part === "email" || part === "emails");
 }
 
-const EMAIL_LOCAL_LAST_CHAR_RE = /^[A-Za-z0-9._%+-]$/;
-const EMAIL_DOMAIN_HEAD_RE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,63}(?:$|[^A-Za-z0-9-])/;
+const EMAIL_LOCAL_END_RE = /[\p{L}\p{N}\p{M}._%+'!#$&*/=?^`{|}~"-]$/u;
+const EMAIL_DOMAIN_RUN_RE = /^[\p{L}\p{N}\p{M}.\u3002\uff0e\uff61-]+/u;
+const EMAIL_LABEL_RE = /^[\p{L}\p{N}\p{M}-]{1,63}$/u;
+const EMAIL_TLD_RE = /^(?:[\p{L}\p{M}]{2,63}|[xX][nN]--[A-Za-z0-9-]{2,59})$/u;
+const MAX_EMAIL_SCAN_PARTS = 128;
+
+function startsWithEmailDomain(afterAt: string): boolean {
+  const match = EMAIL_DOMAIN_RUN_RE.exec(afterAt.slice(0, 255));
+  if (!match) return false;
+  const normalized = match[0].replace(/[\u3002\uff0e\uff61]/g, ".");
+  const domain = normalized.split("..", 1)[0]!.replace(/\.+$/, "");
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!EMAIL_LABEL_RE.test(label) || label.startsWith("-") || label.endsWith("-")) return false;
+  }
+  return EMAIL_TLD_RE.test(labels[labels.length - 1]!);
+}
 
 function containsEmailAddress(value: string): boolean {
   if (!value.includes("@")) return false;
-  const parts = value.split("@");
-  for (let i = 0; i < parts.length - 1; i++) {
-    const prev = parts[i]!;
-    if (prev.length > 0 && EMAIL_LOCAL_LAST_CHAR_RE.test(prev.slice(-1)) && EMAIL_DOMAIN_HEAD_RE.test(parts[i + 1]!.slice(0, 255))) {
-      return true;
+  let idx = value.indexOf("@");
+  let scanned = 0;
+  while (idx !== -1) {
+    scanned++;
+    if (scanned > MAX_EMAIL_SCAN_PARTS) return true;
+    if (idx > 0) {
+      const localTail = value.slice(Math.max(0, idx - 4), idx);
+      if (EMAIL_LOCAL_END_RE.test(localTail) && startsWithEmailDomain(value.slice(idx + 1, idx + 256))) {
+        return true;
+      }
     }
+    idx = value.indexOf("@", idx + 1);
   }
   return false;
 }
