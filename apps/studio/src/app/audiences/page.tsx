@@ -354,7 +354,7 @@ function WorkspaceAudiences() {
         <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs}
           groups={{ ...groups, available: !!data && !loading && !error, page: catalog.audiences,
             loadMore: data?.audiences_next_cursor ? () => void more("audiences") : undefined }}
-          onRefreshGroups={() => void loadAudiences()} onOpenGroups={() => setActiveTab("audiences")} />
+          {...(error ? { onRetryGroups: () => void loadAudiences() } : {})} onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
     </Tabs>
   );

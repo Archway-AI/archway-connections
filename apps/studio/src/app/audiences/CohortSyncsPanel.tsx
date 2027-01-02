@@ -94,9 +94,9 @@ export function useCohortSyncs() {
   return { data, error, loading, load };
 }
 
-export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsState }: {
+export function CohortSyncsPanel({ groups, onRetryGroups, onOpenGroups, syncsState }: {
   readonly groups: SyncGroups;
-  readonly onRefreshGroups?: () => void;
+  readonly onRetryGroups?: () => void;
   readonly onOpenGroups: () => void;
   readonly syncsState: ReturnType<typeof useCohortSyncs>;
 }) {
@@ -111,11 +111,11 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
 
   const refresh = () => {
     void load();
-    onRefreshGroups?.();
+    onRetryGroups?.();
   };
 
   const audienceName = (id: string): string =>
-    groups.names.get(id) ?? (groups.loadMore ? "Group not loaded" : "Group unavailable");
+    groups.names.get(id) ?? (!groups.available || groups.loadMore ? "Group not loaded" : "Group unavailable");
 
   const start = (id: string) => {
     if (busy.current.has(id)) return false;

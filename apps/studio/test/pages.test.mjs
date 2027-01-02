@@ -815,6 +815,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   const runs = [];
   const writes = [];
   let catalogReads = 0;
+  let outbox = null;
   await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
     canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
   } }));
@@ -836,7 +837,7 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
     ? { status: 503, json: { error: "unavailable" } }
     : { json: { audiences: [group(401), { ...group(402), name_conflict_off_page: true }] } }));
   await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
-    cdpDisabled: false, syncs: created ? [created, sync] : [sync], outbox: null,
+    cdpDisabled: false, syncs: created ? [created, sync] : [sync], outbox,
   } }));
   await p.route("**/api/studio/audience-syncs", route => {
     const { audience_id, name, enabled, schedule_minutes } = route.request().postDataJSON();
@@ -888,6 +889,19 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await p.getByRole("tab", { name: /^Journeys/ }).click();
   await p.getByRole("tabpanel").waitFor();
   assert.equal(await p.getByText("Sends waiting", { exact: true }).count(), 0);
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  outbox = { rows: [], counts: { pending: 733, leased: 0, delivered: 0, dead_letter: 0 } };
+  await button(p, "More").click();
+  const manual = p.waitForResponse(response => response.url().endsWith("/audience-syncs?view=syncs"));
+  await button(p, "Refresh").click();
+  await manual;
+  await p.locator('button:not(:disabled)').filter({ hasText: /^New sync$/ }).waitFor();
+  assert.equal(catalogReads, 1);
+  await visible(p, "Group 401");
+  await p.getByRole("tab", { name: /^Journeys/ }).click();
+  await visible(p, "Sends waiting");
+  await visible(p, "733");
+  assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
   assert.equal(catalogReads, 1);
   assert.equal(attempts, 2);
 });
