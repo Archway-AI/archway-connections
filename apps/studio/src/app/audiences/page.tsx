@@ -53,14 +53,19 @@ function WorkspaceAudiences() {
   const keyboardPage = useRef<{
     section: "audiences" | "lists"; tab: string; button: HTMLElement; target: () => HTMLElement | null | undefined;
   } | null>(null);
-  const { reload: loadAudiences, more, cancel } = useMemo(
+  const { reload: loadCatalog, more, cancel } = useMemo(
     () => createAudienceCatalog(fetchJson, setCatalog), [fetchJson],
   );
 
   useEffect(() => {
-    void loadAudiences();
+    void loadCatalog();
     return cancel;
-  }, [loadAudiences, cancel]);
+  }, [loadCatalog, cancel]);
+
+  function refresh() {
+    void loadCatalog();
+    void syncs.load();
+  }
 
   // Focus the first appended row, or the rule that replaced an inline list button.
   useEffect(() => {
@@ -119,7 +124,7 @@ function WorkspaceAudiences() {
     );
   }
 
-  const outbox = syncs.error ? null : syncs.data ? syncs.data.outbox : data?.cohort_outbox;
+  const outbox = syncs.loading || syncs.error ? null : syncs.data?.outbox;
   const lists = data?.lists ?? [];
   const groupNames = groups.names;
   const listNames = catalogLabels(lists, list => list.list_id);
@@ -189,10 +194,7 @@ function WorkspaceAudiences() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       {activeTab !== "lists" && activeTab !== "outbox" && !(activeTab === "journeys" && data?.journeysUnavailable) && (
-        <PageActions><MoreActions onRefresh={() => {
-          void loadAudiences();
-          if (activeTab === "journeys") void syncs.load();
-        }} refreshing={loading} /></PageActions>
+        <PageActions><MoreActions onRefresh={refresh} refreshing={loading || syncs.loading} /></PageActions>
       )}
       <TabsList variant="page">
         <TabsTrigger value="audiences" count={data?.audiences_next_cursor ? `${data.audiences.length}+` : data?.audiences.length}>Groups</TabsTrigger>
@@ -220,8 +222,8 @@ function WorkspaceAudiences() {
       {editing && access.canWrite && editing.group.workspaceId === activeWorkspaceId && editing.epoch === getOidcSessionEpoch() && (
         <GroupEditDialog original={editing.group} label={editing.label}
           onClose={() => setEditing(null)}
-          onReload={() => { setEditing(null); void loadAudiences(); }}
-          onSaved={() => { setEditing(null); setSaved(true); void loadAudiences(); }} />
+          onReload={() => { setEditing(null); refresh(); }}
+          onSaved={() => { setEditing(null); setSaved(true); refresh(); }} />
       )}
       <TabsContent value="audiences" className="m-0 [--aui-table-actions-width:11rem] md:[&_tbody_tr]:h-[60px]">
         <DataTable<AudienceRecord>
@@ -230,7 +232,7 @@ function WorkspaceAudiences() {
           state={state}
           loadingRows={4}
           message={error ?? undefined}
-          onRetry={loadAudiences}
+          onRetry={refresh}
           rowId={(group) => group.audience_id}
           columns={[
             { id: "name", label: "Group", width: "32%", phone: "primary", cell: (group) => (
@@ -274,7 +276,7 @@ function WorkspaceAudiences() {
           state={data?.listsUnavailable ? (loading ? "loading" : "failed") : state}
           loadingRows={3}
           message={data?.listsUnavailable ? "Could not load lists. Try again." : error ?? undefined}
-          onRetry={loadAudiences}
+          onRetry={refresh}
           rowId={(list) => list.list_id}
           columns={[
             { id: "name", label: "List", phone: "primary", cell: (list) => (
@@ -296,7 +298,7 @@ function WorkspaceAudiences() {
             icon={<TriangleAlert aria-hidden="true" />}
             title="Could not load journeys"
             description={data.listsUnavailable ? "Groups are available." : "Groups and lists are available."}
-            {...(!loading ? { primaryLabel: "Try again", onPrimary: () => void loadAudiences() } : {})}
+            {...(!loading ? { primaryLabel: "Try again", onPrimary: refresh } : {})}
             secondaryLabel="Open groups"
             onSecondary={() => setActiveTab("audiences")}
           />
@@ -307,7 +309,7 @@ function WorkspaceAudiences() {
             state={state}
             loadingRows={3}
             message={error ?? undefined}
-            onRetry={loadAudiences}
+            onRetry={refresh}
             rowId={(journey) => journey.journey_id}
             columns={[
               { id: "journey", label: "Journey", phone: "primary", cell: (journey) => journey.name },
@@ -354,7 +356,7 @@ function WorkspaceAudiences() {
         <CohortSyncsPanel key={`${activeWorkspaceId}:${getOidcSessionEpoch()}`} syncsState={syncs}
           groups={{ ...groups, available: !!data && !loading && !error, page: catalog.audiences,
             loadMore: data?.audiences_next_cursor ? () => void more("audiences") : undefined }}
-          {...(error ? { onRetryGroups: () => void loadAudiences() } : {})} onOpenGroups={() => setActiveTab("audiences")} />
+          {...(error ? { onRetryGroups: loadCatalog } : {})} onOpenGroups={() => setActiveTab("audiences")} />
       </TabsContent>
     </Tabs>
   );

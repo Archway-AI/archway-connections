@@ -603,13 +603,27 @@ test("Catalog keyboard paging keeps focus when the last page adds no rows", asyn
   assert.equal(await lists.count(), 0);
 });
 
-test("A partial Groups response retains groups when Journeys is unavailable", async () => {
+test("A partial Groups response retains groups when Journeys is unavailable", async (t) => {
   const p = await open(browser);
+  const totals = Promise.withResolvers();
+  t.after(() => {
+    totals.resolve();
+    return p.close();
+  });
   const group = {
     audience_id: "group-1", name: "Returning shoppers", portability_tier: "standard",
     holdout_pct: 0, holdout_salt: null, graph_usable: true, created_at: now, updated_at: now,
   };
   let journeysUnavailable = true;
+  let syncReads = 0;
+  await p.route("**/api/studio/audience-syncs?view=syncs", async route => {
+    const retry = ++syncReads > 1;
+    if (retry) await totals.promise;
+    await route.fulfill({ json: {
+      cdpDisabled: false, syncs: [],
+      outbox: { rows: [], counts: { pending: retry ? 733 : 177, leased: 0, delivered: 0, dead_letter: 0 } },
+    } });
+  });
   await p.route("**/api/studio/audiences", (route) => route.fulfill({
     json: { audiences: [group], lists: [], journeys: [], journeysUnavailable, cohort_outbox: null },
   }));
@@ -621,9 +635,13 @@ test("A partial Groups response retains groups when Journeys is unavailable", as
   await visible(p, group.name);
   await p.getByRole("tab", { name: "Journeys" }).click();
   journeysUnavailable = false;
+  assert.equal(syncReads, 1);
   await button(p, "Try again").click();
   await visible(p, "No journeys yet");
-  await p.close();
+  assert.equal(await p.getByText("177", { exact: true }).count(), 0);
+  totals.resolve();
+  await visible(p, "733");
+  assert.equal(syncReads, 2);
 });
 
 test("Settings splits its sections and keeps an export selectable when copy fails", async () => {
