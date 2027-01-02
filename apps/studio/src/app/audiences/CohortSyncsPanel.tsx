@@ -94,9 +94,8 @@ export function useCohortSyncs() {
   return { data, error, loading, load };
 }
 
-export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsState }: {
+export function CohortSyncsPanel({ groups, onOpenGroups, syncsState }: {
   readonly groups: SyncGroups;
-  readonly onRefreshGroups: () => void;
   readonly onOpenGroups: () => void;
   readonly syncsState: ReturnType<typeof useCohortSyncs>;
 }) {
@@ -111,14 +110,14 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
 
   const refresh = () => {
     void load();
-    onRefreshGroups();
+    groups.refresh();
   };
 
-  const ready = groups.available && !!data && !loading && !error;
+  const ready = groups.status === "ready" && !!data && !loading && !error;
   const canDeliver = (sync: CohortSyncRecord) =>
     ready && groups.names.has(sync.audience_id) && !groups.blocked.has(sync.audience_id);
   const audienceName = (id: string): string => {
-    if (!groups.available) return "Group not loaded";
+    if (groups.status !== "ready") return "Group not loaded";
     return groups.names.get(id) ?? (groups.loadMore ? "Group not loaded" : "Group unavailable");
   };
 
@@ -168,9 +167,11 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
 
   const syncs = data?.syncs ?? [];
 
-  const noGroups = groups.available && groups.names.size === 0;
+  const showDetails = Object.values(rowErrors).some(Boolean) ||
+    (groups.status === "ready" && syncs.some(sync => groups.blocked.has(sync.audience_id)));
+  const noGroups = groups.status === "ready" && groups.names.size === 0;
   return (
-    <div className={`grid min-w-0 gap-4 ${Object.values(rowErrors).some(Boolean) ? "md:[--aui-table-actions-width:22%]" : ""}`}>
+    <div className={`grid min-w-0 gap-4 ${showDetails ? "md:[--aui-table-actions-width:22%]" : ""}`}>
       <PageActions>
         {(!noGroups || syncs.length > 0) && <MoreActions actions={dialog?.kind === "run" ? [{ label: "Close run summary", disabled: false, onSelect: () => setDialog(null) }] : []} onRefresh={refresh} refreshing={loading} />}
         <WriteButton canWrite={access.canWrite} variant={noGroups ? "secondary" : "primary"} size="sm" disabled={!ready || noGroups}
@@ -228,7 +229,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
           ]}
           rowActions={(sync) => {
             const pending = busyIds.has(sync.sync_id);
-            const reason = groups.available && groups.blocked.get(sync.audience_id);
+            const reason = groups.status === "ready" && groups.blocked.get(sync.audience_id);
             return (
               <div className="grid w-full gap-2 sm:justify-items-end">
                 {reason && <p className="text-sm text-ds-muted whitespace-normal">

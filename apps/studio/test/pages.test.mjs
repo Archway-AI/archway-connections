@@ -1023,6 +1023,81 @@ test("A background sync refresh cannot submit a renamed group hidden by the curr
   assert.deepEqual(writes, []);
 });
 
+test("A sync draft survives failed refreshes and rechecks the selected revision on retry", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  let resumed = false;
+  let reads = 0;
+  let writes = 0;
+  const group = {
+    audience_id: "00000000-0000-4000-8000-000000000001", name: "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  };
+  const sync = { sync_id: "weekly", audience_id: group.audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: [group], lists: [], journeys: [], cohort_outbox: null, audiences_next_cursor: "next",
+  } }));
+  await p.route("**/api/studio/audiences?audiences_cursor=next", route => {
+    reads++;
+    if (reads === 2 || reads === 3) return route.fulfill({ status: 503, json: { error: "unavailable" } });
+    return route.fulfill({ json: { audiences: [{ ...group, name: "East coast",
+      audience_id: "00000000-0000-4000-8000-000000000002", revision: (resumed ? "b" : "a").repeat(64) }] } });
+  });
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...sync, enabled: resumed }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await pending.promise;
+    resumed = true;
+    await route.fulfill({ json: { ...sync, enabled: true } });
+  });
+  await p.route("**/api/studio/audience-syncs", route => {
+    writes++;
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  const submit = button(dialog, "Create sync");
+  await dialog.locator("#sync-name").fill("Daily");
+  await button(dialog, "Load more groups").click();
+  await picker.selectOption({ label: "East coast" });
+  await dialog.locator("#sync-destination").selectOption("signed_webhook");
+  await dialog.locator("#sync-schedule").fill("1440");
+  pending.resolve();
+  const retry = button(dialog, "Retry refresh");
+  await retry.waitFor({ timeout: 5000 });
+  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await picker.isDisabled(), true);
+  const failedRefresh = p.waitForResponse(response => response.url().endsWith("audiences_cursor=next"));
+  await retry.press("Enter");
+  assert.equal((await failedRefresh).status(), 503);
+  await dialog.getByText("Could not refresh groups.", { exact: true }).waitFor();
+  assert.equal(reads, 3);
+  assert.equal(await submit.isDisabled(), true);
+  await retry.press("Enter");
+  await picker.and(p.locator(":focus")).waitFor();
+  assert.equal(reads, 4);
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await dialog.locator("#sync-name").inputValue(), "Daily");
+  assert.equal(await dialog.locator("#sync-destination").inputValue(), "signed_webhook");
+  assert.equal(await dialog.locator("#sync-schedule").inputValue(), "1440");
+  await picker.selectOption({ label: "East coast" });
+  assert.equal(await submit.isEnabled(), true);
+  assert.equal(writes, 0);
+});
+
 test("A workspace without a group cannot open the new sync form", async () => {
   const p = await open(browser);
   await p.route("**/api/studio/audiences", (route) => route.fulfill({ json: {

@@ -24,7 +24,8 @@ const DEFAULT_SCHEDULE_MINUTES = 60;
 const GROUPS = ["Ads", "CRM", "Email", "Webhook"] as const;
 
 export type SyncGroups = ReturnType<typeof syncGroupChoices> & {
-  readonly available: boolean;
+  readonly status: "ready" | "loading" | "failed";
+  readonly refresh: () => void;
   readonly page: "idle" | "loading" | "failed";
   readonly loadMore: (() => void) | undefined;
 };
@@ -34,33 +35,37 @@ export function GroupPages({ groups, needed, picker = false }: {
 }) {
   const keyboard = useRef<HTMLButtonElement | null>(null);
   const status = useRef<HTMLSpanElement>(null);
-  const busy = groups.page === "loading";
-  const failed = groups.page === "failed";
-  const show = needed && !!groups.loadMore;
+  const refreshing = groups.status !== "ready";
+  const state = refreshing ? groups.status : groups.page;
+  const busy = state === "loading";
+  const failed = state === "failed";
+  const show = refreshing ? picker : needed && !!groups.loadMore;
   useLayoutEffect(() => {
     const button = keyboard.current;
     if (!button || busy) return;
     keyboard.current = null;
-    if (failed || !groups.available) return;
+    if (failed || refreshing) return;
     if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) {
       if (picker) document.getElementById("sync-audience")?.focus();
       else if (!button.isConnected) status.current?.focus();
     }
-  }, [busy, failed, groups, picker]);
+  }, [busy, failed, refreshing, picker]);
   return (
     <div className={show ? "flex flex-wrap items-center gap-2 text-sm" : "sr-only focus-within:not-sr-only"}>
       <span role="status" ref={status} tabIndex={-1} className="text-ds-muted">
-        {groups.available && `${formatCount(groups.names.size)} ${groups.names.size === 1 ? "group" : "groups"} loaded`}
+        {!refreshing && `${formatCount(groups.names.size)} ${groups.names.size === 1 ? "group" : "groups"} loaded`}
       </span>
       {show && <>
-        <ErrorAlert message={failed ? "Could not load more groups." : null} />
+        {failed && <ErrorAlert message={refreshing ? "Could not refresh groups." : "Could not load more groups."} />}
         <Button type="button" variant="secondary" size="sm" aria-busy={busy} aria-disabled={busy}
-          disabled={!groups.available} onClick={event => {
+          onClick={event => {
             if (busy) return;
             keyboard.current = event.detail === 0 ? event.currentTarget : null;
-            groups.loadMore?.();
+            if (refreshing) groups.refresh();
+            else groups.loadMore?.();
           }}>
-          {busy ? "Loading more groups…" : failed ? "Try again" : "Load more groups"}
+          {refreshing ? (busy ? "Refreshing groups…" : "Retry refresh")
+            : busy ? "Loading more groups…" : failed ? "Try again" : "Load more groups"}
         </Button>
       </>}
     </div>
@@ -97,11 +102,11 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
   const query = groupQuery.trim().toLowerCase();
   const choices = useMemo(() => Array.from(groups.names).filter(([, label]) =>
     label.toLowerCase().includes(query)), [groups.names, query]);
+  const changed = !!selection && (selection.label !== audienceName || selection.revision !== groups.revisions.get(audienceId));
   const invalidGroup = !edit && !!selection && (
-    !audienceName || selection.label !== audienceName || selection.revision !== groups.revisions.get(audienceId)
-    || groups.blocked.has(audienceId) || !audienceName.toLowerCase().includes(query)
+    changed || !audienceName || groups.blocked.has(audienceId) || !audienceName.toLowerCase().includes(query)
   );
-  const blocked = !edit && (!groups.available || groups.page === "loading" || invalidGroup);
+  const blocked = !edit && (groups.status !== "ready" || groups.page === "loading" || invalidGroup);
 
   const submit = async () => {
     if (blocked) return;
@@ -224,16 +229,20 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
         {edit ? (
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-2 text-[13px]">
             <dt className="pl-4 text-ds-muted">Group</dt><dd className="min-w-0 break-words text-right">
-              {audienceName ?? (groups.loadMore ? "Group not loaded" : "Group unavailable")}
+              {groups.status !== "ready" ? "Group not loaded" : audienceName ?? (groups.loadMore ? "Group not loaded" : "Group unavailable")}
               <GroupPages groups={groups} needed={!audienceName} />
             </dd>
             <dt className="pl-4 text-ds-muted">Destination</dt><dd className="text-right">{serviceName(destinationType)}</dd>
           </dl>
         ) : (
           <div className="grid gap-3">
-            <Field label="Group" htmlFor="sync-audience" error={invalidGroup ? "Choose another group. This one is no longer available for syncing." : issues["audience_id"]}>
+            <Field label="Group" htmlFor="sync-audience" error={invalidGroup
+              ? changed && audienceName && !groups.blocked.has(audienceId)
+                ? "This group changed. Check the new details and select it again."
+                : "Choose another group. This one is no longer available for syncing."
+              : issues["audience_id"]}>
               {(groups.names.size > 20 || groups.loadMore || groupQuery) && (
-                <Input type="search" aria-label="Search loaded groups" placeholder="Search loaded groups"
+                <Input type="search" disabled={groups.status !== "ready"} aria-label="Search loaded groups" placeholder="Search loaded groups"
                   value={groupQuery}
                   onChange={event => {
                     const value = event.target.value;
@@ -249,6 +258,7 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
               )}
               <NativeSelect
                 id="sync-audience"
+                disabled={groups.status !== "ready"}
                 value={invalidGroup ? "" : audienceId}
                 onChange={e => {
                   const id = e.target.value;
