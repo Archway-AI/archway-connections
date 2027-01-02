@@ -11,14 +11,16 @@ import { z } from "zod";
 import { currentRlsScope, rlsScopeSql, runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
+import { errorFacts } from "../safe-error.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
 import {
   destinationTypes, emailOnlyDestinations, klaviyoProfileId, readKlaviyoList, sendCohortBatch, validateCohortDestination, validCohortMember,
 } from "./cohort-adapters.ts";
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
+import { MAX_SYNC_BATCHES, runCohortBatch, type ScheduledSync } from "./cohort-schedule.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
-import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { loadDataGraph, loadDataGraphBundles, loadDataGraphSnapshot, materializerLockKey, readDataGraphBundle } from "./data-graph.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 
 type Client = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
@@ -283,7 +285,7 @@ const published = (workspace: string) =>
 // The transaction holds the sync lock through one bounded request. Revocation
 // either wins before the claim or follows this send with an ordered removal.
 // A crash rolls the lease back and replays with the same idempotency key.
-async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: boolean) {
+async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: boolean, urgentOnly: boolean) {
   const ws = sync.workspace_id;
   const now = nowOf(deps).toISOString();
   const { graph } = await loadDataGraphSnapshot(client, ws);
@@ -308,17 +310,22 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
         AND (o.action='remove' OR ($4 AND ${published('$1')}))
+        -- Keep the same eligible batch for the first send and every retry.
+        -- Urgency decides which batch can start, not which members it contains.
         AND ($5 OR o.priority='urgent' OR o.attempts>0)
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
             AND prev.generation<o.generation AND prev.status IN ('pending','leased'))
       ORDER BY priority DESC, next_attempt_at, generation, id LIMIT 100 FOR UPDATE SKIP LOCKED
-    ), first_due AS (SELECT action,generation,attempts FROM due ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1)
+    ), first_due AS (
+      SELECT action,generation,attempts FROM due WHERE NOT $6 OR priority='urgent'
+      ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1
+    )
     UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
     FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
     RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts,
       o.payload_json @> '{"tiktok_email_accepted":true}'::jsonb AS tiktok_email_accepted`,
-    [ws, sync.id, now, sync.enabled, regularDue],
+    [ws, sync.id, now, sync.enabled, regularDue, urgentOnly],
   );
   if (!rows.length) return null;
   rows.sort((a, b) => a.id.localeCompare(b.id));
@@ -389,9 +396,15 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
 }
 
 export async function runCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" = "manual") {
+  const result = await drainCohortSync(deps, ws, id, trigger, MAX_SYNC_BATCHES);
+  return result?.counts ?? null;
+}
+
+async function drainCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" | "urgent", budget: number) {
   return runWithWorkspaceScope(ws, async () => {
     // A due run can span multiple transactions. An urgent-only wake-up never
     // advances the regular schedule or sends newly queued normal work early.
+    const urgentOnly = trigger === "urgent";
     let regularDue: boolean | undefined;
     const counts = { delivered: 0, pending: 0, dead_letter: 0 };
     const scopeSql = rlsScopeSql({ kind: "workspace", workspaceId: ws });
@@ -399,7 +412,8 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
     let inTx = false;
     let broken = false;
     try {
-      for (let batch = 0; batch < 20; batch++) {
+      let remaining = budget;
+      while (remaining > 0) {
         await client.query(`BEGIN; ${scopeSql}`);
         inTx = true;
         const result = await client.query<Sync>(
@@ -413,22 +427,23 @@ export async function runCohortSync(deps: Deps, ws: string, id: string, trigger:
           const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
           await client.query("ROLLBACK");
           inTx = false;
-          return found.rowCount ? counts : null;
+          return found.rowCount ? { counts, remaining: 0, lockedBeforeStart: remaining === budget } : null;
         }
         const checkedAt = nowOf(deps);
         regularDue ??= trigger === "manual" || !sync.last_synced_at ||
           sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
-        const sent = await sendNext(client, deps, sync, regularDue);
-        if (regularDue) {
+        const sent = await sendNext(client, deps, sync, regularDue, urgentOnly);
+        if (regularDue && !urgentOnly) {
           await client.query(`UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2 AND ${published('$1')}`, [ws, id, checkedAt]);
         }
         await client.query("COMMIT");
         inTx = false;
         if (!sent) break;
+        remaining--;
         counts.delivered += sent.delivered;
         counts[sent.failureStatus] += sent.failures;
       }
-      return counts;
+      return { counts, remaining };
     } catch (error) {
       if (inTx) {
         try {
@@ -467,24 +482,34 @@ async function checkSyncPolicies(client: Client, now: string) {
     )`, [now]);
   const revoked: { workspace_id: string; id: string }[] = [];
   const invalidGraphs: string[] = [];
-  for (const [ws, syncs] of Map.groupBy(pending.rows, row => row.workspace_id)) {
-    // A legacy model can become invalid when a new release reserves its table.
-    // Hold this workspace without blocking withdrawals for healthy workspaces.
-    let graph: SchemaGraph;
-    try {
-      graph = (await loadDataGraphSnapshot(client, ws)).graph;
-    } catch (error) {
-      if (!(error instanceof AudienceCompileError)) throw error;
-      invalidGraphs.push(ws);
-      continue;
+  const placements = Map.groupBy(pending.rows, row => row.workspace_id);
+  const workspaces = [...placements.keys()];
+  const batchSize = 64;
+  for (let start = 0; start < workspaces.length; start += batchSize) {
+    const bundles = await loadDataGraphBundles(client, workspaces.slice(start, start + batchSize));
+    const graphs = new Map<string, SchemaGraph>();
+    for (const bundle of bundles) {
+      const ws = bundle.workspace_id;
+      try {
+        const { graph } = readDataGraphBundle(bundle);
+        if (placements.get(ws)!.some(sync => sync.has_members)) graphs.set(ws, graph);
+      } catch (error) {
+        if (!(error instanceof AudienceCompileError)) throw error;
+        invalidGraphs.push(ws);
+      }
     }
-    // A normal removal may already be queued for a later delivery window.
-    // With no remaining placement, a policy change has nothing to revoke.
-    const active = syncs.filter(sync => sync.has_members);
-    if (!active.length) continue;
-    const allowed = await activationPolicy(client, graph, ws, now);
-    for (const sync of active) {
-      if (!allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+    if (!graphs.size) continue;
+
+    const definitions = await client.query<SavedAudienceRow & { workspace_id: string }>(
+      "SELECT workspace_id, audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=ANY($1::uuid[]) AND graph_usable",
+      [[...graphs.keys()]],
+    );
+    const byWorkspace = Map.groupBy(definitions.rows, row => row.workspace_id);
+    for (const [ws, graph] of graphs) {
+      const allowed = permittedAudiences(byWorkspace.get(ws) ?? [], graph, ws, now);
+      for (const sync of placements.get(ws)!) {
+        if (sync.has_members && !allowed.has(sync.audience_id)) revoked.push({ workspace_id: ws, id: sync.id });
+      }
     }
   }
   return { revoked, invalidGraphs };
@@ -494,7 +519,7 @@ export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
   const due = await withScopedClient(deps.db, { kind: "system" }, async client => {
     const { revoked, invalidGraphs } = await checkSyncPolicies(client, now);
-    const { rows } = await client.query<{ workspace_id: string; id: string }>(`
+    const { rows } = await client.query<ScheduledSync>(`
       WITH candidates AS (
         SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
         JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
@@ -503,26 +528,45 @@ export async function runDueCohortSyncs(deps: Deps) {
           AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
             OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=$1)
         UNION ALL
-        SELECT workspace_id,id,'urgent',$1::timestamptz
+        SELECT workspace_id,id,'urgent',NULL::timestamptz
         FROM jsonb_to_recordset($3::jsonb) AS revoked(workspace_id uuid, id uuid)
         UNION ALL
         -- Look at live permission even on an idle sync. Router withdrawals and
         -- ledger decisions can become effective long after their original write.
-        SELECT s.workspace_id,s.id,'urgent',$1::timestamptz FROM cdp_audience_syncs s
+        SELECT s.workspace_id,s.id,'urgent',NULL::timestamptz FROM cdp_audience_syncs s
         WHERE EXISTS (${invalidMembers(scheduledMembers, scheduledCandidates)})
+      ), due AS (
+        SELECT workspace_id, id, max(priority) AS priority, bool_or(priority='normal') AS has_normal,
+          bool_or(priority='urgent' AND next_attempt_at IS NOT NULL) AS queued_withdrawal,
+          coalesce(min(next_attempt_at) FILTER (WHERE priority='urgent'), min(next_attempt_at), $1) AS due_at
+        FROM candidates WHERE workspace_id <> ALL($4::uuid[])
+        GROUP BY workspace_id, id
+      ), ranked AS (
+        -- A live consent check has no persisted due time. Reserve a turn
+        -- for each source so fresh queued work cannot crowd it out forever.
+        SELECT *, row_number() OVER (
+          PARTITION BY priority, queued_withdrawal ORDER BY due_at, id
+        ) = 1 AS reserved FROM due
       )
-      SELECT workspace_id,id FROM candidates WHERE workspace_id <> ALL($4::uuid[]) GROUP BY workspace_id,id
-      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
+      -- A reservation already uses that workspace's turn. Only a workspace
+      -- leading both sources can take two slots before other workspaces.
+      SELECT workspace_id, id, priority, has_normal,
+        lead(id) OVER turn AS sibling_id, lead(has_normal) OVER turn AS sibling_has_normal
+      FROM ranked
+      WINDOW turn AS (PARTITION BY workspace_id, priority ORDER BY reserved DESC, due_at, id)
+      ORDER BY priority DESC, reserved DESC, row_number() OVER turn, due_at, id
+      LIMIT 25`, [now, nonAdDestinations, JSON.stringify(revoked), invalidGraphs]);
     return { rows, invalidCount: invalidGraphs.length };
   }, { setupSql: ["SET LOCAL jit = off"] });
-  let failed = 0;
-  for (const sync of due.rows) {
-    try {
-      await runCohortSync(deps, sync.workspace_id, sync.id, "cron");
-    } catch {
-      failed++;
-    }
-  }
+  const failed = await runCohortBatch(due.rows, async (sync, budget) => {
+    const trigger = sync.priority === "urgent" ? "urgent" : "cron";
+    return (await drainCohortSync(deps, sync.workspace_id, sync.id, trigger, budget)) ?? undefined;
+  }, (sync, cause) => {
+    deps.log?.({
+      level: "warn", msg: "scheduled cohort sync failed", workspace_id: sync.workspace_id,
+      sync_id: sync.id, phase: sync.priority, ...errorFacts(cause),
+    });
+  });
   const result = { attempted: due.rows.length, failed };
   if (!due.invalidCount) return result;
   deps.log?.({ level: "warn", msg: "cohort sync held for invalid data graph", invalid_graph_workspaces: due.invalidCount });
