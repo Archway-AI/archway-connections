@@ -3,8 +3,8 @@ import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { klaviyoAdapter, klaviyoPreviewSkip, previewKlaviyoRequest, type KlaviyoItem } from "@archwayai/connections-destinations";
 import { handleWorkspaceMcp } from "@archwayai/connections-mcp";
-import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { buildConnectionsMcpManifest, canonicalJsonV1, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import { applyBatchIntegrations, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
+import { buildConnectionsMcpManifest, canonicalJsonV1, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
 import { createStudioRouter } from "@archwayai/connections-studio";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -52,7 +52,8 @@ import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
 import { isPlainRecord } from "./plain-record.ts";
-import { decide } from "./router.ts";
+import { stricter } from "./consent-withdrawal.ts";
+import { applyDestinationTransform, decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
@@ -2465,27 +2466,33 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
     if (preview && decision.kind === "skipped") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(decision.reason) } });
     if (decision.kind !== "pending") return c.json({ decision });
-    let event = applyConsentGate(parsed.event);
     const { transform: rawTransform, ...adapterConfigRaw } = (d.config ?? {}) as Record<string, unknown>;
     const config = adapter.configSchema.parse(adapterConfigRaw);
-    let transformTrace: unknown;
+    const category = stricter(adapter.category, d.consentCategory);
+    let pipeline: CompiledTransformPipeline | undefined;
     if (rawTransform !== undefined) {
-      let pipeline: CompiledTransformPipeline;
       try {
         pipeline = compileTransformPipeline(rawTransform, { wasmModules: deps.transformWasmModules });
       } catch {
         return c.json({ error: "invalid_transform" }, 422);
       }
-      try {
-        const tr = await runTransformPipeline(event, pipeline);
-        if (preview && tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: "The transform dropped this event." } });
-        if (tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: `transform dropped: ${tr.reason}` }, transform_trace: tr.trace });
-        if (tr.kind === "error") return c.json({ error: "transform_failed", code: tr.code }, 422);
-        event = tr.event;
-        transformTrace = tr.trace;
-      } finally {
-        await pipeline.dispose();
+    }
+    let event;
+    let transformTrace: unknown;
+    try {
+      const tr = await applyDestinationTransform(parsed.event, pipeline, category);
+      if (tr.kind === "blocked_consent") {
+        return c.json({ decision: { kind: "blocked_consent", category: tr.category, scope: tr.scope } });
       }
+      if (tr.kind === "drop") {
+        if (preview) return c.json({ decision: { kind: "skipped", reason: "The transform dropped this event." } });
+        return c.json({ decision: { kind: "skipped", reason: `transform dropped: ${tr.reason}` }, transform_trace: tr.trace });
+      }
+      if (tr.kind === "error") return c.json({ error: "transform_failed", code: tr.code }, 422);
+      event = tr.event;
+      transformTrace = tr.trace;
+    } finally {
+      await pipeline?.dispose();
     }
     const mapped = adapter.map(event, { config, testMode, now });
     if (preview) {

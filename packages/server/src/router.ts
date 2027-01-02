@@ -6,7 +6,8 @@
 // The gate (applyConsentGate) runs before the map, so an adapter never sees an identifier the scope does not allow.
 import { allowsIntegration, applyConsentGate, effectiveScope, personKeys, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
-import { evaluateFilter } from "@archwayai/connections-sdk";
+import { evaluateFilter, parseTransformSpec, runTransformPipeline } from "@archwayai/connections-sdk";
+import type { CompiledTransformPipeline, TransformErrorCode, TransformStepTrace } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
@@ -63,14 +64,60 @@ export type RouteDecision =
   | { kind: "skipped"; reason: string }
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
-type ParsedDestConfig = { ok: true; data: unknown; hasTransform: boolean } | { ok: false };
+type ParsedDestConfig =
+  | { ok: true; data: unknown; hasTransform: boolean }
+  | { ok: false; reason: string };
 
 function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
   const rec = rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig) ? (rawConfig as Record<string, unknown>) : undefined;
   const hasTransform = Boolean(rec && Object.hasOwn(rec, "transform") && rec.transform !== undefined);
+  if (hasTransform && !parseTransformSpec(rec!.transform).ok) {
+    return { ok: false, reason: "invalid destination transform config" };
+  }
   const candidate = hasTransform && rec ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "transform")) : rawConfig;
   const parsed = adapter.configSchema.safeParse(candidate);
-  return parsed.success ? { ok: true, data: parsed.data, hasTransform } : { ok: false };
+  return parsed.success ? { ok: true, data: parsed.data, hasTransform } : { ok: false, reason: "invalid destination config" };
+}
+
+export type DestinationTransformOutcome =
+  | { readonly kind: "keep"; readonly event: ArchwayEvent; readonly trace?: TransformStepTrace[] }
+  | { readonly kind: "blocked_consent"; readonly category: ConsentCategory; readonly scope: ConsentScope }
+  | { readonly kind: "drop"; readonly reason: string; readonly trace: TransformStepTrace[] }
+  | { readonly kind: "error"; readonly code: TransformErrorCode; readonly message: string; readonly step?: number };
+
+/**
+ * Runs a destination's post-consent transform pipeline after gating, enforces immutability of all
+ * protected envelope fields (consent, identity, traits, context/click_ids, event_id, tenant_id, source),
+ * and re-runs the consent gate on the transformed event before passing it to any destination adapter.
+ */
+export async function applyDestinationTransform(
+  rawEvent: ArchwayEvent,
+  pipeline: CompiledTransformPipeline | undefined,
+  category?: ConsentCategory,
+): Promise<DestinationTransformOutcome> {
+  const scope = effectiveScope(rawEvent.consent);
+  const gated = applyConsentGate(rawEvent, scope);
+  if (category && !satisfies(scope, category)) {
+    return { kind: "blocked_consent", category, scope };
+  }
+  if (!pipeline) {
+    return { kind: "keep", event: gated };
+  }
+  const transformed = await runTransformPipeline(gated, pipeline);
+  if (transformed.kind === "drop" || transformed.kind === "error") {
+    return transformed;
+  }
+  const protectedEvent: ArchwayEvent = {
+    ...gated,
+    event_name: transformed.event.event_name,
+    properties: transformed.event.properties,
+  };
+  const regated = applyConsentGate(protectedEvent, scope);
+  const regatedScope = effectiveScope(regated.consent);
+  if (category && !satisfies(regatedScope, category)) {
+    return { kind: "blocked_consent", category, scope: regatedScope };
+  }
+  return { kind: "keep", event: regated, trace: transformed.trace };
 }
 
 function decideWithGated(
@@ -89,7 +136,7 @@ function decideWithGated(
   }
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
   const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
-  if (!parsed.ok) return { kind: "skipped", reason: "invalid destination config" };
+  if (!parsed.ok) return { kind: "skipped", reason: parsed.reason };
   // A destination with a post-consent transform may rename or reshape the event into a mappable event, so defer adapter mapping to the worker/test-send.
   if (parsed.hasTransform) return { kind: "pending", matchInputs: [], vendorEventName: gated.event_name };
   const checked = adapter.route

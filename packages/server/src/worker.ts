@@ -7,9 +7,8 @@
 //   * Finishing is batched: one UPDATE and one log INSERT per group of rows with the same end state, in one transaction, retried on connection errors.
 // A destination's cycle never waits for another destination's: `workerLoop` runs one loop per destination.
 import { randomUUID } from "node:crypto";
-import { applyConsentGate } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { compileTransformPipeline, MissingCredentials, makeScrubber, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import { compileTransformPipeline, MissingCredentials, makeScrubber, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
@@ -20,7 +19,8 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
-import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
+import { stricter } from "./consent-withdrawal.ts";
+import { applyDestinationTransform, hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
 import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
@@ -70,7 +70,7 @@ const emptyResult = (): WorkerResult => ({ claimed: 0, delivered: 0, maybe_deliv
 const add = (total: WorkerResult, r: WorkerResult) => { for (const k of Object.keys(total) as (keyof WorkerResult)[]) total[k] += r[k]; };
 
 type Finish = {
-  status: "pending" | "delivered" | "maybe_delivered" | "dead" | "dropped" | "skipped"; outcome: OutcomeLog; counter: Counter; error?: string | null; errorClass?: string | null; nextAttemptAt?: Date; attemptsDelta?: number; isolate?: boolean;
+  status: "pending" | "delivered" | "maybe_delivered" | "dead" | "dropped" | "skipped" | "blocked_consent"; outcome: OutcomeLog; counter: Counter; error?: string | null; errorClass?: string | null; nextAttemptAt?: Date; attemptsDelta?: number; isolate?: boolean;
   /** The send may have reached the vendor (its answer was lost): the row keeps its send-started marker when it goes back to the queue. */
   keepSendMark?: boolean;
   http?: unknown[]; httpKey?: string; responseStatus?: number; responseExcerpt?: string; durationMs?: number;
@@ -672,32 +672,44 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const early: Fin[] = [];
   const now0 = nowFn();
   const notIdempotent = (item: MappedItem): boolean => adapter.idempotent?.(item) === false;
+  const category = stricter(adapter.category, dest.consentCategory);
   let hasActiveEngine: boolean | undefined;
   try {
     for (const row of rows) {
-      let event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
-      const originalName = event.event_name;
-      const pii: (string | undefined)[] = extractEventPiiNeedles(event);
-      if (transformPipeline) {
-        const transformed = await runTransformPipeline(event, transformPipeline);
-        if (transformed.kind === "drop") {
-          early.push({
-            row,
-            f: {
-              status: "skipped",
-              outcome: "skipped",
-              counter: "skipped",
-              error: scrubDeliveryReason(`transform dropped: ${transformed.reason}`, event, [...credValues, ...pii]),
-            },
-          });
-          continue;
-        }
-        if (transformed.kind === "error") {
-          early.push(failFin(row, { message: `transform failed: ${transformed.code}` }, "drop", plain));
-          continue;
-        }
-        event = transformed.event;
+      const rawEvent = storedEvent(row.payload);
+      const originalName = rawEvent.event_name;
+      const preparedEvent = await applyDestinationTransform(rawEvent, transformPipeline, category);
+      if (preparedEvent.kind === "blocked_consent") {
+        early.push({
+          row,
+          f: {
+            status: "blocked_consent",
+            outcome: "blocked_consent",
+            counter: "skipped",
+            error: `needs ${preparedEvent.category} consent, event scope is ${preparedEvent.scope}`,
+          },
+        });
+        continue;
       }
+      if (preparedEvent.kind === "drop") {
+        const rawPii = extractEventPiiNeedles(rawEvent);
+        early.push({
+          row,
+          f: {
+            status: "skipped",
+            outcome: "skipped",
+            counter: "skipped",
+            error: scrubDeliveryReason(`transform dropped: ${preparedEvent.reason}`, rawEvent, [...credValues, ...rawPii]),
+          },
+        });
+        continue;
+      }
+      if (preparedEvent.kind === "error") {
+        early.push(failFin(row, { message: `transform failed: ${preparedEvent.code}` }, "drop", plain));
+        continue;
+      }
+      const event: ArchwayEvent = preparedEvent.event;
+      const pii: (string | undefined)[] = extractEventPiiNeedles(event);
       // Enforce paired-shop purchase and refund deduplication for every claimed row (both pre-upgrade queued rows and post-transform renames).
       // Preserve maybe_delivered if an earlier worker already started sending this row so a later verified event cannot overwrite it and duplicate the conversion.
       const commerceName = PAIRED_COMMERCE_EVENTS.has(originalName) ? originalName : event.event_name;

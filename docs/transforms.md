@@ -7,7 +7,14 @@ There are two tiers in one pipeline:
 - **Tier 1, declarative ops.** A JSON list of up to 64 operations. No code runs. This covers most needs: rename, copy, coerce, map values, hash, build a label, keep a list of keys.
 - **Tier 2, WebAssembly.** An operator's own module for logic the ops cannot express. It runs in a worker thread with no imports, at most 1 MiB of memory and a hard timeout of at most 100 ms.
 
-The code is in `packages/sdk/src/transforms/`. Wave 3B wires it into the router, config-as-code and the MCP tools. Until then, nothing in the service calls it.
+The pipeline implementation lives in `packages/sdk/src/transforms/` and is wired into live delivery routing (`packages/server/src/router.ts`), the delivery worker (`packages/server/src/worker.ts`), admin `/test-send` previews (`packages/server/src/app.ts`), and declarative config-as-code (`packages/server/src/config-as-code.ts`).
+
+## Live router execution and consent re-gating
+
+1. **Validation at save, config-as-code, and routing time.** Admin destination create/update, config-as-code validation/apply, and `router.ts` (`parseDestConfig` / `decide` / `planBatchDeliveries`) validate `config.transform` with `parseTransformSpec`. Invalid transform specs fail closed (`400` on write, `skipped` with `"invalid destination transform config"` in the router) and never queue deliveries.
+2. **Consent gate before transform.** The router enforces event filters, applies `applyConsentGate`, and checks the destination consent category before queueing. At delivery time (and in `/test-send`), `applyDestinationTransform` gates the event again and verifies the destination consent category (honoring GPC and purpose caps) before running any transform step.
+3. **Immutable protected fields and clean `drop_event` handling.** Only `event_name` and `properties` come from the transform output; `consent`, `identity`, `traits`, `context` (including click ids), `event_id`, `tenant_id`, and `source` are restored from the gated input. A `drop_event` outcome suppresses delivery cleanly as `skipped` (never entering an error retry loop); transform runtime errors (such as `wasm_timeout` or output bounds violations) fail closed as terminal `dropped`.
+4. **Mandatory post-transform consent re-gating.** Before the transformed event is passed to the destination adapter, `applyDestinationTransform` re-runs `applyConsentGate` at the original event's effective scope and re-checks the destination consent category. A declarative op or WASM module can never re-introduce blocked PII or bypass GPC or marketing consent.
 
 ## The spec (`archway.transform/1`)
 
@@ -93,8 +100,7 @@ A spec over a bound fails validation. An output over a bound returns `{ kind: "e
 ## Running a pipeline
 
 ```ts
-// Inside this repo. Wave 3B re-exports these from "@archwayai/connections-sdk".
-import { compileTransformPipeline, runTransformPipeline } from "./packages/sdk/src/transforms/index.ts";
+import { compileTransformPipeline, runTransformPipeline } from "@archwayai/connections-sdk";
 
 const pipeline = compileTransformPipeline(spec, { wasmModules: [moduleBytes] }); // throws TransformSpecError with .issues
 const result = await runTransformPipeline(event, pipeline);
@@ -110,16 +116,18 @@ To check a spec without compiling it, `parseTransformSpec(raw)` returns `{ ok: t
 
 ### Config-as-code
 
-Wave 3B adds an optional `transform` field to a destination. The value is the spec above. WASM modules are stored by digest outside the config, so the config stays small and reviewable, and a module cannot change without its digest changing:
+Destinations accept an optional `config.transform` field using the `archway.transform/1` spec above. WASM modules are stored by digest outside the config (and supplied to the runtime via `deps.transformWasmModules`), so the config stays small and reviewable, and a module cannot change without its digest changing:
 
 ```yaml
 destinations:
   - type: ga4
-    transform:
-      version: archway.transform/1
-      ops:
-        - { op: allowlist_properties, keys: [value_cents, currency, plan] }
-        - { op: wasm, module_sha256: 3f5a...e9, timeout_ms: 30 }
+    config:
+      measurementId: G-EXAMPLE123
+      transform:
+        version: archway.transform/1
+        ops:
+          - { op: allowlist_properties, keys: [value_cents, currency, plan] }
+          - { op: wasm, module_sha256: 3f5a...e9, timeout_ms: 30 }
 ```
 
 `TransformSpecInput` is the type an author writes (`when` may be a DSL string). `TransformSpec` is the parsed type (`when` is always an AST).
@@ -190,7 +198,7 @@ Determinism caveat: WebAssembly float NaN bit patterns are not fully specified. 
 
 ```ts
 import { parseEvent } from "@archwayai/connections-spec";
-import { previewTransform } from "./packages/sdk/src/transforms/index.ts";
+import { previewTransform } from "@archwayai/connections-sdk";
 
 const { event } = parseEvent(sampleJson) as { ok: true; event: ArchwayEvent };
 const preview = await previewTransform(spec, event);

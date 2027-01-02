@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { describe, it } from "node:test";
+import { ADAPTERS, discordAdapter, webhookAdapter } from "@archwayai/connections-destinations";
+import { and, eq } from "drizzle-orm";
+import { deliveries, destinations } from "../src/db/schema.ts";
+import { runWorkerOnce } from "../src/worker.ts";
+import { createTestApp, fixtureCredentials, seedWorkspace } from "./helpers.ts";
+
+const NOW = new Date("2026-12-23T12:00:00Z");
+const DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/123456789012345678/abcDEF_0123456789-liveIntegrationTokenXYZ";
+
+describe("live router & worker transform pipeline + discord destination", () => {
+  it("shapes delivered payloads, suppresses drop_event without retry loops, enforces post-transform consent re-gating, and rejects invalid transform configs", async (ctx) => {
+    const app = await createTestApp({
+      adapters: { ...ADAPTERS, webhook: webhookAdapter, discord: discordAdapter },
+      credentials: fixtureCredentials({
+        CONNECTIONS_TRWS_WEBHOOK_SIGNING_SECRET: "whsec_transform_test_secret_123456",
+        CONNECTIONS_TRWS_DISCORD_WEBHOOK_URL: DISCORD_WEBHOOK_URL,
+      }),
+      now: () => NOW,
+    });
+    ctx.after(() => app.drop());
+    app.vendor.respond = () => ({ status: 204, body: "" });
+
+    const ws = await seedWorkspace(app, { slug: "trws", scope: "marketing" });
+    const destRoot = `/admin/v1/workspaces/${ws.slug}/destinations`;
+
+    // (d) Invalid transform configs fail closed on admin creation AND config-as-code apply.
+    const invalidDest = await app.call("POST", destRoot, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Bad Transform",
+        enabled: true,
+        credential_ref: "trws",
+        config: {
+          url: "https://hooks.example.com/bad",
+          transform: {
+            version: "archway.transform/1",
+            ops: [{ op: "set", target: "consent.scope", value: "marketing" }],
+          },
+        },
+      },
+    });
+    assert.equal(invalidDest.status, 400, invalidDest.text);
+
+    const invalidCac = await app.call("POST", `/admin/v1/workspaces/${ws.slug}/config/apply`, {
+      admin: true,
+      body: {
+        schemaVersion: "archway.connections.config/1",
+        destinations: [
+          {
+            type: "webhook",
+            name: "Bad CaC Transform",
+            enabled: false,
+            config: {
+              url: "https://hooks.example.com/bad-cac",
+              transform: {
+                version: "archway.transform/1",
+                ops: [{ op: "copy", from: "context.click_ids.gclid", target: "properties.leak" }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(invalidCac.status, 400, invalidCac.text);
+
+    // (a) + (b) Create a webhook destination with declarative rename_event + rename + hash_sha256 + allowlist_properties + drop_event.
+    const webhookDest = await app.call("POST", destRoot, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Shaped Hook",
+        enabled: true,
+        credential_ref: "trws",
+        config: {
+          url: "https://hooks.example.com/shaped",
+          mode: "single",
+          transform: {
+            version: "archway.transform/1",
+            name: "shaped hook",
+            ops: [
+              { op: "drop_event", reason: "internal_noise", when: "properties.internal == true" },
+              { op: "rename_event", to: "sign_up", when: 'event_name == "signup_completed"' },
+              { op: "rename", from: "properties.value_minor", target: "properties.value_cents" },
+              { op: "hash_sha256", from: "traits.email", target: "properties.email_sha256" },
+              { op: "allowlist_properties", keys: ["value_cents", "email_sha256"] },
+            ],
+          },
+        },
+      },
+    });
+    assert.equal(webhookDest.status, 201, webhookDest.text);
+
+    // (c) Create a marketing-category destination to verify GPC caps marketing -> analytics and blocks delivery.
+    const marketingDest = await app.call("POST", destRoot, {
+      admin: true,
+      body: {
+        type: "webhook",
+        name: "Marketing Hook",
+        enabled: true,
+        consent_category: "marketing",
+        credential_ref: "trws",
+        config: {
+          url: "https://hooks.example.com/marketing",
+          mode: "single",
+          transform: {
+            version: "archway.transform/1",
+            ops: [{ op: "set", target: "properties.tag", value: "ads" }],
+          },
+        },
+      },
+    });
+    assert.equal(marketingDest.status, 201, marketingDest.text);
+
+    // Create a Discord destination to verify end-to-end delivery and mention escaping through the worker.
+    const discordDest = await app.call("POST", destRoot, {
+      admin: true,
+      body: {
+        type: "discord",
+        name: "Growth Discord",
+        enabled: true,
+        credential_ref: "trws",
+        config: {
+          titlePrefix: "[Growth]",
+          includeProperties: ["value_cents"],
+          transform: {
+            version: "archway.transform/1",
+            ops: [
+              { op: "drop_event", reason: "internal_noise", when: "properties.internal == true" },
+              { op: "rename_event", to: "sign_up", when: 'event_name == "signup_completed"' },
+              { op: "rename", from: "properties.value_minor", target: "properties.value_cents" },
+            ],
+          },
+        },
+      },
+    });
+    assert.equal(discordDest.status, 201, discordDest.text);
+
+    const batch = await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_shape_keep_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:58:00Z",
+            identity: { instance_id: "iid_1", user_id: "usr_1" },
+            traits: { email: "Buyer@Example.COM" },
+            consent: { scope: "marketing" },
+            properties: { value_minor: 7500, debug_junk: "@everyone <@123>" },
+          },
+          {
+            event_id: "evt_shape_drop_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:58:30Z",
+            identity: { instance_id: "iid_2" },
+            consent: { scope: "marketing" },
+            properties: { internal: true, value_minor: 100 },
+          },
+          {
+            event_id: "evt_shape_gpc_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:59:00Z",
+            identity: { instance_id: "iid_3", user_id: "usr_3" },
+            traits: { email: "gpc@example.com" },
+            context: { click_ids: { gclid: "gclid_must_strip", ga: "GA1.1.9.9" } },
+            consent: { scope: "marketing", gpc: true },
+            properties: { value_minor: 2500 },
+          },
+        ],
+      },
+    });
+    assert.equal(batch.status, 202, batch.text);
+    assert.equal(batch.json.accepted, 3);
+    // GPC event is blocked at routing time for the marketing-category destination.
+    assert.equal(batch.json.results[2].routed[marketingDest.json.id], "blocked_consent");
+
+    const cycle1 = await runWorkerOnce(app.deps);
+    assert.ok(cycle1.delivered >= 4);
+    assert.ok(cycle1.skipped >= 2);
+    // Second cycle claims zero rows: dropped events never enter a retry loop.
+    const cycle2 = await runWorkerOnce(app.deps);
+    assert.equal(cycle2.claimed, 0);
+
+    // Verify dropped row status is cleanly `skipped` with attempts = 1 (no retries).
+    const [droppedRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_shape_drop_1")));
+    assert.equal(droppedRow?.status, "skipped");
+    assert.equal(droppedRow?.attempts, 1);
+
+    // Verify Shaped Hook received the transformed event for evt_shape_keep_1 and never received evt_shape_drop_1.
+    const shapedReqs = app.vendor.requests.filter((r) => r.url === "https://hooks.example.com/shaped");
+    assert.equal(shapedReqs.length, 2);
+    const keepBody = shapedReqs
+      .map((r) => JSON.parse(r.body) as { event: { event_id: string; event_name: string; properties: Record<string, unknown>; context: { click_ids: Record<string, unknown> } } })
+      .find((b) => b.event.event_id === "evt_shape_keep_1");
+    assert.ok(keepBody);
+    assert.equal(keepBody.event.event_name, "sign_up");
+    assert.deepEqual(keepBody.event.properties, {
+      value_cents: 7500,
+      email_sha256: createHash("sha256").update("buyer@example.com").digest("hex"),
+    });
+
+    // Verify GPC event had gclid stripped even after transform on the analytics destination.
+    const gpcBody = shapedReqs
+      .map((r) => JSON.parse(r.body) as { event: { event_id: string; context: { click_ids: Record<string, unknown> } } })
+      .find((b) => b.event.event_id === "evt_shape_gpc_1");
+    assert.ok(gpcBody);
+    assert.deepEqual(gpcBody.event.context.click_ids, { ga: "GA1.1.9.9" });
+
+    // Verify Marketing Hook NEVER received the GPC event.
+    const marketingReqs = app.vendor.requests.filter((r) => r.url === "https://hooks.example.com/marketing");
+    assert.equal(marketingReqs.some((r) => r.body.includes("evt_shape_gpc_1")), false);
+
+    // Verify Discord received shaped embed with allowed_mentions: { parse: [] } and no raw email.
+    const discordReqs = app.vendor.requests.filter((r) => r.url === DISCORD_WEBHOOK_URL);
+    assert.equal(discordReqs.length, 2);
+    const discordKeep = JSON.parse(discordReqs[0]!.body) as {
+      allowed_mentions: { parse: string[] };
+      embeds: Array<{ title: string; fields: Array<{ name: string; value: string }> }>;
+    };
+    assert.deepEqual(discordKeep.allowed_mentions, { parse: [] });
+    assert.equal(discordKeep.embeds[0]?.title, "[Growth] sign_up");
+    assert.equal(discordReqs[0]!.body.includes("Buyer@Example.COM"), false);
+
+    // Verify worker consent re-gate blocks delivery if destination consent_category is tightened after queueing.
+    await app.call("POST", "/v1/b", {
+      key: ws.writeKey,
+      body: {
+        events: [
+          {
+            event_id: "evt_tightened_1",
+            event_name: "signup_completed",
+            occurred_at: "2026-12-23T11:59:30Z",
+            identity: { instance_id: "iid_4" },
+            consent: { scope: "analytics" },
+            properties: { value_minor: 500 },
+          },
+        ],
+      },
+    });
+    await app.db
+      .update(destinations)
+      .set({ consentCategory: "marketing" })
+      .where(eq(destinations.id, webhookDest.json.id));
+    await runWorkerOnce(app.deps);
+    const [tightenedRow] = await app.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.destinationId, webhookDest.json.id), eq(deliveries.eventId, "evt_tightened_1")));
+    assert.equal(tightenedRow?.status, "blocked_consent");
+  });
+});
