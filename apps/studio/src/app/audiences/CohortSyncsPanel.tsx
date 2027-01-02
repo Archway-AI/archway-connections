@@ -115,7 +115,8 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
   };
 
   const ready = groups.available && !!data && !loading && !error;
-  const canDeliver = (sync: CohortSyncRecord) => ready && groups.names.has(sync.audience_id);
+  const canDeliver = (sync: CohortSyncRecord) =>
+    ready && groups.names.has(sync.audience_id) && !groups.blocked.has(sync.audience_id);
   const audienceName = (id: string): string => {
     if (!groups.available) return "Group not loaded";
     return groups.names.get(id) ?? (groups.loadMore ? "Group not loaded" : "Group unavailable");
@@ -203,7 +204,7 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
                   <PopoverTrigger asChild><button type="button" className="block max-w-full cursor-pointer truncate text-left hover:underline" title={sync.name} aria-label={`More for ${sync.name}`} disabled={pending}>{sync.name}</button></PopoverTrigger>
                   <PopoverContent align="end" className="grid w-auto min-w-36 gap-1 p-1">
                     <p className="px-2 py-1 text-xs text-ds-muted">Generation {formatCount(sync.last_generation)}</p>
-                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || !canDeliver(sync)} />}
+                    {sync.destination_type === "klaviyo_list" && <KlaviyoListComparison sync={sync} disabled={pending || !ready} />}
                     {access.canWrite && <>
                     <Button variant="ghost" size="sm" disabled={!ready} onClick={() => pick({ kind: "edit", sync })}>Edit</Button>
                     {sync.enabled ? (
@@ -227,8 +228,14 @@ export function CohortSyncsPanel({ groups, onRefreshGroups, onOpenGroups, syncsS
           ]}
           rowActions={(sync) => {
             const pending = busyIds.has(sync.sync_id);
+            const reason = groups.available && groups.blocked.get(sync.audience_id);
             return (
               <div className="grid w-full gap-2 sm:justify-items-end">
+                {reason && <p className="text-sm text-ds-muted whitespace-normal">
+                  {reason === "needs rebuild"
+                    ? "Rebuild this group to send new members. Scheduled removals can still run."
+                    : "Resolve the similar group names before sending."}
+                </p>}
                 {rowErrors[sync.sync_id] && <p role="alert" className="rounded-ds-sm border border-ds-line p-2 text-left text-sm whitespace-normal">
                   <AlertTriangle aria-hidden className="mr-2 inline-block size-4 align-text-bottom text-ds-warning" />
                   {rowErrors[sync.sync_id]}

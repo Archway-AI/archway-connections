@@ -80,7 +80,8 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
   const action = useAction();
   const [name, setName] = useState(sync?.name ?? "");
   const [groupQuery, setGroupQuery] = useState("");
-  const [audienceId, setAudienceId] = useState(sync?.audience_id ?? "");
+  const [selection, setSelection] = useState<{ id: string; label: string; revision: string | undefined } | null>(null);
+  const audienceId = sync?.audience_id ?? selection?.id ?? "";
   const [destinationType, setDestinationType] = useState(sync?.destination_type ?? "");
   const [config, setConfig] = useState<Readonly<Record<string, string>>>({});
   const [credentials, setCredentials] = useState<Readonly<Record<string, string>>>({});
@@ -96,7 +97,10 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
   const query = groupQuery.trim().toLowerCase();
   const choices = useMemo(() => Array.from(groups.names).filter(([, label]) =>
     label.toLowerCase().includes(query)), [groups.names, query]);
-  const invalidGroup = !edit && !!audienceId && (!audienceName || groups.blocked.has(audienceId));
+  const invalidGroup = !edit && !!selection && (
+    !audienceName || selection.label !== audienceName || selection.revision !== groups.revisions.get(audienceId)
+    || groups.blocked.has(audienceId) || !audienceName.toLowerCase().includes(query)
+  );
   const blocked = !edit && (!groups.available || groups.page === "loading" || invalidGroup);
 
   const submit = async () => {
@@ -234,7 +238,7 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
                   onChange={event => {
                     const value = event.target.value;
                     setGroupQuery(value);
-                    if (!audienceName?.toLowerCase().includes(value.trim().toLowerCase())) setAudienceId("");
+                    if (!audienceName?.toLowerCase().includes(value.trim().toLowerCase())) setSelection(null);
                   }}
                   onKeyDown={event => {
                     if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -246,7 +250,11 @@ export function CohortSyncDialog({ mode, sync, groups, workspaceId, onClose, onS
               <NativeSelect
                 id="sync-audience"
                 value={invalidGroup ? "" : audienceId}
-                onChange={(e) => setAudienceId(e.target.value)}
+                onChange={e => {
+                  const id = e.target.value;
+                  const label = groups.names.get(id);
+                  setSelection(label ? { id, label, revision: groups.revisions.get(id) } : null);
+                }}
               >
                 <option value="">Choose a group…</option>
                 {choices.map(([id, label]) => (

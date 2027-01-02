@@ -852,7 +852,8 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
     return route.fulfill({ json: { delivered: 1, pending: 0, dead_letter: 0 } });
   });
   await p.route("**/api/studio/audiences?audiences_cursor=second", route => route.fulfill({ json: {
-    audiences: page(201), audiences_next_cursor: "last",
+    audiences: page(201).map(row => row.audience_id === sync.audience_id && !lastGroup.graph_usable
+      ? { ...row, graph_usable: false } : row), audiences_next_cursor: "last",
   } }));
   await p.route("**/api/studio/audiences?audiences_cursor=last", route => route.fulfill(++attempts === 1 || failRefresh
     ? { status: 503, json: { error: "unavailable" } }
@@ -948,6 +949,13 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   await newSyncReady.waitFor();
   assert.equal(catalogReads, 5);
   await visible(p, "Renamed group");
+  assert.equal(await button(p, "Run now").isDisabled(), true);
+  assert.equal(await button(p, "Resume").isDisabled(), true);
+  await visible(p, "Rebuild this group to send new members. Scheduled removals can still run.");
+  await button(p, "More for Weekly").click();
+  assert.equal(await runActions.count(), 2);
+  assert.ok(await runActions.evaluateAll(buttons => buttons.every(button => button.disabled)));
+  await p.keyboard.press("Escape");
   assert.equal(await p.getByText("Summer buyers", { exact: true }).count(), 0);
   await button(p, "New sync").click();
   assert.equal(await picker.locator("option", { hasText: "Renamed group" }).isDisabled(), true);
@@ -959,6 +967,60 @@ test("Sync picker shares group pages, keeps the draft on retry and runs the newl
   assert.deepEqual(runs, ["/api/studio/audience-syncs/daily/run"]);
   assert.equal(catalogReads, 5);
   assert.equal(attempts, 6);
+});
+
+test("A background sync refresh cannot submit a renamed group hidden by the current search", async t => {
+  const p = await open(browser, 390);
+  const pending = Promise.withResolvers();
+  t.after(() => { pending.resolve(); return p.close(); });
+  let renamed = false;
+  const writes = [];
+  const groups = () => Array.from({ length: 21 }, (_, i) => ({
+    audience_id: "00000000-0000-4000-8000-" + String(i).padStart(12, "0"),
+    name: i ? "Group " + i : renamed ? "East coast" : "West coast",
+    portability_tier: "standard", graph_usable: true, holdout_pct: 0, updated_at: now, created_at: now,
+  }));
+  await p.route("**/api/studio/csrf", route => route.fulfill({ json: {
+    canWrite: true, csrfToken: "offline", role: { local_role: "operator" },
+  } }));
+  await p.route("**/api/studio/audiences", route => route.fulfill({ json: {
+    audiences: groups(), lists: [], journeys: [], cohort_outbox: null,
+  } }));
+  const sync = { sync_id: "weekly", audience_id: groups()[1].audience_id, name: "Weekly",
+    destination_type: "signed_webhook", enabled: false, schedule_minutes: 10080, last_synced_at: now, last_generation: 1 };
+  await p.route("**/api/studio/audience-syncs?view=syncs", route => route.fulfill({ json: {
+    cdpDisabled: false, syncs: [{ ...sync, enabled: renamed }], outbox: null,
+  } }));
+  await p.route("**/api/studio/audience-syncs/weekly", async route => {
+    await pending.promise;
+    renamed = true;
+    await route.fulfill({ json: { ...sync, enabled: true } });
+  });
+  await p.route("**/api/studio/audience-syncs", route => {
+    writes.push(route.request().method());
+    return route.fulfill({ status: 201, json: {} });
+  });
+  await go(p, "/audiences");
+  await p.getByRole("tab", { name: /^Syncs/ }).click();
+  const started = p.waitForRequest(request => request.url().endsWith("/audience-syncs/weekly"));
+  await button(p, "Resume").click();
+  await started;
+  await button(p, "New sync").click();
+  const dialog = p.getByRole("dialog");
+  const picker = dialog.locator("#sync-audience");
+  const search = dialog.getByRole("searchbox");
+  await search.fill("West");
+  await picker.selectOption({ label: "West coast" });
+  assert.equal(await picker.inputValue(), groups()[0].audience_id);
+  pending.resolve();
+  await visible(dialog, "No matching groups.");
+  assert.equal(await picker.inputValue(), "");
+  assert.equal(await button(dialog, "Create sync").isDisabled(), true);
+  await search.fill("East");
+  assert.equal(await picker.inputValue(), "");
+  await picker.selectOption({ label: "East coast" });
+  assert.equal(await button(dialog, "Create sync").isEnabled(), true);
+  assert.deepEqual(writes, []);
 });
 
 test("A workspace without a group cannot open the new sync form", async () => {
